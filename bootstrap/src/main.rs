@@ -107,18 +107,24 @@ enum Commands {
     /// construct); error strictly before the frontier = DEAD. Never kills
     /// on the frontier line itself.
     ParseProbe {
-        /// Input file path (the unmodified spec)
-        input: String,
+        /// Input file path (the unmodified spec); omit with --stream
+        /// (the frame carries the path per request)
+        input: Option<String>,
 
         /// Byte offset of the body's '{' in the original file (BYTES, not
         /// python codepoints -- a UTF-8 spec makes them differ; the check
-        /// below rejects mismatches loudly)
+        /// rejects mismatches loudly); omit with --stream
         #[arg(long)]
-        open: usize,
+        open: Option<usize>,
 
-        /// Byte offset of the body's '}' in the original file
+        /// Byte offset of the body's '}' in the original file; omit with --stream
         #[arg(long)]
-        close: usize,
+        close: Option<usize>,
+
+        /// Persistent mode: read `<path>\t<open>\t<close>\t<len>\n<bytes>`
+        /// frames from stdin, answer one ALIVE/DEAD line per frame
+        #[arg(long)]
+        stream: bool,
     },
 
 
@@ -3965,6 +3971,40 @@ fn run_lex_dropped(specs_dir: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Core probe verdict, shared by the one-shot and --stream modes.
+/// (alive, reason) -- same rule as run_parse_probe's docs.
+fn parse_probe_verdict(source: &str, open: usize, close: usize, prefix: &str) -> (bool, String) {
+    // splice: head + prefix + tail (same as the bench's with_body)
+    let mut spliced = String::with_capacity(source.len());
+    spliced.push_str(&source[..open + 1]);
+    spliced.push_str(prefix);
+    spliced.push_str(&source[close..]);
+    let frontier = source[..open + 1].matches('\n').count() + prefix.matches('\n').count() + 1;
+
+    match compiler::Compiler::parse_ast_strict(&spliced) {
+        Ok(_) => (true, "parses clean".to_string()),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("got Eof") {
+                return (true, format!("eof-shaped: {}", msg));
+            }
+            // error position: the LAST "at line L:C" in the message
+            let err_line = match msg.rfind("at line ") {
+                Some(i) => match msg[i + 8..].split(':').next().unwrap_or("").parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => return (true, format!("unreadable error: {}", msg)),
+                },
+                None => return (true, format!("no position in error: {}", msg)),
+            };
+            if err_line >= frontier {
+                (true, format!("error at frontier/tail: {}", msg))
+            } else {
+                (false, format!("error inside prefix at line {} < frontier {}: {}", err_line, frontier, msg))
+            }
+        }
+    }
+}
+
 fn run_parse_probe(input: &str, open: usize, close: usize) -> anyhow::Result<()> {
     let path = Path::new(input);
     let source = fs::read_to_string(path)?;
@@ -3974,47 +4014,94 @@ fn run_parse_probe(input: &str, open: usize, close: usize) -> anyhow::Result<()>
     let mut prefix = String::new();
     use std::io::Read;
     std::io::stdin().read_to_string(&mut prefix)?;
-    // splice: head + prefix + tail (same as the bench's with_body)
-    let mut spliced = String::with_capacity(source.len());
-    spliced.push_str(&source[..open + 1]);
-    spliced.push_str(&prefix);
-    spliced.push_str(&source[close..]);
-    let frontier = source[..open + 1].matches('\n').count() + prefix.matches('\n').count() + 1;
 
-    match compiler::Compiler::parse_ast_strict(&spliced) {
-        Ok(_) => {
-            println!("ALIVE (parses clean)");
-            return Ok(());
-        }
-        Err(e) => {
-            let msg = e.to_string();
-            if msg.contains("got Eof") {
-                println!("ALIVE (eof-shaped: {})", msg);
-                return Ok(());
-            }
-            // error position: the LAST "at line L:C" in the message
-            let err_line = match msg.rfind("at line ") {
-                Some(i) => match msg[i + 8..].split(':').next().unwrap_or("").parse::<usize>() {
-                    Ok(n) => n,
-                    Err(_) => {
-                        println!("ALIVE (unreadable error: {})", msg);
-                        return Ok(());
-                    }
-                },
-                None => {
-                    println!("ALIVE (no position in error: {})", msg);
-                    return Ok(());
-                }
-            };
-            if err_line >= frontier {
-                println!("ALIVE (error at frontier/tail: {})", msg);
-            } else {
-                println!("DEAD (error inside prefix at line {} < frontier {}): {}", err_line, frontier, msg);
-                std::process::exit(2);
-            }
-        }
+    let (alive, why) = parse_probe_verdict(&source, open, close, &prefix);
+    if alive {
+        println!("ALIVE ({})", why);
+    } else {
+        println!("DEAD ({})", why);
+        std::process::exit(2);
     }
     Ok(())
+}
+
+/// Persistent probe: answer many ALIVE/DEAD requests over one process
+/// (process-per-probe is ~30 ms; this is ~1-3 ms per request).
+///
+/// Frame protocol on stdin, one request at a time:
+///   <spec_path>\t<open>\t<close>\t<prefix_len>\n  (ASCII header line)
+///   <prefix_len raw bytes of the prefix>            (may contain newlines)
+/// The next header follows immediately after the prefix bytes -- there is
+/// NO frame terminator. One response line on stdout per request:
+///   ALIVE <why> | DEAD <why> | ERR <why>            (always exit 0; the
+/// host reads the first word)
+/// Spec sources are cached by path; open/close are re-validated per request.
+fn run_parse_probe_stream() -> anyhow::Result<()> {
+    use std::collections::HashMap;
+    use std::io::{BufRead, Read, Write};
+    let stdin = std::io::stdin();
+    let mut rd = stdin.lock();
+    let mut out = std::io::stdout();
+    let mut cache: HashMap<String, String> = HashMap::new();
+    let mut header = String::new();
+    loop {
+        header.clear();
+        if rd.read_line(&mut header)? == 0 {
+            return Ok(()); // EOF: host closed the pipe
+        }
+        let mut it = header.trim_end_matches(['\n', '\r']).split('\t');
+        let (path_s, open_s, close_s, len_s) =
+            match (it.next(), it.next(), it.next(), it.next(), it.next()) {
+                (Some(a), Some(b), Some(c), Some(d), None) => (a, b, c, d),
+                _ => {
+                    writeln!(out, "ERR bad-frame: {}", header.trim_end())?;
+                    out.flush()?;
+                    continue;
+                }
+            };
+        let (open, close, len): (usize, usize, usize) =
+            match (open_s.parse(), close_s.parse(), len_s.parse()) {
+                (Ok(a), Ok(b), Ok(c)) => (a, b, c),
+                _ => {
+                    writeln!(out, "ERR bad-numbers: {} {} {}", open_s, close_s, len_s)?;
+                    out.flush()?;
+                    continue;
+                }
+            };
+        let mut prefix = vec![0u8; len];
+        if rd.read_exact(&mut prefix).is_err() {
+            return Ok(()); // truncated frame: host died mid-write
+        }
+        let prefix = match String::from_utf8(prefix) {
+            Ok(p) => p,
+            Err(e) => {
+                writeln!(out, "DEAD invalid utf-8 in prefix: {}", e)?;
+                out.flush()?;
+                continue;
+            }
+        };
+        if !cache.contains_key(path_s) {
+            match fs::read_to_string(Path::new(path_s)) {
+                Ok(s) => {
+                    cache.insert(path_s.to_string(), s);
+                }
+                Err(e) => {
+                    writeln!(out, "ERR read {}: {}", path_s, e)?;
+                    out.flush()?;
+                    continue;
+                }
+            }
+        }
+        let source = cache.get(path_s).expect("just inserted");
+        if source.as_bytes().get(open) != Some(&b'{') || source.as_bytes().get(close) != Some(&b'}') {
+            writeln!(out, "ERR offsets do not point at '{{'/'}}' in {}", path_s)?;
+            out.flush()?;
+            continue;
+        }
+        let (alive, why) = parse_probe_verdict(source, open, close, &prefix);
+        writeln!(out, "{} {}", if alive { "ALIVE" } else { "DEAD" }, why)?;
+        out.flush()?;
+    }
 }
 
 fn run_parse_conform() -> anyhow::Result<()> {
@@ -11388,7 +11475,25 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Classify { ref specs_dir, include_scratch, verbose } => run_classify(specs_dir, include_scratch, verbose)?,
         Commands::Parse { input, json } => run_parse(&input, json)?,
-        Commands::ParseProbe { input, open, close } => run_parse_probe(&input, open, close)?,
+        Commands::ParseProbe { input, open, close, stream } => {
+            if *stream {
+                run_parse_probe_stream()?;
+            } else {
+                let input = input.clone().unwrap_or_else(|| {
+                    eprintln!("parse-probe: <input> (or --open/--close) required without --stream");
+                    std::process::exit(1);
+                });
+                let open = open.unwrap_or_else(|| {
+                    eprintln!("parse-probe: --open required without --stream");
+                    std::process::exit(1);
+                });
+                let close = close.unwrap_or_else(|| {
+                    eprintln!("parse-probe: --close required without --stream");
+                    std::process::exit(1);
+                });
+                run_parse_probe(&input, open, close)?;
+            }
+        }
         Commands::Yostat { log } => run_yostat(&log)?,
         Commands::LexConform => run_lex_conform()?,
         Commands::CatalogGate { catalog, specs_dir, verbose } => {
@@ -11806,7 +11911,25 @@ fn main() -> anyhow::Result<()> {
         Commands::Classify { ref specs_dir, include_scratch, verbose } => run_classify(specs_dir, include_scratch, verbose)?,
         Commands::Yostat { log } => run_yostat(&log)?,
         Commands::Parse { input, json } => run_parse(&input, json)?,
-        Commands::ParseProbe { input, open, close } => run_parse_probe(&input, open, close)?,
+        Commands::ParseProbe { input, open, close, stream } => {
+            if stream {
+                run_parse_probe_stream()?;
+            } else {
+                let input = input.unwrap_or_else(|| {
+                    eprintln!("parse-probe: <input> (or --open/--close) required without --stream");
+                    std::process::exit(1);
+                });
+                let open = open.unwrap_or_else(|| {
+                    eprintln!("parse-probe: --open required without --stream");
+                    std::process::exit(1);
+                });
+                let close = close.unwrap_or_else(|| {
+                    eprintln!("parse-probe: --close required without --stream");
+                    std::process::exit(1);
+                });
+                run_parse_probe(&input, open, close)?;
+            }
+        }
         Commands::LexConform => run_lex_conform()?,
         Commands::CatalogGate { catalog, specs_dir, verbose } => {
             run_catalog_gate(&catalog, &specs_dir, verbose)?
