@@ -95,6 +95,32 @@ enum Commands {
         json: bool,
     },
 
+    /// Is this body PREFIX still completable? (mid-decode dead-prefix probe)
+    /// THE SERVICE: the parser itself knows death -- an error strictly
+    /// INSIDE the given prefix cannot be fixed by any completion. Reads the
+    /// prefix from stdin; --open/--close are the body span byte offsets in
+    /// the ORIGINAL file (source[open] == '{', source[close] == '}'), the
+    /// same convention as the bench's functions()/with_body. Sound rule
+    /// (gold 60/60 alive at 25/50/75/90% depths, igla 2026-09-30): error at
+    /// Eof or at/after the frontier line (last prefix line) = ALIVE
+    /// (truncation-shaped; the missing closer manifests at the first TAIL
+    /// construct); error strictly before the frontier = DEAD. Never kills
+    /// on the frontier line itself.
+    ParseProbe {
+        /// Input file path (the unmodified spec)
+        input: String,
+
+        /// Byte offset of the body's '{' in the original file (BYTES, not
+        /// python codepoints -- a UTF-8 spec makes them differ; the check
+        /// below rejects mismatches loudly)
+        #[arg(long)]
+        open: usize,
+
+        /// Byte offset of the body's '}' in the original file
+        #[arg(long)]
+        close: usize,
+    },
+
 
     /// Generate Zig code from .t27 file
     /// THE SERVICE: run the whole path from a spec to gates, judging every
@@ -3935,6 +3961,58 @@ fn run_lex_dropped(specs_dir: &str) -> anyhow::Result<()> {
     }
     if __total > 10 {
         println!("    ... and {} more not shown", __total - 10);
+    }
+    Ok(())
+}
+
+fn run_parse_probe(input: &str, open: usize, close: usize) -> anyhow::Result<()> {
+    let path = Path::new(input);
+    let source = fs::read_to_string(path)?;
+    if source.as_bytes().get(open) != Some(&b'{') || source.as_bytes().get(close) != Some(&b'}') {
+        anyhow::bail!("--open/--close do not point at the body's '{{'/'}}' in {}", input);
+    }
+    let mut prefix = String::new();
+    use std::io::Read;
+    std::io::stdin().read_to_string(&mut prefix)?;
+    // splice: head + prefix + tail (same as the bench's with_body)
+    let mut spliced = String::with_capacity(source.len());
+    spliced.push_str(&source[..open + 1]);
+    spliced.push_str(&prefix);
+    spliced.push_str(&source[close..]);
+    let frontier = source[..open + 1].matches('\n').count() + prefix.matches('\n').count() + 1;
+
+    match compiler::Compiler::parse_ast_strict(&spliced) {
+        Ok(_) => {
+            println!("ALIVE (parses clean)");
+            return Ok(());
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("got Eof") {
+                println!("ALIVE (eof-shaped: {})", msg);
+                return Ok(());
+            }
+            // error position: the LAST "at line L:C" in the message
+            let err_line = match msg.rfind("at line ") {
+                Some(i) => match msg[i + 8..].split(':').next().unwrap_or("").parse::<usize>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        println!("ALIVE (unreadable error: {})", msg);
+                        return Ok(());
+                    }
+                },
+                None => {
+                    println!("ALIVE (no position in error: {})", msg);
+                    return Ok(());
+                }
+            };
+            if err_line >= frontier {
+                println!("ALIVE (error at frontier/tail: {})", msg);
+            } else {
+                println!("DEAD (error inside prefix at line {} < frontier {}): {}", err_line, frontier, msg);
+                std::process::exit(2);
+            }
+        }
     }
     Ok(())
 }
@@ -11310,6 +11388,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Classify { ref specs_dir, include_scratch, verbose } => run_classify(specs_dir, include_scratch, verbose)?,
         Commands::Parse { input, json } => run_parse(&input, json)?,
+        Commands::ParseProbe { input, open, close } => run_parse_probe(&input, open, close)?,
         Commands::Yostat { log } => run_yostat(&log)?,
         Commands::LexConform => run_lex_conform()?,
         Commands::CatalogGate { catalog, specs_dir, verbose } => {
@@ -11727,6 +11806,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Classify { ref specs_dir, include_scratch, verbose } => run_classify(specs_dir, include_scratch, verbose)?,
         Commands::Yostat { log } => run_yostat(&log)?,
         Commands::Parse { input, json } => run_parse(&input, json)?,
+        Commands::ParseProbe { input, open, close } => run_parse_probe(&input, open, close)?,
         Commands::LexConform => run_lex_conform()?,
         Commands::CatalogGate { catalog, specs_dir, verbose } => {
             run_catalog_gate(&catalog, &specs_dir, verbose)?
