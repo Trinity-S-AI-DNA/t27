@@ -154,9 +154,16 @@ async fn proxy_to_container(
         Ok(req) => {
             // Use hyper v1 client for making the request
             let connector = hyper_util::client::legacy::connect::HttpConnector::new();
-            let mut builder = hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new());
+            // `request` lives on the Client, not on the Builder that
+            // `Client::builder` returns; calling it on the Builder has not
+            // compiled since this line landed, which kept the whole
+            // cfg(test)/server proxy surface dark.
+            let client = hyper_util::client::legacy::Client::builder(
+                hyper_util::rt::TokioExecutor::new(),
+            )
+            .build(connector);
 
-            match builder.request(req).await {
+            match client.request(req).await {
                 Ok(mut resp) => {
                     // Build the response
                     let mut response_builder = Response::builder()
