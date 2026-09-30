@@ -17,6 +17,7 @@ mod codegen_python;
 mod codegen_ts;
 mod use_resolve;
 mod check_calls;
+mod scope;
 mod cc_gate;
 mod entry_points;
 mod impl_status;
@@ -91,6 +92,27 @@ enum Commands {
         input: String,
 
         /// Emit JSON instead of Rust Debug format
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
+    /// The names a function body may use, typed: params, the module's own
+    /// consts/fns/structs/enums, and everything `use` makes visible (same
+    /// closure and ambiguity rule as the splice). Printed as t27
+    /// declarations to paste above the hole; --json for tools.
+    Scope {
+        /// Spec file path
+        input: String,
+
+        /// Function whose body is the hole
+        #[arg(long = "fn")]
+        fn_name: String,
+
+        /// Which same-named fn (0-based, in file order)
+        #[arg(long, default_value_t = 0)]
+        nth: usize,
+
+        /// Emit JSON instead of t27 declarations
         #[arg(long, default_value_t = false)]
         json: bool,
     },
@@ -3642,6 +3664,23 @@ fn top_level_items(src: &str) -> Vec<(String, usize, usize)> {
         out.push((starts[k].0.clone(), starts[k].1, end));
     }
     out
+}
+
+fn run_scope(input: &str, fn_name: &str, nth: usize, json: bool) -> anyhow::Result<()> {
+    match scope::scope_of(Path::new(input), fn_name, nth) {
+        Ok(sc) => {
+            if json {
+                println!("{}", serde_json::to_string(&sc)?);
+            } else {
+                print!("{}", scope::render(&sc));
+            }
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("scope: {}", e);
+            std::process::exit(1);
+        }
+    }
 }
 
 fn run_parse(input_path: &str, json: bool) -> anyhow::Result<()> {
@@ -11475,11 +11514,12 @@ async fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Classify { ref specs_dir, include_scratch, verbose } => run_classify(specs_dir, include_scratch, verbose)?,
         Commands::Parse { input, json } => run_parse(&input, json)?,
+        Commands::Scope { input, fn_name, nth, json } => run_scope(&input, &fn_name, nth, json)?,
         Commands::ParseProbe { input, open, close, stream } => {
-            if *stream {
+            if stream {
                 run_parse_probe_stream()?;
             } else {
-                let input = input.clone().unwrap_or_else(|| {
+                let input = input.unwrap_or_else(|| {
                     eprintln!("parse-probe: <input> (or --open/--close) required without --stream");
                     std::process::exit(1);
                 });
@@ -11911,6 +11951,7 @@ fn main() -> anyhow::Result<()> {
         Commands::Classify { ref specs_dir, include_scratch, verbose } => run_classify(specs_dir, include_scratch, verbose)?,
         Commands::Yostat { log } => run_yostat(&log)?,
         Commands::Parse { input, json } => run_parse(&input, json)?,
+        Commands::Scope { input, fn_name, nth, json } => run_scope(&input, &fn_name, nth, json)?,
         Commands::ParseProbe { input, open, close, stream } => {
             if stream {
                 run_parse_probe_stream()?;

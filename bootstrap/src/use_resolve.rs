@@ -406,12 +406,12 @@ pub fn unresolved_notes(resolved: &str) -> Vec<String> {
 }
 
 
-pub fn resolve(input_path: &Path, source: &str) -> String {
-    let specs_root = match find_specs_root(input_path) {
-        Some(r) => r,
-        None => return source.to_string(),
-    };
-
+/// Every top-level declaration reachable through `use` (transitively), keyed
+/// by name, from dependencies that parse on their own. Shared by `resolve`
+/// (which splices the needed subset) and `importable` (which lists all of it
+/// for `t27c scope`), so the two can never disagree about what an import
+/// makes visible.
+fn import_closure(source: &str, specs_root: &Path) -> HashMap<String, Vec<Decl>> {
     // Transitive closure of imports, so a pulled declaration's own dependencies
     // are available too.
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -445,6 +445,85 @@ pub fn resolve(input_path: &Path, source: &str) -> String {
             available.entry(d.name.clone()).or_default().push(d);
         }
     }
+    available
+}
+
+/// The one declaration a name resolves to, or the sorted origins that make it
+/// ambiguous. Same rule for splicing and for listing.
+fn choose<'a>(candidates: &'a [Decl], name: &str) -> Result<&'a Decl, Vec<String>> {
+    let distinct: Vec<&Decl> = {
+        let mut by_origin: HashMap<&str, &Decl> = HashMap::new();
+        for d in candidates {
+            by_origin.entry(d.origin.as_str()).or_insert(d);
+        }
+        // `into_values()` on a HashMap is randomised, and `distinct[0]` is
+        // the declaration that actually gets emitted whenever the candidates
+        // agree. Agreement is judged on NORMALISED text, so two agreeing
+        // declarations can still differ byte for byte.
+        let mut v: Vec<&Decl> = by_origin.into_values().collect();
+        v.sort_by(|a, b| (&a.origin, &a.name).cmp(&(&b.origin, &b.name)));
+        v
+    };
+    let chosen: Option<&Decl> = if distinct.len() == 1 || all_agree(&distinct) {
+        Some(distinct[0])
+    } else {
+        alias_resolved(&distinct, name)
+    };
+    chosen.ok_or_else(|| {
+        let mut origins: Vec<String> = distinct.iter().map(|d| d.origin.clone()).collect();
+        origins.sort();
+        origins
+    })
+}
+
+/// One name an importing spec can see through `use`: the declaration it
+/// resolves to (origin + verbatim text), or the origins that make it ambiguous.
+pub struct Importable {
+    pub name: String,
+    pub origin: String,
+    pub text: String,
+    pub ambiguous: Vec<String>,
+}
+
+/// Everything `use` makes visible to this spec and that the spec does not
+/// declare itself, sorted by (origin, name); ambiguous names carry their
+/// origins and an empty `text`. This is exactly the set `resolve` would splice
+/// from if the source referenced every name.
+pub fn importable(input_path: &Path, source: &str) -> Vec<Importable> {
+    let specs_root = match find_specs_root(input_path) {
+        Some(r) => r,
+        None => return Vec::new(),
+    };
+    let available = import_closure(source, &specs_root);
+    let local: HashSet<String> = split_decls(source, "self").into_iter().map(|d| d.name).collect();
+    let mut out: Vec<Importable> = available
+        .iter()
+        .filter(|(name, _)| !local.contains(*name))
+        .map(|(name, cands)| match choose(cands, name) {
+            Ok(d) => Importable {
+                name: name.clone(),
+                origin: d.origin.clone(),
+                text: d.text.clone(),
+                ambiguous: Vec::new(),
+            },
+            Err(origins) => Importable {
+                name: name.clone(),
+                origin: String::new(),
+                text: String::new(),
+                ambiguous: origins,
+            },
+        })
+        .collect();
+    out.sort_by(|a, b| (&a.origin, &a.name).cmp(&(&b.origin, &b.name)));
+    out
+}
+
+pub fn resolve(input_path: &Path, source: &str) -> String {
+    let specs_root = match find_specs_root(input_path) {
+        Some(r) => r,
+        None => return source.to_string(),
+    };
+    let available = import_closure(source, &specs_root);
     if available.is_empty() {
         return source.to_string();
     }
@@ -485,31 +564,9 @@ pub fn resolve(input_path: &Path, source: &str) -> String {
                 Some(c) => c,
                 None => continue,
             };
-            let distinct: Vec<&Decl> = {
-                let mut by_origin: HashMap<&str, &Decl> = HashMap::new();
-                for d in candidates {
-                    by_origin.entry(d.origin.as_str()).or_insert(d);
-                }
-                // Same reason as the frontier above: `into_values()` on a
-                // HashMap is randomised, and `distinct[0]` below is the
-                // declaration that actually gets emitted whenever the
-                // candidates agree. Agreement is judged on NORMALISED text, so
-                // two agreeing declarations can still differ byte for byte.
-                let mut v: Vec<&Decl> = by_origin.into_values().collect();
-                v.sort_by(|a, b| (&a.origin, &a.name).cmp(&(&b.origin, &b.name)));
-                v
-            };
-            let chosen: Option<&Decl> = if distinct.len() == 1 || all_agree(&distinct) {
-                Some(distinct[0])
-            } else {
-                alias_resolved(&distinct, &name)
-            };
-            let decl = match chosen {
-                Some(d) => d.clone(),
-                None => {
-                    let mut origins: Vec<String> =
-                        distinct.iter().map(|d| d.origin.clone()).collect();
-                    origins.sort();
+            let decl = match choose(candidates, &name) {
+                Ok(d) => d.clone(),
+                Err(origins) => {
                     ambiguous.push((name.clone(), origins));
                     continue;
                 }
