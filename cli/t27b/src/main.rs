@@ -617,7 +617,7 @@ fn cmd_corpus(dir: &Path, o: &Opts) -> ExitCode {
     outln!("  front-end error           : {}", fe);
     outln!("  JIT/interpreter mismatch  : {}", mism);
     outln!("  codegen limit             : {}", cg);
-    outln!("  timeout ({} ms)           : {}", o.timeout_ms, tout);
+    outln!("  {:26}: {}", format!("timeout ({} ms)", o.timeout_ms), tout);
     outln!("  crash                     : {}", crash);
     outln!("top rejecting constructs (first rejection per file; all occurrences):");
     for (c, n) in top.iter().take(15) {

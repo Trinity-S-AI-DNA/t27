@@ -149,9 +149,28 @@ pub fn lower(ast: &Node, mode: OverflowMode) -> Result<Program, Vec<Reject>> {
             // `use` declarations were already resolved by splicing the
             // imported declarations into the source (front::parse).
             NodeKind::UseDecl => {}
+            // The t27c parser reads a dotted `module a.b;` or `use a.b;` as
+            // `a` followed by a stray top-level expression `.b`, with no line.
+            NodeKind::StmtExpr
+                if matches!(item.children.first(), Some(c) if c.kind == NodeKind::ExprEnumValue) =>
+            {
+                let name = &item.children[0].name;
+                let _: R<()> = l.reject(
+                    "StmtExpr",
+                    format!(
+                        "stray `.{}` at top level; t27c parses a dotted `module a.b;` or `use a.b;` as `a` followed by `.b`",
+                        name
+                    ),
+                );
+            }
             _ => {
                 let k = kind_name(item);
-                let _: R<()> = l.reject(&k, String::new());
+                let detail = if k.starts_with("Stmt") || k.starts_with("Expr") {
+                    "statement at top level, outside any fn or test".to_string()
+                } else {
+                    String::new()
+                };
+                let _: R<()> = l.reject(&k, detail);
             }
         }
     }
@@ -908,7 +927,9 @@ impl<'a> Lower<'a> {
         let v = match parse_int(s) {
             Some(v) => v,
             None => {
-                let what = if s.starts_with('"') {
+                // The t27c parser strips a string literal's quotes and marks
+                // the node with extra_kind "string" instead.
+                let what = if n.extra_kind == "string" || s.starts_with('"') {
                     "string literal"
                 } else if s.starts_with('\'') {
                     "char literal"
