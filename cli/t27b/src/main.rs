@@ -294,9 +294,19 @@ fn cmd_test(prog: &Program, ph: &mut Phases, o: &Opts) -> ExitCode {
     for l in &lines {
         outln!("{}", l);
     }
+    // A spec without a `module` declaration is named after its file.
+    let name = if prog.module.is_empty() {
+        o.input
+            .as_deref()
+            .and_then(|p| std::path::Path::new(p).file_stem())
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        prog.module.clone()
+    };
     outln!(
         "{}: {} passed, {} failed, {} total",
-        prog.module,
+        name,
         passed,
         failed,
         passed + failed
