@@ -142,7 +142,7 @@ enum Commands {
         #[command(subcommand)]
         action: mutate::MutateCmd,
     },
-    /// Recompute the FROZEN_HASH seal from the file it seals.
+    /// Recompute the FROZEN_HASH seal from the files it seals.
     Reseal {
         #[command(subcommand)]
         action: reseal::ResealCmd,

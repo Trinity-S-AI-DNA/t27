@@ -90,9 +90,32 @@ fn a_spec_without_tests_gets_no_shim() {
 /// would have left `compile_project_file` emitting the old, broken prelude, and
 /// nothing that drives the CLI would have caught it. This test is structural
 /// because the project path needs a whole repository on disk to run.
+///
+/// The compiler core is a module directory (FROZEN.md section 4) and the two
+/// emitters need not share a file, so the count is taken over every file of it.
 #[test]
 fn the_zig_prelude_has_a_single_emitter() {
-    let src = include_str!("../src/compiler.rs");
+    fn read_rs(dir: &std::path::Path, out: &mut String) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("reading {}: {e}", dir.display()))
+            .flatten()
+            .map(|e| e.path())
+            .collect();
+        entries.sort();
+        for p in entries {
+            if p.is_dir() {
+                read_rs(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                out.push_str(&std::fs::read_to_string(&p).unwrap());
+            }
+        }
+    }
+    let core = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(env!("T27C_FROZEN_DIR"));
+    let mut src = String::new();
+    read_rs(&core, &mut src);
+    let src = src.as_str();
     assert_eq!(
         src.matches("fn assert_eq(a: anytype, b: anytype) void {").count(),
         1,

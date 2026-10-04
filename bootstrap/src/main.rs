@@ -1843,10 +1843,10 @@ enum Commands {
         top: usize,
     },
 
-    /// Print the FROZEN_HASH operational line for the compiler core (freeze ceremony M5)
+    /// Print the FROZEN_HASH operational lines for the compiler core (freeze ceremony M5)
     #[command(name = "frozen-digest")]
     FrozenDigest {
-        /// File to digest (default: bootstrap/src/compiler.rs)
+        /// File to digest (default: every file of the compiler core bootstrap/src/compiler/)
         path: Option<String>,
     },
 
@@ -5657,8 +5657,8 @@ fn run_seal(input_path: &str, save: bool, verify: bool, force: bool) -> anyhow::
             // real hashes for a spec the bootstrap t27c cannot parse, because the
             // META compiler minted it. An audit that cannot see the minter
             // reports the grammar gap between the two as spec rot (W880). The
-            // compiler.rs hash pins the exact grammar, since the binary version
-            // alone does not change when the frozen file does.
+            // compiler-core seal pins the exact grammar, since the binary version
+            // alone does not change when the frozen files do.
             "sealed_by": format!("t27c-bootstrap@{}", env!("CARGO_PKG_VERSION")),
             "ring": 12,
             // What the spec's own tests said when this seal was minted (#5577).
@@ -6200,7 +6200,13 @@ fn run_stats() -> anyhow::Result<()> {
     let seals_dir = root.join(".trinity").join("seals");
     let seals_count = count_files_in_dir(&seals_dir, "json");
 
-    let compiler_loc = count_lines(&root.join("bootstrap").join("src").join("compiler.rs"));
+    // The compiler core is the module directory sealed by FROZEN_HASH.
+    let compiler_loc: u32 = walkdir::WalkDir::new(root.join(env!("T27C_FROZEN_DIR")))
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("rs"))
+        .map(|e| count_lines(e.path()))
+        .sum();
 
     // Count CLI commands by reading the Commands enum variants
     // Variants are lines like "    Parse {" or "    Stats," at exactly 4-space indent
@@ -7137,22 +7143,74 @@ fn board_profile(name: &str) -> anyhow::Result<BoardProfile> {
 ///   * `bbaexport.py` prints NOTHING when the OOM killer takes it -- exit 137.
 ///   * the prjxray database is not at /prjxray/database (that holds only
 ///     settings.sh); it ships under nextpnr-xilinx/xilinx/external.
-/// Freeze ceremony (M5). `CANON.md` says: "Do not silently edit FROZEN_HASH --
-/// update only via freeze ceremony per FROZEN.md section 5 (use
+/// Freeze ceremony (M5). `CANON.md` used to say: "Do not silently edit
+/// FROZEN_HASH -- update only via freeze ceremony per FROZEN.md section 5 (use
 /// `cargo run --release -- frozen-digest` to print a fresh line)."
 ///
 /// That command was referenced in FROZEN.md, CANON.md and build.rs's own panic
 /// message, but did not exist -- the same documented-but-missing class as
-/// `fpga-flash` before Wave 549. It exists now, so the ceremony can actually be
-/// performed instead of hand-editing the seal.
+/// `fpga-flash` before Wave 549. It exists now, but `cargo run` of it still
+/// cannot be the remedy: cargo rebuilds t27c first, build.rs reruns, and a
+/// stale seal panics before this function is reached. So the documents and the
+/// panic now name `cargo run --release -p tri -- reseal write` (the tri crate
+/// does not depend on t27c), and this command serves an already-built binary.
 ///
-/// Prints `<64-hex-sha256> <repo-relative-path>`, which is the operational line
-/// `bootstrap/stage0/FROZEN_HASH` expects.
+/// With no argument it prints the whole seal (v2, FROZEN.md section 4): one
+/// `<64-hex-sha256> <repo-relative-path>` line per `*.rs` file of the compiler
+/// core `bootstrap/src/compiler/`, sorted by path -- exactly the operational
+/// lines `bootstrap/stage0/FROZEN_HASH` expects. The paths are relative to the
+/// repository root, found by walking up from the current directory to the seal,
+/// so it prints the same lines from the root and from `bootstrap/`. With a path
+/// it prints that one file's line, as before.
+///
+/// It needs a t27c that builds, and a stale seal stops the build; `tri reseal
+/// write` rewrites the seal without one. The surface (directory, v1 file, seal)
+/// comes from `bootstrap/build.rs`, the one place that defines it.
 fn run_frozen_digest(path: Option<&str>) -> anyhow::Result<()> {
     use sha2::{Digest, Sha256};
-    let rel = path.unwrap_or("bootstrap/src/compiler.rs");
-    let bytes = fs::read(rel).with_context(|| format!("reading {}", rel))?;
-    println!("{:x} {}", Sha256::digest(&bytes), rel);
+    if let Some(rel) = path {
+        let bytes = fs::read(rel).with_context(|| format!("reading {}", rel))?;
+        println!("{:x} {}", Sha256::digest(&bytes), rel);
+        return Ok(());
+    }
+    let seal = env!("T27C_FROZEN_SEAL");
+    let cwd = std::env::current_dir().context("reading the current directory")?;
+    let root = cwd
+        .ancestors()
+        .find(|d| d.join(seal).is_file())
+        .ok_or_else(|| anyhow::anyhow!("no {} in {} or above it", seal, cwd.display()))?;
+    let mut files: Vec<PathBuf> = walkdir::WalkDir::new(root.join(env!("T27C_FROZEN_DIR")))
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("rs"))
+        .map(|e| e.into_path())
+        .collect();
+    let v1 = root.join(env!("T27C_FROZEN_V1_FILE"));
+    if v1.is_file() {
+        files.push(v1);
+    }
+    let mut lines = Vec::new();
+    for file in &files {
+        let rel = file
+            .strip_prefix(root)
+            .unwrap_or(file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let bytes = fs::read(file).with_context(|| format!("reading {}", file.display()))?;
+        lines.push((rel, format!("{:x}", Sha256::digest(&bytes))));
+    }
+    lines.sort();
+    if lines.is_empty() {
+        anyhow::bail!(
+            "no *.rs file under {}/ in {}: nothing to seal",
+            env!("T27C_FROZEN_DIR"),
+            root.display()
+        );
+    }
+    for (rel, digest) in &lines {
+        println!("{} {}", digest, rel);
+    }
     Ok(())
 }
 
@@ -10803,7 +10861,8 @@ fn run_version() -> anyhow::Result<()> {
     println!("t27c {}", env!("CARGO_PKG_VERSION"));
     println!("phi^2 + 1/phi^2 = 3 | TRINITY");
     println!("backends: Zig, Verilog, C, Rust");
-    println!("compiler LOC: {}", include_str!("compiler.rs").lines().count());
+    // Counted by build.rs over every file of the compiler core.
+    println!("compiler LOC: {}", env!("T27C_COMPILER_LOC"));
     Ok(())
 }
 

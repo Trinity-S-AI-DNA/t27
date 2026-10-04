@@ -13,9 +13,10 @@
 //! had drifted: probing it shows string literals still carrying their quotes
 //! in `value`, which this lexer stopped doing.
 //!
-//! Three sources are pulled in by path rather than copied. `compiler.rs` is
-//! sealed against `bootstrap/stage0/FROZEN_HASH`, so a copy here would be a
-//! second home for the truth and the seal would not cover it.
+//! Three sources are pulled in by path rather than copied. The compiler core
+//! `bootstrap/src/compiler/` is sealed against `bootstrap/stage0/FROZEN_HASH`,
+//! so a copy here would be a second home for the truth and the seal would not
+//! cover it.
 //!
 //! It is portable to `wasm32-unknown-unknown` as it stands: its only external
 //! dependency is `serde::Serialize`, its two `std::fs` reads sit behind test
@@ -47,13 +48,14 @@
 // else. From here that path is `bindings/specs/fpga/`, which does not exist.
 // They pass in `bootstrap`, where they live and where they run.
 //
-// Not worked around. `compiler.rs` is sealed, so the fix is a reseal; a copy
+// Not worked around. The compiler core is sealed, so the fix is a reseal; a copy
 // of the two fixtures under `bindings/` would be a second home for the truth;
 // and moving this crate up a level to satisfy a relative path would separate
 // it from `bindings/javascript` and `bindings/python`, which is where a
 // binding belongs. The skip is narrow, it is named, and this comment is why.
 
-#[path = "../../../bootstrap/src/compiler.rs"]
+// `mod.rs` declares the core's submodules; rustc looks for them beside it.
+#[path = "../../../bootstrap/src/compiler/mod.rs"]
 mod compiler;
 
 #[path = "../../../bootstrap/src/use_resolve.rs"]
@@ -216,7 +218,7 @@ fn analyze_source(source: &str, name: Option<&str>) -> String {
     // is looking at, so one em dash arrives as three, `â` and two controls.
     // That is the compiler's accounting, unchanged by this crate, and it means
     // the page's loss figure overcounts every non-ASCII character threefold.
-    // `compiler.rs` is sealed against `bootstrap/stage0/FROZEN_HASH`, so fixing
+    // The lexer is sealed against `bootstrap/stage0/FROZEN_HASH`, so fixing
     // it is a reseal, not a line in a browser binding -- see the test below,
     // which pins the behaviour as it IS so the day it changes is visible.
     root.insert(
@@ -540,7 +542,7 @@ mod tests {
         // every non-ASCII character threefold, and has since before this crate
         // existed: the vendored artifact did exactly the same.
         //
-        // Pinned as it IS, not as it should be. `compiler.rs` is sealed, so the
+        // Pinned as it IS, not as it should be. The lexer is sealed, so the
         // repair is a reseal and does not belong in a browser binding; this
         // test is what makes the day it happens visible here.
         let j = analyze("module m;\n\u{2014}\npub const N: u32 = 7;\n");
