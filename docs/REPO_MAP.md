@@ -12,7 +12,7 @@
 | `compiler/**/*.t27` | Compiler-facing meta-specs. |
 | `docs/T27-CONSTITUTION.md`, `SOUL.md`, `CANON.md`, `FROZEN.md` | Law, rings, freeze. |
 | `architecture/ADR-*.md` | Recorded architectural decisions. |
-| `stage0/FROZEN_HASH` | Sealed bootstrap `compiler.rs` hash. |
+| `stage0/FROZEN_HASH` | Seal of the compiler core: one SHA-256 line per file of `bootstrap/src/compiler/` (`FROZEN.md` §4). |
 | `conformance/*.json` | Conformance inputs (prefer spec-driven generation per `docs/TDD-CONTRACT.md`). |
 
 ---

@@ -328,7 +328,7 @@ t27/
 │   └── sacred_physics*.json#   phi, gamma, G, Omega_Lambda conformance
 │
 ├── bootstrap/              # Stage-0 compiler (Rust) -- FROZEN
-│   └── src/compiler.rs     #   SHA-256 sealed in bootstrap/stage0/FROZEN_HASH
+│   └── src/compiler/       #   SHA-256 sealed per file in bootstrap/stage0/FROZEN_HASH
 │
 ├── architecture/           # Dependency graph + ADRs
 │   ├── graph.tri           #   Canonical dependency DAG

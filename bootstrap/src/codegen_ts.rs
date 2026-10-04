@@ -287,7 +287,7 @@ fn type_name(name: &str) -> Result<String, String> {
 
 /// A t27 type, in TypeScript.
 ///
-/// The table is `compiler.rs`'s own -- `resolve_type_str` -- read in the same
+/// The table is the compiler core's own -- `resolve_type_str` -- read in the same
 /// order, so a type this compiler accepts is a type this backend can spell.
 fn ts_type(decl: &str, known: &BTreeSet<String>) -> TsType {
     let decl = decl.trim();

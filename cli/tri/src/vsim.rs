@@ -372,7 +372,7 @@ mod tests {
 
     #[test]
     fn a_verdict_for_some_other_tag_does_not_count() {
-        // `[INVARIANT]` has no emitter anywhere in compiler.rs today. If one is
+        // `[INVARIANT]` has no emitter anywhere in the compiler core today. If one is
         // ever added this test is the reminder that this reader must learn it
         // rather than silently keep reporting those specs as silent.
         assert!(!has_verdict("[INVARIANT] i : PASSED"));

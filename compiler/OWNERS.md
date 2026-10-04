@@ -11,4 +11,4 @@
 
 ## Outputs
 
-Spec-driven definitions consumed by `bootstrap/src/compiler.rs` and future self-host stages.
+Spec-driven definitions consumed by the compiler core `bootstrap/src/compiler/` and future self-host stages.

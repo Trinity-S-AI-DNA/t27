@@ -21,13 +21,13 @@
 
 use anyhow::Result;
 use clap::Subcommand;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
 pub enum KindsCmd {
     /// Match arms whose comment names a construct the pattern does not cover.
     Drift {
-        /// Read this file instead of the compiler.
+        /// Read this file instead of the compiler core (bootstrap/src/compiler/).
         #[arg(long)]
         file: Option<PathBuf>,
     },
@@ -141,20 +141,48 @@ fn repo_root() -> Result<PathBuf> {
     ))
 }
 
+/// Every `*.rs` file under `dir`, recursively, in path order.
+fn rs_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let rd = std::fs::read_dir(&d)
+            .map_err(|e| anyhow::anyhow!("cannot read {}: {}", d.display(), e))?;
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 pub fn run(cmd: &KindsCmd) -> Result<()> {
     let KindsCmd::Drift { file } = cmd;
-    let path = match file {
-        Some(f) => f.clone(),
-        None => repo_root()?.join("bootstrap/src/compiler.rs"),
+    // The compiler core is the module directory bootstrap/src/compiler/ (seal
+    // v2, FROZEN.md section 4); with no --file every file of it is read.
+    let (label, paths) = match file {
+        Some(f) => (f.display().to_string(), vec![f.clone()]),
+        None => {
+            let dir = repo_root()?.join("bootstrap/src/compiler");
+            (dir.display().to_string(), rs_files(&dir)?)
+        }
     };
-    let src = std::fs::read_to_string(&path)
-        .map_err(|e| anyhow::anyhow!("cannot read {}: {}", path.display(), e))?;
-    let arms = arms_in(&src);
-    println!("COMMENT NAMES A CASE THE ARM OMITS -- {}", path.display());
+    let mut arms = Vec::new();
+    for path in &paths {
+        let src = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("cannot read {}: {}", path.display(), e))?;
+        arms.extend(arms_in(&src).into_iter().map(|arm| (path, arm)));
+    }
+    println!("COMMENT NAMES A CASE THE ARM OMITS -- {label}");
     println!("read {} match arms that carry a comment", arms.len());
     println!();
     let mut hits = 0;
-    for arm in &arms {
+    for (path, arm) in &arms {
         let missing = drift(arm);
         if missing.is_empty() {
             continue;

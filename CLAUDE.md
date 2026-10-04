@@ -71,6 +71,7 @@ Do **not** add parallel math/physics implementations in ad-hoc scripts when the 
 - **Bootstrap compiler:** from repo root, `cargo build --release -p t27c` (runs `build.rs` language checks). `bootstrap/` is a **workspace member**, so the binary lands at the workspace root: `./target/release/t27c` — *not* `./bootstrap/target/release/t27c`.
 - **Local sweep (CI-like):** from repo root, `./scripts/tri test` or `./target/release/t27c suite --repo-root .` (Rust runner; no shell test harness under `tests/`).
 - **Generated code:** under `gen/` — do not hand-edit for routine fixes; change specs and regenerate.
+- **Compiler core:** `bootstrap/src/compiler/` is sealed per file in `bootstrap/stage0/FROZEN_HASH`; `build.rs` fails on any drift. A deliberate edit is the M5 ceremony in `[FROZEN.md](FROZEN.md)` §5 (`tri reseal write` from the repo root), not a hand edit of the seal.
 - **Pull requests:** follow project Issue Gate and linking policy; **do not approve** PRs unless explicitly authorized.
 
 ---

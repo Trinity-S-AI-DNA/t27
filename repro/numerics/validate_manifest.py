@@ -8,8 +8,9 @@ nmse_gf16.py --emit-protocol-v1. The rich, human-oriented manifest
 rates, etc.) and is NOT schema-bound; only the protocol-v1 manifest is.
 
 R5-HONEST: passing this validator only proves the manifest is well-formed and
-that seal_hash is either the FROZEN_HASH digest or the literal "unsealed". It
-does NOT certify silicon; an "unsealed" manifest is informational only.
+that seal_hash is either the FROZEN_HASH seal digest (frozen_seal.py) or the
+literal "unsealed". It does NOT certify silicon; an "unsealed" manifest is
+informational only.
 
 Usage:
   python repro/numerics/validate_manifest.py [MANIFEST_JSON]
@@ -25,19 +26,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.abspath(os.path.join(HERE, "..", ".."))
 SCHEMA_PATH = os.path.join(REPO, "schemas", "nmse-protocol-v1.json")
 DEFAULT_MANIFEST = os.path.join(HERE, "nmse_manifest_protocol_v1.json")
-FROZEN_HASH_PATH = os.path.join(REPO, "bootstrap", "stage0", "FROZEN_HASH")
-
-
-def frozen_digest():
-    """Return the 64-hex digest recorded in bootstrap/stage0/FROZEN_HASH, or None."""
-    try:
-        with open(FROZEN_HASH_PATH) as f:
-            tok = f.read().split()[0].strip()
-        if len(tok) == 64 and all(c in "0123456789abcdef" for c in tok):
-            return tok
-    except Exception:
-        pass
-    return None
+# The seal digest (seal v2: FROZEN_HASH holds one line per file of the compiler
+# core) has one implementation, frozen_seal.py. It is stdlib-only; nmse_gf16.py
+# is not imported here because it needs numpy and ml_dtypes at import time.
+sys.path.insert(0, HERE)
+from frozen_seal import frozen_digest  # noqa: E402
 
 
 def main():

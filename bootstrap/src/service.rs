@@ -71,7 +71,8 @@ impl Stage {
 /// The bound belongs HERE and not only in the testbench, for two reasons. It
 /// covers every tool this file drives -- yosys, nextpnr and openFPGALoader can
 /// hang too -- and it needs no seal broken, where the testbench emitter is inside
-/// `compiler.rs` under the FROZEN_HASH seal at `bootstrap/build.rs:206`.
+/// the compiler core `bootstrap/src/compiler/` under the FROZEN_HASH seal that
+/// `bootstrap/build.rs` enforces.
 ///
 /// A killed process is reported as `None`, the same as a tool that could not
 /// spawn, with the reason in stderr. Both mean "this stage produced no verdict",

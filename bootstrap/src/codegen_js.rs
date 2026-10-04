@@ -968,7 +968,7 @@ pub(crate) fn key(t: &Target, name: &str) -> String {
 
 /// Quote a decoded string for JavaScript.
 ///
-/// The lexer unescapes as it reads -- `compiler.rs` says so where the Zig
+/// The lexer unescapes as it reads -- the compiler core says so where the Zig
 /// backend does the same thing -- so `node.value` holds a real newline, not a
 /// backslash and an `n`. Everything that has to survive a round trip is put
 /// back here.

@@ -13,9 +13,9 @@
 help:
 	@echo "t27 convenience targets:"
 	@echo "  make seal-check     Report whether the NMSE manifest seal is fresh"
-	@echo "                      vs sha256(bootstrap/src/compiler.rs) (advisory)."
+	@echo "                      vs the compiler core bootstrap/src/compiler/ (advisory)."
 	@echo "  make seal           Recertify the NMSE seal against the current"
-	@echo "                      compiler.rs -- explicit, prompts for confirmation."
+	@echo "                      compiler core -- explicit, prompts for confirmation."
 	@echo "  make install-hooks  Install the local git hooks (incl. the advisory"
 	@echo "                      pre-push seal-staleness warning)."
 	@echo "  make warnings-baseline  Count non-test build warnings vs the recorded"
@@ -39,7 +39,7 @@ seal-check:
 	@scripts/reseal-check.sh
 
 # Explicit, reviewed reseal: recertify the NMSE seal against the current
-# compiler.rs. Prompts for confirmation (or RESEAL_YES=1); never automatic.
+# compiler core. Prompts for confirmation (or RESEAL_YES=1); never automatic.
 seal:
 	@scripts/reseal-apply.sh
 

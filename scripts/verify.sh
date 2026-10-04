@@ -24,7 +24,8 @@
 #   4. gate-preview -- local preview of the NOW-sync + L3 PURITY CI gates
 #                      against the base ref (variant U).
 #   5. reseal-prev  -- ties the seal state to the current PR diff: warns only if
-#                      this PR edits the sealed compiler.rs (variant W).
+#                      this PR edits the sealed compiler core
+#                      bootstrap/src/compiler/ (variant W).
 #
 # Usage:
 #   scripts/verify.sh            # run all sub-checks, print summary, exit 0
@@ -227,13 +228,14 @@ add_summary "$GATES_VERDICT"
 
 # ----------------------------------------------------------------------------
 # 5. Reseal preview (variant W). The NMSE certification is sealed against
-#    sha256(bootstrap/src/compiler.rs) (see scripts/reseal-check.sh). Sub-check
+#    the seal digest of the compiler core bootstrap/src/compiler/ (see
+#    scripts/reseal-check.sh). Sub-check
 #    [1/5] reports the ABSOLUTE seal state; this one ties that state to the
 #    CURRENT PR DIFF and answers the only question a contributor actually has:
 #    "does THIS change need a reseal?"
-#      - diff does NOT touch compiler.rs  -> seal state is irrelevant to this PR
+#      - diff does NOT touch the core     -> seal state is irrelevant to this PR
 #        (any pre-existing staleness is unrelated); report OK.
-#      - diff DOES touch compiler.rs AND seal is stale/unsealed -> remind that a
+#      - diff DOES touch the core AND seal is stale/unsealed -> remind that a
 #        reseal MAY be needed IF the edit changed numerics; a non-numeric edit
 #        (an allow(), a comment, a test) legitimately leaves the seal as-is.
 #        This is a REMINDER, never a verdict on whether the edit is numeric.
@@ -241,7 +243,9 @@ add_summary "$GATES_VERDICT"
 #    base ref, never reseals, never blocks. Skipped outside a git work tree, with
 #    no base ref, or with VERIFY_SKIP_RESEAL=1.
 # ----------------------------------------------------------------------------
-SEALED_SRC="bootstrap/src/compiler.rs"
+# Every file under this directory is sealed (FROZEN.md section 4), so a path
+# in the diff counts when it starts with the directory.
+SEALED_SRC="bootstrap/src/compiler/"
 if [ "${VERIFY_SKIP_RESEAL:-0}" = "1" ]; then
     RESEAL_VERDICT="reseal:SKIP (VERIFY_SKIP_RESEAL=1)"
     log " [5/5] reseal-prev -> SKIP (VERIFY_SKIP_RESEAL=1)"
@@ -260,7 +264,7 @@ else
         RESEAL_VERDICT="reseal:SKIP (no master base ref; fetch first)"
         log " [5/5] reseal-prev -> SKIP (no origin/master or master ref found)"
     else
-        if git diff --name-only "$RBASE"...HEAD 2>/dev/null | grep -qx "$SEALED_SRC"; then
+        if git diff --name-only "$RBASE"...HEAD 2>/dev/null | grep -q "^$SEALED_SRC"; then
             SRC_TOUCHED=1
         else
             SRC_TOUCHED=0
@@ -273,13 +277,13 @@ else
             *)              SEAL_STATE="unknown" ;;
         esac
         if [ "$SRC_TOUCHED" -eq 0 ]; then
-            RESEAL_VERDICT="reseal:OK (compiler.rs not in diff; seal state irrelevant to this PR)"
-            log " [5/5] reseal-prev -> OK (compiler.rs not in diff; seal state irrelevant) [base $RBASE]"
+            RESEAL_VERDICT="reseal:OK (compiler core not in diff; seal state irrelevant to this PR)"
+            log " [5/5] reseal-prev -> OK (compiler core not in diff; seal state irrelevant) [base $RBASE]"
         elif [ "$SEAL_STATE" = "fresh" ]; then
-            RESEAL_VERDICT="reseal:OK (compiler.rs in diff; seal fresh)"
-            log " [5/5] reseal-prev -> OK (compiler.rs in diff; seal fresh) [base $RBASE]"
+            RESEAL_VERDICT="reseal:OK (compiler core in diff; seal fresh)"
+            log " [5/5] reseal-prev -> OK (compiler core in diff; seal fresh) [base $RBASE]"
         else
-            RESEAL_VERDICT="reseal:REMINDER (compiler.rs in diff; seal $SEAL_STATE) -- advisory"
+            RESEAL_VERDICT="reseal:REMINDER (compiler core in diff; seal $SEAL_STATE) -- advisory"
             log " [5/5] reseal-prev -> REMINDER [base $RBASE]:"
             log "        this PR edits $SEALED_SRC and the seal is $SEAL_STATE."
             log "        IF your edit changed numerics, reseal explicitly:"

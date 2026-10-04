@@ -255,7 +255,7 @@ Shell scripts for experience **gates** conflict with `**tests/OWNERS.md`** polic
 | **K1** | Balanced ternary / K₃-style truth tables (repo issues **#138**, **#143** — verify on GitHub) |
 | **K2** | `specs/math/constants.t27`, sacred physics specs, conformance formats                        |
 | **K3** | `specs/base/ops.t27`, purity language in `**SOUL.md`**                                       |
-| **K4** | `bootstrap/src/compiler.rs`, `bootstrap/stage0/FROZEN_HASH`                                  |
+| **K4** | `bootstrap/src/compiler/`, `bootstrap/stage0/FROZEN_HASH`                                    |
 | **K5** | `.github/workflows/issue-gate.yml`                                                           |
 | **K6** | Gen header validators, `tri validate-gen-headers`, no hand-edit `**gen/`**                   |
 

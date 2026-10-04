@@ -5,8 +5,10 @@
 # read-only scripts/reseal-check.sh reporter.
 #
 # Background: the certifying NMSE manifest (repro/numerics/nmse_manifest.json)
-# is sealed against sha256(bootstrap/src/compiler.rs) via
-# bootstrap/stage0/FROZEN_HASH. When compiler.rs changes, the seal goes stale.
+# is sealed against the seal digest of the compiler core bootstrap/src/compiler/
+# (the per-file lines of bootstrap/stage0/FROZEN_HASH reduced to one sha256 by
+# repro/numerics/frozen_seal.py). When any file of the core changes, the seal
+# goes stale.
 # reseal-check.sh only REPORTS staleness and prints the two-step reseal command;
 # it never rewrites a seal. Until now there was no single safe entry point that
 # actually performs the reseal -- the author had to copy/paste the two commands.
@@ -18,9 +20,10 @@
 #   - It performs exactly the two documented, reviewed steps, then re-verifies.
 #   - It refuses to fabricate a seal: regeneration goes through
 #     repro/numerics/nmse_gf16.py --seal, which only seals when the live
-#     compiler hashes to FROZEN_HASH (compute_seal()). This script updates
-#     FROZEN_HASH first precisely so that contract is satisfiable, and the
-#     update is the explicit, logged action the operator just confirmed.
+#     compiler core matches FROZEN_HASH (compute_seal()). This script updates
+#     FROZEN_HASH first (with `tri reseal write`, the one seal writer) precisely
+#     so that contract is satisfiable, and the update is the explicit, logged
+#     action the operator just confirmed.
 #
 # Refreezing remains a deliberate human decision: this script makes it
 # one-command and auditable, it does not make it automatic. It is NOT wired into
@@ -46,11 +49,11 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$REPO_ROOT"
 
 MANIFEST="repro/numerics/nmse_manifest.json"
-SRC="bootstrap/src/compiler.rs"
+SRC="bootstrap/src/compiler"
 FROZEN="bootstrap/stage0/FROZEN_HASH"
 GEN="repro/numerics/nmse_gf16.py"
 
-if [ ! -f "$SRC" ]; then
+if [ ! -d "$SRC" ]; then
     echo "reseal-apply: seal source missing ($SRC); cannot reseal." >&2
     exit 3
 fi
@@ -71,12 +74,12 @@ if [ "$CHECK_RC" -eq 0 ]; then
     exit 0
 fi
 
-LIVE="$(sha256sum "$SRC" | awk '{print $1}')"
+LIVE="$(python3 repro/numerics/frozen_seal.py live)"
 
 echo ""
-echo "This will RECERTIFY the NMSE seal against the current compiler.rs by:"
-echo "  1) refreezing the hash:"
-echo "       printf '%s  %s\\n' \"$LIVE\" \"$SRC\" > $FROZEN"
+echo "This will RECERTIFY the NMSE seal against the current compiler core by:"
+echo "  1) refreezing the per-file seal of $SRC/ (digest ${LIVE:0:12}...):"
+echo "       scripts/tri reseal write"
 echo "  2) regenerating the sealed manifests (protocol default 2M samples,"
 echo "     seed 2718281):"
 echo "       python $GEN --seal"
@@ -105,8 +108,11 @@ fi
 # 3) Perform the two explicit, reviewed steps.
 echo ""
 echo "[1/2] refreezing FROZEN_HASH ..."
-printf '%s  %s\n' "$LIVE" "$SRC" > "$FROZEN"
-echo "      $FROZEN now pins ${LIVE:0:12}..."
+if ! "$SCRIPT_DIR/tri" reseal write; then
+    echo "reseal-apply: 'tri reseal write' FAILED; FROZEN_HASH not refrozen." >&2
+    exit 2
+fi
+echo "      $FROZEN now seals digest ${LIVE:0:12}..."
 
 echo "[2/2] regenerating sealed manifests via $GEN --seal ..."
 if ! python3 "$GEN" --seal; then

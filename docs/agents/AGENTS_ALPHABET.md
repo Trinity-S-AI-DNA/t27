@@ -172,7 +172,7 @@ Any major operation (NUMERIC-STANDARD-001, SACRED-PHYSICS-001, De-Zig, GoldenFlo
 
 **Coptic Register**: γ (R2)
 **Domain**: Compiler Core / AR Language
-**Key Files**: `t27/compiler/parser/`, `bootstrap/src/compiler.rs`, `specs/ar/*.t27`
+**Key Files**: `t27/compiler/parser/`, `bootstrap/src/compiler/`, `specs/ar/*.t27`
 **Entry Invariant**: Parser can handle all AR syntax (ternary logic, rules, proofs)
 **Exit Invariant**: Generated code compiles, AST is valid
 **CLARA Role**: TA1: AR Language Implementation — implements AR language features in t27 compiler
@@ -296,7 +296,7 @@ Any major operation (NUMERIC-STANDARD-001, SACRED-PHYSICS-001, De-Zig, GoldenFlo
 
 **Coptic Register**: σ (R17)
 **Domain**: Runtime / Bootstrap
-**Key Files**: `t27/compiler/runtime/`, `bootstrap/src/compiler.rs`
+**Key Files**: `t27/compiler/runtime/`, `bootstrap/src/compiler/`
 **Entry Invariant**: Runtime is initialized, ABI is defined
 **Exit Invariant**: No memory leaks, no resource exhaustion
 

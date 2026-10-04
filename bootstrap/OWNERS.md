@@ -7,7 +7,7 @@
 ## Dependencies
 
 - `specs/**/*.t27`, `compiler/**/*.t27` — parse/gen targets.
-- `bootstrap/stage0/FROZEN_HASH` — ring seal.
+- `bootstrap/stage0/FROZEN_HASH` — ring seal over every `*.rs` file of the compiler core `bootstrap/src/compiler/`.
 
 ## Outputs
 

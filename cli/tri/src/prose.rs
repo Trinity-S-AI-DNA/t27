@@ -4,7 +4,7 @@
 //! ---------------
 //! `#` starts a line comment in t27 -- deliberately, so that a Markdown heading
 //! in a `.t27` file becomes a comment "which is what they always were in
-//! intent" (bootstrap/src/compiler.rs). What was never handled is the PARAGRAPH
+//! intent" (bootstrap/src/compiler/lexer.rs). What was never handled is the PARAGRAPH
 //! under the heading. A spec written in the literate style
 //!
 //!     ## Specification

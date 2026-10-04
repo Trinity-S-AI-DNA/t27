@@ -85,19 +85,22 @@ BARE = re.compile(
 )
 
 
-# THE COMPILER IS ONE FILE, SO A COMPILER DEFECT HAS ONE BOUNDARY.
+# THE COMPILER IS ONE SEALED UNIT, SO A COMPILER DEFECT HAS ONE BOUNDARY.
 #
-# `bootstrap/src/compiler.rs` is 1.79 MB and holds the lexer, the parser, the
-# typechecker and every generator. An issue reporting that `t27c parse` accepts
-# what it should not, or that `gen-c` emits something C cannot read, is about
-# that file - and says so by naming the STAGE rather than the path, which is
-# how a person would write it and why every path rule here read it as naming
-# nothing.
+# The compiler core `bootstrap/src/compiler/` (one file, `compiler.rs`, until
+# it was split into modules for build parallelism; FROZEN.md section 4) holds
+# the lexer, the parser, the typechecker and every generator. An issue
+# reporting that `t27c parse` accepts what it should not, or that `gen-c` emits
+# something C cannot read, is about that directory - and says so by naming the
+# STAGE rather than the path, which is how a person would write it and why
+# every path rule here read it as naming nothing.
 #
-# 44 of the 286 issues still without a boundary are this. They will conflict
-# with each other, because they really do all touch one file: the Queen will
-# run them one at a time, which is correct and is not what "unreachable" meant.
-COMPILER = "bootstrap/src/compiler.rs"
+# 44 of the 286 issues still without a boundary were this when it was one
+# file. They conflict with each other, because a stage name does not say
+# which module the fix lands in and every module sits under one seal: the
+# Queen runs them one at a time, which is correct and is not what
+# "unreachable" meant. The boundary is the directory, not a guessed module.
+COMPILER = "bootstrap/src/compiler/"
 COMPILER_STAGE = re.compile(
     r"\b(?:t27c\s+(?:parse|typecheck|gen-\w+|spec-status|seal)"
     r"|gen-(?:c|rust|zig|verilog|js|ts)\b"

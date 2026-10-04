@@ -14,16 +14,13 @@ This file is the **single source and dashboard** for: where **GOLD** lives, what
 
 ### 0.1 Recorded seal (what the repo file commits to)
 
-The file `stage0/FROZEN_HASH` **must** follow `**FROZEN.md` §4**: one operational line — 64 lowercase hex + whitespace + **repository-relative** path (no absolute paths).
+The file `stage0/FROZEN_HASH` **must** follow `**FROZEN.md` §4** (seal v2): optional `#` comment lines, then one operational line per `*.rs` file of the compiler core `bootstrap/src/compiler/` — 64 lowercase hex + whitespace + **repository-relative** path (no absolute paths) — sorted by path.
 
-**Parsed canonical hash (first field of the operational line):**
+**The file is the record; this section does not copy it.** It used to: it quoted a single `bootstrap/src/compiler.rs` line (`af208c1b...`) long after the file had moved on to `b45a356c...`, and nothing checked the copy. To see what the seal holds and what the live tree would need:
 
-`af208c1bcd8361092fe6303313c94729c67a71e0eb24de1b9ba7c3d992d8e215`
-
-**Operational line as stored today:**
-
-```text
-af208c1bcd8361092fe6303313c94729c67a71e0eb24de1b9ba7c3d992d8e215  bootstrap/src/compiler.rs
+```bash
+cat bootstrap/stage0/FROZEN_HASH      # what the repo commits to
+./target/release/t27c frozen-digest   # the lines the live tree hashes to
 ```
 
 ### 0.2 Working tree drift check
@@ -34,7 +31,7 @@ Run on every machine (must match §0.1 until M5 updates the file):
 cd bootstrap && cargo build
 ```
 
-If **build.rs** reports **FROZEN drift**, the compiler core does not match `stage0/FROZEN_HASH`. **Do not** silently edit `FROZEN_HASH` — update only via **freeze ceremony (M5)** per `**FROZEN.md` §5** (use `cargo run --release -- frozen-digest` from `bootstrap/` to print a fresh line).
+If **build.rs** reports **FROZEN drift**, the compiler core does not match `stage0/FROZEN_HASH`. **Do not** silently edit `FROZEN_HASH` — update only via **freeze ceremony (M5)** per `**FROZEN.md` §5** (`cargo run --release -p tri -- reseal write` from the repository root rewrites the seal from the live files; the `tri` crate does not depend on `t27c`, so this runs while the seal is drifted, which `cargo run -p t27c -- frozen-digest` cannot. An already-built `./target/release/t27c frozen-digest` prints the same lines).
 
 ### 0.3 Recovering older ring seals
 
@@ -67,6 +64,8 @@ These rows are **reconstructible from the repository history** of `stage0/FROZEN
 
 
 **Note:** SEED-15 and SEED-17 share the same compiler hash; only the path formatting in `FROZEN_HASH` changed at SEED-17.
+
+**Seal v2:** the compiler core was the single file `bootstrap/src/compiler.rs` until it was split into the module directory `bootstrap/src/compiler/` so release builds run LLVM over it in parallel. The last v1 seal of the single file was `b45a356c2eb651059e73d93e913558131b303d003e80f5d6642d3ddab7dd3526`. From the split on, `FROZEN_HASH` holds one line per file of the directory (`FROZEN.md` §4), and the rows of this registry, should a ring freeze again, are the whole file at that commit rather than one hash.
 
 ---
 
@@ -105,7 +104,7 @@ Each **ring increment** is a **micro-iteration**. Minimum bar before a commit cl
 | M2   | `./target/release/t27c parse <new-or-touched.t27>` | **Parse OK** for every spec touched in the PR.                                                                         |
 | M3   | `cargo test` in `bootstrap/`                                 | **All tests green** for compiler changes.                                                                              |
 | M4   | `bash tests/run_all.sh` (CI)                                 | Full spec parse/gen sweep as defined by the repo.                                                                      |
-| M5   | Update `**stage0/FROZEN_HASH`**                              | **Only when intentionally sealing a ring** — SHA-256 of `bootstrap/src/compiler.rs` (see `docs/nona-01-foundation/SEED-RINGS.md` step 8). |
+| M5   | Update `**stage0/FROZEN_HASH`**                              | **Only when intentionally sealing a ring** — SHA-256 of every `*.rs` file of `bootstrap/src/compiler/`, written by `tri reseal write` (see `FROZEN.md` §5 and `docs/nona-01-foundation/SEED-RINGS.md` step 8). |
 | M6   | Seal / experience                                            | `.trinity/seals/*.json` updated where required; optional `.trinity/experience/` record.                                |
 
 
@@ -119,7 +118,7 @@ If **M1–M4** are not green, the change is **not gold** — use a draft branch 
 | Asset                                                                        | Meaning                                                                            |
 | ---------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
 | `**specs/**/*.t27` that parse + gen in CI**                                  | **Source of truth** for Trinity semantics.                                         |
-| `**bootstrap/src/compiler.rs` (+ lexer/parser/codegen in `bootstrap/src/`)** | **Only** allowed hand-written compiler implementation until self-host ring.        |
+| `**bootstrap/src/compiler/` (+ the other modules in `bootstrap/src/`)**     | **Only** allowed hand-written compiler implementation until self-host ring.        |
 | `**stage0/FROZEN_HASH`**                                                     | Cryptographic **seal** of the compiler snapshot for the current ring baseline.     |
 | `**.trinity/seals/*.json`**                                                  | Module seals — gold for verified spec revisions.                                   |
 | `**docs/nona-01-foundation/SEED-RINGS.md` + this file (`CANON.md`)**                            | Process gold — rings, micro-iterations, dashboard.                                 |
@@ -159,7 +158,7 @@ Everything here is **acknowledged non-gold**. Do **not** copy patterns into new 
 | 2     | Evaluate | Tag paths P0 / P1 / P2 / ALLOW / OUTPUT per `QUEEN-LOTUS`.                                                                                                           |
 | 3     | Plan     | One PR per tier; do not mix “delete external/” with “migrate kepler” in one commit.                                                                                  |
 | 4     | Act      | Replace Python verdict with `.t27` + `tri`; move orchestration to `t27c`/`tri` subcommands; retire `bootstrap/t27c.py`; align numerics to GF16 per inventory.        |
-| 5     | Record   | Update seals / `.trinity/experience/`; on compiler milestone, run **M5** and commit `stage0/FROZEN_HASH` with **repo-relative** path to `bootstrap/src/compiler.rs`. |
+| 5     | Record   | Update seals / `.trinity/experience/`; on compiler milestone, run **M5** and commit `stage0/FROZEN_HASH` with **repo-relative** paths to the files of `bootstrap/src/compiler/`. |
 
 
 **Ordered priorities (suggested):**

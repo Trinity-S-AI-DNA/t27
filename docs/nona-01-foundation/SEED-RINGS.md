@@ -37,8 +37,8 @@ Each ring follows these steps in order:
 5. **Lower** - (Optional) Transform AST into a simpler IR if needed.
 6. **Gen** - Extend codegen to emit Zig/LLVM for the new construct.
 7. **Test** - `tri parse spec.t27` must succeed; `cargo test` must pass; **`cargo build`** in `bootstrap/` must succeed (includes `build.rs` language guard).
-8. **Freeze** - Record `sha256sum bootstrap/src/compiler.rs` in
-   `bootstrap/stage0/FROZEN_HASH`.
+8. **Freeze** - Run `tri reseal write`, which records the SHA-256 of every file
+   of `bootstrap/src/compiler/` in `bootstrap/stage0/FROZEN_HASH` (`FROZEN.md` section 5).
 9. **Seal** - Commit, push, and open a PR that closes the ring's issue.
 
 ## Golden canon vs refactor debt

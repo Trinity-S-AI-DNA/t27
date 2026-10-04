@@ -89,7 +89,7 @@ pub enum UnparsedCmd {
 /// `deliberate` names a refusal the repository DECIDED on, with its citation.
 /// Such a row is not work; it is a position. Casts to `float` are refused
 /// because no backend lowers float arithmetic, argued at length in
-/// `bootstrap/src/compiler.rs` beside `VALID_CAST_TYPES`. A work queue that
+/// `bootstrap/src/compiler/parser.rs` beside `VALID_CAST_TYPES`. A work queue that
 /// listed it would send someone to undo a decision.
 struct Construct {
     name: &'static str,
@@ -311,7 +311,7 @@ const CONSTRUCTS: &[Construct] = &[
         name: "x as T               cast to a non-primitive type",
         probe: "fn a() -> u32 { return 1 as float; }\n",
         counter: Some("fn a() -> u32 { return 1 as u32; }\n"),
-        deliberate: Some("no backend lowers float arithmetic -- see VALID_CAST_TYPES in bootstrap/src/compiler.rs"),
+        deliberate: Some("no backend lowers float arithmetic -- see VALID_CAST_TYPES in bootstrap/src/compiler/parser.rs"),
         matches: is_cast_to_non_primitive,
     },
     Construct {

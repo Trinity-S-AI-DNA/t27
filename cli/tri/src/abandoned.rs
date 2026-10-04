@@ -47,8 +47,9 @@ use std::path::PathBuf;
 pub enum AbandonedCmd {
     /// List recovery sites whose preceding comment names a concrete construct.
     List {
-        /// File to scan.
-        #[arg(long, default_value = "bootstrap/src/compiler.rs")]
+        /// File to scan. The default is the parser module of the compiler core,
+        /// where every recovery call lives.
+        #[arg(long, default_value = "bootstrap/src/compiler/parser.rs")]
         file: String,
         /// Print the comment block, not just its first line.
         #[arg(long)]

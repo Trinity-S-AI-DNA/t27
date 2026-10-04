@@ -130,16 +130,18 @@ defect along with the tool.
 
 ## R6 -- The seal certifies identity, not correctness
 
-Any edit to `bootstrap/src/compiler.rs` requires (a) recomputing
-`bootstrap/stage0/FROZEN_HASH`, and (b) a `tri diffbin` run of the old and new
+Any edit to a file of the compiler core `bootstrap/src/compiler/` requires (a)
+recomputing `bootstrap/stage0/FROZEN_HASH` (seal v2: one line per file, so adding
+or removing a file moves it too), and (b) a `tri diffbin` run of the old and new
 binaries over `specs`. This makes such an edit a GOLD-RING class change, not a
 routine patch, and moving the seal needs explicit human approval in the PR.
 
-Two documented defects in the ceremony itself, found 2026-08-15 and not yet
-fixed: `FROZEN.md` §5 step 3 instructs running `cargo run --release -- frozen-digest`,
-which cannot run while the tree is drifted, so the ceremony as written is
-circular; and §3/§4 declare the seal file format as `<64-hex> <repo-relative-path>`
-while the file contains only the hash.
+Two defects in the ceremony itself were found 2026-08-15. The format one --
+§3/§4 declared `<64-hex> <repo-relative-path>` while the file held only the
+hash -- was closed when #3280 restored the path token. The circular one --
+`FROZEN.md` §5 step 3 instructed `cargo run --release -- frozen-digest`, which
+cannot run while the tree is drifted -- stood in the text until seal v2 rewrote
+§5 around `cargo run --release -p tri -- reseal write`, which does not build t27c.
 
 ## R7 -- Corpus statuses
 

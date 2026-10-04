@@ -35,15 +35,20 @@ python repro/numerics/nmse_gf16.py --samples 10000000 --seed 2718281
 
 ## Sealing and the certifying manifest (R5-HONEST)
 
-The certifying manifest carries a `seal_hash` field. It is set to the 64-hex
-SHA-256 in `bootstrap/stage0/FROZEN_HASH` **only** when `--seal` is passed AND
-the live seal source (`bootstrap/src/compiler.rs`) hashes to exactly that
+The certifying manifest carries a `seal_hash` field. `bootstrap/stage0/FROZEN_HASH`
+holds one `<sha256> <path>` line per `*.rs` file of the compiler core
+`bootstrap/src/compiler/` (seal v2, FROZEN.md section 4); `frozen_seal.py`
+reduces those lines to one 64-hex digest (sha256 over the lines, in path
+order). `seal_hash` is set to that digest **only** when `--seal` is passed AND
+the live compiler core (`bootstrap/src/compiler/`) reduces to exactly the same
 digest under a pinned toolchain. In every other case it stays the literal
 `"unsealed"`. The script never fabricates a seal: a host run on an unpinned
-tree is honestly `unsealed` and informational only.
+tree is honestly `unsealed` and informational only. A manifest sealed before
+seal v2 carries the bare sha256 of the old single file, and reads as stale.
 
 ```
 python repro/numerics/nmse_gf16.py --seal          # seals iff source matches FROZEN_HASH
+python repro/numerics/frozen_seal.py live          # the digest of the live compiler core
 python repro/numerics/validate_manifest.py         # re-validate the committed manifest
 make -C repro repro-numerics-certify               # CI-facing validation step
 ```

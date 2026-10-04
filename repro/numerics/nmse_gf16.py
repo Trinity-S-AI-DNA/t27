@@ -18,7 +18,6 @@ Run:  python repro/numerics/nmse_gf16.py [--samples N] [--seed S] [--out FILE]
 Exit non-zero if the L5 identity witness fails or any NMSE is negative.
 """
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -50,33 +49,28 @@ PROTOCOL_VERSION_SCHEMA = "1.0"
 SCHEMA_VERSION = "1.0"
 PHI = (1.0 + math.sqrt(5.0)) / 2.0
 
-# Seal source: the stage0 compiler whose SHA-256 is frozen in
-# bootstrap/stage0/FROZEN_HASH. A run is "sealed" only if the live file hashes
-# to exactly that digest under a pinned toolchain.
-SEAL_SOURCE_REL = os.path.join("bootstrap", "src", "compiler.rs")
-FROZEN_HASH_REL = os.path.join("bootstrap", "stage0", "FROZEN_HASH")
+# Seal source: the stage0 compiler core sealed by bootstrap/stage0/FROZEN_HASH
+# (seal v2: one line per *.rs file of bootstrap/src/compiler/). The manifest's
+# one seal_hash field holds the seal DIGEST defined in frozen_seal.py, the one
+# implementation of it. A run is "sealed" only if the live files reduce to
+# exactly the digest of FROZEN_HASH under a pinned toolchain.
+sys.path.insert(0, HERE)
+import frozen_seal  # noqa: E402
 # Only these distributions are schema result keys (D_WIDE is a rich-manifest
 # extension, deliberately excluded from the certifying manifest).
 SCHEMA_DISTRIBUTIONS = ["D_NORM", "D_LOG", "D_RELU", "D_PHI", "D_DEEP"]
 
 
 def frozen_digest():
-    """Return the 64-hex digest recorded in FROZEN_HASH, or None if unreadable."""
-    try:
-        with open(os.path.join(REPO, FROZEN_HASH_REL)) as f:
-            tok = f.read().split()[0].strip()
-        if len(tok) == 64 and all(c in "0123456789abcdef" for c in tok):
-            return tok
-    except Exception:
-        pass
-    return None
+    """Return the seal digest recorded in FROZEN_HASH, or None if unreadable."""
+    return frozen_seal.frozen_digest()
 
 
 def compute_seal(do_seal):
     """Return (seal_hash_value, note).
 
     HONESTY: seal_hash is the FROZEN_HASH digest ONLY when --seal is passed AND
-    the live seal source hashes to exactly that digest. In every other case it
+    the live seal source reduces to exactly that digest. In every other case it
     is the literal "unsealed" -- we never fabricate a seal.
     """
     if not do_seal:
@@ -84,11 +78,9 @@ def compute_seal(do_seal):
     expected = frozen_digest()
     if expected is None:
         return "unsealed", "FROZEN_HASH unreadable; cannot verify seal"
-    src = os.path.join(REPO, SEAL_SOURCE_REL)
-    if not os.path.exists(src):
+    live = frozen_seal.live_digest()
+    if live is None:
         return "unsealed", "seal source missing; cannot verify seal"
-    with open(src, "rb") as f:
-        live = hashlib.sha256(f.read()).hexdigest()
     if live == expected:
         return expected, "live seal source matches FROZEN_HASH; sealed run"
     return "unsealed", (

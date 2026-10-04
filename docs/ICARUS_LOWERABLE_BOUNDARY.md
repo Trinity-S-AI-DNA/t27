@@ -21,7 +21,7 @@ backend emitted syntactically valid placeholder Verilog.
 
 ## 2. Structural rules (Rust implementation)
 
-Implementation: `bootstrap/src/compiler.rs`
+Implementation: `bootstrap/src/compiler/interface.rs`
 
 - **Types**
   - Lowerable scalar primitives: `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`, `bool`.
@@ -179,7 +179,7 @@ W536 adds an independent Python reference-model cross-check that compares
 source-level expectations with Icarus Verilog simulation output.
 
 - **AST JSON export**: `t27c parse --json` emits the parsed AST as JSON
-  (`bootstrap/src/compiler.rs` derives `serde::Serialize` on `Node` and
+  (`bootstrap/src/compiler/ast.rs` derives `serde::Serialize` on `Node` and
   `NodeKind`).
 - **Simulation Verilog dump**: `t27c gen-verilog-for-simulation` prints the same
   self-checking Verilog testbench used by `t27c icarus-simulate`.

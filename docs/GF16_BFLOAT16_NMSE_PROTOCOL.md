@@ -137,7 +137,8 @@ A run produces one JSON file conforming to `schemas/nmse-protocol-v1.json`.
 The schema requires, at minimum:
 
 - protocol version (semver);
-- toolchain seal hash (matches `bootstrap/stage0/FROZEN_HASH`);
+- toolchain seal hash (the digest of `bootstrap/stage0/FROZEN_HASH`, one sha256
+  over its per-file lines, computed by `repro/numerics/frozen_seal.py`);
 - RNG family and seed;
 - sample count per distribution;
 - per-distribution `NMSE_GF16`, `NMSE_BF16`, and their ratio;
