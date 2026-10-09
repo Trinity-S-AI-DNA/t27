@@ -26,6 +26,23 @@
 //       token it already holds -- no new consent -- when the id is missing or a publish
 //       failed, at most once per IG_RELINK_EVERY_MS per owner, and retries a failed
 //       publish once only when a different account came back.
+// Reels road (v3, 2026-10-09): the agent finishes a talking-head reel and could post it
+//       nowhere through the API -- Instagram took an image or nothing. A container with
+//       media_type=REELS and a public video_url (and share_to_feed) is the same two-step
+//       publish as an image, but Meta processes the video first, so its status is read
+//       once a minute for at most five minutes instead of every three seconds. A video
+//       wins over an image when a post carries both. The double-post guard is the
+//       same: a failure after media_publish was sent may be a live post and is never
+//       sent again. And a video, like an image, leaves only after the owner's own yes.
+// Measured from Meta's documentation, 2026-10-09
+//       (developers.facebook.com/docs/instagram-platform/content-publishing and
+//       .../instagram-graph-api/reference/ig-user/media): status once per minute, no
+//       more than 5 minutes; an unpublished container expires in 24 hours; reels are
+//       MOV or MP4, H264 or HEVC video, AAC audio at most 48 kHz and 128 kbps, 23 to
+//       60 frames a second, at most 1920 pixels wide, video bitrate at most 25 Mbps,
+//       3 seconds to 15 minutes, at most 300 MB, aspect 0.01:1 to 10:1 with 9:16
+//       recommended; caption 2200 characters, 30 hashtags, 20 @tags; the video must
+//       be on a public server (Meta fetches it).
 // UI words (the owner reads Russian) stay in the host; the spec holds the rules.
 // Claim status: written before any token exists; nothing has been posted through it.
 // phi^2 + 1/phi^2 = 3 | TRINITY
@@ -35,7 +52,7 @@ module automation::meta_connect {
     pub const KIND : str = "automation";
     pub const ID : str = "meta-connect";
     pub const REPO : str = "999-multibots-telegraf";
-    pub const VERSION : u8 = 2;
+    pub const VERSION : u8 = 3;
 
     // ---- Each network's own limits --------------------------------------------------
     pub const THREADS_TEXT_MAX : u16 = 500;  // characters of one Threads post
@@ -66,6 +83,27 @@ module automation::meta_connect {
     pub const IG_RELINK_EVERY_MS : u32 = 600000;  // one Page re-read per owner per ten minutes
     pub const IG_RELINK_NEEDS_CONSENT : bool = false;  // the held Page token already may read it
     pub const IG_PUBLISH_RETRIES : u8 = 1;  // a failed publish is tried again once, no more
+
+    // ---- The reels road (v3) --------------------------------------------------------
+    pub const VIDEO_POLL_EVERY_MS : u32 = 60000;  // a video container is read once a minute
+    pub const VIDEO_POLLS : u8 = 6;  // looks at 0..5 minutes, Meta's "no more than 5"
+    pub const CONTAINER_TTL_H : u8 = 24;  // an unpublished container expires after a day
+    pub const REEL_SHARE_TO_FEED : bool = true;  // the reel shows in the feed too
+    pub const VIDEO_URL_HTTPS_ONLY : bool = true;  // a public https URL Meta fetches itself
+    pub const VIDEO_NEEDS_YES : bool = true;  // a video post waits for the owner's yes too
+    pub const REEL_MIN_S : u16 = 3;  // the shortest reel Meta takes
+    pub const REEL_MAX_S : u16 = 900;  // fifteen minutes, the longest
+    pub const REEL_MAX_MB : u16 = 300;  // the largest file
+    pub const REEL_MAX_WIDTH : u16 = 1920;  // pixels across, at most
+    pub const REEL_MIN_FPS : u8 = 23;  // frames a second, at least
+    pub const REEL_MAX_FPS : u8 = 60;  // frames a second, at most
+    pub const REEL_VIDEO_MBPS : u8 = 25;  // video bitrate ceiling
+    pub const REEL_AUDIO_KBPS : u8 = 128;  // audio bitrate ceiling
+    pub const REEL_AUDIO_KHZ : u8 = 48;  // audio sample rate ceiling
+    pub const REEL_ASPECT_W : u8 = 9;  // the recommended aspect, 9:16
+    pub const REEL_ASPECT_H : u8 = 16;
+    pub const IG_HASHTAGS_MAX : u8 = 30;  // hashtags in one caption
+    pub const IG_MENTIONS_MAX : u8 = 20;  // @tags in one caption
 
     // ---- Not claimed ----------------------------------------------------------------
     pub const RUN_LIVE : bool = false;  // flips when a post returns its id in production
@@ -134,6 +172,65 @@ module automation::meta_connect {
     // different one: the same id would fail the same way.
     fn retry_after_relink(old_id: str, new_id: str) -> bool {
         return new_id != "" && new_id != old_id;
+    }
+
+    // What an Instagram container carries: a video goes as a reel and wins over an
+    // image; an image goes as an image; a post with neither skips Instagram.
+    fn media_kind(has_video: bool, has_image: bool) -> str {
+        if has_video {
+            return "REELS";
+        }
+        if has_image {
+            return "IMAGE";
+        }
+        return "skip";
+    }
+
+    // How often a container is read: a video is processed for minutes, an image for
+    // seconds.
+    fn poll_every_ms(video: bool) -> u32 {
+        if video {
+            return VIDEO_POLL_EVERY_MS;
+        }
+        return POLL_EVERY_MS;
+    }
+
+    // How many looks a container gets before the desk gives up.
+    fn polls_for(video: bool) -> u8 {
+        if video {
+            return VIDEO_POLLS;
+        }
+        return POLLS;
+    }
+
+    // The last moment a video container is waited on, from the first look.
+    fn last_video_poll_ms() -> u32 {
+        return (VIDEO_POLLS - 1) * VIDEO_POLL_EVERY_MS;
+    }
+
+    // A reel Meta takes: its length, its size, its width and its frame rate.
+    fn fits_reel(seconds: u16, megabytes: u16, width: u16, fps: u8) -> bool {
+        return seconds >= REEL_MIN_S && seconds <= REEL_MAX_S && megabytes <= REEL_MAX_MB && width <= REEL_MAX_WIDTH && fps >= REEL_MIN_FPS && fps <= REEL_MAX_FPS;
+    }
+
+    // A caption Instagram takes: characters, hashtags and @tags.
+    fn fits_caption(chars: u16, hashtags: u8, mentions: u8) -> bool {
+        return chars <= IG_CAPTION_MAX && hashtags <= IG_HASHTAGS_MAX && mentions <= IG_MENTIONS_MAX;
+    }
+
+    // A failed publish, image or video, is sent again only when media_publish was not
+    // sent yet (a failure after it may be a live post) and the re-read found another
+    // account.
+    fn may_send_again(maybe_posted: bool, other_account: bool) -> bool {
+        return !maybe_posted && other_account;
+    }
+
+    // Nothing leaves without the owner's yes, a video no less than an image.
+    fn may_post(owner_said_yes: bool, video: bool) -> bool {
+        if video && VIDEO_NEEDS_YES {
+            return owner_said_yes;
+        }
+        return owner_said_yes || !ASK_NEEDS_YES;
     }
 
     test "a held token goes by the API, a signed-in browser by the browser, else nothing" {
@@ -230,9 +327,69 @@ module automation::meta_connect {
         assert(IG_PUBLISH_RETRIES == 1);
     }
 
+    test "a video goes as a reel and wins over an image" {
+        assert(media_kind(true, false) == "REELS");
+        assert(media_kind(true, true) == "REELS");
+        assert(media_kind(false, true) == "IMAGE");
+        assert(media_kind(false, false) == "skip");
+        assert(REEL_SHARE_TO_FEED);
+        assert(VIDEO_URL_HTTPS_ONLY);
+    }
+
+    test "a video container is read once a minute for at most five minutes" {
+        assert(poll_every_ms(true) == 60000);
+        assert(polls_for(true) == 6);
+        assert(last_video_poll_ms() == 300000);
+        assert(poll_every_ms(false) == 3000);
+        assert(polls_for(false) == 10);
+        assert(last_video_poll_ms() > last_poll_ms());
+        assert(CONTAINER_TTL_H == 24);
+    }
+
+    test "a reel within Meta's limits fits, one past any of them does not" {
+        assert(fits_reel(3, 300, 1920, 23));
+        assert(fits_reel(900, 1, 1080, 60));
+        assert(fits_reel(15, 40, 1080, 30));
+        assert(!fits_reel(2, 40, 1080, 30));
+        assert(!fits_reel(901, 40, 1080, 30));
+        assert(!fits_reel(15, 301, 1080, 30));
+        assert(!fits_reel(15, 40, 1921, 30));
+        assert(!fits_reel(15, 40, 1080, 22));
+        assert(!fits_reel(15, 40, 1080, 61));
+        assert(REEL_ASPECT_W * 16 == REEL_ASPECT_H * 9);
+        assert(REEL_VIDEO_MBPS == 25);
+        assert(REEL_AUDIO_KBPS == 128);
+        assert(REEL_AUDIO_KHZ == 48);
+    }
+
+    test "a reel's caption keeps the image caption's limit" {
+        assert(fits_caption(2200, 30, 20));
+        assert(!fits_caption(2201, 0, 0));
+        assert(!fits_caption(10, 31, 0));
+        assert(!fits_caption(10, 0, 21));
+        assert(IG_CAPTION_MAX == 2200);
+    }
+
+    test "a post that may be live is never sent again, a reel no more than an image" {
+        assert(may_send_again(false, true));
+        assert(!may_send_again(true, true));
+        assert(!may_send_again(true, false));
+        assert(!may_send_again(false, false));
+        assert(IG_PUBLISH_RETRIES == 1);
+    }
+
+    test "a video post still needs the owner's own yes" {
+        assert(may_post(true, true));
+        assert(!may_post(false, true));
+        assert(may_post(true, false));
+        assert(!may_post(false, false));
+        assert(VIDEO_NEEDS_YES);
+        assert(ASK_NEEDS_YES);
+    }
+
     test "nothing has been posted through it yet" {
         assert(!RUN_LIVE);
-        assert(VERSION == 2);
+        assert(VERSION == 3);
     }
 }
 // phi^2 + 1/phi^2 = 3 | TRINITY
