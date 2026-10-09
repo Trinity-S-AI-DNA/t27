@@ -246,7 +246,7 @@ def slug(text: str) -> str:
 
 def entry_for(issue_number: int, title: str, branch: str, files: list[str],
               stat: str, today: str) -> tuple[str, str]:
-    path = f"docs/now/{today}-published-{slug(title)}.md"
+    path = f"docs/now/{today}-published-{issue_number}-{slug(title)}.md"
     body = "\n".join([
         f"# NOW -- {title} (published {today})",
         "",
