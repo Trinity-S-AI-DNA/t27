@@ -184,9 +184,15 @@ pub fn emit_setup_dx(out: &mut [u8], cap: usize, w: usize) -> usize {
     return ins(out, cap, x, "mov.b32 %r45, 0;");
 }
 
-pub fn emit_setup_dw(out: &mut [u8], cap: usize, w: usize) -> usize {
-    let mut x: usize = ins(out, cap, w, "shr.u32 %r12, %r4, 3;");
-    x = ins(out, cap, x, "and.b32 %r13, %r4, 7;");
+pub fn emit_setup_dw(out: &mut [u8], cap: usize, w: usize, split: bool) -> usize {
+    let mut x: usize = w;
+    if split {
+        x = ins(out, cap, x, "and.b32 %r12, %r4, 31;");
+        x = ins(out, cap, x, "shr.u32 %r13, %r4, 5;");
+    } else {
+        x = ins(out, cap, x, "shr.u32 %r12, %r4, 3;");
+        x = ins(out, cap, x, "and.b32 %r13, %r4, 7;");
+    }
     x = ins(out, cap, x, "shl.b32 %r13, %r13, 4;");
     x = ins(out, cap, x, "shl.b32 %r9, %r6, 7;");
     x = ins(out, cap, x, "add.u32 %r9, %r9, %r13;");
@@ -465,7 +471,7 @@ pub fn emit_ptx(kernel: u32, out: &mut [u8], cap: usize) -> usize {
     if (kernel == KERNEL_DX) {
         x = emit_setup_dx(out, cap, x);
     } else {
-        x = emit_setup_dw(out, cap, x);
+        x = emit_setup_dw(out, cap, x, split);
     }
     if split {
         x = emit_slice(out, cap, x);
