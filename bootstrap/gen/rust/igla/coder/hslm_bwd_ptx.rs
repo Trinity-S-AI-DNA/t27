@@ -12,7 +12,7 @@ pub const KERNEL_DW: u32 = 2;
 
 pub const KERNEL_DW_SPLITK: u32 = 3;
 
-pub const SPLIT_TARGET_BLOCKS: usize = 256;
+pub const SPLIT_TARGET_BLOCKS: usize = 64;
 
 pub const BM: u32 = 128;
 
