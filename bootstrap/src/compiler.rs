@@ -27653,39 +27653,9 @@ impl RustCodegen {
                         self.write_line(&format!("let ({}) = {};", child.extra_field, val));
                     }
                     NodeKind::StmtLocal => {
-                        let mutable = child.extra_mutable || self.mut_names.contains(&child.name);
-                        let kw = if mutable { "let mut" } else { "let" };
-                        let var_name = &child.name;
-                        let typ = Self::t27_type_to_rust(&child.extra_type);
-                        // The same question `gen_rust_stmt` asks. This function carries its
-                        // own copy of the local-emission logic, and a fix applied to only
-                        // one of the two is not applied: the first attempt at this patched
-                        // `gen_rust_stmt` alone and changed no output at all.
-                        if child.children.is_empty() || Self::is_undefined_init(&child.children) {
-                            if child.extra_type.is_empty() {
-                                self.write_line(&format!("{} {};", kw, var_name));
-                            } else {
-                                self.write_line(&format!("{} {}: {};", kw, var_name, typ));
-                            }
-                        } else {
-                            let val = self.expr_to_rust(&child.children[0]);
-                            // Same question, second copy of the same logic. See
-                            // `is_undefined_init`: a fix applied to one of these two is
-                            // not applied.
-                            let val = if Self::is_vec_from_array_literal(&typ, &child.children) {
-                                format!("vec!{val}")
-                            } else {
-                                val
-                            };
-                            if child.extra_type.is_empty() {
-                                self.write_line(&format!("{} {} = {};", kw, var_name, val));
-                            } else {
-                                self.write_line(&format!(
-                                    "{} {}: {} = {};",
-                                    kw, var_name, typ, val
-                                ));
-                            }
-                        }
+                        let mutable =
+                            child.extra_mutable || self.mut_names.contains(&child.name);
+                        self.gen_rust_local(child, mutable);
                     }
                     NodeKind::StmtAssign => {
                         let target = if child.children.is_empty() {
@@ -27919,6 +27889,39 @@ impl RustCodegen {
         }
     }
 
+    /// The ONE copy of the Rust local-emission logic; a one-copy fix once changed no output at all.
+    fn gen_rust_local(&mut self, local: &Node, mutable: bool) {
+        let kw = if mutable { "let mut" } else { "let" };
+        let typ = Self::t27_type_to_rust(&local.extra_type);
+        if local.children.is_empty() || Self::is_undefined_init(&local.children) {
+            if local.extra_type.is_empty() {
+                self.write_line(&format!("{} {};", kw, local.name));
+            } else if let Some(n) = Self::rust_array_len(&typ) {
+                // #5980 (E0381): a later PARTIAL write never initializes a
+                // bare `let mut x: [T; N];`; zero-fill is unobservable to a
+                // lawful spec (`undefined` guarantees nothing: t27b 0, zig 0xAA).
+                self.write_line(&format!("{} {}: {} = [0; {}];", kw, local.name, typ, n));
+            } else {
+                self.write_line(&format!("{} {}: {};", kw, local.name, typ));
+            }
+        } else {
+            let mut val = self.expr_to_rust(&local.children[0]);
+            if Self::is_vec_from_array_literal(&typ, &local.children) {
+                val = format!("vec!{val}");
+            }
+            if local.extra_type.is_empty() {
+                self.write_line(&format!("{} {} = {};", kw, local.name, val));
+            } else {
+                self.write_line(&format!("{} {}: {} = {};", kw, local.name, typ, val));
+            }
+        }
+    }
+    /// The repeat count of a rendered Rust array type, else None; the LAST `;` splits.
+    fn rust_array_len(typ: &str) -> Option<&str> {
+        let n = typ.trim().strip_prefix('[')?.strip_suffix(']')?.rsplit_once(';')?.1.trim();
+        (!n.is_empty()).then_some(n)
+    }
+
     fn gen_rust_stmt(&mut self, stmt: &Node) {
         match stmt.kind {
             NodeKind::ExprReturn => {
@@ -27946,27 +27949,8 @@ impl RustCodegen {
                     self.write_line(&format!("let ({}) = {};", stmt.extra_field, val));
                     return;
                 }
-                let kw = if stmt.extra_mutable || self.mut_names.contains(&stmt.name) { "let mut" } else { "let" };
-                let typ = Self::t27_type_to_rust(&stmt.extra_type);
-                if stmt.children.is_empty() || Self::is_undefined_init(&stmt.children) {
-                    if stmt.extra_type.is_empty() {
-                        self.write_line(&format!("{} {};", kw, stmt.name));
-                    } else {
-                        self.write_line(&format!("{} {}: {};", kw, stmt.name, typ));
-                    }
-                } else {
-                    let val = self.expr_to_rust(&stmt.children[0]);
-                    let val = if Self::is_vec_from_array_literal(&typ, &stmt.children) {
-                        format!("vec!{val}")
-                    } else {
-                        val
-                    };
-                    if stmt.extra_type.is_empty() {
-                        self.write_line(&format!("{} {} = {};", kw, stmt.name, val));
-                    } else {
-                        self.write_line(&format!("{} {}: {} = {};", kw, stmt.name, typ, val));
-                    }
-                }
+                let mutable = stmt.extra_mutable || self.mut_names.contains(&stmt.name);
+                self.gen_rust_local(stmt, mutable);
             }
             NodeKind::StmtAssign => {
                 if stmt.children.len() >= 2 {
