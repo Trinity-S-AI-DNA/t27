@@ -1209,3 +1209,228 @@ test the_layout_fits_four_machines_in_a_960_by_440_page_without_overlap {
     assert dv_lane_rows(DV_CARD_MAX_H) > dv_lane_rows(DV_CARD_MIN_H);
     assert dv_meter_w(300.0) * 3.0 + 2.0 * DV_GAP + 2.0 * DV_PAD <= 300.001;
 }
+
+// ---- L: the LOGS page (t27os#23) -- the night loop's own log, parsed, not copied ----
+// The loop writes ~/.t27os/loop/log.txt: an EVENT line is "<epoch> <kind>[ <subject>]" (measured 2026-10-24:
+// tick-start, claude-start, tick-end rc=N, overlap-skip); everything else is the tick's prose report and is not a
+// row. The page shows the events; the prose stays in the file. The tail comes from a spawned job (devices style):
+// tg_read cannot seek, so the host job tails the file into tail.txt and the window reads that.
+
+/// A row of the LOGS table: ranges into the tail text (the epoch, the kind word, the subject), never copies.
+pub const DL_TS : usize = 0;
+pub const DL_ES : usize = 1;
+pub const DL_KS : usize = 2;
+pub const DL_KE : usize = 3;
+pub const DL_SS : usize = 4;
+pub const DL_SE : usize = 5;
+pub const DL_FL : usize = 6;
+pub const DL_F : usize = 7;
+pub const DL_MAX : u32 = 96;
+/// DL_FL bits: 1 the line is malformed (a digit-led line whose epoch or kind is broken), 2 an rc= was read, 4 the rc was not 0.
+pub const DLF_BAD : u32 = 1;
+pub const DLF_RC : u32 = 2;
+pub const DLF_RC_NZ : u32 = 4;
+
+fn lg_is_digit(b: u8) -> bool {
+    return b >= 48 and b <= 57;
+}
+
+/// The end of the digit run that starts at a (the first non-digit or le).
+fn lg_digit_end(f: []const u8, a: usize, le: usize) -> usize {
+    var i : usize = a;
+    while (i < le and lg_is_digit(f[i])) { i = i + 1; }
+    return i;
+}
+
+/// The end of the word that starts at a (the first space or le).
+fn lg_word_end(f: []const u8, a: usize, le: usize) -> usize {
+    var i : usize = a;
+    while (i < le and f[i] != 32) { i = i + 1; }
+    return i;
+}
+
+/// The events of the log tail f, at most DL_MAX rows into tab (DL_F u32 per row). A line led by a digit is an event
+/// attempt: a unix epoch (8-10 digits) then a space then a kind word, then an optional subject after one space; a
+/// broken one is still a row, flagged DLF_BAD, so the page can show it raw instead of hiding it. A line not led by a
+/// digit is the tick's prose: not a row (counted by lg_prose). The walk never stops early on a bad line.
+pub fn lg_rows(f: []const u8, tab: []u32) -> u32 {
+    var n : u32 = 0;
+    var at : usize = 0;
+    while (at < f.len and n < DL_MAX) {
+        const le : usize = dv_line_end(f, at);
+        if (le > at and lg_is_digit(f[at])) {
+            const r : usize = @as(usize, n) * DL_F;
+            const es : usize = lg_digit_end(f, at, le);
+            tab[r + DL_TS] = @as(u32, @intCast(at));
+            var bad : bool = false;
+            if (es - at < 8 or es - at > 10 or es >= le or f[es] != 32) {
+                bad = true;
+            }
+            var ks : usize = le;
+            var ke : usize = le;
+            var ss : usize = DV_NONE;
+            var se : usize = DV_NONE;
+            if (bad == false) {
+                ks = es + 1;
+                ke = lg_word_end(f, ks, le);
+                if (ke <= ks) {
+                    bad = true;
+                    ks = at;
+                    ke = le;
+                } else if (ke < le and f[ke] == 32 and ke + 1 < le) {
+                    ss = ke + 1;
+                    se = le;
+                }
+            } else {
+                ks = at;
+                ke = le;
+            }
+            tab[r + DL_ES] = @as(u32, @intCast(es));
+            tab[r + DL_KS] = @as(u32, @intCast(ks));
+            tab[r + DL_KE] = @as(u32, @intCast(ke));
+            tab[r + DL_SS] = @as(u32, @intCast(ss));
+            tab[r + DL_SE] = @as(u32, @intCast(se));
+            var fl : u32 = 0;
+            if (bad) { fl = fl | DLF_BAD; }
+            if (bad == false and ss != DV_NONE and se - ss > 3 and f[ss] == 114 and f[ss + 1] == 99 and f[ss + 2] == 61) {
+                const rc : u32 = dv_num(f, ss + 3, se);
+                if (rc != DV_NM) {
+                    fl = fl | DLF_RC;
+                    if (rc != 0) { fl = fl | DLF_RC_NZ; }
+                }
+            }
+            tab[r + DL_FL] = fl;
+            n = n + 1;
+        }
+        at = le + 1;
+    }
+    return n;
+}
+
+/// The prose lines of the tail (not led by a digit): the tick reports the page deliberately does not flatten into rows.
+pub fn lg_prose(f: []const u8) -> u32 {
+    var n : u32 = 0;
+    var at : usize = 0;
+    while (at < f.len) {
+        const le : usize = dv_line_end(f, at);
+        if (le > at and lg_is_digit(f[at]) == false) { n = n + 1; }
+        at = le + 1;
+    }
+    return n;
+}
+
+pub const LG_DIR : str = "/.t27os/loop/";
+pub const LG_FILE : str = "tail.txt";
+/// The tail job: HOME from the app, then the last LG_TAIL_N bytes of log.txt into tail.txt (the .part + mv dance of
+/// every feed job, so a reader never sees a half-written file). true: the page shows what it has, never an error row.
+pub const LG_TAIL_A : str = "\"; export PATH=/usr/bin:/bin:/usr/sbin:/sbin; D=$HOME/.t27os/loop; mkdir -p \"$D\"; tail -c 6144 \"$D/log.txt\" > \"$D/tail.part\" 2>/dev/null; mv \"$D/tail.part\" \"$D/tail.txt\"; true";
+
+/// The tail command for the spawned job (dv_feed_cmd's head, then the tail line): out gets the /bin/sh -c text.
+pub fn lg_tail_cmd(hb: []const u8, out: []u8) -> usize {
+    var w : usize = lv_put_str(out, 0, DV_HEAD_A);
+    w = lv_copy(out, w, hb);
+    w = lv_put_str(out, w, LG_TAIL_A);
+    return w;
+}
+
+test lg_rows_parses_the_measured_event_lines {
+    // the measured shapes, built byte-explicit (an LF is byte 10; the parser's word
+    // semantics are byte-proven by the walk below and the flags test)
+    var b : [160]u8 = undefined;
+    var tab : [DL_F * 4]u32 = undefined;
+    // tick-start alone: one row, no subject, clean
+    var w : usize = lv_put_str(b[0..160], 0, "1792766275 tick-start");
+    b[w] = 10; w = w + 1;
+    assert lg_rows(b[0..w], tab[0..DL_F]) == 1;
+    assert tab[DL_SS] == 4294967295 and tab[DL_SE] == 4294967295 and tab[DL_FL] == 0;
+    // claude-start alone: one row, clean
+    w = lv_put_str(b[0..160], 0, "1792766275 claude-start");
+    b[w] = 10; w = w + 1;
+    assert lg_rows(b[0..w], tab[0..DL_F]) == 1;
+    assert tab[DL_FL] == 0;
+    // tick-end rc=0 alone: one row, rc present and zero
+    w = lv_put_str(b[0..160], 0, "1792766839 tick-end rc=0");
+    b[w] = 10; w = w + 1;
+    assert lg_rows(b[0..w], tab[0..DL_F]) == 1;
+    assert tab[DL_FL] == DLF_RC and (tab[DL_FL] & DLF_RC_NZ) == 0;
+    // the whole measured 3-line tail counts 3 rows
+    w = lv_put_str(b[0..160], 0, "1792766275 tick-start");
+    b[w] = 10; w = w + 1;
+    w = lv_put_str(b[0..160], w, "1792766275 claude-start");
+    b[w] = 10; w = w + 1;
+    w = lv_put_str(b[0..160], w, "1792766839 tick-end rc=0");
+    b[w] = 10; w = w + 1;
+    assert lg_rows(b[0..w], tab[0 .. DL_F * 4]) == 3;
+}
+
+test lg_rows_flags_a_bad_line_and_never_corrupts_the_walk {
+    // a good line, then an 11-digit "epoch" (malformed), then a good line with a nonzero rc
+    const f : []const u8 = "1792766275 tick-start\n179276627512 tick-end rc=143\n1792766839 tick-end rc=143\n";
+    var tab : [DL_F * 3]u32 = undefined;
+    const n : u32 = lg_rows(f, tab[0 .. DL_F * 3]);
+    assert n == 3;
+    assert tab[DL_F + DL_FL] == DLF_BAD;
+    assert tab[DL_F + DL_KS] == 22 and tab[DL_F + DL_KE] == 50; // the raw line is the "kind" of a bad row
+    // the row above is untouched by the bad one
+    assert tab[DL_TS] == 0 and tab[DL_FL] == 0;
+    const gk : usize = @as(usize, tab[DL_KS]);
+    const ge : usize = @as(usize, tab[DL_KE]);
+    assert f[gk] == 116 and ge - gk == 10;
+    // the row below still parses, its rc is 143: present AND nonzero
+    const r2 : usize = 2 * DL_F;
+    assert (tab[r2 + DL_FL] & (DLF_RC | DLF_RC_NZ)) == (DLF_RC | DLF_RC_NZ);
+    // the same feed without the bad line parses the good rows to the same words (the control)
+    const g : []const u8 = "1792766275 tick-start\n1792766839 tick-end rc=143\n";
+    var gt : [DL_F * 2]u32 = undefined;
+    const gn : u32 = lg_rows(g, gt[0 .. DL_F * 2]);
+    assert gn == 2;
+    assert gt[DL_TS] == tab[DL_TS] and gt[DL_KS] == tab[DL_KS] and gt[DL_KE] == tab[DL_KE] and gt[DL_SS] == tab[DL_SS];
+}
+
+test lg_rows_bounds_and_prose {
+    // prose lines are not rows, but are counted
+    const f : []const u8 = "This tick is blocked at the verify step.\n\n1792766275 tick-start\n- bullet one\n";
+    var tab : [DL_F * 2]u32 = undefined;
+    const n : u32 = lg_rows(f, tab[0 .. DL_F * 2]);
+    assert n == 1;
+    assert lg_prose(f) == 2; // the empty line is not prose
+    // 200 events into a DL_MAX table: exactly DL_MAX rows come back
+    var feed : [8192]u8 = undefined;
+    const one : usize = lv_put_str(feed[0..8192], 0, "1792766275 tick-start\n");
+    var w : usize = 0;
+    var i : u32 = 0;
+    while (i < 200) {
+        w = lv_copy(feed[0..8192], w, feed[0..one]);
+        i = i + 1;
+    }
+    var all : [DL_F * DL_MAX]u32 = undefined;
+    assert lg_rows(feed[0..w], all[0 .. DL_F * DL_MAX]) == DL_MAX;
+    // an empty tail is 0 rows and 0 prose
+    assert lg_rows("", all[0..DL_F]) == 0;
+    assert lg_prose("") == 0;
+}
+
+test lg_tail_cmd_carries_home_and_the_tail_line {
+    var out : [512]u8 = undefined;
+    const w : usize = lg_tail_cmd("/Users/playra", out[0..512]);
+    assert w > 40;
+    // starts as a shell export of HOME...
+    assert out[0] == 101 and out[1] == 120 and out[2] == 112; // "exp"
+    // ...the word tail appears...
+    var i : usize = 0;
+    var ok : bool = false;
+    while (i + 4 < w) {
+        if (out[i] == 116 and out[i + 1] == 97 and out[i + 2] == 105 and out[i + 3] == 108) { ok = true; }
+        i = i + 1;
+    }
+    assert ok;
+    // ...and the command ends with "; true" (never a failing job)
+    assert out[w - 6] == 59 and out[w - 5] == 32 and out[w - 4] == 116 and out[w - 3] == 114 and out[w - 2] == 117 and out[w - 1] == 101;
+}
+
+
+
+
+
+
+
