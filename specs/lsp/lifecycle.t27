@@ -1,0 +1,1325 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/lsp/lifecycle.t27 -- the session of the T27 language server: the initialize / initialized / shutdown /
+; exit state machine, the client capabilities read from `initialize`, the InitializeResult built from the
+; providers that exist, static versus dynamic registration, the experimental.t27 opt-in and the exit code.
+; Epic Trinity-S-AI-DNA/t27#12209, issue #12213 (wave 0, foundation). Prior art: LSP 3.17 lifecycle and
+; registration (position encodings utf-8 / utf-16 / utf-32), and rust-analyzer's `experimental` capability.
+; Every function is pure over caller-supplied values and fixed buffers; t27c has no allocator.
+; --
+; STATES (ST_*): uninitialized 0, initializing 1 (initialize answered, initialized not yet seen), running 2,
+; shutdown 3, exited 4. EVENTS (EV_*) are what the router classifies a message as: EV_INITIALIZE (request
+; `initialize`), EV_INITIALIZED (notification `initialized`), EV_SHUTDOWN (request `shutdown`), EV_EXIT
+; (notification `exit`), EV_REQUEST (any other request), EV_NOTIFICATION (any other notification);
+; event_for() maps a method name plus "has an id" to the event, a method sent in the wrong kind (initialize
+; as a notification, exit as a request) is an ordinary message. gate_action() says what to do with an event
+; in a state: ACT_ACCEPT (handle it), ACT_ERROR (answer with gate_error()), ACT_DROP (a notification that
+; cannot be answered, or anything after exit: ignore) or ACT_TERMINATE (exit). The table:
+;   uninitialized: initialize accept; shutdown and other requests error -32002; notifications drop;
+;   initializing:  initialized accept; shutdown accept; initialize error -32600; other requests error
+;                  -32002 (the client skipped initialized); notifications drop;
+;   running:       shutdown accept; other requests and notifications accept; initialize error -32600;
+;                  a second initialized drops;
+;   shutdown:      initialize, shutdown and other requests error -32600; notifications drop;
+;   exited:        everything drops (the process is gone);
+;   exit in any state other than exited terminates: next state exited.
+; exit_code() is 0 when a `shutdown` request was accepted before, else 1 (a rejected shutdown does not
+; count), also when asked before `exit` arrived: it is the code the process ends with if exit comes now.
+; --
+; CLIENT CAPABILITIES: parse_client_caps(src, params_span) reads the `capabilities` of the initialize
+; params as spans (specs/widgets/json_scan.t27) into the ClientCaps record and ignores every other field.
+; dyn_mask has bit i set when the client allows dynamic registration for feature i of the feature table.
+; POSITION ENCODING: choose_encoding() is utf-8 when the client offers it (t27 sources are UTF-8, so no
+; conversion), else the first of utf-16 / utf-32 the client lists, else utf-16, the one encoding the
+; protocol makes mandatory.
+; --
+; PROVIDERS: the server capabilities are an INPUT. `providers` is a u64 mask, bit i = "the server has the
+; provider of feature i", with the P_* constants below (P_HOVER = 2, P_DEFINITION = 16, ...) and the
+; feature table FEAT_* (key, static value, method, client capability, kind). Bits past FEAT_COUNT are
+; ignored. With providers = 0 the result advertises no provider at all. Each feature is advertised
+; statically (MODE_STATIC) or registered dynamically (MODE_DYNAMIC) or neither (MODE_ABSENT):
+;   FK_BOTH features go dynamic when the client allows it, else static;
+;   FK_STATIC (document sync) is always static; FK_DYNAMIC (didChangeWatchedFiles has no static form in
+;   the protocol) is dynamic when the client allows it and absent otherwise.
+; Server options this table cannot know (a semantic tokens legend, executeCommand's list) go in through
+; `extra`, raw members of the capabilities object ("a":..,"b":..), no braces, no trailing comma.
+; --
+; EXPERIMENTAL: a client that sends capabilities.experimental.t27 as anything but false or null opts in;
+; only then does the result carry experimental.t27.methods, the list passed in as `methods`, names
+; separated by commas, empty entries skipped. A client without the opt-in gets no experimental member.
+; --
+; BUFFERS: a builder takes `out`, a start offset `at`, and returns the end offset. It measures first and
+; writes nothing when the text would not fit or an input is unsafe: BUILD_FAIL is returned. Names, version,
+; methods and messages must be plain printable ASCII without quote or backslash (json_safe); an id is the
+; raw JSON text of the request id (number, string with its quotes, or null), taken from the message span.
+; Registration ids are "t27-reg-<feature index>", so unregistering needs no state.
+; --
+; HONEST SCOPE: no transport, no dispatch, no document store; the router wires this file (L07). The
+; method names of the four lifecycle messages come from lsp/protocol.t27, not copied here.
+; ASCII only (L3), English only (LANG-EN).
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module lsp_lifecycle;
+
+use widgets::json_scan::NO_SPAN;
+use widgets::json_scan::J_OBJECT;
+use widgets::json_scan::J_STRING;
+use widgets::json_scan::J_NONE;
+use widgets::json_scan::J_FALSE;
+use widgets::json_scan::J_NULL;
+use widgets::json_scan::root;
+use widgets::json_scan::kind;
+use widgets::json_scan::obj_get;
+use widgets::json_scan::arr_len;
+use widgets::json_scan::arr_at;
+use widgets::json_scan::is_true;
+use widgets::json_scan::key_is;
+use widgets::json_scan::span_lo;
+use widgets::json_scan::span_hi;
+use t27os::session_store::put_bytes;
+use lsp::protocol::METHOD_INITIALIZE;
+use lsp::protocol::METHOD_INITIALIZED;
+use lsp::protocol::METHOD_SHUTDOWN;
+use lsp::protocol::METHOD_EXIT;
+
+// ---------------------------------------------------------------------------------------------
+// States, events, actions, errors (FR-001, FR-006)
+// ---------------------------------------------------------------------------------------------
+
+pub const ST_UNINITIALIZED : u8 = 0;
+pub const ST_INITIALIZING : u8 = 1;
+pub const ST_RUNNING : u8 = 2;
+pub const ST_SHUTDOWN : u8 = 3;
+pub const ST_EXITED : u8 = 4;
+
+pub const EV_INITIALIZE : u8 = 0;
+pub const EV_INITIALIZED : u8 = 1;
+pub const EV_SHUTDOWN : u8 = 2;
+pub const EV_EXIT : u8 = 3;
+pub const EV_REQUEST : u8 = 4;
+pub const EV_NOTIFICATION : u8 = 5;
+
+pub const ACT_ACCEPT : u8 = 0;
+pub const ACT_ERROR : u8 = 1;
+pub const ACT_DROP : u8 = 2;
+pub const ACT_TERMINATE : u8 = 3;
+
+/// ServerNotInitialized: a request arrived before the server was running.
+pub const ERR_SERVER_NOT_INITIALIZED : i32 = -32002;
+/// InvalidRequest: a request arrived after shutdown, or initialize came twice.
+pub const ERR_INVALID_REQUEST : i32 = -32600;
+
+pub struct Session {
+    state: u8,
+    shutdown_seen: bool,
+}
+
+pub fn session_new() -> Session {
+    return Session{ .state = ST_UNINITIALIZED, .shutdown_seen = false };
+}
+
+/// The event a message is: its method name, and whether it carries an id (a request) or not.
+pub fn event_for(method: []const u8, is_request: bool) -> u8 {
+    if (is_request) {
+        if (std.mem.eql(u8, method, METHOD_INITIALIZE)) { return EV_INITIALIZE; }
+        if (std.mem.eql(u8, method, METHOD_SHUTDOWN)) { return EV_SHUTDOWN; }
+        return EV_REQUEST;
+    }
+    if (std.mem.eql(u8, method, METHOD_INITIALIZED)) { return EV_INITIALIZED; }
+    if (std.mem.eql(u8, method, METHOD_EXIT)) { return EV_EXIT; }
+    return EV_NOTIFICATION;
+}
+
+/// What to do with an event in a state (ACT_*).
+pub fn gate_action(state: u8, ev: u8) -> u8 {
+    if (state == ST_EXITED) { return ACT_DROP; }
+    if (ev == EV_EXIT) { return ACT_TERMINATE; }
+    if (state == ST_UNINITIALIZED) {
+        if (ev == EV_INITIALIZE) { return ACT_ACCEPT; }
+        if (ev == EV_SHUTDOWN or ev == EV_REQUEST) { return ACT_ERROR; }
+        return ACT_DROP;
+    }
+    if (state == ST_INITIALIZING) {
+        if (ev == EV_INITIALIZED or ev == EV_SHUTDOWN) { return ACT_ACCEPT; }
+        if (ev == EV_INITIALIZE or ev == EV_REQUEST) { return ACT_ERROR; }
+        return ACT_DROP;
+    }
+    if (state == ST_RUNNING) {
+        if (ev == EV_INITIALIZE) { return ACT_ERROR; }
+        if (ev == EV_SHUTDOWN or ev == EV_REQUEST or ev == EV_NOTIFICATION) { return ACT_ACCEPT; }
+        return ACT_DROP;
+    }
+    if (state == ST_SHUTDOWN) {
+        if (ev == EV_INITIALIZE or ev == EV_SHUTDOWN or ev == EV_REQUEST) { return ACT_ERROR; }
+        return ACT_DROP;
+    }
+    return ACT_DROP;
+}
+
+/// The JSON-RPC error code for an event that gate_action() refuses; 0 when it is not refused.
+pub fn gate_error(state: u8, ev: u8) -> i32 {
+    if (gate_action(state, ev) != ACT_ERROR) { return 0; }
+    if (ev == EV_INITIALIZE) { return ERR_INVALID_REQUEST; }
+    if (state == ST_UNINITIALIZED or state == ST_INITIALIZING) { return ERR_SERVER_NOT_INITIALIZED; }
+    return ERR_INVALID_REQUEST;
+}
+
+/// The error message that goes with gate_error(); "" when the event is not refused.
+pub fn gate_message(state: u8, ev: u8) -> []const u8 {
+    const c : i32 = gate_error(state, ev);
+    if (c == 0) { return ""; }
+    if (c == ERR_SERVER_NOT_INITIALIZED) {
+        if (state == ST_UNINITIALIZED) { return "server not initialized: send initialize first"; }
+        return "server not initialized: waiting for the initialized notification";
+    }
+    if (ev == EV_INITIALIZE) { return "initialize was already received"; }
+    return "server is shut down: only exit is accepted";
+}
+
+/// The state after an event: it moves only when the event is accepted or terminates.
+pub fn next_state(state: u8, ev: u8) -> u8 {
+    const a : u8 = gate_action(state, ev);
+    if (a == ACT_TERMINATE) { return ST_EXITED; }
+    if (a != ACT_ACCEPT) { return state; }
+    if (ev == EV_INITIALIZE) { return ST_INITIALIZING; }
+    if (ev == EV_INITIALIZED) { return ST_RUNNING; }
+    if (ev == EV_SHUTDOWN) { return ST_SHUTDOWN; }
+    return state;
+}
+
+/// Apply one event to a session; remembers that a shutdown request was accepted.
+pub fn session_step(s: Session, ev: u8) -> Session {
+    const took : bool = gate_action(s.state, ev) == ACT_ACCEPT and ev == EV_SHUTDOWN;
+    return Session{ .state = next_state(s.state, ev), .shutdown_seen = s.shutdown_seen or took };
+}
+
+/// The process exit code: 0 when a shutdown request was accepted, else 1.
+pub fn exit_code(s: Session) -> u8 {
+    if (s.shutdown_seen) { return 0; }
+    return 1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Feature table and providers (FR-003, FR-004)
+// ---------------------------------------------------------------------------------------------
+
+pub const FEAT_COUNT : u32 = 19;
+
+pub const P_SYNC : u64 = 1;
+pub const P_HOVER : u64 = 2;
+pub const P_COMPLETION : u64 = 4;
+pub const P_SIGNATURE_HELP : u64 = 8;
+pub const P_DEFINITION : u64 = 16;
+pub const P_TYPE_DEFINITION : u64 = 32;
+pub const P_IMPLEMENTATION : u64 = 64;
+pub const P_REFERENCES : u64 = 128;
+pub const P_DOC_HIGHLIGHT : u64 = 256;
+pub const P_DOC_SYMBOL : u64 = 512;
+pub const P_CODE_ACTION : u64 = 1024;
+pub const P_CODE_LENS : u64 = 2048;
+pub const P_FORMATTING : u64 = 4096;
+pub const P_RANGE_FORMATTING : u64 = 8192;
+pub const P_RENAME : u64 = 16384;
+pub const P_FOLDING : u64 = 32768;
+pub const P_SELECTION : u64 = 65536;
+pub const P_WORKSPACE_SYMBOL : u64 = 131072;
+pub const P_WATCHED_FILES : u64 = 262144;
+pub const P_ALL : u64 = 524287;
+
+pub const FK_BOTH : u8 = 0;
+pub const FK_STATIC : u8 = 1;
+pub const FK_DYNAMIC : u8 = 2;
+
+pub const MODE_ABSENT : u8 = 0;
+pub const MODE_STATIC : u8 = 1;
+pub const MODE_DYNAMIC : u8 = 2;
+
+/// The server capability member a static feature is advertised under ("" for a dynamic-only feature).
+pub const FEAT_KEY : [19]str = [
+    "textDocumentSync", "hoverProvider", "completionProvider", "signatureHelpProvider",
+    "definitionProvider", "typeDefinitionProvider", "implementationProvider", "referencesProvider",
+    "documentHighlightProvider", "documentSymbolProvider", "codeActionProvider", "codeLensProvider",
+    "documentFormattingProvider", "documentRangeFormattingProvider", "renameProvider",
+    "foldingRangeProvider", "selectionRangeProvider", "workspaceSymbolProvider", ""
+];
+
+/// The JSON value advertised under the key: true, or an options object with every member optional.
+pub const FEAT_VALUE : [19]str = [
+    "{\"openClose\":true,\"change\":2}", "true", "{}", "{}",
+    "true", "true", "true", "true",
+    "true", "true", "true", "{}",
+    "true", "true", "true",
+    "true", "true", "true", ""
+];
+
+/// The method a dynamic registration names.
+pub const FEAT_METHOD : [19]str = [
+    "textDocument/didOpen", "textDocument/hover", "textDocument/completion", "textDocument/signatureHelp",
+    "textDocument/definition", "textDocument/typeDefinition", "textDocument/implementation",
+    "textDocument/references", "textDocument/documentHighlight", "textDocument/documentSymbol",
+    "textDocument/codeAction", "textDocument/codeLens", "textDocument/formatting",
+    "textDocument/rangeFormatting", "textDocument/rename", "textDocument/foldingRange",
+    "textDocument/selectionRange", "workspace/symbol", "workspace/didChangeWatchedFiles"
+];
+
+/// Where the client states dynamicRegistration for the feature: capabilities.<group>.<client>.
+pub const FEAT_GROUP : [19]str = [
+    "textDocument", "textDocument", "textDocument", "textDocument", "textDocument", "textDocument",
+    "textDocument", "textDocument", "textDocument", "textDocument", "textDocument", "textDocument",
+    "textDocument", "textDocument", "textDocument", "textDocument", "textDocument",
+    "workspace", "workspace"
+];
+
+pub const FEAT_CLIENT : [19]str = [
+    "synchronization", "hover", "completion", "signatureHelp", "definition", "typeDefinition",
+    "implementation", "references", "documentHighlight", "documentSymbol", "codeAction", "codeLens",
+    "formatting", "rangeFormatting", "rename", "foldingRange", "selectionRange", "symbol",
+    "didChangeWatchedFiles"
+];
+
+/// The registerOptions of a dynamic registration: only documents of language id t27, for the text document
+/// features; the watchers for didChangeWatchedFiles.
+pub const FEAT_OPTS : [19]str = [
+    "{}",
+    "{\"documentSelector\":[{\"language\":\"t27\"}]}", "{\"documentSelector\":[{\"language\":\"t27\"}]}",
+    "{\"documentSelector\":[{\"language\":\"t27\"}]}", "{\"documentSelector\":[{\"language\":\"t27\"}]}",
+    "{\"documentSelector\":[{\"language\":\"t27\"}]}", "{\"documentSelector\":[{\"language\":\"t27\"}]}",
+    "{\"documentSelector\":[{\"language\":\"t27\"}]}", "{\"documentSelector\":[{\"language\":\"t27\"}]}",
+    "{\"documentSelector\":[{\"language\":\"t27\"}]}", "{\"documentSelector\":[{\"language\":\"t27\"}]}",
+    "{\"documentSelector\":[{\"language\":\"t27\"}]}", "{\"documentSelector\":[{\"language\":\"t27\"}]}",
+    "{\"documentSelector\":[{\"language\":\"t27\"}]}", "{\"documentSelector\":[{\"language\":\"t27\"}]}",
+    "{\"documentSelector\":[{\"language\":\"t27\"}]}", "{\"documentSelector\":[{\"language\":\"t27\"}]}",
+    "{}",
+    "{\"watchers\":[{\"globPattern\":\"**/*.t27\"}]}"
+];
+
+pub const FEAT_KIND : [19]u8 = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
+
+/// The mask bit of feature i.
+pub fn feat_bit(i: u32) -> u64 {
+    return (1 as u64) << i;
+}
+
+/// Is bit i set in the mask?
+pub fn bit_set(mask: u64, i: u32) -> bool {
+    return (mask / feat_bit(i)) % 2 == 1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Client capabilities (FR-002, FR-005)
+// ---------------------------------------------------------------------------------------------
+
+pub const ENC_UTF8 : u8 = 1;
+pub const ENC_UTF16 : u8 = 2;
+pub const ENC_UTF32 : u8 = 3;
+pub const ENC_NAMES : [4]str = ["utf-16", "utf-8", "utf-16", "utf-32"];
+
+pub struct ClientCaps {
+    valid: bool,
+    dyn_mask: u64,
+    enc_utf8: bool,
+    enc_utf16: bool,
+    enc_utf32: bool,
+    enc_first: u8,
+    stale_cancel: bool,
+    stale_retry: u32,
+    win_progress: bool,
+    win_show_document: bool,
+    ws_apply_edit: bool,
+    ws_folders: bool,
+    ws_config: bool,
+    ws_doc_changes: bool,
+    td_hierarchical_symbols: bool,
+    td_markdown_hover: bool,
+    td_snippets: bool,
+    td_diag_related: bool,
+    has_experimental: bool,
+    exp_t27: bool,
+}
+
+fn get2(s: []const u8, sp: i64, a: []const u8, b: []const u8) -> i64 {
+    return obj_get(s, obj_get(s, sp, a), b);
+}
+
+fn get3(s: []const u8, sp: i64, a: []const u8, b: []const u8, c: []const u8) -> i64 {
+    return obj_get(s, get2(s, sp, a, b), c);
+}
+
+/// Does the array at arr hold the string `want`?
+fn arr_has_str(s: []const u8, arr: i64, want: []const u8) -> bool {
+    const n : u32 = arr_len(s, arr);
+    var k : u32 = 0;
+    while (k < n and k < 32) {
+        const e : i64 = arr_at(s, arr, k);
+        if (kind(s, e) == J_STRING and key_is(s, span_lo(e), span_hi(e), want)) { return true; }
+        k = k + 1;
+    }
+    return false;
+}
+
+/// The first listed encoding that is not utf-8: ENC_UTF16, ENC_UTF32, or 0 when there is none.
+fn first_other_encoding(s: []const u8, arr: i64) -> u8 {
+    const n : u32 = arr_len(s, arr);
+    var k : u32 = 0;
+    while (k < n and k < 32) {
+        const e : i64 = arr_at(s, arr, k);
+        if (kind(s, e) == J_STRING) {
+            if (key_is(s, span_lo(e), span_hi(e), "utf-16")) { return ENC_UTF16; }
+            if (key_is(s, span_lo(e), span_hi(e), "utf-32")) { return ENC_UTF32; }
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+/// Read the client capabilities from the initialize params at span `params` of `s`; unknown fields are
+/// ignored and a missing member reads as false / absent.
+pub fn parse_client_caps(s: []const u8, params: i64) -> ClientCaps {
+    const cap : i64 = obj_get(s, params, "capabilities");
+    var dyn : u64 = 0;
+    var i : u32 = 0;
+    while (i < FEAT_COUNT) {
+        const flag : i64 = get3(s, cap, FEAT_GROUP[i as usize], FEAT_CLIENT[i as usize], "dynamicRegistration");
+        if (is_true(s, flag)) { dyn = dyn + feat_bit(i); }
+        i = i + 1;
+    }
+    const encs : i64 = get2(s, cap, "general", "positionEncodings");
+    const stale : i64 = get2(s, cap, "general", "staleRequestSupport");
+    const expv : i64 = obj_get(s, cap, "experimental");
+    const t27v : i64 = obj_get(s, expv, "t27");
+    const t27k : u8 = kind(s, t27v);
+    return ClientCaps{
+        .valid = kind(s, cap) == J_OBJECT,
+        .dyn_mask = dyn,
+        .enc_utf8 = arr_has_str(s, encs, "utf-8"),
+        .enc_utf16 = arr_has_str(s, encs, "utf-16"),
+        .enc_utf32 = arr_has_str(s, encs, "utf-32"),
+        .enc_first = first_other_encoding(s, encs),
+        .stale_cancel = is_true(s, obj_get(s, stale, "cancel")),
+        .stale_retry = arr_len(s, obj_get(s, stale, "retryOnContentModified")),
+        .win_progress = is_true(s, get2(s, cap, "window", "workDoneProgress")),
+        .win_show_document = is_true(s, get3(s, cap, "window", "showDocument", "support")),
+        .ws_apply_edit = is_true(s, get2(s, cap, "workspace", "applyEdit")),
+        .ws_folders = is_true(s, get2(s, cap, "workspace", "workspaceFolders")),
+        .ws_config = is_true(s, get2(s, cap, "workspace", "configuration")),
+        .ws_doc_changes = is_true(s, get3(s, cap, "workspace", "workspaceEdit", "documentChanges")),
+        .td_hierarchical_symbols = is_true(s, get3(s, cap, "textDocument", "documentSymbol", "hierarchicalDocumentSymbolSupport")),
+        .td_markdown_hover = arr_has_str(s, get3(s, cap, "textDocument", "hover", "contentFormat"), "markdown"),
+        .td_snippets = is_true(s, obj_get(s, get3(s, cap, "textDocument", "completion", "completionItem"), "snippetSupport")),
+        .td_diag_related = is_true(s, get3(s, cap, "textDocument", "publishDiagnostics", "relatedInformation")),
+        .has_experimental = kind(s, expv) != J_NONE,
+        .exp_t27 = t27k != J_NONE and t27k != J_FALSE and t27k != J_NULL
+    };
+}
+
+/// parse_client_caps over a params text that holds nothing else.
+pub fn parse_client_caps_text(params: []const u8) -> ClientCaps {
+    return parse_client_caps(params, root(params));
+}
+
+/// The negotiated position encoding: ENC_UTF8, ENC_UTF16 or ENC_UTF32.
+pub fn choose_encoding(caps: ClientCaps) -> u8 {
+    if (caps.enc_utf8) { return ENC_UTF8; }
+    if (caps.enc_first == ENC_UTF32) { return ENC_UTF32; }
+    return ENC_UTF16;
+}
+
+/// The protocol name of an encoding; utf-16 for anything unknown.
+pub fn encoding_name(enc: u8) -> []const u8 {
+    if (enc > 3) { return "utf-16"; }
+    return ENC_NAMES[enc as usize];
+}
+
+/// Has the client opted in to the experimental.t27 namespace?
+pub fn t27_opted_in(caps: ClientCaps) -> bool {
+    return caps.exp_t27;
+}
+
+/// How feature i is delivered for these providers and this client (MODE_*).
+pub fn feature_mode(caps: ClientCaps, providers: u64, i: u32) -> u8 {
+    if (i >= FEAT_COUNT) { return MODE_ABSENT; }
+    if (!bit_set(providers, i)) { return MODE_ABSENT; }
+    const k : u8 = FEAT_KIND[i as usize];
+    const dynok : bool = bit_set(caps.dyn_mask, i);
+    if (k == FK_STATIC) { return MODE_STATIC; }
+    if (k == FK_DYNAMIC) {
+        if (dynok) { return MODE_DYNAMIC; }
+        return MODE_ABSENT;
+    }
+    if (dynok) { return MODE_DYNAMIC; }
+    return MODE_STATIC;
+}
+
+fn count_mode(caps: ClientCaps, providers: u64, mode: u8) -> u32 {
+    var n : u32 = 0;
+    var i : u32 = 0;
+    while (i < FEAT_COUNT) {
+        if (feature_mode(caps, providers, i) == mode) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+/// How many providers the InitializeResult advertises statically.
+pub fn advertised_count(caps: ClientCaps, providers: u64) -> u32 {
+    return count_mode(caps, providers, MODE_STATIC);
+}
+
+/// How many providers are registered dynamically after `initialized`.
+pub fn dynamic_count(caps: ClientCaps, providers: u64) -> u32 {
+    return count_mode(caps, providers, MODE_DYNAMIC);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Builders (FR-003, FR-004, FR-005). A builder measures first (dry = true writes nothing), then writes.
+// ---------------------------------------------------------------------------------------------
+
+/// Returned by a builder that wrote nothing: unsafe input or a buffer that is too small.
+pub const BUILD_FAIL : usize = 4294967295;
+
+fn put_s(out: []u8, at: usize, s: []const u8, dry: bool) -> usize {
+    if (dry) { return at + s.len; }
+    return put_bytes(out, at, s);
+}
+
+/// Decimal digits of v, for v below 2^32 (error codes and counts). Not tri::t27b::emit_kit::put_dec: the
+/// import closure of emit_kit reaches verilog_plan, which declares its own `kind`, and the splicer then
+/// refuses to choose between it and json_scan::kind. The caller keeps v below 2^32.
+fn put_n(out: []u8, at: usize, v: u64, dry: bool) -> usize {
+    var n : usize = 1;
+    var place : u64 = 10;
+    while (n < 10 and v >= place) {
+        n = n + 1;
+        place = place * 10;
+    }
+    if (dry) { return at + n; }
+    var x : u64 = v;
+    var k : usize = n;
+    while (k > 0) {
+        const db : u8 = @intCast(x % 10 + 48);
+        out[at + k - 1] = db;
+        x = x / 10;
+        k = k - 1;
+    }
+    return at + n;
+}
+
+fn put_i(out: []u8, at: usize, v: i32, dry: bool) -> usize {
+    const w : i64 = v as i64;
+    if (w < 0) {
+        const m : usize = put_s(out, at, "-", dry);
+        return put_n(out, m, (0 - w) as u64, dry);
+    }
+    return put_n(out, at, w as u64, dry);
+}
+
+fn fits(out: []u8, at: usize, end: usize) -> bool {
+    return at <= out.len and end >= at and end <= out.len;
+}
+
+/// Is s plain printable ASCII without quote or backslash, so that it can sit inside a JSON string as it is?
+pub fn json_safe(s: []const u8) -> bool {
+    var i : usize = 0;
+    while (i < s.len) {
+        const b : u8 = s[i];
+        if (b < 32 or b == 34 or b == 92 or b > 126) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Is id_raw the raw text of a JSON-RPC id: a number, a string with its quotes, or null?
+pub fn id_ok(id_raw: []const u8) -> bool {
+    if (id_raw.len == 0) { return false; }
+    const c : u8 = id_raw[0];
+    if (c == 34) { return id_raw.len >= 2 and id_raw[id_raw.len - 1] == 34; }
+    if (c == 110) { return std.mem.eql(u8, id_raw, "null"); }
+    return c == 45 or (c >= 48 and c <= 57);
+}
+
+/// What the server says about itself: serverInfo name and version, raw extra capability members (`extra`),
+/// and the comma separated custom-method names listed under experimental.t27 for an opted-in client.
+pub struct ServerInfo {
+    name: []const u8,
+    version: []const u8,
+    extra: []const u8,
+    methods: []const u8,
+}
+
+pub fn server_info(name: []const u8, version: []const u8, extra: []const u8, methods: []const u8) -> ServerInfo {
+    return ServerInfo{ .name = name, .version = version, .extra = extra, .methods = methods };
+}
+
+/// name, version and methods go inside JSON strings as they are, so they must satisfy json_safe.
+pub fn server_info_ok(srv: ServerInfo) -> bool {
+    return json_safe(srv.name) and json_safe(srv.version) and json_safe(srv.methods);
+}
+
+fn w_head(out: []u8, at: usize, dry: bool, id_raw: []const u8) -> usize {
+    const n : usize = put_s(out, at, "{\"jsonrpc\":\"2.0\",\"id\":", dry);
+    return put_s(out, n, id_raw, dry);
+}
+
+/// The comma separated names as a JSON string list body: "a","b".
+fn w_methods(out: []u8, at: usize, dry: bool, methods: []const u8) -> usize {
+    var n : usize = at;
+    var start : usize = 0;
+    var first : bool = true;
+    var p : usize = 0;
+    while (p <= methods.len) {
+        if (p == methods.len or methods[p] == 44) {
+            if (p > start) {
+                if (!first) { n = put_s(out, n, ",", dry); }
+                first = false;
+                n = put_s(out, n, "\"", dry);
+                n = put_s(out, n, methods[start..p], dry);
+                n = put_s(out, n, "\"", dry);
+            }
+            start = p + 1;
+        }
+        p = p + 1;
+    }
+    return n;
+}
+
+fn w_error(out: []u8, at: usize, dry: bool, id_raw: []const u8, code: i32, message: []const u8) -> usize {
+    var n : usize = w_head(out, at, dry, id_raw);
+    n = put_s(out, n, ",\"error\":{\"code\":", dry);
+    n = put_i(out, n, code, dry);
+    n = put_s(out, n, ",\"message\":\"", dry);
+    n = put_s(out, n, message, dry);
+    return put_s(out, n, "\"}}", dry);
+}
+
+fn w_init_result(out: []u8, at: usize, dry: bool, caps: ClientCaps, providers: u64, srv: ServerInfo) -> usize {
+    var n : usize = put_s(out, at, "{\"capabilities\":{\"positionEncoding\":\"", dry);
+    n = put_s(out, n, encoding_name(choose_encoding(caps)), dry);
+    n = put_s(out, n, "\"", dry);
+    var i : u32 = 0;
+    while (i < FEAT_COUNT) {
+        if (feature_mode(caps, providers, i) == MODE_STATIC) {
+            n = put_s(out, n, ",\"", dry);
+            n = put_s(out, n, FEAT_KEY[i as usize], dry);
+            n = put_s(out, n, "\":", dry);
+            n = put_s(out, n, FEAT_VALUE[i as usize], dry);
+        }
+        i = i + 1;
+    }
+    if (srv.extra.len > 0) {
+        n = put_s(out, n, ",", dry);
+        n = put_s(out, n, srv.extra, dry);
+    }
+    if (caps.exp_t27) {
+        n = put_s(out, n, ",\"experimental\":{\"t27\":{\"methods\":[", dry);
+        n = w_methods(out, n, dry, srv.methods);
+        n = put_s(out, n, "]}}", dry);
+    }
+    n = put_s(out, n, "},\"serverInfo\":{\"name\":\"", dry);
+    n = put_s(out, n, srv.name, dry);
+    n = put_s(out, n, "\",\"version\":\"", dry);
+    n = put_s(out, n, srv.version, dry);
+    return put_s(out, n, "\"}}", dry);
+}
+
+fn w_init_response(out: []u8, at: usize, dry: bool, id_raw: []const u8, caps: ClientCaps, providers: u64, srv: ServerInfo) -> usize {
+    var n : usize = w_head(out, at, dry, id_raw);
+    n = put_s(out, n, ",\"result\":", dry);
+    n = w_init_result(out, n, dry, caps, providers, srv);
+    return put_s(out, n, "}", dry);
+}
+
+fn w_registrations(out: []u8, at: usize, dry: bool, caps: ClientCaps, providers: u64, with_opts: bool) -> usize {
+    var n : usize = at;
+    var first : bool = true;
+    var i : u32 = 0;
+    while (i < FEAT_COUNT) {
+        if (feature_mode(caps, providers, i) == MODE_DYNAMIC) {
+            if (!first) { n = put_s(out, n, ",", dry); }
+            first = false;
+            n = put_s(out, n, "{\"id\":\"t27-reg-", dry);
+            n = put_n(out, n, i as u64, dry);
+            n = put_s(out, n, "\",\"method\":\"", dry);
+            n = put_s(out, n, FEAT_METHOD[i as usize], dry);
+            n = put_s(out, n, "\"", dry);
+            if (with_opts) {
+                n = put_s(out, n, ",\"registerOptions\":", dry);
+                n = put_s(out, n, FEAT_OPTS[i as usize], dry);
+            }
+            n = put_s(out, n, "}", dry);
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn w_reg_msg(out: []u8, at: usize, dry: bool, id_raw: []const u8, caps: ClientCaps, providers: u64, unreg: bool) -> usize {
+    var n : usize = w_head(out, at, dry, id_raw);
+    if (unreg) {
+        n = put_s(out, n, ",\"method\":\"client/unregisterCapability\",\"params\":{\"unregisterations\":[", dry);
+    }
+    if (!unreg) {
+        n = put_s(out, n, ",\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[", dry);
+    }
+    n = w_registrations(out, n, dry, caps, providers, !unreg);
+    return put_s(out, n, "]}}", dry);
+}
+
+fn build_reg(out: []u8, at: usize, id_raw: []const u8, caps: ClientCaps, providers: u64, unreg: bool) -> usize {
+    if (!id_ok(id_raw)) { return BUILD_FAIL; }
+    if (dynamic_count(caps, providers) == 0) { return at; }
+    const end : usize = w_reg_msg(out, at, true, id_raw, caps, providers, unreg);
+    if (!fits(out, at, end)) { return BUILD_FAIL; }
+    return w_reg_msg(out, at, false, id_raw, caps, providers, unreg);
+}
+
+/// Write the InitializeResult object (capabilities and serverInfo) at `at`; returns the end offset.
+pub fn build_initialize_result(out: []u8, at: usize, caps: ClientCaps, providers: u64, srv: ServerInfo) -> usize {
+    if (!server_info_ok(srv)) { return BUILD_FAIL; }
+    const end : usize = w_init_result(out, at, true, caps, providers, srv);
+    if (!fits(out, at, end)) { return BUILD_FAIL; }
+    return w_init_result(out, at, false, caps, providers, srv);
+}
+
+/// Write the whole JSON-RPC response to `initialize` (no Content-Length header) at `at`.
+pub fn build_initialize_response(out: []u8, at: usize, id_raw: []const u8, caps: ClientCaps, providers: u64, srv: ServerInfo) -> usize {
+    if (!id_ok(id_raw) or !server_info_ok(srv)) { return BUILD_FAIL; }
+    const end : usize = w_init_response(out, at, true, id_raw, caps, providers, srv);
+    if (!fits(out, at, end)) { return BUILD_FAIL; }
+    return w_init_response(out, at, false, id_raw, caps, providers, srv);
+}
+
+/// Write an error response; the message must satisfy json_safe.
+pub fn build_error_response(out: []u8, at: usize, id_raw: []const u8, code: i32, message: []const u8) -> usize {
+    if (!id_ok(id_raw) or !json_safe(message)) { return BUILD_FAIL; }
+    const end : usize = w_error(out, at, true, id_raw, code, message);
+    if (!fits(out, at, end)) { return BUILD_FAIL; }
+    return w_error(out, at, false, id_raw, code, message);
+}
+
+/// Write the error response for an event that gate_action() refuses; BUILD_FAIL for any other event.
+pub fn build_gate_error(out: []u8, at: usize, id_raw: []const u8, state: u8, ev: u8) -> usize {
+    if (gate_action(state, ev) != ACT_ERROR) { return BUILD_FAIL; }
+    return build_error_response(out, at, id_raw, gate_error(state, ev), gate_message(state, ev));
+}
+
+/// Write the client/registerCapability request for the dynamic features; writes nothing and returns `at`
+/// when no feature is dynamic.
+pub fn build_register_capability(out: []u8, at: usize, id_raw: []const u8, caps: ClientCaps, providers: u64) -> usize {
+    return build_reg(out, at, id_raw, caps, providers, false);
+}
+
+/// Write the client/unregisterCapability request for the dynamic features among `providers`.
+pub fn build_unregister_capability(out: []u8, at: usize, id_raw: []const u8, caps: ClientCaps, providers: u64) -> usize {
+    return build_reg(out, at, id_raw, caps, providers, true);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+var OUT : [4096]u8 = undefined;
+
+const T_MIN : []const u8 = "{\"capabilities\":{}}";
+const T_DYN : []const u8 = "{\"capabilities\":{\"textDocument\":{\"hover\":{\"dynamicRegistration\":true}},\"workspace\":{\"didChangeWatchedFiles\":{\"dynamicRegistration\":true}}}}";
+const T_EXP : []const u8 = "{\"capabilities\":{\"experimental\":{\"t27\":true}}}";
+const T_FULL : []const u8 = "{\"processId\":1,\"clientInfo\":{\"name\":\"x\"},\"capabilities\":{\"textDocument\":{\"synchronization\":{\"dynamicRegistration\":true},\"hover\":{\"dynamicRegistration\":true,\"contentFormat\":[\"plaintext\",\"markdown\"]},\"completion\":{\"dynamicRegistration\":false,\"completionItem\":{\"snippetSupport\":true}},\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true},\"publishDiagnostics\":{\"relatedInformation\":true}},\"workspace\":{\"applyEdit\":true,\"workspaceFolders\":true,\"configuration\":true,\"workspaceEdit\":{\"documentChanges\":true},\"didChangeWatchedFiles\":{\"dynamicRegistration\":true},\"symbol\":{\"dynamicRegistration\":true}},\"window\":{\"workDoneProgress\":true,\"showDocument\":{\"support\":true}},\"general\":{\"positionEncodings\":[\"utf-32\",\"utf-16\"],\"staleRequestSupport\":{\"cancel\":true,\"retryOnContentModified\":[\"textDocument/semanticTokens/full\",\"textDocument/inlayHint\"]}},\"experimental\":{\"t27\":{\"version\":1}}},\"unknownTop\":[1,2,{\"a\":null}]}";
+
+fn caps_of(d: []const u8) -> ClientCaps {
+    return parse_client_caps_text(d);
+}
+
+fn same(n: usize, want: []const u8) -> bool {
+    if (n == BUILD_FAIL) { return false; }
+    if (n != want.len) { return false; }
+    return std.mem.eql(u8, OUT[0..n], want);
+}
+
+/// Does OUT[0..n] hold the JSON member name "key": ?
+fn has_key(n: usize, key: []const u8) -> bool {
+    const m : usize = key.len as usize;
+    var p : usize = 0;
+    while (p + m + 3 <= n) {
+        if (OUT[p] == 34 and OUT[p + 1 + m] == 34 and OUT[p + 2 + m] == 58) {
+            if (std.mem.eql(u8, OUT[p + 1..p + 1 + m], key)) { return true; }
+        }
+        p = p + 1;
+    }
+    return false;
+}
+
+fn row_ok(st: u8, ev: u8, act: u8, nxt: u8, err: i32) -> bool {
+    return gate_action(st, ev) == act and next_state(st, ev) == nxt and gate_error(st, ev) == err;
+}
+
+test sm_row_uninitialized {
+    assert(row_ok(ST_UNINITIALIZED, EV_INITIALIZE, ACT_ACCEPT, ST_INITIALIZING, 0));
+    assert(row_ok(ST_UNINITIALIZED, EV_INITIALIZED, ACT_DROP, ST_UNINITIALIZED, 0));
+    assert(row_ok(ST_UNINITIALIZED, EV_SHUTDOWN, ACT_ERROR, ST_UNINITIALIZED, -32002));
+    assert(row_ok(ST_UNINITIALIZED, EV_EXIT, ACT_TERMINATE, ST_EXITED, 0));
+    assert(row_ok(ST_UNINITIALIZED, EV_REQUEST, ACT_ERROR, ST_UNINITIALIZED, -32002));
+    assert(row_ok(ST_UNINITIALIZED, EV_NOTIFICATION, ACT_DROP, ST_UNINITIALIZED, 0));
+}
+
+test sm_row_initializing {
+    assert(row_ok(ST_INITIALIZING, EV_INITIALIZE, ACT_ERROR, ST_INITIALIZING, -32600));
+    assert(row_ok(ST_INITIALIZING, EV_INITIALIZED, ACT_ACCEPT, ST_RUNNING, 0));
+    assert(row_ok(ST_INITIALIZING, EV_SHUTDOWN, ACT_ACCEPT, ST_SHUTDOWN, 0));
+    assert(row_ok(ST_INITIALIZING, EV_EXIT, ACT_TERMINATE, ST_EXITED, 0));
+    assert(row_ok(ST_INITIALIZING, EV_REQUEST, ACT_ERROR, ST_INITIALIZING, -32002));
+    assert(row_ok(ST_INITIALIZING, EV_NOTIFICATION, ACT_DROP, ST_INITIALIZING, 0));
+}
+
+test sm_row_running {
+    assert(row_ok(ST_RUNNING, EV_INITIALIZE, ACT_ERROR, ST_RUNNING, -32600));
+    assert(row_ok(ST_RUNNING, EV_INITIALIZED, ACT_DROP, ST_RUNNING, 0));
+    assert(row_ok(ST_RUNNING, EV_SHUTDOWN, ACT_ACCEPT, ST_SHUTDOWN, 0));
+    assert(row_ok(ST_RUNNING, EV_EXIT, ACT_TERMINATE, ST_EXITED, 0));
+    assert(row_ok(ST_RUNNING, EV_REQUEST, ACT_ACCEPT, ST_RUNNING, 0));
+    assert(row_ok(ST_RUNNING, EV_NOTIFICATION, ACT_ACCEPT, ST_RUNNING, 0));
+}
+
+test sm_row_shutdown {
+    assert(row_ok(ST_SHUTDOWN, EV_INITIALIZE, ACT_ERROR, ST_SHUTDOWN, -32600));
+    assert(row_ok(ST_SHUTDOWN, EV_INITIALIZED, ACT_DROP, ST_SHUTDOWN, 0));
+    assert(row_ok(ST_SHUTDOWN, EV_SHUTDOWN, ACT_ERROR, ST_SHUTDOWN, -32600));
+    assert(row_ok(ST_SHUTDOWN, EV_EXIT, ACT_TERMINATE, ST_EXITED, 0));
+    assert(row_ok(ST_SHUTDOWN, EV_REQUEST, ACT_ERROR, ST_SHUTDOWN, -32600));
+    assert(row_ok(ST_SHUTDOWN, EV_NOTIFICATION, ACT_DROP, ST_SHUTDOWN, 0));
+}
+
+test sm_row_exited {
+    var ev : u8 = 0;
+    while (ev < 6) {
+        assert(row_ok(ST_EXITED, ev, ACT_DROP, ST_EXITED, 0));
+        ev = ev + 1;
+    }
+}
+
+test sm_unknown_inputs_are_dropped {
+    assert(row_ok(ST_RUNNING, 9, ACT_DROP, ST_RUNNING, 0));
+    assert(row_ok(ST_UNINITIALIZED, 9, ACT_DROP, ST_UNINITIALIZED, 0));
+    assert(row_ok(ST_SHUTDOWN, 200, ACT_DROP, ST_SHUTDOWN, 0));
+    assert(row_ok(9, EV_REQUEST, ACT_DROP, 9, 0));
+    assert(row_ok(9, EV_EXIT, ACT_TERMINATE, ST_EXITED, 0));
+}
+
+test sm_error_codes_are_the_two_protocol_codes {
+    var st : u8 = 0;
+    var seen_other : bool = false;
+    while (st < 5) {
+        var ev : u8 = 0;
+        while (ev < 6) {
+            const c : i32 = gate_error(st, ev);
+            if (c != 0 and c != -32002 and c != -32600) { seen_other = true; }
+            assert((gate_action(st, ev) == ACT_ERROR) == (c != 0));
+            ev = ev + 1;
+        }
+        st = st + 1;
+    }
+    assert(!seen_other);
+    assert(ERR_SERVER_NOT_INITIALIZED == -32002);
+    assert(ERR_INVALID_REQUEST == -32600);
+}
+
+test event_for_method_names {
+    assert(event_for("initialize", true) == EV_INITIALIZE);
+    assert(event_for("initialize", false) == EV_NOTIFICATION);
+    assert(event_for("initialized", false) == EV_INITIALIZED);
+    assert(event_for("initialized", true) == EV_REQUEST);
+    assert(event_for("shutdown", true) == EV_SHUTDOWN);
+    assert(event_for("shutdown", false) == EV_NOTIFICATION);
+    assert(event_for("exit", false) == EV_EXIT);
+    assert(event_for("exit", true) == EV_REQUEST);
+    assert(event_for("textDocument/hover", true) == EV_REQUEST);
+    assert(event_for("$/cancelRequest", false) == EV_NOTIFICATION);
+    assert(event_for("Initialize", true) == EV_REQUEST);
+    assert(event_for("", false) == EV_NOTIFICATION);
+}
+
+test session_full_lifecycle {
+    var s : Session = session_new();
+    assert(s.state == ST_UNINITIALIZED);
+    assert(!s.shutdown_seen);
+    s = session_step(s, EV_INITIALIZE);
+    assert(s.state == ST_INITIALIZING);
+    s = session_step(s, EV_INITIALIZED);
+    assert(s.state == ST_RUNNING);
+    s = session_step(s, EV_REQUEST);
+    assert(s.state == ST_RUNNING);
+    s = session_step(s, EV_SHUTDOWN);
+    assert(s.state == ST_SHUTDOWN);
+    assert(s.shutdown_seen);
+    s = session_step(s, EV_REQUEST);
+    assert(s.state == ST_SHUTDOWN);
+    s = session_step(s, EV_EXIT);
+    assert(s.state == ST_EXITED);
+    assert(exit_code(s) == 0);
+}
+
+test scenario_request_before_initialize {
+    const s : Session = session_new();
+    assert(gate_action(s.state, EV_REQUEST) == ACT_ERROR);
+    assert(gate_error(s.state, EV_REQUEST) == -32002);
+    const n : usize = build_gate_error(OUT[0..4096], 0, "7", s.state, EV_REQUEST);
+    assert(same(n, "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32002,\"message\":\"server not initialized: send initialize first\"}}"));
+    const after : Session = session_step(s, EV_REQUEST);
+    assert(after.state == ST_UNINITIALIZED);
+}
+
+test scenario_exit_before_shutdown {
+    var s : Session = session_new();
+    s = session_step(s, EV_EXIT);
+    assert(s.state == ST_EXITED);
+    assert(exit_code(s) == 1);
+    var r : Session = session_new();
+    r = session_step(r, EV_INITIALIZE);
+    r = session_step(r, EV_INITIALIZED);
+    r = session_step(r, EV_EXIT);
+    assert(r.state == ST_EXITED);
+    assert(exit_code(r) == 1);
+}
+
+test exit_code_after_shutdown_is_zero {
+    var s : Session = session_new();
+    s = session_step(s, EV_INITIALIZE);
+    s = session_step(s, EV_SHUTDOWN);
+    assert(s.state == ST_SHUTDOWN);
+    assert(exit_code(s) == 0);
+    s = session_step(s, EV_EXIT);
+    assert(exit_code(s) == 0);
+}
+
+test exit_code_rejected_shutdown_stays_one {
+    var s : Session = session_new();
+    s = session_step(s, EV_SHUTDOWN);
+    assert(s.state == ST_UNINITIALIZED);
+    assert(!s.shutdown_seen);
+    s = session_step(s, EV_EXIT);
+    assert(s.state == ST_EXITED);
+    assert(exit_code(s) == 1);
+    assert(exit_code(session_new()) == 1);
+}
+
+test session_exited_is_inert {
+    var s : Session = session_new();
+    s = session_step(s, EV_EXIT);
+    s = session_step(s, EV_INITIALIZE);
+    assert(s.state == ST_EXITED);
+    s = session_step(s, EV_SHUTDOWN);
+    assert(s.state == ST_EXITED);
+    assert(!s.shutdown_seen);
+    assert(exit_code(s) == 1);
+}
+
+test caps_full_client {
+    const c : ClientCaps = caps_of(T_FULL);
+    assert(c.valid);
+    assert(c.dyn_mask == 393219);
+    assert(c.enc_utf16);
+    assert(c.enc_utf32);
+    assert(!c.enc_utf8);
+    assert(c.enc_first == ENC_UTF32);
+    assert(c.stale_cancel);
+    assert(c.stale_retry == 2);
+    assert(c.win_progress);
+    assert(c.win_show_document);
+    assert(c.ws_apply_edit);
+    assert(c.ws_folders);
+    assert(c.ws_config);
+    assert(c.ws_doc_changes);
+    assert(c.td_hierarchical_symbols);
+    assert(c.td_markdown_hover);
+    assert(c.td_snippets);
+    assert(c.td_diag_related);
+    assert(c.has_experimental);
+    assert(c.exp_t27);
+    assert(t27_opted_in(c));
+}
+
+test caps_unknown_fields_ignored {
+    const d : []const u8 = "{\"trace\":\"off\",\"capabilities\":{\"foo\":{\"bar\":1},\"textDocument\":{\"hover\":{\"dynamicRegistration\":true,\"zzz\":[1,2,3]},\"madeUp\":{\"dynamicRegistration\":true}},\"general\":{\"positionEncodings\":[\"utf-8\",\"utf-64\"],\"markdown\":{\"parser\":\"x\"}}}}";
+    const c : ClientCaps = caps_of(d);
+    assert(c.valid);
+    assert(c.dyn_mask == 2);
+    assert(c.enc_utf8);
+    assert(!c.enc_utf16);
+    assert(c.enc_first == 0);
+    assert(!c.has_experimental);
+    assert(!c.exp_t27);
+    assert(!c.ws_apply_edit);
+    assert(c.stale_retry == 0);
+}
+
+test caps_empty_inputs {
+    const e : ClientCaps = caps_of("{}");
+    assert(!e.valid);
+    assert(e.dyn_mask == 0);
+    assert(!e.enc_utf8 and !e.enc_utf16 and !e.enc_utf32);
+    assert(choose_encoding(e) == ENC_UTF16);
+    const m : ClientCaps = caps_of(T_MIN);
+    assert(m.valid);
+    assert(m.dyn_mask == 0);
+    const n : ClientCaps = parse_client_caps(T_MIN, NO_SPAN);
+    assert(!n.valid);
+    const z : ClientCaps = caps_of("");
+    assert(!z.valid);
+    assert(z.dyn_mask == 0);
+    const w : ClientCaps = caps_of("{\"capabilities\":[1,2]}");
+    assert(!w.valid);
+}
+
+test caps_dynamic_flag_must_be_boolean_true {
+    const f : ClientCaps = caps_of("{\"capabilities\":{\"textDocument\":{\"hover\":{\"dynamicRegistration\":false}}}}");
+    assert(f.dyn_mask == 0);
+    const s : ClientCaps = caps_of("{\"capabilities\":{\"textDocument\":{\"hover\":{\"dynamicRegistration\":\"true\"}}}}");
+    assert(s.dyn_mask == 0);
+    const t : ClientCaps = caps_of("{\"capabilities\":{\"textDocument\":{\"hover\":{\"dynamicRegistration\":true}}}}");
+    assert(t.dyn_mask == 2);
+    const o : ClientCaps = caps_of("{\"capabilities\":{\"workspace\":{\"hover\":{\"dynamicRegistration\":true}}}}");
+    assert(o.dyn_mask == 0);
+}
+
+test caps_experimental_t27_variants {
+    assert(caps_of(T_EXP).exp_t27);
+    assert(caps_of("{\"capabilities\":{\"experimental\":{\"t27\":{}}}}").exp_t27);
+    assert(caps_of("{\"capabilities\":{\"experimental\":{\"t27\":1}}}").exp_t27);
+    assert(!caps_of("{\"capabilities\":{\"experimental\":{\"t27\":false}}}").exp_t27);
+    assert(!caps_of("{\"capabilities\":{\"experimental\":{\"t27\":null}}}").exp_t27);
+    assert(!caps_of("{\"capabilities\":{\"experimental\":{}}}").exp_t27);
+    assert(caps_of("{\"capabilities\":{\"experimental\":{}}}").has_experimental);
+    assert(!caps_of("{\"capabilities\":{\"experimental\":{\"rust\":true}}}").exp_t27);
+    assert(!caps_of(T_MIN).has_experimental);
+}
+
+test caps_stale_request_support {
+    const c : ClientCaps = caps_of("{\"capabilities\":{\"general\":{\"staleRequestSupport\":{\"cancel\":true,\"retryOnContentModified\":[\"a\"]}}}}");
+    assert(c.stale_cancel);
+    assert(c.stale_retry == 1);
+    const d : ClientCaps = caps_of("{\"capabilities\":{\"general\":{\"staleRequestSupport\":{\"cancel\":false}}}}");
+    assert(!d.stale_cancel);
+    assert(d.stale_retry == 0);
+    assert(!caps_of(T_MIN).stale_cancel);
+}
+
+test encoding_utf8_wins {
+    const a : ClientCaps = caps_of("{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\",\"utf-16\"]}}}");
+    assert(choose_encoding(a) == ENC_UTF8);
+    const b : ClientCaps = caps_of("{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\",\"utf-8\"]}}}");
+    assert(choose_encoding(b) == ENC_UTF8);
+    assert(std.mem.eql(u8, encoding_name(choose_encoding(a)), "utf-8"));
+    const n : usize = build_initialize_response(OUT[0..4096], 0, "1", a, 0, server_info("t27-lsp", "0.1.0", "", ""));
+    assert(same(n, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-8\"},\"serverInfo\":{\"name\":\"t27-lsp\",\"version\":\"0.1.0\"}}}"));
+}
+
+test encoding_default_is_utf16 {
+    const none : ClientCaps = caps_of(T_MIN);
+    assert(choose_encoding(none) == ENC_UTF16);
+    const empty : ClientCaps = caps_of("{\"capabilities\":{\"general\":{\"positionEncodings\":[]}}}");
+    assert(choose_encoding(empty) == ENC_UTF16);
+    assert(std.mem.eql(u8, encoding_name(choose_encoding(none)), "utf-16"));
+    const n : usize = build_initialize_response(OUT[0..4096], 0, "1", none, 0, server_info("t27-lsp", "0.1.0", "", ""));
+    assert(same(n, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\"},\"serverInfo\":{\"name\":\"t27-lsp\",\"version\":\"0.1.0\"}}}"));
+}
+
+test encoding_client_order_decides_the_rest {
+    const a : ClientCaps = caps_of("{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-32\",\"utf-16\"]}}}");
+    assert(choose_encoding(a) == ENC_UTF32);
+    const b : ClientCaps = caps_of("{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-16\",\"utf-32\"]}}}");
+    assert(choose_encoding(b) == ENC_UTF16);
+    const c : ClientCaps = caps_of("{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-32\"]}}}");
+    assert(choose_encoding(c) == ENC_UTF32);
+    const d : ClientCaps = caps_of("{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-64\"]}}}");
+    assert(choose_encoding(d) == ENC_UTF16);
+    assert(std.mem.eql(u8, encoding_name(ENC_UTF32), "utf-32"));
+    assert(std.mem.eql(u8, encoding_name(77), "utf-16"));
+}
+
+test provider_modes {
+    const dyn : ClientCaps = caps_of(T_DYN);
+    const prov : u64 = P_HOVER + P_DEFINITION + P_SYNC;
+    assert(feature_mode(dyn, prov, 1) == MODE_DYNAMIC);
+    assert(feature_mode(dyn, prov, 4) == MODE_STATIC);
+    assert(feature_mode(dyn, prov, 0) == MODE_STATIC);
+    assert(feature_mode(dyn, prov, 2) == MODE_ABSENT);
+    assert(feature_mode(dyn, prov, 19) == MODE_ABSENT);
+    assert(feature_mode(dyn, prov, 63) == MODE_ABSENT);
+    const plain : ClientCaps = caps_of(T_MIN);
+    assert(feature_mode(plain, prov, 1) == MODE_STATIC);
+    assert(advertised_count(plain, prov) == 3);
+    assert(dynamic_count(plain, prov) == 0);
+    assert(advertised_count(dyn, prov) == 2);
+    assert(dynamic_count(dyn, prov) == 1);
+    assert(advertised_count(plain, P_ALL) == 18);
+    assert(advertised_count(plain, 1099511627776) == 0);
+}
+
+test provider_sync_is_always_static {
+    const c : ClientCaps = caps_of("{\"capabilities\":{\"textDocument\":{\"synchronization\":{\"dynamicRegistration\":true}}}}");
+    assert(bit_set(c.dyn_mask, 0));
+    assert(feature_mode(c, P_SYNC, 0) == MODE_STATIC);
+    const n : usize = build_initialize_response(OUT[0..4096], 0, "1", c, P_SYNC, server_info("t27-lsp", "0.1.0", "", ""));
+    assert(same(n, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":{\"openClose\":true,\"change\":2}},\"serverInfo\":{\"name\":\"t27-lsp\",\"version\":\"0.1.0\"}}}"));
+}
+
+test provider_watched_files_is_dynamic_only {
+    const dyn : ClientCaps = caps_of(T_DYN);
+    const plain : ClientCaps = caps_of(T_MIN);
+    assert(feature_mode(dyn, P_WATCHED_FILES, 18) == MODE_DYNAMIC);
+    assert(feature_mode(plain, P_WATCHED_FILES, 18) == MODE_ABSENT);
+    assert(advertised_count(dyn, P_WATCHED_FILES) == 0);
+    assert(advertised_count(plain, P_WATCHED_FILES) == 0);
+    assert(dynamic_count(plain, P_WATCHED_FILES) == 0);
+    const n : usize = build_register_capability(OUT[0..4096], 0, "3", plain, P_WATCHED_FILES);
+    assert(n == 0);
+}
+
+test initialize_empty_providers_advertise_none {
+    const c : ClientCaps = caps_of(T_FULL);
+    assert(advertised_count(c, 0) == 0);
+    assert(dynamic_count(c, 0) == 0);
+    const n : usize = build_initialize_response(OUT[0..4096], 0, "1", caps_of(T_MIN), 0, server_info("t27-lsp", "0.1.0", "", ""));
+    assert(same(n, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\"},\"serverInfo\":{\"name\":\"t27-lsp\",\"version\":\"0.1.0\"}}}"));
+    const r : usize = build_initialize_result(OUT[0..4096], 0, caps_of(T_MIN), 0, server_info("t27-lsp", "0.1.0", "", ""));
+    assert(same(r, "{\"capabilities\":{\"positionEncoding\":\"utf-16\"},\"serverInfo\":{\"name\":\"t27-lsp\",\"version\":\"0.1.0\"}}"));
+}
+
+test initialize_static_providers_golden {
+    const c : ClientCaps = caps_of(T_MIN);
+    const prov : u64 = P_HOVER + P_COMPLETION + P_DEFINITION;
+    assert(advertised_count(c, prov) == 3);
+    const n : usize = build_initialize_response(OUT[0..4096], 0, "2", c, prov, server_info("t27-lsp", "0.1.0", "", ""));
+    assert(same(n, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"hoverProvider\":true,\"completionProvider\":{},\"definitionProvider\":true},\"serverInfo\":{\"name\":\"t27-lsp\",\"version\":\"0.1.0\"}}}"));
+}
+
+test initialize_dynamic_scenario {
+    const c : ClientCaps = caps_of(T_DYN);
+    const prov : u64 = P_HOVER + P_WATCHED_FILES;
+    assert(advertised_count(c, prov) == 0);
+    assert(dynamic_count(c, prov) == 2);
+    const n : usize = build_initialize_response(OUT[0..4096], 0, "1", c, prov, server_info("t27-lsp", "0.1.0", "", ""));
+    assert(same(n, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\"},\"serverInfo\":{\"name\":\"t27-lsp\",\"version\":\"0.1.0\"}}}"));
+    const m : usize = build_register_capability(OUT[0..4096], 0, "3", c, prov);
+    assert(same(m, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"t27-reg-1\",\"method\":\"textDocument/hover\",\"registerOptions\":{\"documentSelector\":[{\"language\":\"t27\"}]}},{\"id\":\"t27-reg-18\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[{\"globPattern\":\"**/*.t27\"}]}}]}}"));
+}
+
+test initialize_extra_members_and_server_info {
+    const c : ClientCaps = caps_of(T_MIN);
+    const n : usize = build_initialize_response(OUT[0..4096], 0, "\"abc\"", c, P_RENAME, server_info("my-server", "9.8.7", "\"executeCommandProvider\":{\"commands\":[\"t27.run\"]}", ""));
+    assert(same(n, "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"renameProvider\":true,\"executeCommandProvider\":{\"commands\":[\"t27.run\"]}},\"serverInfo\":{\"name\":\"my-server\",\"version\":\"9.8.7\"}}}"));
+}
+
+test experimental_opted_in_lists_methods {
+    const c : ClientCaps = caps_of(T_EXP);
+    const n : usize = build_initialize_response(OUT[0..4096], 0, "5", c, 0, server_info("t27-lsp", "0.1.0", "", "t27/spec,t27/graph"));
+    assert(same(n, "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"experimental\":{\"t27\":{\"methods\":[\"t27/spec\",\"t27/graph\"]}}},\"serverInfo\":{\"name\":\"t27-lsp\",\"version\":\"0.1.0\"}}}"));
+    const e : usize = build_initialize_result(OUT[0..4096], 0, c, 0, server_info("s", "1", "", ",,t27/a,,"));
+    assert(same(e, "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"experimental\":{\"t27\":{\"methods\":[\"t27/a\"]}}},\"serverInfo\":{\"name\":\"s\",\"version\":\"1\"}}"));
+    const z : usize = build_initialize_result(OUT[0..4096], 0, c, 0, server_info("s", "1", "", ""));
+    assert(same(z, "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"experimental\":{\"t27\":{\"methods\":[]}}},\"serverInfo\":{\"name\":\"s\",\"version\":\"1\"}}"));
+}
+
+test experimental_not_opted_in_gets_none {
+    const no : ClientCaps = caps_of(T_MIN);
+    const n : usize = build_initialize_response(OUT[0..4096], 0, "5", no, 0, server_info("t27-lsp", "0.1.0", "", "t27/spec,t27/graph"));
+    assert(same(n, "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\"},\"serverInfo\":{\"name\":\"t27-lsp\",\"version\":\"0.1.0\"}}}"));
+    const off : ClientCaps = caps_of("{\"capabilities\":{\"experimental\":{\"t27\":false}}}");
+    const m : usize = build_initialize_result(OUT[0..4096], 0, off, 0, server_info("s", "1", "", "t27/spec"));
+    assert(same(m, "{\"capabilities\":{\"positionEncoding\":\"utf-16\"},\"serverInfo\":{\"name\":\"s\",\"version\":\"1\"}}"));
+    const other : ClientCaps = caps_of("{\"capabilities\":{\"experimental\":{\"rust\":{\"a\":1}}}}");
+    const k : usize = build_initialize_result(OUT[0..4096], 0, other, 0, server_info("s", "1", "", "t27/spec"));
+    assert(same(k, "{\"capabilities\":{\"positionEncoding\":\"utf-16\"},\"serverInfo\":{\"name\":\"s\",\"version\":\"1\"}}"));
+}
+
+test register_nothing_to_send {
+    const plain : ClientCaps = caps_of(T_MIN);
+    assert(build_register_capability(OUT[0..4096], 0, "3", plain, P_ALL) == 0);
+    assert(build_register_capability(OUT[0..4096], 12, "3", plain, P_ALL) == 12);
+    assert(build_unregister_capability(OUT[0..4096], 0, "4", plain, P_ALL) == 0);
+    assert(build_register_capability(OUT[0..4096], 0, "3", caps_of(T_DYN), 0) == 0);
+    assert(build_register_capability(OUT[0..4096], 0, "{}", plain, P_ALL) == BUILD_FAIL);
+}
+
+test unregister_capability_golden {
+    const c : ClientCaps = caps_of(T_DYN);
+    const prov : u64 = P_HOVER + P_DEFINITION + P_WATCHED_FILES;
+    const n : usize = build_unregister_capability(OUT[0..4096], 0, "4", c, prov);
+    assert(same(n, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"client/unregisterCapability\",\"params\":{\"unregisterations\":[{\"id\":\"t27-reg-1\",\"method\":\"textDocument/hover\"},{\"id\":\"t27-reg-18\",\"method\":\"workspace/didChangeWatchedFiles\"}]}}"));
+}
+
+test register_capability_all_dynamic_client {
+    const c : ClientCaps = caps_of("{\"capabilities\":{\"workspace\":{\"symbol\":{\"dynamicRegistration\":true}}}}");
+    const n : usize = build_register_capability(OUT[0..4096], 0, "\"r\"", c, P_WORKSPACE_SYMBOL + P_HOVER);
+    assert(same(n, "{\"jsonrpc\":\"2.0\",\"id\":\"r\",\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"t27-reg-17\",\"method\":\"workspace/symbol\",\"registerOptions\":{}}]}}"));
+    assert(dynamic_count(c, P_WORKSPACE_SYMBOL + P_HOVER) == 1);
+    assert(advertised_count(c, P_WORKSPACE_SYMBOL + P_HOVER) == 1);
+}
+
+test error_response_golden {
+    const a : usize = build_error_response(OUT[0..4096], 0, "7", -32600, "invalid request");
+    assert(same(a, "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32600,\"message\":\"invalid request\"}}"));
+    const b : usize = build_error_response(OUT[0..4096], 0, "null", -32002, "x");
+    assert(same(b, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32002,\"message\":\"x\"}}"));
+    const c : usize = build_error_response(OUT[0..4096], 0, "-1", 5, "x");
+    assert(same(c, "{\"jsonrpc\":\"2.0\",\"id\":-1,\"error\":{\"code\":5,\"message\":\"x\"}}"));
+}
+
+test gate_error_response_after_shutdown {
+    const n : usize = build_gate_error(OUT[0..4096], 0, "\"a-1\"", ST_SHUTDOWN, EV_REQUEST);
+    assert(same(n, "{\"jsonrpc\":\"2.0\",\"id\":\"a-1\",\"error\":{\"code\":-32600,\"message\":\"server is shut down: only exit is accepted\"}}"));
+    const d : usize = build_gate_error(OUT[0..4096], 0, "2", ST_RUNNING, EV_INITIALIZE);
+    assert(same(d, "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32600,\"message\":\"initialize was already received\"}}"));
+    const w : usize = build_gate_error(OUT[0..4096], 0, "3", ST_INITIALIZING, EV_REQUEST);
+    assert(same(w, "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32002,\"message\":\"server not initialized: waiting for the initialized notification\"}}"));
+    assert(build_gate_error(OUT[0..4096], 0, "3", ST_RUNNING, EV_REQUEST) == BUILD_FAIL);
+    assert(build_gate_error(OUT[0..4096], 0, "3", ST_SHUTDOWN, EV_NOTIFICATION) == BUILD_FAIL);
+    assert(std.mem.eql(u8, gate_message(ST_RUNNING, EV_REQUEST), ""));
+}
+
+test builders_reject_bad_input {
+    const c : ClientCaps = caps_of(T_MIN);
+    assert(build_initialize_response(OUT[0..4096], 0, "1", c, 0, server_info("a\"b", "1", "", "")) == BUILD_FAIL);
+    assert(build_initialize_response(OUT[0..4096], 0, "1", c, 0, server_info("ok", "1\\2", "", "")) == BUILD_FAIL);
+    assert(build_initialize_response(OUT[0..4096], 0, "1", c, 0, server_info("ok", "1", "", "t27/a\"b")) == BUILD_FAIL);
+    assert(build_initialize_response(OUT[0..4096], 0, "{}", c, 0, server_info("ok", "1", "", "")) == BUILD_FAIL);
+    assert(build_initialize_response(OUT[0..4096], 0, "", c, 0, server_info("ok", "1", "", "")) == BUILD_FAIL);
+    assert(build_initialize_response(OUT[0..4096], 0, "\"x", c, 0, server_info("ok", "1", "", "")) == BUILD_FAIL);
+    assert(build_error_response(OUT[0..4096], 0, "1", -1, "bad\"msg") == BUILD_FAIL);
+    assert(build_error_response(OUT[0..4096], 0, "[1]", -1, "msg") == BUILD_FAIL);
+    assert(build_initialize_result(OUT[0..4096], 0, c, 0, server_info("a\nb", "1", "", "")) == BUILD_FAIL);
+    assert(json_safe("plain text 1.2.3"));
+    assert(!json_safe("tab\there"));
+    OUT[0] = 195;
+    OUT[1] = 169;
+    assert(!json_safe(OUT[0..2]));
+    OUT[0] = 127;
+    assert(!json_safe(OUT[0..1]));
+    assert(id_ok("12") and id_ok("-3") and id_ok("\"s\"") and id_ok("null"));
+    assert(!id_ok("nul") and !id_ok("true") and !id_ok("\"") and !id_ok("x"));
+}
+
+test builders_respect_buffer_bounds {
+    const c : ClientCaps = caps_of(T_MIN);
+    const want : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32002,\"message\":\"server not initialized: send initialize first\"}}";
+    const need : usize = want.len;
+    assert(build_error_response(OUT[0..need], 0, "7", -32002, "server not initialized: send initialize first") == need);
+    assert(build_error_response(OUT[0..need - 1], 0, "7", -32002, "server not initialized: send initialize first") == BUILD_FAIL);
+    assert(build_error_response(OUT[0..4096], 4090, "7", -32002, "server not initialized: send initialize first") == BUILD_FAIL);
+    assert(build_initialize_response(OUT[0..10], 0, "1", c, P_ALL, server_info("t27-lsp", "0.1.0", "", "")) == BUILD_FAIL);
+    OUT[0] = 120;
+    OUT[1] = 120;
+    const n : usize = build_error_response(OUT[0..4096], 2, "7", -32002, "server not initialized: send initialize first");
+    assert(n == 2 + need);
+    assert(OUT[0] == 120 and OUT[1] == 120);
+    assert(std.mem.eql(u8, OUT[2..n], want));
+}
+
+test feature_table_is_consistent {
+    var i : u32 = 0;
+    while (i < FEAT_COUNT) {
+        const k : usize = i as usize;
+        assert(FEAT_METHOD[k].len > 0);
+        assert(FEAT_GROUP[k].len > 0);
+        assert(FEAT_CLIENT[k].len > 0);
+        assert(FEAT_OPTS[k].len > 1);
+        assert((FEAT_KEY[k].len > 0) == (FEAT_KIND[k] != FK_DYNAMIC));
+        assert((FEAT_VALUE[k].len > 0) == (FEAT_KIND[k] != FK_DYNAMIC));
+        i = i + 1;
+    }
+    assert(P_SYNC == feat_bit(0));
+    assert(P_HOVER == feat_bit(1));
+    assert(P_COMPLETION == feat_bit(2));
+    assert(P_SIGNATURE_HELP == feat_bit(3));
+    assert(P_DEFINITION == feat_bit(4));
+    assert(P_TYPE_DEFINITION == feat_bit(5));
+    assert(P_IMPLEMENTATION == feat_bit(6));
+    assert(P_REFERENCES == feat_bit(7));
+    assert(P_DOC_HIGHLIGHT == feat_bit(8));
+    assert(P_DOC_SYMBOL == feat_bit(9));
+    assert(P_CODE_ACTION == feat_bit(10));
+    assert(P_CODE_LENS == feat_bit(11));
+    assert(P_FORMATTING == feat_bit(12));
+    assert(P_RANGE_FORMATTING == feat_bit(13));
+    assert(P_RENAME == feat_bit(14));
+    assert(P_FOLDING == feat_bit(15));
+    assert(P_SELECTION == feat_bit(16));
+    assert(P_WORKSPACE_SYMBOL == feat_bit(17));
+    assert(P_WATCHED_FILES == feat_bit(18));
+    assert(P_ALL + 1 == feat_bit(19));
+    assert(std.mem.eql(u8, FEAT_METHOD[18], "workspace/didChangeWatchedFiles"));
+    assert(std.mem.eql(u8, FEAT_KEY[1], "hoverProvider"));
+}
+
+test every_provider_advertises_a_distinct_key {
+    const c : ClientCaps = caps_of(T_MIN);
+    const n : usize = build_initialize_result(OUT[0..4096], 0, c, P_ALL, server_info("s", "1", "", ""));
+    assert(n != BUILD_FAIL);
+    assert(advertised_count(c, P_ALL) == 18);
+    var j : u32 = 0;
+    var found : u32 = 0;
+    while (j < 18) {
+        if (has_key(n, FEAT_KEY[j as usize])) { found = found + 1; }
+        j = j + 1;
+    }
+    assert(found == 18);
+    assert(!has_key(n, "noSuchProvider"));
+    assert(!has_key(n, "completion"));
+}
+
+test scenario_dynamic_registration_follows_initialized {
+    const c : ClientCaps = caps_of(T_DYN);
+    var s : Session = session_new();
+    s = session_step(s, EV_INITIALIZE);
+    assert(s.state == ST_INITIALIZING);
+    const r : usize = build_initialize_response(OUT[0..4096], 0, "1", c, P_WATCHED_FILES, server_info("t27-lsp", "0.1.0", "", ""));
+    assert(same(r, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-16\"},\"serverInfo\":{\"name\":\"t27-lsp\",\"version\":\"0.1.0\"}}}"));
+    s = session_step(s, event_for("initialized", false));
+    assert(s.state == ST_RUNNING);
+    assert(feature_mode(c, P_WATCHED_FILES, 18) == MODE_DYNAMIC);
+    const m : usize = build_register_capability(OUT[0..4096], 0, "2", c, P_WATCHED_FILES);
+    assert(same(m, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"t27-reg-18\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[{\"globPattern\":\"**/*.t27\"}]}}]}}"));
+    s = session_step(s, event_for("shutdown", true));
+    s = session_step(s, event_for("exit", false));
+    assert(s.state == ST_EXITED);
+    assert(exit_code(s) == 0);
+}
+
+/// Sweep the whole 5 x 6 table: every cell has one action, an error code exactly when the action is
+/// ERROR, an unchanged state unless the action is ACCEPT or TERMINATE, and TERMINATE only for exit.
+test state_machine_table_is_total_and_consistent {
+    var accepts : u32 = 0;
+    var errors : u32 = 0;
+    var drops : u32 = 0;
+    var ends : u32 = 0;
+    var cells : u32 = 0;
+    var st : u8 = ST_UNINITIALIZED;
+    while (st <= ST_EXITED) {
+        var ev : u8 = EV_INITIALIZE;
+        while (ev <= EV_NOTIFICATION) {
+            const a : u8 = gate_action(st, ev);
+            const code : i32 = gate_error(st, ev);
+            assert(a <= ACT_TERMINATE);
+            assert(next_state(st, ev) <= ST_EXITED);
+            assert((a == ACT_ERROR) == (code != 0));
+            if (a == ACT_ERROR) {
+                errors = errors + 1;
+                assert(code == ERR_SERVER_NOT_INITIALIZED or code == ERR_INVALID_REQUEST);
+                assert(next_state(st, ev) == st);
+            }
+            if (a == ACT_DROP) {
+                drops = drops + 1;
+                assert(next_state(st, ev) == st);
+            }
+            if (a == ACT_TERMINATE) {
+                ends = ends + 1;
+                assert(ev == EV_EXIT);
+                assert(next_state(st, ev) == ST_EXITED);
+            }
+            if (a == ACT_ACCEPT) { accepts = accepts + 1; }
+            cells = cells + 1;
+            ev = ev + 1;
+        }
+        st = st + 1;
+    }
+    assert(cells == 30);
+    assert(accepts + errors + drops + ends == 30);
+    assert(accepts > 0 and errors > 0 and drops > 0 and ends > 0);
+}
