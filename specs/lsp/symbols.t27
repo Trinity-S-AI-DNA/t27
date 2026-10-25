@@ -1,0 +1,3898 @@
+// SPDX-License-Identifier: Apache-2.0
+; LspSymbols (L09, Trinity-S-AI-DNA/t27#12221, epic #12209): symbols for the t27 language server.
+; textDocument/documentSymbol as a hierarchy (the module is the root, variants and fields hang under
+; their enum or struct) or, for a client that cannot read the tree, as flat SymbolInformation;
+; workspace/symbol over a caller-owned table of per-file rows with four matchers (exact, prefix, fuzzy,
+; case-sensitive), a result limit and a scope (the workspace, or the workspace plus the use closure of
+; the open files); workspaceSymbol/resolve, so the first answer can omit ranges.
+; The table at the top maps every t27 declaration kind to exactly one SymbolKind and prints itself.
+; Everything is a pure function over caller-owned storage: no file is read, no clock, no global state.
+; Results come from analysis snapshots (sy_tab_put copies the rows once) and never from the files.
+; Wire numbering: SymbolKind 1..26 as in LSP 3.17 (schema.t27 SymbolKind is 0-based: wire = schema + 1).
+; Positions are UTF-16 code units, the unit analysis.t27 reports.
+
+module LspSymbols;
+
+use lsp::schema::Range;
+use lsp::schema::Position;
+use lsp::schema::range_create;
+use lsp::analysis::Snapshot;
+use lsp::analysis::CancelToken;
+use lsp::analysis::cancel_token_init;
+use lsp::analysis::snapshot_build;
+use lsp::analysis::snapshot_reset;
+use lsp::analysis::snapshot_status;
+use lsp::analysis::is_current;
+use lsp::analysis::text_matches;
+use lsp::analysis::text_hash_of;
+use lsp::analysis::token_count;
+use lsp::analysis::token_kind;
+use lsp::analysis::token_text;
+use lsp::analysis::token_match;
+use lsp::analysis::item_count;
+use lsp::analysis::item_kind;
+use lsp::analysis::item_parent;
+use lsp::analysis::item_name;
+use lsp::analysis::item_name_range;
+use lsp::analysis::item_range;
+use lsp::analysis::use_count;
+use lsp::analysis::use_module;
+use lsp::analysis::NONE;
+use lsp::analysis::ST_EMPTY;
+use lsp::analysis::ST_OK;
+use lsp::analysis::ST_CANCELLED;
+use lsp::analysis::ST_TRUNCATED;
+use lsp::analysis::I_MODULE;
+use lsp::analysis::I_FN;
+use lsp::analysis::I_STRUCT;
+use lsp::analysis::I_ENUM;
+use lsp::analysis::I_CONST;
+use lsp::analysis::I_VAR;
+use lsp::analysis::I_TEST;
+use lsp::analysis::I_INVARIANT;
+use lsp::analysis::I_BENCH;
+use lsp::analysis::I_FIELD;
+use lsp::analysis::I_VARIANT;
+use lsp::analysis::K_COMMENT;
+use lsp::analysis::K_BUILTIN;
+use lsp::analysis::K_LBRACE;
+use lsp::analysis::K_RBRACE;
+use lsp::analysis::K_LPAREN;
+use lsp::analysis::K_LBRACKET;
+use lsp::analysis::K_SEMI;
+use lsp::transport::jw_byte;
+use lsp::transport::jw_str;
+use lsp::transport::jw_ok;
+use lsp::transport::jw_slice;
+use lsp::transport::jw_string;
+use lsp::transport::jw_uint;
+use lsp::transport::TR_INVALID_PARAMS;
+use lsp::transport::TR_REQUEST_CANCELLED;
+use lsp::transport::TR_CONTENT_MODIFIED;
+use lsp::transport::TR_REQUEST_FAILED;
+use lsp::transport::tr_code_text;
+use lsp::transport::tr_put_error;
+use widgets::json_scan::NO_SPAN;
+use widgets::json_scan::J_OBJECT;
+use widgets::json_scan::J_ARRAY;
+use widgets::json_scan::J_STRING;
+use widgets::json_scan::J_NUMBER;
+use widgets::json_scan::root;
+use widgets::json_scan::kind;
+use widgets::json_scan::obj_get;
+use widgets::json_scan::arr_len;
+use widgets::json_scan::arr_at;
+use widgets::json_scan::str_len;
+use widgets::json_scan::str_byte;
+use widgets::json_scan::is_true;
+use widgets::json_scan::num_i64;
+
+// ============================================================================
+// FR-001: every declaration kind maps to exactly one SymbolKind
+// ============================================================================
+
+pub const SK_FILE : u8 = 1;
+pub const SK_MODULE : u8 = 2;
+pub const SK_NAMESPACE : u8 = 3;
+pub const SK_PACKAGE : u8 = 4;
+pub const SK_CLASS : u8 = 5;
+pub const SK_METHOD : u8 = 6;
+pub const SK_PROPERTY : u8 = 7;
+pub const SK_FIELD : u8 = 8;
+pub const SK_CONSTRUCTOR : u8 = 9;
+pub const SK_ENUM : u8 = 10;
+pub const SK_INTERFACE : u8 = 11;
+pub const SK_FUNCTION : u8 = 12;
+pub const SK_VARIABLE : u8 = 13;
+pub const SK_CONSTANT : u8 = 14;
+pub const SK_STRING : u8 = 15;
+pub const SK_NUMBER : u8 = 16;
+pub const SK_BOOLEAN : u8 = 17;
+pub const SK_ARRAY : u8 = 18;
+pub const SK_OBJECT : u8 = 19;
+pub const SK_KEY : u8 = 20;
+pub const SK_NULL : u8 = 21;
+pub const SK_ENUM_MEMBER : u8 = 22;
+pub const SK_STRUCT : u8 = 23;
+pub const SK_EVENT : u8 = 24;
+pub const SK_OPERATOR : u8 = 25;
+pub const SK_TYPE_PARAMETER : u8 = 26;
+/// Entries of the kind tables below; index 0 is "no kind".
+pub const SK_TABLE_LEN : u32 = 27;
+
+/// The kinds every client understands when it does not send a valueSet: 1 (File) to 18 (Array), as a bit mask.
+pub const SY_DEFAULT_KINDS : u64 = 524286;
+/// Kinds 1..26 as a bit mask.
+pub const SY_ALL_KINDS : u64 = 134217726;
+/// SymbolTag.Deprecated
+pub const SY_TAG_DEPRECATED : u8 = 1;
+
+/// Declaration classes: one per t27 declaration kind of FR-001, plus the module-level var.
+pub const DC_MODULE : u8 = 0;
+pub const DC_FUNCTION : u8 = 1;
+pub const DC_TYPE : u8 = 2;
+pub const DC_ENUM : u8 = 3;
+pub const DC_VARIANT : u8 = 4;
+pub const DC_CONSTANT : u8 = 5;
+pub const DC_FIELD : u8 = 6;
+pub const DC_TEST : u8 = 7;
+pub const DC_INVARIANT : u8 = 8;
+pub const DC_BENCH : u8 = 9;
+pub const DC_EXTERN : u8 = 10;
+pub const DC_VAR : u8 = 11;
+pub const DC_COUNT : u8 = 12;
+
+/// Per-item flags computed from the snapshot.
+pub const SYF_DEPRECATED : u8 = 1;
+pub const SYF_EXTERN : u8 = 2;
+
+/// The kind table: class -> wire SymbolKind. A test is a Method (something you run), an invariant a
+/// Property (something that holds), a bench an Event (something that fires), a host-provided extern
+/// function an Interface (a contract implemented elsewhere), a type a Struct, a variant an EnumMember.
+pub const SY_CLASS_KIND : [12]u8 = [2, 12, 23, 10, 22, 14, 8, 6, 7, 24, 11, 13];
+
+/// What a client without the kind falls back to, one step at a time (index = kind, value = next try).
+pub const SY_FALLBACK : [27]u8 = [13, 13, 3, 4, 5, 13, 12, 8, 13, 12, 5, 5, 13, 13, 13, 13, 13, 13, 13, 13, 13, 13, 14, 5, 12, 12, 5];
+
+pub const SY_KIND_NAMES : [27]str = ["None", "File", "Module", "Namespace", "Package", "Class", "Method", "Property", "Field", "Constructor", "Enum", "Interface", "Function", "Variable", "Constant", "String", "Number", "Boolean", "Array", "Object", "Key", "Null", "EnumMember", "Struct", "Event", "Operator", "TypeParameter"];
+
+pub const SY_CLASS_NAMES : [12]str = ["module", "function", "type", "enum", "variant", "constant", "field", "test", "invariant", "bench", "extern", "variable"];
+
+/// The t27 construct each class comes from, for the printed matrix.
+pub const SY_CLASS_FROM : [12]str = ["module M;", "fn", "struct", "enum", "enum member", "const", "struct field", "test", "invariant", "bench", "fn with @extern", "var"];
+
+pub fn sy_kind_of_class(c: u8) -> u8 {
+    if (c >= DC_COUNT) { return 0; }
+    return SY_CLASS_KIND[c as usize];
+}
+
+pub fn sy_kind_name(k: u8) -> []const u8 {
+    if (k >= 27) { return SY_KIND_NAMES[0]; }
+    return SY_KIND_NAMES[k as usize];
+}
+
+pub fn sy_class_name(c: u8) -> []const u8 {
+    if (c >= DC_COUNT) { return "unknown"; }
+    return SY_CLASS_NAMES[c as usize];
+}
+
+/// The class of an analysis item kind (I_*); DC_COUNT for a value that is no declaration.
+pub fn sy_class_of_item(ik: u8, is_extern: bool) -> u8 {
+    if (ik == I_MODULE) { return DC_MODULE; }
+    if (ik == I_FN) {
+        if (is_extern) { return DC_EXTERN; }
+        return DC_FUNCTION;
+    }
+    if (ik == I_STRUCT) { return DC_TYPE; }
+    if (ik == I_ENUM) { return DC_ENUM; }
+    if (ik == I_CONST) { return DC_CONSTANT; }
+    if (ik == I_VAR) { return DC_VAR; }
+    if (ik == I_TEST) { return DC_TEST; }
+    if (ik == I_INVARIANT) { return DC_INVARIANT; }
+    if (ik == I_BENCH) { return DC_BENCH; }
+    if (ik == I_FIELD) { return DC_FIELD; }
+    if (ik == I_VARIANT) { return DC_VARIANT; }
+    return DC_COUNT;
+}
+
+/// The matrix as a markdown table, appended to dst at w0 (the doctor / matrix command prints it).
+pub fn sy_matrix(dst: []u8, w0: usize) -> usize {
+    var w : usize = jw_str(dst, w0, "| declaration | t27 construct | SymbolKind | wire |\x0a|---|---|---|---|\x0a");
+    var c : u8 = 0;
+    while (c < DC_COUNT) {
+        w = jw_str(dst, w, "| ");
+        w = jw_str(dst, w, sy_class_name(c));
+        w = jw_str(dst, w, " | ");
+        w = jw_str(dst, w, SY_CLASS_FROM[c as usize]);
+        w = jw_str(dst, w, " | ");
+        w = jw_str(dst, w, sy_kind_name(sy_kind_of_class(c)));
+        w = jw_str(dst, w, " | ");
+        w = jw_uint(dst, w, sy_kind_of_class(c) as u64);
+        w = jw_str(dst, w, " |\x0a");
+        c += 1;
+    }
+    return w;
+}
+
+// ============================================================================
+// Client capabilities: which kinds and tags the client reads (FR-002, FR-004)
+// ============================================================================
+
+/// 2^k as a u64 (k up to 63); the kind masks are sums of these.
+pub fn sy_pow2(k: u32) -> u64 {
+    var r : u64 = 1;
+    var n : u32 = 0;
+    while (n < k) {
+        r = r * 2;
+        n += 1;
+    }
+    return r;
+}
+
+pub fn sy_has_kind(mask: u64, k: u8) -> bool {
+    if (k == 0 or k > 26) { return false; }
+    return (mask / sy_pow2(k as u32)) % 2 == 1;
+}
+
+/// The kind to put on the wire: k itself when the client lists it, else the first of its fallbacks
+/// (Enum -> Class, Method -> Function, Property -> Field -> Variable, ...) that it lists. A client that
+/// lists none of them gets k back unchanged.
+pub fn sy_kind_for(mask: u64, k: u8) -> u8 {
+    var cur : u8 = k;
+    var step : u32 = 0;
+    while (step < 8) {
+        if (sy_has_kind(mask, cur)) { return cur; }
+        if (cur >= 27) { return k; }
+        cur = SY_FALLBACK[cur as usize];
+        step += 1;
+    }
+    return k;
+}
+
+/// What the server needs to know about the client; fill it with sy_client_parse from the initialize params.
+pub const SymClient = struct {
+    hier : bool,
+    doc_dep : bool,
+    ws_dep : bool,
+    ws_resolve : bool,
+    doc_kinds : u64,
+    ws_kinds : u64,
+};
+
+pub fn sy_client_default() -> SymClient {
+    return SymClient{ .hier = false, .doc_dep = false, .ws_dep = false, .ws_resolve = false, .doc_kinds = SY_DEFAULT_KINDS, .ws_kinds = SY_DEFAULT_KINDS };
+}
+
+/// A SymbolKind valueSet array as a bit mask; a missing or empty array means the default kinds.
+fn sy_kinds_from(json: []const u8, arr: i64) -> u64 {
+    if (arr == NO_SPAN or kind(json, arr) != J_ARRAY) { return SY_DEFAULT_KINDS; }
+    const n : u32 = arr_len(json, arr);
+    var m : u64 = 0;
+    var i : u32 = 0;
+    while (i < n) {
+        const e : i64 = arr_at(json, arr, i);
+        if (e != NO_SPAN and kind(json, e) == J_NUMBER) {
+            const v : i64 = num_i64(json, e);
+            if (v >= 1 and v <= 26) {
+                const bit : u64 = sy_pow2(v as u32);
+                if ((m / bit) % 2 == 0) { m += bit; }
+            }
+        }
+        i += 1;
+    }
+    if (m == 0) { return SY_DEFAULT_KINDS; }
+    return m;
+}
+
+/// Does the array hold the number v?
+fn sy_arr_has_num(json: []const u8, arr: i64, v: i64) -> bool {
+    if (arr == NO_SPAN or kind(json, arr) != J_ARRAY) { return false; }
+    const n : u32 = arr_len(json, arr);
+    var i : u32 = 0;
+    while (i < n) {
+        const e : i64 = arr_at(json, arr, i);
+        if (e != NO_SPAN and kind(json, e) == J_NUMBER and num_i64(json, e) == v) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+/// Does the array hold the string want?
+fn sy_arr_has_str(json: []const u8, arr: i64, want: []const u8) -> bool {
+    if (arr == NO_SPAN or kind(json, arr) != J_ARRAY) { return false; }
+    const n : u32 = arr_len(json, arr);
+    var i : u32 = 0;
+    while (i < n) {
+        const e : i64 = arr_at(json, arr, i);
+        if (e != NO_SPAN and kind(json, e) == J_STRING and str_len(json, e) == want.len) {
+            var k : u32 = 0;
+            while (k < want.len and str_byte(json, e, k) == want[k]) {
+                k += 1;
+            }
+            if (k == want.len) { return true; }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Read the symbol capabilities from the initialize params (or from the capabilities object itself).
+pub fn sy_client_parse(json: []const u8) -> SymClient {
+    var c : SymClient = sy_client_default();
+    var top : i64 = root(json);
+    const caps : i64 = obj_get(json, top, "capabilities");
+    if (caps != NO_SPAN) { top = caps; }
+    const doc : i64 = obj_get(json, obj_get(json, top, "textDocument"), "documentSymbol");
+    const ws : i64 = obj_get(json, obj_get(json, top, "workspace"), "symbol");
+    c.hier = is_true(json, obj_get(json, doc, "hierarchicalDocumentSymbolSupport"));
+    c.doc_kinds = sy_kinds_from(json, obj_get(json, obj_get(json, doc, "symbolKind"), "valueSet"));
+    c.doc_dep = sy_arr_has_num(json, obj_get(json, obj_get(json, doc, "tagSupport"), "valueSet"), 1);
+    c.ws_kinds = sy_kinds_from(json, obj_get(json, obj_get(json, ws, "symbolKind"), "valueSet"));
+    c.ws_dep = sy_arr_has_num(json, obj_get(json, obj_get(json, ws, "tagSupport"), "valueSet"), 1);
+    c.ws_resolve = sy_arr_has_str(json, obj_get(json, obj_get(json, ws, "resolveSupport"), "properties"), "location.range");
+    return c;
+}
+
+// ============================================================================
+// Item facts: deprecation, extern, detail, location range
+// ============================================================================
+
+fn sy_lower(c: u8) -> u8 {
+    if (c >= 65 and c <= 90) { return c + 32; }
+    return c;
+}
+
+/// Index of the first occurrence of needle in hay (ASCII case-folded when ci), or -1.
+fn sy_find(hay: []const u8, needle: []const u8, ci: bool) -> i32 {
+    if (needle.len == 0) { return 0; }
+    if (needle.len > hay.len) { return -1; }
+    var i : usize = 0;
+    while (i + needle.len <= hay.len) {
+        var j : usize = 0;
+        var ok : bool = true;
+        while (j < needle.len and ok) {
+            var a : u8 = hay[i + j];
+            var b : u8 = needle[j];
+            if (ci) {
+                a = sy_lower(a);
+                b = sy_lower(b);
+            }
+            if (a != b) { ok = false; } else { j += 1; }
+        }
+        if (ok) { return i as i32; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn sy_tok_is(s: *const Snapshot, text: []const u8, j: u32, want: []const u8) -> bool {
+    if (j >= token_count(s)) { return false; }
+    return std.mem.eql(u8, token_text(s, text, j), want);
+}
+
+/// t27 has no deprecation syntax: an item is deprecated when the `///` doc comment block directly
+/// before it says so (the convention diagnostics.t27 uses for its Deprecated hint).
+fn sy_doc_deprecated(s: *const Snapshot, text: []const u8, first: u32) -> bool {
+    var j : u32 = first;
+    while (j > 0) {
+        j -= 1;
+        if (token_kind(s, j) != K_COMMENT) { return false; }
+        const t : []const u8 = token_text(s, text, j);
+        if (t.len >= 3 and t[0] == 47 and t[1] == 47 and t[2] == 47) {
+            if (sy_find(t, "deprecated", false) >= 0 or sy_find(t, "Deprecated", false) >= 0) { return true; }
+        }
+    }
+    return false;
+}
+
+/// A fn whose tokens hold the `@extern` builtin is a host-provided declaration.
+fn sy_is_extern(s: *const Snapshot, text: []const u8, i: u32) -> bool {
+    if (item_kind(s, i) != I_FN) { return false; }
+    var j : u32 = s.it_first[i];
+    const e : u32 = s.it_last[i];
+    while (j <= e and j < token_count(s)) {
+        if (token_kind(s, j) == K_BUILTIN and sy_tok_is(s, text, j, "@extern")) { return true; }
+        j += 1;
+    }
+    return false;
+}
+
+/// SYF_* flags of item i.
+pub fn sy_flags(s: *const Snapshot, text: []const u8, i: u32) -> u8 {
+    var f : u8 = 0;
+    if (i >= item_count(s) or s.it_nfirst[i] == NONE) { return 0; }
+    if (sy_doc_deprecated(s, text, s.it_first[i])) { f = f | SYF_DEPRECATED; }
+    if (sy_is_extern(s, text, i)) { f = f | SYF_EXTERN; }
+    return f;
+}
+
+/// Is item i listed at all: a declaration kind with a non-empty name?
+fn sy_listed(s: *const Snapshot, text: []const u8, i: u32) -> bool {
+    const k : u8 = item_kind(s, i);
+    if (k < 1 or k > 11) { return false; }
+    return item_name(s, text, i).len > 0;
+}
+
+/// Is item i a listed item whose parent (if any) is listed as well?
+fn sy_visible(s: *const Snapshot, text: []const u8, i: u32) -> bool {
+    if (sy_listed(s, text, i) == false) { return false; }
+    const p : u32 = item_parent(s, i);
+    if (p == NONE) { return true; }
+    return sy_listed(s, text, p);
+}
+
+pub const SY_DETAIL_CAP : usize = 160;
+/// Bytes a caller must give sy_detail: the cap plus the ellipsis.
+pub const SY_DETAIL_BUF : usize = 168;
+
+fn sy_pack(lo: u32, hi: u32) -> u64 {
+    return (lo as u64) * 4294967296 + (hi as u64);
+}
+
+/// Skip a bracket group: j itself, or the index of the token that closes the group j opens.
+fn sy_skip_group(s: *const Snapshot, j: u32) -> u32 {
+    const k : u8 = token_kind(s, j);
+    if (k == K_LPAREN or k == K_LBRACKET or k == K_LBRACE) {
+        const m : u32 = token_match(s, j);
+        if (m != NONE and m > j) { return m; }
+    }
+    return j;
+}
+
+/// Does token j end the part of the declaration the detail shows? mode 0: a fn header (up to `{` or
+/// `;`), 1: a type annotation (up to `=` or `;`), 2: a member tail (up to `,`, `;` or `}`).
+fn sy_stops(s: *const Snapshot, text: []const u8, j: u32, mode: u32) -> bool {
+    const k : u8 = token_kind(s, j);
+    if (k == K_SEMI) { return true; }
+    if (mode == 0) { return k == K_LBRACE; }
+    if (mode == 1) { return sy_tok_is(s, text, j, "="); }
+    return k == K_RBRACE or sy_tok_is(s, text, j, ",");
+}
+
+/// Byte span (lo, hi packed, see sy_pack) of the tokens from a up to the first stop at bracket depth
+/// 0, never past token `last`; 0 when there are none.
+fn sy_span_from(s: *const Snapshot, text: []const u8, a: u32, last: u32, mode: u32) -> u64 {
+    var j : u32 = a;
+    var e : u32 = a;
+    while (j <= last and j < token_count(s)) {
+        if (sy_stops(s, text, j, mode)) { break; }
+        j = sy_skip_group(s, j);
+        j += 1;
+        e = j;
+    }
+    if (e <= a or e > token_count(s)) { return 0; }
+    return sy_pack(s.tk_start[a], s.tk_end[e - 1]);
+}
+
+/// text[lo .. hi] with every run of white space turned into one space, cut at SY_DETAIL_CAP bytes
+/// (on a character boundary) with an ellipsis; returns the byte count written into buf.
+fn sy_collapse(text: []const u8, lo: usize, hi: usize, buf: []u8) -> usize {
+    var w : usize = 0;
+    var p : usize = lo;
+    var gap : bool = false;
+    while (p < hi and p < text.len) {
+        const c : u8 = text[p];
+        if (c == 32 or c == 9 or c == 10 or c == 13) {
+            gap = true;
+        } else {
+            if (gap and w > 0) {
+                w = jw_byte(buf, w, 32);
+            }
+            gap = false;
+            if (w >= SY_DETAIL_CAP) {
+                if (c >= 128 and c < 192) {
+                    while (w > 0 and buf[w - 1] >= 128 and buf[w - 1] < 192) {
+                        w -= 1;
+                    }
+                    if (w > 0 and buf[w - 1] >= 192) { w -= 1; }
+                }
+                return jw_str(buf, w, "...");
+            }
+            w = jw_byte(buf, w, c);
+        }
+        p += 1;
+    }
+    return w;
+}
+
+/// The signature line of item i, written into buf (SY_DETAIL_BUF bytes); returns its length, 0 for
+/// none. fn: the header after the name `(a: u32) -> u32`; struct: `struct`; enum: `enum(u8)`;
+/// const and var: the annotated type; field: its type; variant: the tail after its name (`= 0`).
+pub fn sy_detail(s: *const Snapshot, text: []const u8, i: u32, buf: []u8) -> usize {
+    if (i >= item_count(s) or s.it_nfirst[i] == NONE) { return 0; }
+    const k : u8 = item_kind(s, i);
+    const nl : u32 = s.it_nlast[i];
+    const last : u32 = s.it_last[i];
+    var sp : u64 = 0;
+    if (k == I_STRUCT) { return jw_str(buf, 0, "struct"); }
+    if (k == I_FN) { sp = sy_span_from(s, text, nl + 1, last, 0); }
+    if (k == I_VARIANT) { sp = sy_span_from(s, text, nl + 1, last, 2); }
+    if (k == I_CONST or k == I_VAR) {
+        if (sy_tok_is(s, text, nl + 1, ":")) { sp = sy_span_from(s, text, nl + 2, last, 1); }
+    }
+    if (k == I_FIELD) {
+        if (sy_tok_is(s, text, nl + 1, ":")) { sp = sy_span_from(s, text, nl + 2, last, 2); }
+    }
+    if (k == I_ENUM) {
+        var j : u32 = nl + 1;
+        while (j <= last and j < token_count(s) and sy_tok_is(s, text, j, "enum") == false) {
+            j += 1;
+        }
+        if (j > last or j >= token_count(s)) { return jw_str(buf, 0, "enum"); }
+        var e : u32 = j;
+        if (j + 1 < token_count(s) and token_kind(s, j + 1) == K_LPAREN) {
+            const m : u32 = token_match(s, j + 1);
+            if (m != NONE and m <= last) { e = m; }
+        }
+        sp = sy_pack(s.tk_start[j], s.tk_end[e]);
+    }
+    return sy_collapse(text, (sp / 4294967296) as usize, (sp % 4294967296) as usize, buf);
+}
+
+/// Where a symbol is located: from the first character of its name to the end of its declaration, so
+/// the cursor lands on the name and `pub` is not part of the range. The whole item when it has no name.
+pub fn sy_loc_range(s: *const Snapshot, text: []const u8, i: u32) -> Range {
+    const full : Range = item_range(s, text, i);
+    if (i >= item_count(s) or s.it_nfirst[i] == NONE) { return full; }
+    const nm : Range = item_name_range(s, text, i);
+    return range_create(nm.start.line, nm.start.character, full.end.line, full.end.character);
+}
+
+// ============================================================================
+// FR-002: documentSymbol, hierarchical and flat
+// ============================================================================
+
+fn sy_pos_lt(a: Position, b: Position) -> bool {
+    if (a.line != b.line) { return a.line < b.line; }
+    return a.character < b.character;
+}
+
+/// Is inner inside outer (the selectionRange rule)?
+fn sy_inside(inner: Range, outer: Range) -> bool {
+    if (sy_pos_lt(inner.start, outer.start)) { return false; }
+    return sy_pos_lt(outer.end, inner.end) == false;
+}
+
+fn sy_put_pos(dst: []u8, w0: usize, p: Position) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"line\":");
+    w = jw_uint(dst, w, p.line as u64);
+    w = jw_str(dst, w, ",\"character\":");
+    w = jw_uint(dst, w, p.character as u64);
+    return jw_byte(dst, w, 125);
+}
+
+/// {"start":{"line":L,"character":C},"end":{...}}
+pub fn sy_put_range(dst: []u8, w0: usize, r: Range) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"start\":");
+    w = sy_put_pos(dst, w, r.start);
+    w = jw_str(dst, w, ",\"end\":");
+    w = sy_put_pos(dst, w, r.end);
+    return jw_byte(dst, w, 125);
+}
+
+/// ,"tags":[1] for a client that reads tags, the legacy ,"deprecated":true for one that does not,
+/// nothing for an item that is not deprecated.
+fn sy_put_flags(dst: []u8, w0: usize, fl: u8, tags: bool) -> usize {
+    if ((fl & SYF_DEPRECATED) == 0) { return w0; }
+    if (tags) { return jw_str(dst, w0, ",\"tags\":[1]"); }
+    return jw_str(dst, w0, ",\"deprecated\":true");
+}
+
+/// The kind on the wire for item i with flags fl, for a client that reads the kinds in mask.
+fn sy_wire_kind(s: *const Snapshot, i: u32, fl: u8, mask: u64) -> u8 {
+    const cls : u8 = sy_class_of_item(item_kind(s, i), (fl & SYF_EXTERN) != 0);
+    return sy_kind_for(mask, sy_kind_of_class(cls));
+}
+
+/// A DocumentSymbol up to (not including) its children and its closing brace.
+fn sy_put_head(dst: []u8, w0: usize, s: *const Snapshot, text: []const u8, i: u32, cli: *const SymClient, rng: Range) -> usize {
+    const fl : u8 = sy_flags(s, text, i);
+    var sel : Range = item_name_range(s, text, i);
+    if (sy_inside(sel, rng) == false) { sel = rng; }
+    var db : [168]u8 = undefined;
+    const dn : usize = sy_detail(s, text, i, &db);
+    var w : usize = jw_str(dst, w0, "{\"name\":");
+    w = jw_string(dst, w, item_name(s, text, i));
+    if (dn > 0) {
+        w = jw_str(dst, w, ",\"detail\":");
+        w = jw_string(dst, w, jw_slice(&db, dn));
+    }
+    w = jw_str(dst, w, ",\"kind\":");
+    w = jw_uint(dst, w, sy_wire_kind(s, i, fl, cli.doc_kinds) as u64);
+    w = sy_put_flags(dst, w, fl, cli.doc_dep);
+    w = jw_str(dst, w, ",\"range\":");
+    w = sy_put_range(dst, w, rng);
+    w = jw_str(dst, w, ",\"selectionRange\":");
+    return sy_put_range(dst, w, sel);
+}
+
+/// The ,"children":[...] of item p (its visible members, which follow it in the snapshot), or nothing.
+fn sy_put_members(dst: []u8, w0: usize, s: *const Snapshot, text: []const u8, p: u32, cli: *const SymClient) -> usize {
+    var w : usize = w0;
+    var first : bool = true;
+    const n : u32 = item_count(s);
+    var j : u32 = p + 1;
+    while (j < n and item_parent(s, j) == p) {
+        if (sy_listed(s, text, j)) {
+            if (first) {
+                w = jw_str(dst, w, ",\"children\":[");
+                first = false;
+            } else {
+                w = jw_byte(dst, w, 44);
+            }
+            w = sy_put_head(dst, w, s, text, j, cli, item_range(s, text, j));
+            w = jw_byte(dst, w, 125);
+        }
+        j += 1;
+    }
+    if (first == false) { w = jw_byte(dst, w, 93); }
+    return w;
+}
+
+/// The first named module declaration at the top level, or NONE.
+pub fn sy_module_item(s: *const Snapshot, text: []const u8) -> u32 {
+    const n : u32 = item_count(s);
+    var i : u32 = 0;
+    while (i < n) {
+        if (item_kind(s, i) == I_MODULE and item_parent(s, i) == NONE and sy_listed(s, text, i)) { return i; }
+        i += 1;
+    }
+    return NONE;
+}
+
+/// The smallest range that holds every listed item: the range of the module root, so that its
+/// children lie inside it.
+fn sy_hull(s: *const Snapshot, text: []const u8) -> Range {
+    const n : u32 = item_count(s);
+    var lo : Position = Position{ .line = 0, .character = 0 };
+    var hi : Position = Position{ .line = 0, .character = 0 };
+    var any : bool = false;
+    var i : u32 = 0;
+    while (i < n) {
+        if (sy_visible(s, text, i)) {
+            const r : Range = item_range(s, text, i);
+            if (any == false or sy_pos_lt(r.start, lo)) { lo = r.start; }
+            if (any == false or sy_pos_lt(hi, r.end)) { hi = r.end; }
+            any = true;
+        }
+        i += 1;
+    }
+    return range_create(lo.line, lo.character, hi.line, hi.character);
+}
+
+/// 0 when the snapshot can answer for this text at this document version, else the JSON-RPC error
+/// code: ContentModified for an empty or stale snapshot, RequestCancelled for a cancelled build.
+/// A truncated snapshot (a very large file) is served: it holds a valid prefix.
+pub fn sy_doc_error(s: *const Snapshot, text: []const u8, version: i64) -> i32 {
+    const st : u32 = snapshot_status(s);
+    if (st == ST_CANCELLED) { return TR_REQUEST_CANCELLED; }
+    if (st != ST_OK and st != ST_TRUNCATED) { return TR_CONTENT_MODIFIED; }
+    if (is_current(s, version) == false or text_matches(s, text) == false) { return TR_CONTENT_MODIFIED; }
+    return 0;
+}
+
+/// documentSymbol result, hierarchical form: a DocumentSymbol[] whose single root is the module (its
+/// children are the other top-level items, each with its members); without a module declaration the
+/// top-level items are the array.
+pub fn sy_doc_hier(dst: []u8, w0: usize, s: *const Snapshot, text: []const u8, cli: *const SymClient) -> usize {
+    var w : usize = jw_byte(dst, w0, 91);
+    const m : u32 = sy_module_item(s, text);
+    const n : u32 = item_count(s);
+    var first : bool = true;
+    if (m != NONE) {
+        w = sy_put_head(dst, w, s, text, m, cli, sy_hull(s, text));
+        w = jw_str(dst, w, ",\"children\":[");
+    }
+    var i : u32 = 0;
+    while (i < n) {
+        if (i != m and item_parent(s, i) == NONE and sy_listed(s, text, i)) {
+            if (first == false) { w = jw_byte(dst, w, 44); }
+            first = false;
+            w = sy_put_head(dst, w, s, text, i, cli, item_range(s, text, i));
+            w = sy_put_members(dst, w, s, text, i, cli);
+            w = jw_byte(dst, w, 125);
+        }
+        i += 1;
+    }
+    if (m != NONE) { w = jw_str(dst, w, "]}"); }
+    return jw_byte(dst, w, 93);
+}
+
+/// The name of the item that contains item i: its parent, else the module (for every item but the
+/// module itself); empty when there is none.
+fn sy_container(s: *const Snapshot, text: []const u8, i: u32, m: u32) -> []const u8 {
+    const p : u32 = item_parent(s, i);
+    if (p != NONE) { return item_name(s, text, p); }
+    if (m != NONE and m != i) { return item_name(s, text, m); }
+    return item_name(s, text, i)[0 .. 0];
+}
+
+/// documentSymbol result, flat form: SymbolInformation[] in source order.
+pub fn sy_doc_flat(dst: []u8, w0: usize, s: *const Snapshot, text: []const u8, uri: []const u8, cli: *const SymClient) -> usize {
+    var w : usize = jw_byte(dst, w0, 91);
+    const m : u32 = sy_module_item(s, text);
+    const n : u32 = item_count(s);
+    var first : bool = true;
+    var i : u32 = 0;
+    while (i < n) {
+        if (sy_visible(s, text, i)) {
+            if (first == false) { w = jw_byte(dst, w, 44); }
+            first = false;
+            const fl : u8 = sy_flags(s, text, i);
+            w = jw_str(dst, w, "{\"name\":");
+            w = jw_string(dst, w, item_name(s, text, i));
+            w = jw_str(dst, w, ",\"kind\":");
+            w = jw_uint(dst, w, sy_wire_kind(s, i, fl, cli.doc_kinds) as u64);
+            w = sy_put_flags(dst, w, fl, cli.doc_dep);
+            w = jw_str(dst, w, ",\"location\":{\"uri\":");
+            w = jw_string(dst, w, uri);
+            w = jw_str(dst, w, ",\"range\":");
+            w = sy_put_range(dst, w, sy_loc_range(s, text, i));
+            w = jw_byte(dst, w, 125);
+            const cn : []const u8 = sy_container(s, text, i, m);
+            if (cn.len > 0) {
+                w = jw_str(dst, w, ",\"containerName\":");
+                w = jw_string(dst, w, cn);
+            }
+            w = jw_byte(dst, w, 125);
+        }
+        i += 1;
+    }
+    return jw_byte(dst, w, 93);
+}
+
+/// The documentSymbol result in the form the client reads.
+pub fn sy_doc_result(dst: []u8, w0: usize, s: *const Snapshot, text: []const u8, uri: []const u8, cli: *const SymClient) -> usize {
+    if (cli.hier) { return sy_doc_hier(dst, w0, s, text, cli); }
+    return sy_doc_flat(dst, w0, s, text, uri, cli);
+}
+
+/// The whole JSON-RPC response written at w0: the result, or an error response (ContentModified for
+/// a stale snapshot, RequestCancelled for a cancelled one, RequestFailed when the result does not fit
+/// out; the error then replaces the partial result).
+pub fn sy_doc_response(out: []u8, w0: usize, id_raw: []const u8, s: *const Snapshot, text: []const u8, uri: []const u8, version: i64, cli: *const SymClient) -> usize {
+    const code : i32 = sy_doc_error(s, text, version);
+    if (code != 0) { return tr_put_error(out, w0, id_raw, code, tr_code_text(code)); }
+    var w : usize = jw_str(out, w0, "{\"jsonrpc\":\"2.0\",\"id\":");
+    w = jw_str(out, w, id_raw);
+    w = jw_str(out, w, ",\"result\":");
+    w = sy_doc_result(out, w, s, text, uri, cli);
+    w = jw_byte(out, w, 125);
+    if (jw_ok(out, w)) { return w; }
+    return tr_put_error(out, w0, id_raw, TR_REQUEST_FAILED, "document symbols do not fit the response buffer");
+}
+
+// ============================================================================
+// FR-003, FR-005: the workspace index. One table of rows copied once from the snapshots; every
+// query reads this table and nothing else (no file is read again).
+// ============================================================================
+
+pub const SY_MAX_UNITS : u32 = 2048;
+pub const SY_MAX_ROWS : u32 = 131072;
+pub const SY_POOL_CAP : u32 = 2097152;
+pub const SY_MAX_USES : u32 = 16384;
+pub const SY_URI_MAX : u32 = 256;
+pub const SY_NAME_MAX : u32 = 255;
+pub const SY_IX_SIZE : u32 = 4096;
+
+/// Unit state bits: live (not removed or replaced), open in the editor, part of the workspace, and
+/// reached from an open file through `use` (set by sy_tab_refresh).
+pub const SY_ST_LIVE : u8 = 1;
+pub const SY_ST_OPEN : u8 = 2;
+pub const SY_ST_WS : u8 = 4;
+pub const SY_ST_REACH : u8 = 8;
+
+/// sy_tab_put results.
+pub const SY_PUT_OK : u32 = 0;
+pub const SY_PUT_FULL : u32 = 1;
+pub const SY_PUT_NOSNAP : u32 = 2;
+pub const SY_PUT_URI : u32 = 3;
+
+/// The index of every file's symbols. A unit is one file; a row is one item of that file's snapshot
+/// (a dead row, r_unit == NONE, is an item that is not listed). Names live in `pool`. Big: keep it as a
+/// module var or on the heap, never on the stack. Fill it with sy_tab_init, then sy_tab_put per file.
+pub const SymTable = struct {
+    r_off : [SY_MAX_ROWS]u32,
+    r_len : [SY_MAX_ROWS]u8,
+    r_cls : [SY_MAX_ROWS]u8,
+    r_flag : [SY_MAX_ROWS]u8,
+    r_unit : [SY_MAX_ROWS]u32,
+    r_cont : [SY_MAX_ROWS]u32,
+    r_l0 : [SY_MAX_ROWS]u32,
+    r_c0 : [SY_MAX_ROWS]u32,
+    r_l1 : [SY_MAX_ROWS]u32,
+    r_c1 : [SY_MAX_ROWS]u32,
+    pool : [SY_POOL_CAP]u8,
+    u_key : [SY_MAX_UNITS]u32,
+    u_state : [SY_MAX_UNITS]u8,
+    u_first : [SY_MAX_UNITS]u32,
+    u_count : [SY_MAX_UNITS]u32,
+    u_ufirst : [SY_MAX_UNITS]u32,
+    u_ucount : [SY_MAX_UNITS]u32,
+    u_uri_len : [SY_MAX_UNITS]u32,
+    u_uri : [524288]u8,
+    ur_hash : [SY_MAX_USES]u32,
+    ix : [SY_IX_SIZE]u32,
+    queue : [SY_MAX_UNITS]u32,
+    n_units : u32,
+    n_rows : u32,
+    pool_used : u32,
+    n_ur : u32,
+    gen : u32,
+    dirty : bool,
+};
+
+pub fn sy_tab_init(t: *SymTable) -> void {
+    t.n_units = 0;
+    t.n_rows = 0;
+    t.pool_used = 0;
+    t.n_ur = 0;
+    t.gen = 0;
+    t.dirty = false;
+    var i : u32 = 0;
+    while (i < SY_IX_SIZE) {
+        t.ix[i] = 0;
+        i += 1;
+    }
+}
+
+/// The key of a file: the module path it answers to, hashed exactly as analysis hashes a `use` line
+/// (`use lsp::schema::Range;` names module lsp::schema). Takes a workspace path or a file uri: the
+/// text after the last `specs/` component (all of it when there is none), without `.t27`, with `/`
+/// written `::`.
+pub fn sy_module_key(path: []const u8) -> u32 {
+    var b : [520]u8 = undefined;
+    var start : usize = 0;
+    var i : usize = 0;
+    while (i + 6 <= path.len) {
+        if ((i == 0 or path[i - 1] == 47) and std.mem.eql(u8, path[i .. i + 6], "specs/")) { start = i + 6; }
+        i += 1;
+    }
+    var end : usize = path.len;
+    if (end >= start + 4 and std.mem.eql(u8, path[end - 4 .. end], ".t27")) { end -= 4; }
+    var w : usize = 0;
+    var p : usize = start;
+    while (p < end) {
+        if (path[p] == 47) {
+            w = jw_str(&b, w, "::");
+        } else {
+            w = jw_byte(&b, w, path[p]);
+        }
+        p += 1;
+    }
+    return text_hash_of(jw_slice(&b, w));
+}
+
+fn sy_ix_add(t: *SymTable, key: u32, slot: u32) -> void {
+    var h : u32 = key % SY_IX_SIZE;
+    while (t.ix[h] != 0) {
+        h = (h + 1) % SY_IX_SIZE;
+    }
+    t.ix[h] = slot + 1;
+}
+
+fn sy_uri_eq(t: *const SymTable, slot: u32, uri: []const u8) -> bool {
+    if ((t.u_uri_len[slot] as usize) != uri.len) { return false; }
+    const base : usize = (slot as usize) * 256;
+    var k : usize = 0;
+    while (k < uri.len) {
+        if (t.u_uri[base + k] != uri[k]) { return false; }
+        k += 1;
+    }
+    return true;
+}
+
+/// The live unit of this uri, or NONE.
+fn sy_find_uri(t: *const SymTable, key: u32, uri: []const u8) -> u32 {
+    var h : u32 = key % SY_IX_SIZE;
+    while (t.ix[h] != 0) {
+        const slot : u32 = t.ix[h] - 1;
+        if ((t.u_state[slot] & SY_ST_LIVE) != 0 and t.u_key[slot] == key and sy_uri_eq(t, slot, uri)) { return slot; }
+        h = (h + 1) % SY_IX_SIZE;
+    }
+    return NONE;
+}
+
+fn sy_name_len(s: *const Snapshot, text: []const u8, i: u32) -> u32 {
+    const n : usize = item_name(s, text, i).len;
+    if (n > SY_NAME_MAX) { return SY_NAME_MAX; }
+    return n as u32;
+}
+
+/// Pool bytes the listed items of s need.
+fn sy_pool_need(s: *const Snapshot, text: []const u8) -> u32 {
+    var need : u32 = 0;
+    const n : u32 = item_count(s);
+    var i : u32 = 0;
+    while (i < n) {
+        if (sy_visible(s, text, i)) { need += sy_name_len(s, text, i); }
+        i += 1;
+    }
+    return need;
+}
+
+fn sy_tab_fits(t: *const SymTable, rows: u32, pool: u32, uses: u32) -> bool {
+    if (t.n_units + 1 > SY_MAX_UNITS) { return false; }
+    if (t.n_rows + rows > SY_MAX_ROWS) { return false; }
+    if (t.pool_used + pool > SY_POOL_CAP) { return false; }
+    return t.n_ur + uses <= SY_MAX_USES;
+}
+
+/// Append one row per item of s, starting at row n_rows, for the unit in `slot`.
+fn sy_fill_rows(t: *SymTable, slot: u32, s: *const Snapshot, text: []const u8) -> void {
+    const rb : u32 = t.n_rows;
+    const n : u32 = item_count(s);
+    const m : u32 = sy_module_item(s, text);
+    var i : u32 = 0;
+    while (i < n) {
+        const r : u32 = rb + i;
+        if (sy_visible(s, text, i)) {
+            const name : []const u8 = item_name(s, text, i);
+            const ln : u32 = sy_name_len(s, text, i);
+            const fl : u8 = sy_flags(s, text, i);
+            const loc : Range = sy_loc_range(s, text, i);
+            const po : u32 = t.pool_used;
+            var k : usize = 0;
+            while (k < ln) {
+                t.pool[(po as usize) + k] = name[k];
+                k += 1;
+            }
+            t.pool_used = po + ln;
+            t.r_off[r] = po;
+            t.r_len[r] = ln as u8;
+            t.r_cls[r] = sy_class_of_item(item_kind(s, i), (fl & SYF_EXTERN) != 0);
+            t.r_flag[r] = fl;
+            t.r_l0[r] = loc.start.line as u32;
+            t.r_c0[r] = loc.start.character as u32;
+            t.r_l1[r] = loc.end.line as u32;
+            t.r_c1[r] = loc.end.character as u32;
+            t.r_unit[r] = slot;
+            const p : u32 = item_parent(s, i);
+            var c : u32 = NONE;
+            if (p != NONE) {
+                c = rb + p;
+            } else if (m != NONE and m != i) {
+                c = rb + m;
+            }
+            t.r_cont[r] = c;
+        } else {
+            t.r_unit[r] = NONE;
+            t.r_len[r] = 0;
+        }
+        i += 1;
+    }
+}
+
+/// Add or replace the file at uri (identity: the uri). open: it is open in the editor; in_ws: it is
+/// part of the workspace. Returns SY_PUT_OK; SY_PUT_NOSNAP for an empty or cancelled snapshot (the
+/// table is unchanged); SY_PUT_URI for an empty or over-long uri (unchanged); SY_PUT_FULL when a
+/// capacity is exhausted even after compaction (the previous version of that file is gone).
+pub fn sy_tab_put(t: *SymTable, uri: []const u8, open: bool, in_ws: bool, s: *const Snapshot, text: []const u8) -> u32 {
+    const st : u32 = snapshot_status(s);
+    if (st == ST_EMPTY or st == ST_CANCELLED) { return SY_PUT_NOSNAP; }
+    if (uri.len == 0 or uri.len > SY_URI_MAX) { return SY_PUT_URI; }
+    const key : u32 = sy_module_key(uri);
+    const old : u32 = sy_find_uri(t, key, uri);
+    if (old != NONE) { t.u_state[old] = 0; }
+    t.dirty = true;
+    const need_rows : u32 = item_count(s);
+    const need_pool : u32 = sy_pool_need(s, text);
+    const need_ur : u32 = use_count(s);
+    if (sy_tab_fits(t, need_rows, need_pool, need_ur) == false) {
+        sy_tab_compact(t);
+        if (sy_tab_fits(t, need_rows, need_pool, need_ur) == false) { return SY_PUT_FULL; }
+    }
+    const slot : u32 = t.n_units;
+    var state : u8 = SY_ST_LIVE;
+    if (open) { state = state | SY_ST_OPEN; }
+    if (in_ws) { state = state | SY_ST_WS; }
+    t.u_key[slot] = key;
+    t.u_state[slot] = state;
+    t.u_first[slot] = t.n_rows;
+    t.u_count[slot] = need_rows;
+    t.u_ufirst[slot] = t.n_ur;
+    t.u_ucount[slot] = need_ur;
+    t.u_uri_len[slot] = uri.len as u32;
+    const base : usize = (slot as usize) * 256;
+    var k : usize = 0;
+    while (k < uri.len) {
+        t.u_uri[base + k] = uri[k];
+        k += 1;
+    }
+    sy_fill_rows(t, slot, s, text);
+    var u : u32 = 0;
+    while (u < need_ur) {
+        t.ur_hash[t.n_ur + u] = text_hash_of(use_module(s, text, u));
+        u += 1;
+    }
+    t.n_units = slot + 1;
+    t.n_rows += need_rows;
+    t.n_ur += need_ur;
+    sy_ix_add(t, key, slot);
+    return SY_PUT_OK;
+}
+
+/// Drop the file at uri; false when it is not in the table.
+pub fn sy_tab_remove(t: *SymTable, uri: []const u8) -> bool {
+    const slot : u32 = sy_find_uri(t, sy_module_key(uri), uri);
+    if (slot == NONE) { return false; }
+    t.u_state[slot] = 0;
+    t.dirty = true;
+    return true;
+}
+
+/// The file was opened or closed in the editor (the roots of the use closure); false when unknown.
+pub fn sy_tab_set_open(t: *SymTable, uri: []const u8, open: bool) -> bool {
+    const slot : u32 = sy_find_uri(t, sy_module_key(uri), uri);
+    if (slot == NONE) { return false; }
+    var st : u8 = t.u_state[slot] & (SY_ST_LIVE | SY_ST_WS | SY_ST_REACH);
+    if (open) { st = st | SY_ST_OPEN; }
+    t.u_state[slot] = st;
+    t.dirty = true;
+    return true;
+}
+
+pub fn sy_tab_has(t: *const SymTable, uri: []const u8) -> bool {
+    return sy_find_uri(t, sy_module_key(uri), uri) != NONE;
+}
+
+/// Live units.
+pub fn sy_tab_units(t: *const SymTable) -> u32 {
+    var n : u32 = 0;
+    var u : u32 = 0;
+    while (u < t.n_units) {
+        if ((t.u_state[u] & SY_ST_LIVE) != 0) { n += 1; }
+        u += 1;
+    }
+    return n;
+}
+
+/// Listed rows of live units.
+pub fn sy_tab_rows(t: *const SymTable) -> u32 {
+    var n : u32 = 0;
+    var r : u32 = 0;
+    while (r < t.n_rows) {
+        const u : u32 = t.r_unit[r];
+        if (u != NONE and (t.u_state[u] & SY_ST_LIVE) != 0) { n += 1; }
+        r += 1;
+    }
+    return n;
+}
+
+/// Counts compactions; a resolve handle from an earlier generation is refused.
+pub fn sy_tab_gen(t: *const SymTable) -> u32 {
+    return t.gen;
+}
+
+/// Squeeze out the dead units, rows, names and use rows (in place, order kept), renumber the slots
+/// and rebuild the index. Bumps the generation: handles given out before are stale.
+pub fn sy_tab_compact(t: *SymTable) -> void {
+    var ns : u32 = 0;
+    var nr : u32 = 0;
+    var np : u32 = 0;
+    var nu : u32 = 0;
+    var o : u32 = 0;
+    while (o < t.n_units) {
+        if ((t.u_state[o] & SY_ST_LIVE) != 0) {
+            const of : u32 = t.u_first[o];
+            const cnt : u32 = t.u_count[o];
+            var r : u32 = 0;
+            while (r < cnt) {
+                const src : u32 = of + r;
+                const dst : u32 = nr + r;
+                const live : bool = t.r_unit[src] != NONE;
+                if (live) {
+                    const off : u32 = t.r_off[src];
+                    const ln : u32 = t.r_len[src] as u32;
+                    const cls : u8 = t.r_cls[src];
+                    const fl : u8 = t.r_flag[src];
+                    const cont : u32 = t.r_cont[src];
+                    const l0 : u32 = t.r_l0[src];
+                    const c0 : u32 = t.r_c0[src];
+                    const l1 : u32 = t.r_l1[src];
+                    const c1 : u32 = t.r_c1[src];
+                    var k : u32 = 0;
+                    while (k < ln) {
+                        t.pool[np + k] = t.pool[off + k];
+                        k += 1;
+                    }
+                    t.r_off[dst] = np;
+                    t.r_len[dst] = ln as u8;
+                    t.r_cls[dst] = cls;
+                    t.r_flag[dst] = fl;
+                    t.r_l0[dst] = l0;
+                    t.r_c0[dst] = c0;
+                    t.r_l1[dst] = l1;
+                    t.r_c1[dst] = c1;
+                    t.r_unit[dst] = ns;
+                    if (cont == NONE) {
+                        t.r_cont[dst] = NONE;
+                    } else {
+                        t.r_cont[dst] = nr + (cont - of);
+                    }
+                    np += ln;
+                } else {
+                    t.r_unit[dst] = NONE;
+                    t.r_len[dst] = 0;
+                }
+                r += 1;
+            }
+            const uf : u32 = t.u_ufirst[o];
+            const uc : u32 = t.u_ucount[o];
+            var j : u32 = 0;
+            while (j < uc) {
+                t.ur_hash[nu + j] = t.ur_hash[uf + j];
+                j += 1;
+            }
+            const ul : u32 = t.u_uri_len[o];
+            if (ns != o) {
+                var b : u32 = 0;
+                while (b < ul) {
+                    t.u_uri[ns * 256 + b] = t.u_uri[o * 256 + b];
+                    b += 1;
+                }
+            }
+            t.u_key[ns] = t.u_key[o];
+            t.u_state[ns] = t.u_state[o] & (SY_ST_LIVE | SY_ST_OPEN | SY_ST_WS);
+            t.u_first[ns] = nr;
+            t.u_count[ns] = cnt;
+            t.u_ufirst[ns] = nu;
+            t.u_ucount[ns] = uc;
+            t.u_uri_len[ns] = ul;
+            nr += cnt;
+            nu += uc;
+            ns += 1;
+        }
+        o += 1;
+    }
+    t.n_units = ns;
+    t.n_rows = nr;
+    t.pool_used = np;
+    t.n_ur = nu;
+    t.gen += 1;
+    t.dirty = true;
+    var i : u32 = 0;
+    while (i < SY_IX_SIZE) {
+        t.ix[i] = 0;
+        i += 1;
+    }
+    var s : u32 = 0;
+    while (s < ns) {
+        sy_ix_add(t, t.u_key[s], s);
+        s += 1;
+    }
+}
+
+/// Recompute the use closure: every live unit reached from an open unit through `use` lines, by
+/// module path, transitively. Runs on its own before a search when the table changed.
+pub fn sy_tab_refresh(t: *SymTable) -> void {
+    var qn : u32 = 0;
+    var qh : u32 = 0;
+    var u : u32 = 0;
+    while (u < t.n_units) {
+        t.u_state[u] = t.u_state[u] & (SY_ST_LIVE | SY_ST_OPEN | SY_ST_WS);
+        u += 1;
+    }
+    u = 0;
+    while (u < t.n_units) {
+        const st : u8 = t.u_state[u];
+        if ((st & SY_ST_LIVE) != 0 and (st & SY_ST_OPEN) != 0) {
+            t.u_state[u] = st | SY_ST_REACH;
+            t.queue[qn] = u;
+            qn += 1;
+        }
+        u += 1;
+    }
+    while (qh < qn) {
+        const cur : u32 = t.queue[qh];
+        qh += 1;
+        const uf : u32 = t.u_ufirst[cur];
+        const uc : u32 = t.u_ucount[cur];
+        var j : u32 = 0;
+        while (j < uc) {
+            const hh : u32 = t.ur_hash[uf + j];
+            var p : u32 = hh % SY_IX_SIZE;
+            while (t.ix[p] != 0) {
+                const sl : u32 = t.ix[p] - 1;
+                const sst : u8 = t.u_state[sl];
+                if ((sst & SY_ST_LIVE) != 0 and (sst & SY_ST_REACH) == 0 and t.u_key[sl] == hh) {
+                    t.u_state[sl] = sst | SY_ST_REACH;
+                    t.queue[qn] = sl;
+                    qn += 1;
+                }
+                p = (p + 1) % SY_IX_SIZE;
+            }
+            j += 1;
+        }
+    }
+    t.dirty = false;
+}
+
+// ---- row accessors ---------------------------------------------------------
+
+pub fn sy_row_live(t: *const SymTable, r: u32) -> bool {
+    if (r >= t.n_rows) { return false; }
+    const u : u32 = t.r_unit[r];
+    return u != NONE and (t.u_state[u] & SY_ST_LIVE) != 0;
+}
+
+pub fn sy_row_name(t: *const SymTable, r: u32) -> []const u8 {
+    const off : usize = t.r_off[r] as usize;
+    return t.pool[off .. off + (t.r_len[r] as usize)];
+}
+
+pub fn sy_row_class(t: *const SymTable, r: u32) -> u8 {
+    return t.r_cls[r];
+}
+
+pub fn sy_row_kind(t: *const SymTable, r: u32) -> u8 {
+    return sy_kind_of_class(t.r_cls[r]);
+}
+
+pub fn sy_row_flags(t: *const SymTable, r: u32) -> u8 {
+    return t.r_flag[r];
+}
+
+pub fn sy_row_uri(t: *const SymTable, r: u32) -> []const u8 {
+    const base : usize = (t.r_unit[r] as usize) * 256;
+    return t.u_uri[base .. base + (t.u_uri_len[t.r_unit[r]] as usize)];
+}
+
+/// The name of the symbol that contains row r (its parent, else the module); empty when none.
+pub fn sy_row_container(t: *const SymTable, r: u32) -> []const u8 {
+    const c : u32 = t.r_cont[r];
+    if (c == NONE) { return sy_row_name(t, r)[0 .. 0]; }
+    return sy_row_name(t, c);
+}
+
+pub fn sy_row_range(t: *const SymTable, r: u32) -> Range {
+    return range_create(t.r_l0[r] as usize, t.r_c0[r] as usize, t.r_l1[r] as usize, t.r_c1[r] as usize);
+}
+
+// ============================================================================
+// FR-003: matchers, ranking, the limit and the scope
+// ============================================================================
+
+pub const SY_M_EXACT : u32 = 0;
+pub const SY_M_PREFIX : u32 = 1;
+pub const SY_M_FUZZY : u32 = 2;
+pub const SY_M_CASE : u32 = 3;
+pub const SY_S_WORKSPACE : u32 = 0;
+pub const SY_S_CLOSURE : u32 = 1;
+pub const SY_LIMIT_DEFAULT : u32 = 100;
+pub const SY_LIMIT_MAX : u32 = 1000;
+
+/// The matcher / scope for a config value (workspaceSymbol.matcher, workspaceSymbol.scope); the
+/// default (fuzzy, workspace) for a name it does not know.
+pub fn sy_matcher_from_name(name: []const u8) -> u32 {
+    if (std.mem.eql(u8, name, "exact")) { return SY_M_EXACT; }
+    if (std.mem.eql(u8, name, "prefix")) { return SY_M_PREFIX; }
+    if (std.mem.eql(u8, name, "case-sensitive")) { return SY_M_CASE; }
+    return SY_M_FUZZY;
+}
+
+pub fn sy_scope_from_name(name: []const u8) -> u32 {
+    if (std.mem.eql(u8, name, "closure")) { return SY_S_CLOSURE; }
+    return SY_S_WORKSPACE;
+}
+
+fn sy_eq(a: []const u8, b: []const u8, ci: bool) -> bool {
+    if (a.len != b.len) { return false; }
+    var i : usize = 0;
+    while (i < a.len) {
+        var x : u8 = a[i];
+        var y : u8 = b[i];
+        if (ci) {
+            x = sy_lower(x);
+            y = sy_lower(y);
+        }
+        if (x != y) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn sy_starts(a: []const u8, q: []const u8, ci: bool) -> bool {
+    if (q.len > a.len) { return false; }
+    return sy_eq(a[0 .. q.len], q, ci);
+}
+
+/// How far apart the letters of q sit when q is matched, left to right from the first letter that
+/// fits, as a subsequence of name (span of the match minus q.len; 0 = contiguous); -1 when q is not
+/// a subsequence of name.
+fn sy_subseq(name: []const u8, q: []const u8, ci: bool) -> i32 {
+    var qi : usize = 0;
+    var first : usize = 0;
+    var last : usize = 0;
+    var i : usize = 0;
+    while (i < name.len and qi < q.len) {
+        var x : u8 = name[i];
+        var y : u8 = q[qi];
+        if (ci) {
+            x = sy_lower(x);
+            y = sy_lower(y);
+        }
+        if (x == y) {
+            if (qi == 0) { first = i; }
+            last = i;
+            qi += 1;
+        }
+        i += 1;
+    }
+    if (qi < q.len) { return -1; }
+    return (last - first + 1 - q.len) as i32;
+}
+
+/// The score of name for query q, or -1 when it does not match. Lower is better; score = rank * 4096
+/// + span. Ranks: 0 exact, 1 exact ignoring case, 2 prefix, 3 prefix ignoring case, 4 substring
+/// (span = where it starts), 5 subsequence (span = how spread out). exact allows ranks 0-1, prefix
+/// 0-3, fuzzy all of them, case-sensitive ranks 0, 2, 4 and 5 compared byte for byte. An empty query
+/// matches everything with rank 3.
+pub fn sy_match(name: []const u8, q: []const u8, matcher: u32) -> i32 {
+    if (q.len == 0) { return 12288; }
+    if (q.len > name.len) { return -1; }
+    if (matcher == SY_M_EXACT) {
+        if (sy_eq(name, q, false)) { return 0; }
+        if (sy_eq(name, q, true)) { return 4096; }
+        return -1;
+    }
+    if (matcher == SY_M_PREFIX) {
+        if (sy_eq(name, q, false)) { return 0; }
+        if (sy_eq(name, q, true)) { return 4096; }
+        if (sy_starts(name, q, false)) { return 8192; }
+        if (sy_starts(name, q, true)) { return 12288; }
+        return -1;
+    }
+    const fz : bool = matcher != SY_M_CASE;
+    if (sy_eq(name, q, false)) { return 0; }
+    if (fz and sy_eq(name, q, true)) { return 4096; }
+    if (sy_starts(name, q, false)) { return 8192; }
+    if (fz and sy_starts(name, q, true)) { return 12288; }
+    const f : i32 = sy_find(name, q, fz);
+    if (f >= 0) { return 16384 + f; }
+    const g : i32 = sy_subseq(name, q, fz);
+    if (g >= 0) { return 20480 + g; }
+    return -1;
+}
+
+/// The result of a search: n keys in best-first order. key = score * 2^48 + name length * 2^32 + row,
+/// so the best score wins, then the shorter name, then the earlier row.
+pub const SymHits = struct {
+    n : u32,
+    key : [1000]u64,
+};
+
+pub fn sy_hit_row(h: *const SymHits, i: u32) -> u32 {
+    return (h.key[i] % 4294967296) as u32;
+}
+
+pub fn sy_hit_score(h: *const SymHits, i: u32) -> u32 {
+    return (h.key[i] / 281474976710656) as u32;
+}
+
+/// The rank (0-5, see sy_match) of hit i.
+pub fn sy_hit_rank(h: *const SymHits, i: u32) -> u32 {
+    return sy_hit_score(h, i) / 4096;
+}
+
+/// Insert key into the sorted top-lim list; a key worse than a full list's last is dropped.
+fn sy_hits_add(h: *SymHits, key: u64, lim: u32) -> void {
+    var n : u32 = h.n;
+    if (n >= lim) {
+        if (key >= h.key[n - 1]) { return; }
+        n = lim - 1;
+    }
+    var p : u32 = n;
+    while (p > 0 and h.key[p - 1] > key) {
+        h.key[p] = h.key[p - 1];
+        p -= 1;
+    }
+    h.key[p] = key;
+    h.n = n + 1;
+}
+
+/// workspace/symbol: the best `limit` rows of t for query q (limit 0 = 100, at most 1000). scope
+/// SY_S_WORKSPACE searches the workspace files, SY_S_CLOSURE those plus every file the open files
+/// reach through `use`. Returns the number of hits, also in h.n.
+pub fn sy_search(t: *SymTable, h: *SymHits, q: []const u8, matcher: u32, limit: u32, scope: u32) -> u32 {
+    var lim : u32 = limit;
+    if (lim == 0) { lim = SY_LIMIT_DEFAULT; }
+    if (lim > SY_LIMIT_MAX) { lim = SY_LIMIT_MAX; }
+    if (t.dirty) { sy_tab_refresh(t); }
+    var want : u8 = SY_ST_WS;
+    if (scope == SY_S_CLOSURE) { want = SY_ST_WS | SY_ST_REACH; }
+    h.n = 0;
+    var r : u32 = 0;
+    while (r < t.n_rows) {
+        const u : u32 = t.r_unit[r];
+        if (u != NONE) {
+            const st : u8 = t.u_state[u];
+            if ((st & SY_ST_LIVE) != 0 and (st & want) != 0) {
+                const off : usize = t.r_off[r] as usize;
+                const ln : usize = t.r_len[r] as usize;
+                const sc : i32 = sy_match(t.pool[off .. off + ln], q, matcher);
+                if (sc >= 0) {
+                    const key : u64 = (sc as u64) * 281474976710656 + (ln as u64) * 4294967296 + (r as u64);
+                    sy_hits_add(h, key, lim);
+                }
+            }
+        }
+        r += 1;
+    }
+    return h.n;
+}
+
+// ============================================================================
+// FR-003, FR-004: workspace/symbol and workspaceSymbol/resolve on the wire
+// ============================================================================
+
+/// How one workspace/symbol request searches (the settings workspaceSymbol.matcher / .scope / .limit).
+pub const SymQuery = struct {
+    matcher : u32,
+    scope : u32,
+    limit : u32,
+};
+
+pub fn sy_query_default() -> SymQuery {
+    return SymQuery{ .matcher = SY_M_FUZZY, .scope = SY_S_WORKSPACE, .limit = SY_LIMIT_DEFAULT };
+}
+
+/// The `query` string of workspace/symbol params, copied into qbuf (cut at its size); its length, or -1
+/// when the params carry no string query.
+pub fn sy_query_parse(json: []const u8, qbuf: []u8) -> i32 {
+    const sp : i64 = obj_get(json, root(json), "query");
+    if (sp == NO_SPAN or kind(json, sp) != J_STRING) { return -1; }
+    var n : u32 = str_len(json, sp);
+    if ((n as usize) > qbuf.len) { n = qbuf.len as u32; }
+    var k : u32 = 0;
+    while (k < n) {
+        qbuf[k] = str_byte(json, sp, k);
+        k += 1;
+    }
+    return n as i32;
+}
+
+/// One WorkspaceSymbol for row r. full: the location carries the range (the SymbolInformation form
+/// for clients that cannot resolve); otherwise it is the uri alone plus a `data` handle
+/// {s: unit, i: item, g: generation, h: name hash} that workspaceSymbol/resolve turns into the range.
+pub fn sy_ws_symbol(dst: []u8, w0: usize, t: *const SymTable, r: u32, cli: *const SymClient, full: bool) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"name\":");
+    w = jw_string(dst, w, sy_row_name(t, r));
+    w = jw_str(dst, w, ",\"kind\":");
+    w = jw_uint(dst, w, sy_kind_for(cli.ws_kinds, sy_row_kind(t, r)) as u64);
+    w = sy_put_flags(dst, w, t.r_flag[r], cli.ws_dep);
+    const cn : []const u8 = sy_row_container(t, r);
+    if (cn.len > 0) {
+        w = jw_str(dst, w, ",\"containerName\":");
+        w = jw_string(dst, w, cn);
+    }
+    w = jw_str(dst, w, ",\"location\":{\"uri\":");
+    w = jw_string(dst, w, sy_row_uri(t, r));
+    if (full) {
+        w = jw_str(dst, w, ",\"range\":");
+        w = sy_put_range(dst, w, sy_row_range(t, r));
+    }
+    w = jw_byte(dst, w, 125);
+    if (full == false) {
+        const u : u32 = t.r_unit[r];
+        w = jw_str(dst, w, ",\"data\":{\"s\":");
+        w = jw_uint(dst, w, u as u64);
+        w = jw_str(dst, w, ",\"i\":");
+        w = jw_uint(dst, w, (r - t.u_first[u]) as u64);
+        w = jw_str(dst, w, ",\"g\":");
+        w = jw_uint(dst, w, t.gen as u64);
+        w = jw_str(dst, w, ",\"h\":");
+        w = jw_uint(dst, w, text_hash_of(sy_row_name(t, r)) as u64);
+        w = jw_byte(dst, w, 125);
+    }
+    return jw_byte(dst, w, 125);
+}
+
+/// The workspace/symbol result for the hits in h: a WorkspaceSymbol[] without ranges (and with
+/// resolve handles) for a client that resolves location.range, else full SymbolInformation[].
+pub fn sy_ws_write(dst: []u8, w0: usize, t: *const SymTable, h: *const SymHits, cli: *const SymClient) -> usize {
+    var w : usize = jw_byte(dst, w0, 91);
+    var i : u32 = 0;
+    while (i < h.n) {
+        if (i > 0) { w = jw_byte(dst, w, 44); }
+        w = sy_ws_symbol(dst, w, t, sy_hit_row(h, i), cli, cli.ws_resolve == false);
+        i += 1;
+    }
+    return jw_byte(dst, w, 93);
+}
+
+/// The whole workspace/symbol response: parse the query from params, search, write. params without a
+/// string `query` give InvalidParams; a result that does not fit out gives RequestFailed.
+pub fn sy_ws_response(out: []u8, w0: usize, id_raw: []const u8, t: *SymTable, h: *SymHits, params: []const u8, qo: *const SymQuery, cli: *const SymClient) -> usize {
+    var qb : [256]u8 = undefined;
+    const qn : i32 = sy_query_parse(params, &qb);
+    if (qn < 0) { return tr_put_error(out, w0, id_raw, TR_INVALID_PARAMS, tr_code_text(TR_INVALID_PARAMS)); }
+    const found : u32 = sy_search(t, h, jw_slice(&qb, qn as usize), qo.matcher, qo.limit, qo.scope);
+    var w : usize = jw_str(out, w0, "{\"jsonrpc\":\"2.0\",\"id\":");
+    w = jw_str(out, w, id_raw);
+    w = jw_str(out, w, ",\"result\":");
+    w = sy_ws_write(out, w, t, h, cli);
+    w = jw_byte(out, w, 125);
+    if (jw_ok(out, w) and found <= SY_LIMIT_MAX) { return w; }
+    return tr_put_error(out, w0, id_raw, TR_REQUEST_FAILED, "workspace symbols do not fit the response buffer");
+}
+
+fn sy_num_field(json: []const u8, d: i64, key: []const u8) -> i64 {
+    const sp : i64 = obj_get(json, d, key);
+    if (sp == NO_SPAN or kind(json, sp) != J_NUMBER) { return -1; }
+    return num_i64(json, sp);
+}
+
+/// workspaceSymbol/resolve: the row a WorkspaceSymbol's `data` handle names. A negative result is
+/// the JSON-RPC error: InvalidParams (-32602) for a symbol without a handle, ContentModified
+/// (-32801) for a handle the table no longer holds (file replaced or removed, table compacted, name
+/// changed).
+pub fn sy_resolve_row(t: *const SymTable, params: []const u8) -> i64 {
+    const d : i64 = obj_get(params, root(params), "data");
+    if (d == NO_SPAN or kind(params, d) != J_OBJECT) { return TR_INVALID_PARAMS as i64; }
+    const sl : i64 = sy_num_field(params, d, "s");
+    const it : i64 = sy_num_field(params, d, "i");
+    const ge : i64 = sy_num_field(params, d, "g");
+    const hh : i64 = sy_num_field(params, d, "h");
+    if (sl < 0 or it < 0 or ge < 0 or hh < 0) { return TR_INVALID_PARAMS as i64; }
+    if (ge != (t.gen as i64)) { return TR_CONTENT_MODIFIED as i64; }
+    if (sl >= (t.n_units as i64)) { return TR_CONTENT_MODIFIED as i64; }
+    const u : u32 = sl as u32;
+    if ((t.u_state[u] & SY_ST_LIVE) == 0) { return TR_CONTENT_MODIFIED as i64; }
+    if (it >= (t.u_count[u] as i64)) { return TR_CONTENT_MODIFIED as i64; }
+    const r : u32 = t.u_first[u] + (it as u32);
+    if (t.r_unit[r] != u) { return TR_CONTENT_MODIFIED as i64; }
+    if ((text_hash_of(sy_row_name(t, r)) as i64) != hh) { return TR_CONTENT_MODIFIED as i64; }
+    return r as i64;
+}
+
+/// The whole workspaceSymbol/resolve response: the symbol with its full location.
+pub fn sy_resolve_response(out: []u8, w0: usize, id_raw: []const u8, t: *const SymTable, params: []const u8, cli: *const SymClient) -> usize {
+    const r : i64 = sy_resolve_row(t, params);
+    if (r < 0) {
+        const code : i32 = r as i32;
+        return tr_put_error(out, w0, id_raw, code, tr_code_text(code));
+    }
+    var w : usize = jw_str(out, w0, "{\"jsonrpc\":\"2.0\",\"id\":");
+    w = jw_str(out, w, id_raw);
+    w = jw_str(out, w, ",\"result\":");
+    w = sy_ws_symbol(out, w, t, r as u32, cli, true);
+    w = jw_byte(out, w, 125);
+    if (jw_ok(out, w)) { return w; }
+    return tr_put_error(out, w0, id_raw, TR_REQUEST_FAILED, "resolved symbol does not fit the response buffer");
+}
+
+/// The server capabilities this module answers for: documentSymbolProvider and workspaceSymbolProvider
+/// with resolveProvider, as a JSON object fragment ("key":value pairs without braces).
+pub fn sy_capabilities(dst: []u8, w0: usize) -> usize {
+    return jw_str(dst, w0, "\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":{\"resolveProvider\":true}");
+}
+
+// ============================================================================
+// Test support
+// ============================================================================
+
+/// module + 3 functions + an enum with 4 variants + 2 tests (the scenario of the issue).
+const SYT_DEMO : []const u8 = "module Demo;\npub fn alpha(a: u32) -> u32 { return a; }\npub fn beta(a: u32, b: u32) -> u32 { return a + b; }\nfn gamma() -> void { }\npub const Mode = enum(u8) { off = 0, low = 1, mid = 2, high = 3, };\ntest alpha_ok { assert(alpha(1) == 1); }\ntest beta_ok { assert(beta(1, 2) == 3); }\n";
+
+/// One declaration of every kind, a deprecated function, a plain comment that only says the word, an extern.
+const SYT_RICH : []const u8 = "module Rich;\nuse lsp::schema::Range;\n/// The old way, Deprecated since v2.\npub fn old_api(a: u32) -> u32 { return a; }\n// deprecated is only a word in a plain comment\npub fn plain_api(a: u32) -> u32 { return a; }\npub fn host_call(a: u32) -> u32 { @extern(\"host_call\"); }\npub const Pt = struct { x : u32, y : u32, };\npub const Color = enum(u8) { red = 0, green = 1, };\nconst LIMIT : u32 = 10;\nvar counter : u32 = 0;\ninvariant inv_one { }\nbench b_one { }\ntest t_one { assert(true); }\n";
+
+const SYT_BOTH : []const u8 = "module Both;\n/// deprecated, use the new one\npub fn both(a: u32) -> u32 { @extern(\"both\"); }\n";
+
+const SYT_LONG : []const u8 = "module L;\nfn multi(a: u32,\n        b: u32) -> u32 { return 1; }\nfn wide(aaaaaaaaaaaa: u32, bbbbbbbbbbbb: u32, cccccccccccc: u32, dddddddddddd: u32, eeeeeeeeeeee: u32, ffffffffffff: u32, gggggggggggg: u32, hhhhhhhhhhhh: u32, iiiiiiiiiiii: u32, jjjjjjjjjjjj: u32) -> u32 { return 1; }\n";
+
+/// No module declaration: the top-level items are the array.
+const SYT_LONE : []const u8 = "pub fn lone() -> u32 { return 1; }\nconst K : u32 = 1;\n";
+
+/// The symbols of the gfmul scenario of the issue: golden_float_mul, GfMulState and mul_gf.
+const SYT_GF : []const u8 = "module Gf;\npub fn golden_float_mul(a: u32) -> u32 { return a; }\npub const GfMulState = struct { acc : u32, };\npub fn mul_gf(a: u32) -> u32 { return a; }\n";
+
+const SYT_GF2 : []const u8 = "module Gf2;\npub fn gfmul(a: u32) -> u32 { return a; }\n";
+
+const SYT_URI : []const u8 = "file:///w/specs/lsp/demo.t27";
+
+var SYT_SNAP : Snapshot = undefined;
+var SYT_SNAP2 : Snapshot = undefined;
+var SYT_TAB : SymTable = undefined;
+var SYT_HITS : SymHits = undefined;
+
+fn syt_build_after(s: *Snapshot, text: []const u8, after: u32) -> u32 {
+    var c : CancelToken = undefined;
+    cancel_token_init(&c, after);
+    return snapshot_build(s, 7, 3, text, &c);
+}
+
+fn syt_build(s: *Snapshot, text: []const u8) -> u32 {
+    return syt_build_after(s, text, 0);
+}
+
+/// A client: hierarchical or flat, every kind or the default 1..18, with or without tags / resolve.
+fn syt_cli(hier: bool, all_kinds: bool, tags: bool, resolve: bool) -> SymClient {
+    var c : SymClient = sy_client_default();
+    c.hier = hier;
+    c.doc_dep = tags;
+    c.ws_dep = tags;
+    c.ws_resolve = resolve;
+    if (all_kinds) {
+        c.doc_kinds = SY_ALL_KINDS;
+        c.ws_kinds = SY_ALL_KINDS;
+    }
+    return c;
+}
+
+fn syt_has(o: []const u8, needle: []const u8) -> bool {
+    return sy_find(o, needle, false) >= 0;
+}
+
+/// How many times needle occurs in o (without overlap).
+fn syt_count(o: []const u8, needle: []const u8) -> u32 {
+    if (needle.len == 0) { return 0; }
+    var n : u32 = 0;
+    var p : usize = 0;
+    while (p < o.len) {
+        const f : i32 = sy_find(o[p .. o.len], needle, false);
+        if (f < 0) { return n; }
+        n += 1;
+        p = p + (f as usize) + needle.len;
+    }
+    return n;
+}
+
+/// Index of the first occurrence of needle in o, or -1.
+fn syt_pos(o: []const u8, needle: []const u8) -> i32 {
+    return sy_find(o, needle, false);
+}
+
+fn syt_starts(o: []const u8, pre: []const u8) -> bool {
+    return sy_find(o, pre, false) == 0;
+}
+
+fn syt_ends(o: []const u8, post: []const u8) -> bool {
+    if (post.len > o.len) { return false; }
+    return std.mem.eql(u8, o[o.len - post.len .. o.len], post);
+}
+
+/// Item index by name, or NONE.
+fn syt_idx(s: *const Snapshot, text: []const u8, name: []const u8) -> u32 {
+    var i : u32 = 0;
+    while (i < item_count(s)) {
+        if (std.mem.eql(u8, item_name(s, text, i), name)) { return i; }
+        i += 1;
+    }
+    return NONE;
+}
+
+fn syt_flags_of(s: *const Snapshot, text: []const u8, name: []const u8) -> u8 {
+    const i : u32 = syt_idx(s, text, name);
+    if (i == NONE) { return 255; }
+    return sy_flags(s, text, i);
+}
+
+fn syt_detail_is(s: *const Snapshot, text: []const u8, name: []const u8, want: []const u8) -> bool {
+    var db : [168]u8 = undefined;
+    const i : u32 = syt_idx(s, text, name);
+    if (i == NONE) { return false; }
+    const n : usize = sy_detail(s, text, i, &db);
+    return std.mem.eql(u8, jw_slice(&db, n), want);
+}
+
+/// "file:///w/specs/lsp/m<n>.t27" into b; returns the length.
+fn syt_uri(b: []u8, n: u32) -> usize {
+    var w : usize = jw_str(b, 0, "file:///w/specs/lsp/m");
+    w = jw_uint(b, w, n as u64);
+    return jw_str(b, w, ".t27");
+}
+
+/// Build text and put it into the table under uri; the put result (99 when the build failed).
+fn syt_put(t: *SymTable, s: *Snapshot, uri: []const u8, open: bool, ws: bool, text: []const u8) -> u32 {
+    if (syt_build(s, text) != ST_OK) { return 99; }
+    return sy_tab_put(t, uri, open, ws, s, text);
+}
+
+fn syt_hit_is(t: *const SymTable, h: *const SymHits, i: u32, name: []const u8) -> bool {
+    if (i >= h.n) { return false; }
+    return std.mem.eql(u8, sy_row_name(t, sy_hit_row(h, i)), name);
+}
+
+/// The row of the first live row named name, or NONE.
+fn syt_row(t: *const SymTable, name: []const u8) -> u32 {
+    var r : u32 = 0;
+    while (r < t.n_rows) {
+        if (sy_row_live(t, r) and std.mem.eql(u8, sy_row_name(t, r), name)) { return r; }
+        r += 1;
+    }
+    return NONE;
+}
+
+/// params = {"data":{"s":S,"i":I,"g":G,"h":H}} written into b; returns the length.
+fn syt_handle(b: []u8, sl: u32, it: u32, ge: u32, hh: u32) -> usize {
+    var w : usize = jw_str(b, 0, "{\"data\":{\"s\":");
+    w = jw_uint(b, w, sl as u64);
+    w = jw_str(b, w, ",\"i\":");
+    w = jw_uint(b, w, it as u64);
+    w = jw_str(b, w, ",\"g\":");
+    w = jw_uint(b, w, ge as u64);
+    w = jw_str(b, w, ",\"h\":");
+    w = jw_uint(b, w, hh as u64);
+    return jw_str(b, w, "}}");
+}
+
+// ============================================================================
+// Tests: FR-001 the kind table
+// ============================================================================
+
+test kind_table_one_kind_per_class {
+    var c : u8 = 0;
+    var bad : u32 = 0;
+    while (c < DC_COUNT) {
+        const k : u8 = sy_kind_of_class(c);
+        if (k < 1 or k > 26) { bad += 1; }
+        var d : u8 = c + 1;
+        while (d < DC_COUNT) {
+            if (sy_kind_of_class(d) == k) { bad += 1; }
+            d += 1;
+        }
+        c += 1;
+    }
+    assert(bad == 0);
+    assert(c == DC_COUNT);
+}
+
+test kind_table_wire_numbers {
+    assert(sy_kind_of_class(DC_MODULE) == 2);
+    assert(sy_kind_of_class(DC_FUNCTION) == 12);
+    assert(sy_kind_of_class(DC_TYPE) == 23);
+    assert(sy_kind_of_class(DC_ENUM) == 10);
+    assert(sy_kind_of_class(DC_VARIANT) == 22);
+    assert(sy_kind_of_class(DC_CONSTANT) == 14);
+}
+
+test kind_table_wire_numbers_rest {
+    assert(sy_kind_of_class(DC_FIELD) == 8);
+    assert(sy_kind_of_class(DC_TEST) == 6);
+    assert(sy_kind_of_class(DC_INVARIANT) == 7);
+    assert(sy_kind_of_class(DC_BENCH) == 24);
+    assert(sy_kind_of_class(DC_EXTERN) == 11);
+    assert(sy_kind_of_class(DC_VAR) == 13);
+}
+
+test kind_table_names_and_unknowns {
+    assert(std.mem.eql(u8, sy_kind_name(sy_kind_of_class(DC_TYPE)), "Struct"));
+    assert(std.mem.eql(u8, sy_kind_name(sy_kind_of_class(DC_BENCH)), "Event"));
+    assert(std.mem.eql(u8, sy_kind_name(sy_kind_of_class(DC_EXTERN)), "Interface"));
+    assert(std.mem.eql(u8, sy_kind_name(sy_kind_of_class(DC_VARIANT)), "EnumMember"));
+    assert(std.mem.eql(u8, sy_class_name(DC_EXTERN), "extern"));
+    assert(sy_kind_of_class(DC_COUNT) == 0);
+    assert(sy_kind_of_class(200) == 0);
+    assert(std.mem.eql(u8, sy_kind_name(99), "None"));
+    assert(std.mem.eql(u8, sy_class_name(99), "unknown"));
+}
+
+test kind_class_of_item_maps_declarations {
+    assert(sy_class_of_item(I_MODULE, false) == DC_MODULE);
+    assert(sy_class_of_item(I_FN, false) == DC_FUNCTION);
+    assert(sy_class_of_item(I_STRUCT, false) == DC_TYPE);
+    assert(sy_class_of_item(I_ENUM, false) == DC_ENUM);
+    assert(sy_class_of_item(I_VARIANT, false) == DC_VARIANT);
+    assert(sy_class_of_item(I_CONST, false) == DC_CONSTANT);
+    assert(sy_class_of_item(I_FIELD, false) == DC_FIELD);
+    assert(sy_class_of_item(I_TEST, false) == DC_TEST);
+    assert(sy_class_of_item(I_INVARIANT, false) == DC_INVARIANT);
+    assert(sy_class_of_item(I_BENCH, false) == DC_BENCH);
+    assert(sy_class_of_item(I_VAR, false) == DC_VAR);
+}
+
+test kind_class_of_item_extern_only_changes_fn {
+    assert(sy_class_of_item(I_FN, true) == DC_EXTERN);
+    assert(sy_class_of_item(I_STRUCT, true) == DC_TYPE);
+    assert(sy_class_of_item(I_TEST, true) == DC_TEST);
+    assert(sy_class_of_item(0, false) == DC_COUNT);
+    assert(sy_class_of_item(99, false) == DC_COUNT);
+}
+
+test kind_every_item_kind_has_its_own_class {
+    var ik : u8 = 1;
+    var seen : u64 = 0;
+    var distinct : u32 = 0;
+    while (ik <= 11) {
+        const cl : u8 = sy_class_of_item(ik, false);
+        if (cl < DC_COUNT and (seen / sy_pow2(cl as u32)) % 2 == 0) {
+            seen += sy_pow2(cl as u32);
+            distinct += 1;
+        }
+        ik += 1;
+    }
+    assert(distinct == 11);
+}
+
+test kind_matrix_prints_every_class {
+    var b : [2048]u8 = undefined;
+    const n : usize = sy_matrix(&b, 0);
+    const o : []const u8 = jw_slice(&b, n);
+    assert(syt_count(o, "\x0a") == 14);
+    assert(syt_starts(o, "| declaration | t27 construct | SymbolKind | wire |"));
+    assert(syt_has(o, "| module | module M; | Module | 2 |"));
+    assert(syt_has(o, "| function | fn | Function | 12 |"));
+    assert(syt_has(o, "| type | struct | Struct | 23 |"));
+    assert(syt_has(o, "| enum | enum | Enum | 10 |"));
+    assert(syt_has(o, "| variant | enum member | EnumMember | 22 |"));
+    assert(syt_has(o, "| constant | const | Constant | 14 |"));
+}
+
+test kind_matrix_prints_every_class_rest {
+    var b : [2048]u8 = undefined;
+    const n : usize = sy_matrix(&b, 0);
+    const o : []const u8 = jw_slice(&b, n);
+    assert(syt_has(o, "| field | struct field | Field | 8 |"));
+    assert(syt_has(o, "| test | test | Method | 6 |"));
+    assert(syt_has(o, "| invariant | invariant | Property | 7 |"));
+    assert(syt_has(o, "| bench | bench | Event | 24 |"));
+    assert(syt_has(o, "| extern | fn with @extern | Interface | 11 |"));
+    assert(syt_has(o, "| variable | var | Variable | 13 |"));
+    assert(syt_has(o, "| fish |") == false);
+}
+
+test kind_masks_match_their_definition {
+    var m : u64 = 0;
+    var k : u32 = 1;
+    while (k <= 18) {
+        m += sy_pow2(k);
+        k += 1;
+    }
+    assert(m == SY_DEFAULT_KINDS);
+    while (k <= 26) {
+        m += sy_pow2(k);
+        k += 1;
+    }
+    assert(m == SY_ALL_KINDS);
+    assert(sy_pow2(0) == 1);
+    assert(sy_pow2(26) == 67108864);
+}
+
+test kind_fallback_for_default_client {
+    assert(sy_kind_for(SY_DEFAULT_KINDS, 23) == 5);
+    assert(sy_kind_for(SY_DEFAULT_KINDS, 22) == 14);
+    assert(sy_kind_for(SY_DEFAULT_KINDS, 24) == 12);
+    assert(sy_kind_for(SY_DEFAULT_KINDS, 12) == 12);
+    assert(sy_kind_for(SY_DEFAULT_KINDS, 11) == 11);
+}
+
+test kind_fallback_all_kinds_client_keeps_kind {
+    assert(sy_kind_for(SY_ALL_KINDS, 23) == 23);
+    assert(sy_kind_for(SY_ALL_KINDS, 24) == 24);
+    assert(sy_kind_for(SY_ALL_KINDS, 22) == 22);
+    assert(sy_has_kind(SY_DEFAULT_KINDS, 18));
+    assert(sy_has_kind(SY_DEFAULT_KINDS, 19) == false);
+    assert(sy_has_kind(SY_DEFAULT_KINDS, 0) == false);
+    assert(sy_has_kind(SY_ALL_KINDS, 27) == false);
+}
+
+test kind_fallback_chain_reaches_variable {
+    var k : u8 = 1;
+    var bad : u32 = 0;
+    while (k <= 26) {
+        if (sy_kind_for(sy_pow2(13), k) != 13) { bad += 1; }
+        k += 1;
+    }
+    assert(bad == 0);
+    assert(sy_kind_for(0, 23) == 23);
+}
+
+// ============================================================================
+// Tests: client capabilities
+// ============================================================================
+
+const SYT_CAPS : []const u8 = "{\"capabilities\":{\"textDocument\":{\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true,\"symbolKind\":{\"valueSet\":[1,2,12,23]},\"tagSupport\":{\"valueSet\":[1]}}},\"workspace\":{\"symbol\":{\"symbolKind\":{\"valueSet\":[5,6]},\"tagSupport\":{\"valueSet\":[1]},\"resolveSupport\":{\"properties\":[\"location.range\"]}}}}}";
+
+const SYT_CAPS_OFF : []const u8 = "{\"textDocument\":{\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":false,\"symbolKind\":{\"valueSet\":[0,27,99]},\"tagSupport\":{\"valueSet\":[2]}}},\"workspace\":{\"symbol\":{\"resolveSupport\":{\"properties\":[\"containerName\"]}}}}";
+
+test client_default_is_the_flat_conservative_client {
+    const c : SymClient = sy_client_default();
+    assert(c.hier == false);
+    assert(c.doc_dep == false);
+    assert(c.ws_dep == false);
+    assert(c.ws_resolve == false);
+    assert(c.doc_kinds == SY_DEFAULT_KINDS);
+    assert(c.ws_kinds == SY_DEFAULT_KINDS);
+}
+
+test client_parse_reads_document_capabilities {
+    const c : SymClient = sy_client_parse(SYT_CAPS);
+    assert(c.hier);
+    assert(c.doc_dep);
+    assert(c.doc_kinds == 8392710);
+}
+
+test client_parse_reads_workspace_capabilities {
+    const c : SymClient = sy_client_parse(SYT_CAPS);
+    assert(c.ws_kinds == 96);
+    assert(c.ws_dep);
+    assert(c.ws_resolve);
+}
+
+test client_parse_negative_controls {
+    const c : SymClient = sy_client_parse(SYT_CAPS_OFF);
+    assert(c.hier == false);
+    assert(c.doc_dep == false);
+    assert(c.doc_kinds == SY_DEFAULT_KINDS);
+    assert(c.ws_dep == false);
+    assert(c.ws_resolve == false);
+    assert(c.ws_kinds == SY_DEFAULT_KINDS);
+}
+
+test client_parse_accepts_the_bare_document_form {
+    const c : SymClient = sy_client_parse("{\"textDocument\":{\"documentSymbol\":{\"hierarchicalDocumentSymbolSupport\":true}}}");
+    assert(c.hier);
+    assert(c.ws_resolve == false);
+    const e : SymClient = sy_client_parse("{}");
+    assert(e.hier == false);
+    assert(e.doc_kinds == SY_DEFAULT_KINDS);
+}
+
+// ============================================================================
+// Tests: item facts (deprecated, extern, detail)
+// ============================================================================
+
+test item_flags_deprecated_and_extern {
+    assert(syt_build(&SYT_SNAP, SYT_RICH) == ST_OK);
+    assert(syt_flags_of(&SYT_SNAP, SYT_RICH, "old_api") == SYF_DEPRECATED);
+    assert(syt_flags_of(&SYT_SNAP, SYT_RICH, "host_call") == SYF_EXTERN);
+}
+
+test item_flags_plain_comment_does_not_deprecate {
+    assert(syt_build(&SYT_SNAP, SYT_RICH) == ST_OK);
+    assert(syt_flags_of(&SYT_SNAP, SYT_RICH, "plain_api") == 0);
+    assert(syt_flags_of(&SYT_SNAP, SYT_RICH, "Pt") == 0);
+    assert(syt_flags_of(&SYT_SNAP, SYT_RICH, "Rich") == 0);
+    assert(sy_flags(&SYT_SNAP, SYT_RICH, 999) == 0);
+}
+
+test item_flags_combine {
+    assert(syt_build(&SYT_SNAP, SYT_BOTH) == ST_OK);
+    assert(syt_flags_of(&SYT_SNAP, SYT_BOTH, "both") == 3);
+}
+
+test item_detail_signatures {
+    assert(syt_build(&SYT_SNAP, SYT_RICH) == ST_OK);
+    assert(syt_detail_is(&SYT_SNAP, SYT_RICH, "old_api", "(a: u32) -> u32"));
+    assert(syt_detail_is(&SYT_SNAP, SYT_RICH, "Pt", "struct"));
+    assert(syt_detail_is(&SYT_SNAP, SYT_RICH, "Color", "enum(u8)"));
+    assert(syt_detail_is(&SYT_SNAP, SYT_RICH, "LIMIT", "u32"));
+    assert(syt_detail_is(&SYT_SNAP, SYT_RICH, "counter", "u32"));
+}
+
+test item_detail_members_and_empty {
+    assert(syt_build(&SYT_SNAP, SYT_RICH) == ST_OK);
+    assert(syt_detail_is(&SYT_SNAP, SYT_RICH, "x", "u32"));
+    assert(syt_detail_is(&SYT_SNAP, SYT_RICH, "red", "= 0"));
+    assert(syt_detail_is(&SYT_SNAP, SYT_RICH, "green", "= 1"));
+    assert(syt_detail_is(&SYT_SNAP, SYT_RICH, "t_one", ""));
+    assert(syt_detail_is(&SYT_SNAP, SYT_RICH, "Rich", ""));
+    assert(syt_detail_is(&SYT_SNAP, SYT_RICH, "red", "= 1") == false);
+}
+
+test item_detail_collapses_white_space {
+    assert(syt_build(&SYT_SNAP, SYT_LONG) == ST_OK);
+    assert(syt_detail_is(&SYT_SNAP, SYT_LONG, "multi", "(a: u32, b: u32) -> u32"));
+}
+
+test item_detail_is_capped_with_an_ellipsis {
+    var db : [168]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_LONG) == ST_OK);
+    const n : usize = sy_detail(&SYT_SNAP, SYT_LONG, syt_idx(&SYT_SNAP, SYT_LONG, "wide"), &db);
+    const o : []const u8 = jw_slice(&db, n);
+    assert(n == 163);
+    assert(syt_ends(o, "..."));
+    assert(syt_starts(o, "(aaaaaaaaaaaa: u32, bbbbbbbbbbbb: u32, "));
+    assert(syt_has(o, "jjjjjjjjjjjj") == false);
+}
+
+test item_location_range_starts_at_the_name {
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    const r : Range = sy_loc_range(&SYT_SNAP, SYT_DEMO, syt_idx(&SYT_SNAP, SYT_DEMO, "alpha"));
+    assert(r.start.line == 1);
+    assert(r.start.character == 7);
+    assert(r.end.line == 1);
+    assert(r.end.character == 41);
+}
+
+// ============================================================================
+// Tests: FR-002 documentSymbol, hierarchical form
+// ============================================================================
+
+fn syt_hier_out(b: []u8, s: *const Snapshot, text: []const u8, all_kinds: bool, tags: bool) -> []const u8 {
+    const cli : SymClient = syt_cli(true, all_kinds, tags, false);
+    const n : usize = sy_doc_hier(b, 0, s, text, &cli);
+    return jw_slice(b, n);
+}
+
+fn syt_flat_out(b: []u8, s: *const Snapshot, text: []const u8, all_kinds: bool, tags: bool) -> []const u8 {
+    const cli : SymClient = syt_cli(false, all_kinds, tags, false);
+    const n : usize = sy_doc_flat(b, 0, s, text, SYT_URI, &cli);
+    return jw_slice(b, n);
+}
+
+test doc_hier_module_is_the_single_root {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    const o : []const u8 = syt_hier_out(&b, &SYT_SNAP, SYT_DEMO, true, false);
+    assert(syt_starts(o, "[{\"name\":\"Demo\",\"kind\":2,\"range\":"));
+    assert(syt_ends(o, "]}]"));
+    assert(syt_count(o, "\"name\":\"Demo\"") == 1);
+    assert(syt_count(o, "\"children\":[") == 2);
+    assert(syt_count(o, "\"name\":") == 11);
+}
+
+test doc_hier_variants_hang_under_the_enum {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    const o : []const u8 = syt_hier_out(&b, &SYT_SNAP, SYT_DEMO, true, false);
+    assert(syt_has(o, "{\"name\":\"Mode\",\"detail\":\"enum(u8)\",\"kind\":10,"));
+    assert(syt_has(o, "\"children\":[{\"name\":\"off\",\"detail\":\"= 0\",\"kind\":22,"));
+    assert(syt_has(o, "{\"name\":\"high\",\"detail\":\"= 3\",\"kind\":22,"));
+    assert(syt_has(o, "]},{\"name\":\"alpha_ok\""));
+    const pm : i32 = syt_pos(o, "\"name\":\"Mode\"");
+    const po : i32 = syt_pos(o, "\"name\":\"off\"");
+    const ph : i32 = syt_pos(o, "\"name\":\"high\"");
+    const pa : i32 = syt_pos(o, "\"name\":\"alpha_ok\"");
+    assert(pm > 0 and pm < po and po < ph and ph < pa);
+}
+
+test doc_hier_kind_counts {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    const o : []const u8 = syt_hier_out(&b, &SYT_SNAP, SYT_DEMO, true, false);
+    assert(syt_count(o, "\"kind\":12,") == 3);
+    assert(syt_count(o, "\"kind\":22,") == 4);
+    assert(syt_count(o, "\"kind\":10,") == 1);
+    assert(syt_count(o, "\"kind\":6,") == 2);
+    assert(syt_count(o, "\"kind\":2,") == 1);
+}
+
+test doc_hier_ranges_are_absolute_and_the_root_spans_its_children {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    const o : []const u8 = syt_hier_out(&b, &SYT_SNAP, SYT_DEMO, true, false);
+    assert(syt_starts(o, "[{\"name\":\"Demo\",\"kind\":2,\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":6,\"character\":41}},\"selectionRange\":{\"start\":{\"line\":0,\"character\":7},\"end\":{\"line\":0,\"character\":11}},\"children\":[{\"name\":\"alpha\","));
+    assert(syt_has(o, "{\"name\":\"alpha\",\"detail\":\"(a: u32) -> u32\",\"kind\":12,\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":41}},\"selectionRange\":{\"start\":{\"line\":1,\"character\":7},\"end\":{\"line\":1,\"character\":12}}},{\"name\":\"beta\""));
+}
+
+test doc_hier_second_function_range {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    const o : []const u8 = syt_hier_out(&b, &SYT_SNAP, SYT_DEMO, true, false);
+    assert(syt_has(o, "{\"name\":\"beta\",\"detail\":\"(a: u32, b: u32) -> u32\",\"kind\":12,\"range\":{\"start\":{\"line\":2,\"character\":0},\"end\":{\"line\":2,\"character\":52}},\"selectionRange\":{\"start\":{\"line\":2,\"character\":7},\"end\":{\"line\":2,\"character\":11}}}"));
+    assert(syt_has(o, "{\"name\":\"gamma\",\"detail\":\"() -> void\",\"kind\":12,"));
+}
+
+test doc_selection_range_lies_inside_range {
+    assert(syt_build(&SYT_SNAP, SYT_RICH) == ST_OK);
+    var i : u32 = 0;
+    var bad : u32 = 0;
+    var seen : u32 = 0;
+    while (i < item_count(&SYT_SNAP)) {
+        const r : Range = item_range(&SYT_SNAP, SYT_RICH, i);
+        const nm : Range = item_name_range(&SYT_SNAP, SYT_RICH, i);
+        if (sy_inside(nm, r) == false) { bad += 1; }
+        seen += 1;
+        i += 1;
+    }
+    assert(seen == 15);
+    assert(bad == 0);
+}
+
+test doc_inside_has_negative_controls {
+    assert(sy_inside(range_create(0, 2, 0, 5), range_create(0, 1, 0, 9)));
+    assert(sy_inside(range_create(0, 0, 0, 5), range_create(0, 1, 0, 9)) == false);
+    assert(sy_inside(range_create(0, 2, 0, 10), range_create(0, 1, 0, 9)) == false);
+    assert(sy_inside(range_create(1, 0, 1, 2), range_create(0, 1, 2, 0)));
+    assert(sy_inside(range_create(0, 1, 0, 9), range_create(0, 1, 0, 9)));
+}
+
+test doc_hier_members_hang_under_struct_and_enum {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_RICH) == ST_OK);
+    const o : []const u8 = syt_hier_out(&b, &SYT_SNAP, SYT_RICH, true, false);
+    assert(syt_has(o, "{\"name\":\"Pt\",\"detail\":\"struct\",\"kind\":23,"));
+    assert(syt_has(o, "\"children\":[{\"name\":\"x\",\"detail\":\"u32\",\"kind\":8,"));
+    assert(syt_has(o, "\"children\":[{\"name\":\"red\",\"detail\":\"= 0\",\"kind\":22,"));
+    assert(syt_count(o, "\"children\":[") == 3);
+    assert(syt_pos(o, "\"name\":\"y\"") > syt_pos(o, "\"name\":\"x\""));
+    assert(syt_pos(o, "\"name\":\"Color\"") > syt_pos(o, "\"name\":\"y\""));
+}
+
+test doc_hier_every_declaration_kind {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_RICH) == ST_OK);
+    const o : []const u8 = syt_hier_out(&b, &SYT_SNAP, SYT_RICH, true, false);
+    assert(syt_has(o, "{\"name\":\"Rich\",\"kind\":2,"));
+    assert(syt_has(o, "{\"name\":\"Color\",\"detail\":\"enum(u8)\",\"kind\":10,"));
+    assert(syt_has(o, "{\"name\":\"LIMIT\",\"detail\":\"u32\",\"kind\":14,"));
+    assert(syt_has(o, "{\"name\":\"counter\",\"detail\":\"u32\",\"kind\":13,"));
+    assert(syt_count(o, "\"name\":") == 15);
+}
+
+test doc_hier_every_declaration_kind_rest {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_RICH) == ST_OK);
+    const o : []const u8 = syt_hier_out(&b, &SYT_SNAP, SYT_RICH, true, false);
+    assert(syt_has(o, "{\"name\":\"inv_one\",\"kind\":7,"));
+    assert(syt_has(o, "{\"name\":\"b_one\",\"kind\":24,"));
+    assert(syt_has(o, "{\"name\":\"t_one\",\"kind\":6,"));
+    assert(syt_has(o, "{\"name\":\"host_call\",\"detail\":\"(a: u32) -> u32\",\"kind\":11,"));
+    assert(syt_has(o, "{\"name\":\"plain_api\",\"detail\":\"(a: u32) -> u32\",\"kind\":12,"));
+}
+
+test doc_hier_default_client_gets_the_fallback_kinds {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_RICH) == ST_OK);
+    const o : []const u8 = syt_hier_out(&b, &SYT_SNAP, SYT_RICH, false, false);
+    assert(syt_has(o, "{\"name\":\"Pt\",\"detail\":\"struct\",\"kind\":5,"));
+    assert(syt_has(o, "{\"name\":\"red\",\"detail\":\"= 0\",\"kind\":14,"));
+    assert(syt_has(o, "{\"name\":\"b_one\",\"kind\":12,"));
+    assert(syt_has(o, "\"kind\":23,") == false);
+    assert(syt_has(o, "\"kind\":22,") == false);
+    assert(syt_has(o, "\"kind\":24,") == false);
+}
+
+test doc_hier_deprecated_carries_the_tag {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_RICH) == ST_OK);
+    const o : []const u8 = syt_hier_out(&b, &SYT_SNAP, SYT_RICH, true, true);
+    assert(syt_has(o, "{\"name\":\"old_api\",\"detail\":\"(a: u32) -> u32\",\"kind\":12,\"tags\":[1],\"range\":"));
+    assert(syt_count(o, "\"tags\":[1]") == 1);
+    assert(syt_has(o, "{\"name\":\"plain_api\",\"detail\":\"(a: u32) -> u32\",\"kind\":12,\"range\":"));
+    assert(syt_has(o, "\"deprecated\"") == false);
+}
+
+test doc_hier_deprecated_legacy_flag_for_a_client_without_tags {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_RICH) == ST_OK);
+    const o : []const u8 = syt_hier_out(&b, &SYT_SNAP, SYT_RICH, true, false);
+    assert(syt_has(o, "\"kind\":12,\"deprecated\":true,\"range\":"));
+    assert(syt_count(o, "\"deprecated\":true") == 1);
+    assert(syt_has(o, "\"tags\"") == false);
+}
+
+test doc_hier_deprecated_and_extern_together {
+    var b : [2048]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_BOTH) == ST_OK);
+    const o : []const u8 = syt_hier_out(&b, &SYT_SNAP, SYT_BOTH, true, true);
+    assert(syt_has(o, "{\"name\":\"both\",\"detail\":\"(a: u32) -> u32\",\"kind\":11,\"tags\":[1],\"range\":"));
+}
+
+test doc_hier_without_a_module_lists_the_top_level_items {
+    var b : [2048]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_LONE) == ST_OK);
+    const o : []const u8 = syt_hier_out(&b, &SYT_SNAP, SYT_LONE, true, false);
+    assert(syt_starts(o, "[{\"name\":\"lone\",\"detail\":\"() -> u32\",\"kind\":12,"));
+    assert(syt_ends(o, "}]"));
+    assert(syt_has(o, "\"children\"") == false);
+    assert(syt_count(o, "\"name\":") == 2);
+    assert(syt_has(o, "{\"name\":\"K\",\"detail\":\"u32\",\"kind\":14,"));
+    assert(sy_module_item(&SYT_SNAP, SYT_LONE) == NONE);
+}
+
+test doc_hier_module_item_is_found {
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    assert(sy_module_item(&SYT_SNAP, SYT_DEMO) == syt_idx(&SYT_SNAP, SYT_DEMO, "Demo"));
+    assert(sy_module_item(&SYT_SNAP, SYT_DEMO) != NONE);
+}
+
+// ============================================================================
+// Tests: FR-002 documentSymbol, flat form
+// ============================================================================
+
+test doc_flat_has_container_names {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    const o : []const u8 = syt_flat_out(&b, &SYT_SNAP, SYT_DEMO, true, false);
+    assert(syt_starts(o, "[{\"name\":\"Demo\",\"kind\":2,\"location\":{\"uri\":\"file:///w/specs/lsp/demo.t27\",\"range\":"));
+    assert(syt_ends(o, "}]"));
+    assert(syt_count(o, "\"containerName\":") == 10);
+    assert(syt_count(o, "\"containerName\":\"Mode\"") == 4);
+    assert(syt_count(o, "\"containerName\":\"Demo\"") == 6);
+}
+
+test doc_flat_has_no_detail_and_no_children {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    const o : []const u8 = syt_flat_out(&b, &SYT_SNAP, SYT_DEMO, true, false);
+    assert(syt_has(o, "\"detail\"") == false);
+    assert(syt_has(o, "\"children\"") == false);
+    assert(syt_has(o, "\"selectionRange\"") == false);
+    assert(syt_count(o, "\"location\":") == 11);
+}
+
+test doc_flat_location_ranges {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    const o : []const u8 = syt_flat_out(&b, &SYT_SNAP, SYT_DEMO, true, false);
+    assert(syt_has(o, "{\"name\":\"alpha\",\"kind\":12,\"location\":{\"uri\":\"file:///w/specs/lsp/demo.t27\",\"range\":{\"start\":{\"line\":1,\"character\":7},\"end\":{\"line\":1,\"character\":41}}},\"containerName\":\"Demo\"}"));
+    assert(syt_has(o, "{\"name\":\"beta\",\"kind\":12,\"location\":{\"uri\":\"file:///w/specs/lsp/demo.t27\",\"range\":{\"start\":{\"line\":2,\"character\":7},\"end\":{\"line\":2,\"character\":52}}},\"containerName\":\"Demo\"}"));
+}
+
+test doc_flat_is_in_source_order {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    const o : []const u8 = syt_flat_out(&b, &SYT_SNAP, SYT_DEMO, true, false);
+    const p0 : i32 = syt_pos(o, "\"name\":\"Demo\"");
+    const p1 : i32 = syt_pos(o, "\"name\":\"alpha\"");
+    const p2 : i32 = syt_pos(o, "\"name\":\"beta\"");
+    const p3 : i32 = syt_pos(o, "\"name\":\"gamma\"");
+    const p4 : i32 = syt_pos(o, "\"name\":\"Mode\"");
+    assert(p0 == 2 and p0 < p1 and p1 < p2 and p2 < p3 and p3 < p4);
+    const p5 : i32 = syt_pos(o, "\"name\":\"off\"");
+    const p6 : i32 = syt_pos(o, "\"name\":\"high\"");
+    const p7 : i32 = syt_pos(o, "\"name\":\"alpha_ok\"");
+    const p8 : i32 = syt_pos(o, "\"name\":\"beta_ok\"");
+    assert(p4 < p5 and p5 < p6 and p6 < p7 and p7 < p8);
+}
+
+test doc_flat_default_client_gets_the_fallback_kinds {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    const d : []const u8 = syt_flat_out(&b, &SYT_SNAP, SYT_DEMO, false, false);
+    assert(syt_has(d, "{\"name\":\"off\",\"kind\":14,"));
+    assert(syt_has(d, "{\"name\":\"off\",\"kind\":22,") == false);
+}
+
+test doc_flat_all_kinds_client_keeps_the_kinds {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    const a : []const u8 = syt_flat_out(&b, &SYT_SNAP, SYT_DEMO, true, false);
+    assert(syt_has(a, "{\"name\":\"off\",\"kind\":22,"));
+    assert(syt_has(a, "{\"name\":\"off\",\"kind\":14,") == false);
+}
+
+test doc_flat_without_a_module_has_no_container {
+    var b : [2048]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_LONE) == ST_OK);
+    const o : []const u8 = syt_flat_out(&b, &SYT_SNAP, SYT_LONE, true, false);
+    assert(syt_has(o, "\"containerName\"") == false);
+    assert(syt_starts(o, "[{\"name\":\"lone\",\"kind\":12,\"location\":{\"uri\":\"file:///w/specs/lsp/demo.t27\",\"range\":{\"start\":{\"line\":0,\"character\":7},\"end\":{\"line\":0,\"character\":34}}}}"));
+}
+
+test doc_flat_deprecated_carries_the_tag {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_RICH) == ST_OK);
+    const t : []const u8 = syt_flat_out(&b, &SYT_SNAP, SYT_RICH, true, true);
+    assert(syt_has(t, "{\"name\":\"old_api\",\"kind\":12,\"tags\":[1],\"location\":"));
+    assert(syt_count(t, "\"tags\":[1]") == 1);
+    assert(syt_has(t, "\"deprecated\"") == false);
+}
+
+test doc_flat_deprecated_legacy_flag {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_RICH) == ST_OK);
+    const l : []const u8 = syt_flat_out(&b, &SYT_SNAP, SYT_RICH, true, false);
+    assert(syt_has(l, "{\"name\":\"old_api\",\"kind\":12,\"deprecated\":true,\"location\":"));
+    assert(syt_count(l, "\"deprecated\":true") == 1);
+    assert(syt_has(l, "\"tags\"") == false);
+    assert(syt_has(l, "{\"name\":\"plain_api\",\"kind\":12,\"location\":"));
+}
+
+test doc_flat_extern_function_is_an_interface {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_RICH) == ST_OK);
+    const o : []const u8 = syt_flat_out(&b, &SYT_SNAP, SYT_RICH, true, false);
+    assert(syt_has(o, "{\"name\":\"host_call\",\"kind\":11,"));
+    assert(syt_has(o, "{\"name\":\"host_call\",\"kind\":12,") == false);
+    assert(syt_count(o, "\"containerName\":\"Pt\"") == 2);
+    assert(syt_count(o, "\"containerName\":\"Color\"") == 2);
+}
+
+test doc_flat_fields_and_variants_name_their_parent {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_RICH) == ST_OK);
+    const o : []const u8 = syt_flat_out(&b, &SYT_SNAP, SYT_RICH, true, false);
+    assert(syt_has(o, "{\"name\":\"x\",\"kind\":8,"));
+    assert(syt_has(o, "{\"name\":\"green\",\"kind\":22,"));
+    assert(syt_has(o, "{\"name\":\"Pt\",\"kind\":23,"));
+    assert(syt_has(o, "{\"name\":\"t_one\",\"kind\":6,"));
+}
+
+test doc_result_follows_the_client {
+    var b : [8192]u8 = undefined;
+    var c : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    const hc : SymClient = syt_cli(true, true, false, false);
+    const fc : SymClient = syt_cli(false, true, false, false);
+    const hn : usize = sy_doc_result(&b, 0, &SYT_SNAP, SYT_DEMO, SYT_URI, &hc);
+    const fn_ : usize = sy_doc_result(&c, 0, &SYT_SNAP, SYT_DEMO, SYT_URI, &fc);
+    const ho : []const u8 = jw_slice(&b, hn);
+    const fo : []const u8 = jw_slice(&c, fn_);
+    assert(syt_starts(ho, "[{\"name\":\"Demo\",\"kind\":2,\"range\""));
+    assert(syt_starts(fo, "[{\"name\":\"Demo\",\"kind\":2,\"location\""));
+    assert(syt_has(ho, "\"children\""));
+    assert(syt_has(fo, "\"children\"") == false);
+}
+
+test doc_result_honours_the_start_offset {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    const hc : SymClient = syt_cli(true, true, false, false);
+    const n0 : usize = sy_doc_result(&b, 0, &SYT_SNAP, SYT_DEMO, SYT_URI, &hc);
+    var c : [8192]u8 = undefined;
+    const n1 : usize = sy_doc_result(&c, 10, &SYT_SNAP, SYT_DEMO, SYT_URI, &hc);
+    assert(n1 == n0 + 10);
+}
+
+// ============================================================================
+// Tests: documentSymbol envelope and errors
+// ============================================================================
+
+test doc_response_ok_envelope {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    const hc : SymClient = syt_cli(true, true, false, false);
+    const n : usize = sy_doc_response(&b, 0, "7", &SYT_SNAP, SYT_DEMO, SYT_URI, 3, &hc);
+    const o : []const u8 = jw_slice(&b, n);
+    assert(syt_starts(o, "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":[{\"name\":\"Demo\""));
+    assert(syt_ends(o, "]}]}"));
+    assert(syt_has(o, "\"error\"") == false);
+}
+
+test doc_response_flat_envelope {
+    var b : [8192]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    const fc : SymClient = syt_cli(false, true, false, false);
+    const n : usize = sy_doc_response(&b, 0, "\"a1\"", &SYT_SNAP, SYT_DEMO, SYT_URI, 3, &fc);
+    const o : []const u8 = jw_slice(&b, n);
+    assert(syt_starts(o, "{\"jsonrpc\":\"2.0\",\"id\":\"a1\",\"result\":[{\"name\":\"Demo\""));
+    assert(syt_ends(o, "}]}"));
+}
+
+test doc_response_stale_version_is_content_modified {
+    var b : [1024]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    const hc : SymClient = syt_cli(true, true, false, false);
+    const n : usize = sy_doc_response(&b, 0, "7", &SYT_SNAP, SYT_DEMO, SYT_URI, 4, &hc);
+    assert(std.mem.eql(u8, jw_slice(&b, n), "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32801,\"message\":\"Content modified\"}}"));
+    assert(sy_doc_error(&SYT_SNAP, SYT_DEMO, 4) == -32801);
+    assert(sy_doc_error(&SYT_SNAP, SYT_DEMO, 3) == 0);
+}
+
+test doc_response_changed_text_is_content_modified {
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    assert(sy_doc_error(&SYT_SNAP, SYT_RICH, 3) == -32801);
+    assert(sy_doc_error(&SYT_SNAP, SYT_DEMO, 3) == 0);
+}
+
+test doc_response_cancelled_build_is_request_cancelled {
+    var b : [1024]u8 = undefined;
+    assert(syt_build_after(&SYT_SNAP, SYT_DEMO, 1) == ST_CANCELLED);
+    const hc : SymClient = syt_cli(true, true, false, false);
+    const n : usize = sy_doc_response(&b, 0, "\"a1\"", &SYT_SNAP, SYT_DEMO, SYT_URI, 3, &hc);
+    assert(std.mem.eql(u8, jw_slice(&b, n), "{\"jsonrpc\":\"2.0\",\"id\":\"a1\",\"error\":{\"code\":-32800,\"message\":\"Request cancelled\"}}"));
+    assert(sy_doc_error(&SYT_SNAP, SYT_DEMO, 3) == -32800);
+}
+
+test doc_response_empty_snapshot_is_content_modified {
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    snapshot_reset(&SYT_SNAP, 7, 3);
+    assert(snapshot_status(&SYT_SNAP) == ST_EMPTY);
+    assert(sy_doc_error(&SYT_SNAP, SYT_DEMO, 3) == -32801);
+}
+
+test doc_response_overflow_is_request_failed {
+    var b : [160]u8 = undefined;
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    const hc : SymClient = syt_cli(true, true, false, false);
+    const n : usize = sy_doc_response(&b, 0, "7", &SYT_SNAP, SYT_DEMO, SYT_URI, 3, &hc);
+    assert(jw_ok(&b, n));
+    assert(std.mem.eql(u8, jw_slice(&b, n), "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32803,\"message\":\"document symbols do not fit the response buffer\"}}"));
+}
+
+test doc_truncated_snapshot_is_still_served {
+    var tb : [40000]u8 = undefined;
+    var w : usize = 0;
+    while (w < 40000) {
+        w = jw_byte(&tb, w, 97);
+        w = jw_byte(&tb, w, 32);
+    }
+    const text : []const u8 = jw_slice(&tb, w);
+    assert(syt_build(&SYT_SNAP, text) == ST_TRUNCATED);
+    assert(sy_doc_error(&SYT_SNAP, text, 3) == 0);
+    var b : [1024]u8 = undefined;
+    const hc : SymClient = syt_cli(true, true, false, false);
+    const n : usize = sy_doc_response(&b, 0, "7", &SYT_SNAP, text, SYT_URI, 3, &hc);
+    assert(syt_starts(jw_slice(&b, n), "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":["));
+    assert(syt_has(jw_slice(&b, n), "\"error\"") == false);
+}
+
+// ============================================================================
+// Tests: FR-003, FR-005 the workspace index
+// ============================================================================
+
+const SYT_UA : []const u8 = "file:///w/specs/lsp/a.t27";
+const SYT_UB : []const u8 = "file:///w/specs/lsp/b.t27";
+const SYT_UC : []const u8 = "file:///w/specs/lsp/c.t27";
+const SYT_UD : []const u8 = "file:///w/specs/lsp/d.t27";
+
+/// a uses b, b uses c, c uses b again (a cycle), d uses nothing.
+const SYT_CA : []const u8 = "module A;\nuse lsp::b::beta_fn;\npub fn alpha_fn() -> u32 { return 1; }\n";
+const SYT_CB : []const u8 = "module B;\nuse lsp::c::gamma_fn;\npub fn beta_fn() -> u32 { return 2; }\n";
+const SYT_CC : []const u8 = "module C;\nuse lsp::b::beta_fn;\npub fn gamma_fn() -> u32 { return 3; }\n";
+const SYT_CD : []const u8 = "module D;\npub fn delta_fn() -> u32 { return 4; }\n";
+
+const SYT_TINY : []const u8 = "module T;\npub fn tiny() -> u32 { return 1; }\n";
+
+/// a is open and in the workspace; b, c and d are outside the workspace and closed. Failed puts.
+fn syt_closure_setup(t: *SymTable, s: *Snapshot) -> u32 {
+    sy_tab_init(t);
+    var bad : u32 = 0;
+    if (syt_put(t, s, SYT_UA, true, true, SYT_CA) != SY_PUT_OK) { bad += 1; }
+    if (syt_put(t, s, SYT_UB, false, false, SYT_CB) != SY_PUT_OK) { bad += 1; }
+    if (syt_put(t, s, SYT_UC, false, false, SYT_CC) != SY_PUT_OK) { bad += 1; }
+    if (syt_put(t, s, SYT_UD, false, false, SYT_CD) != SY_PUT_OK) { bad += 1; }
+    return bad;
+}
+
+/// n copies of text under m1..mn (built once; the snapshot does not depend on the uri), all in the
+/// workspace and closed. Failed puts.
+fn syt_fill(t: *SymTable, s: *Snapshot, n: u32, text: []const u8) -> u32 {
+    sy_tab_init(t);
+    if (syt_build(s, text) != ST_OK) { return 99; }
+    var bad : u32 = 0;
+    var ub : [64]u8 = undefined;
+    var k : u32 = 1;
+    while (k <= n) {
+        const ul : usize = syt_uri(&ub, k);
+        if (sy_tab_put(t, jw_slice(&ub, ul), false, true, s, text) != SY_PUT_OK) { bad += 1; }
+        k += 1;
+    }
+    return bad;
+}
+
+/// A uri of exactly n bytes: file:///w/specs/lsp/xxxx.t27
+fn syt_long_uri(b: []u8, n: usize) -> usize {
+    var w : usize = jw_str(b, 0, "file:///w/specs/lsp/");
+    while (w + 4 < n) {
+        w = jw_byte(b, w, 120);
+    }
+    return jw_str(b, w, ".t27");
+}
+
+/// A module whose only function has a name of n letters.
+fn syt_long_name_text(b: []u8, n: usize) -> usize {
+    var w : usize = jw_str(b, 0, "module L;\npub fn ");
+    var k : usize = 0;
+    while (k < n) {
+        w = jw_byte(b, w, 110);
+        k += 1;
+    }
+    return jw_str(b, w, "() -> u32 { return 1; }\n");
+}
+
+/// Live rows of class cls.
+fn syt_count_class(t: *const SymTable, cls: u8) -> u32 {
+    var n : u32 = 0;
+    var r : u32 = 0;
+    while (r < t.n_rows) {
+        if (sy_row_live(t, r) and sy_row_class(t, r) == cls) { n += 1; }
+        r += 1;
+    }
+    return n;
+}
+
+test index_module_key_is_the_use_hash {
+    const want : u32 = text_hash_of("lsp::analysis");
+    assert(sy_module_key("specs/lsp/analysis.t27") == want);
+    assert(sy_module_key("file:///w/specs/lsp/analysis.t27") == want);
+    assert(sy_module_key("lsp/analysis.t27") == want);
+    assert(sy_module_key("specs/lsp/analysis") == want);
+    assert(sy_module_key("file:///w/specs/lsp/schema.t27") == text_hash_of("lsp::schema"));
+}
+
+test index_module_key_negative_controls {
+    const want : u32 = text_hash_of("lsp::analysis");
+    assert(sy_module_key("file:///w/specs/lsp/schema.t27") != want);
+    assert(sy_module_key("specs/lsp/analysis2.t27") != want);
+    assert(sy_module_key("specs/lsp/analysis.t27") != text_hash_of("lsp/analysis"));
+}
+
+test index_module_key_uses_the_last_specs_component {
+    assert(sy_module_key("file:///w/specs/a/specs/b/c.t27") == text_hash_of("b::c"));
+    assert(sy_module_key("myspecs/x.t27") == text_hash_of("myspecs::x"));
+    assert(sy_module_key("file:///w/specs/x.t27") == text_hash_of("x"));
+}
+
+test index_put_counts_units_and_rows {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, true, SYT_DEMO) == SY_PUT_OK);
+    assert(sy_tab_units(&SYT_TAB) == 1);
+    assert(sy_tab_rows(&SYT_TAB) == 11);
+    assert(SYT_TAB.n_rows == 11);
+    assert(sy_tab_has(&SYT_TAB, SYT_URI));
+    assert(sy_tab_has(&SYT_TAB, "file:///w/specs/lsp/other.t27") == false);
+    assert(sy_tab_gen(&SYT_TAB) == 0);
+}
+
+test index_put_keeps_one_row_per_declaration {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, true, SYT_DEMO) == SY_PUT_OK);
+    assert(syt_count_class(&SYT_TAB, DC_MODULE) == 1);
+    assert(syt_count_class(&SYT_TAB, DC_FUNCTION) == 3);
+    assert(syt_count_class(&SYT_TAB, DC_ENUM) == 1);
+    assert(syt_count_class(&SYT_TAB, DC_VARIANT) == 4);
+    assert(syt_count_class(&SYT_TAB, DC_TEST) == 2);
+    assert(syt_count_class(&SYT_TAB, DC_TYPE) == 0);
+}
+
+test index_put_every_declaration_kind {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, true, SYT_RICH) == SY_PUT_OK);
+    assert(sy_tab_rows(&SYT_TAB) == 15);
+    assert(syt_count_class(&SYT_TAB, DC_TYPE) == 1);
+    assert(syt_count_class(&SYT_TAB, DC_FIELD) == 2);
+    assert(syt_count_class(&SYT_TAB, DC_CONSTANT) == 1);
+    assert(syt_count_class(&SYT_TAB, DC_VAR) == 1);
+    assert(syt_count_class(&SYT_TAB, DC_INVARIANT) == 1);
+    assert(syt_count_class(&SYT_TAB, DC_BENCH) == 1);
+    assert(syt_count_class(&SYT_TAB, DC_EXTERN) == 1);
+    assert(syt_count_class(&SYT_TAB, DC_FUNCTION) == 2);
+}
+
+test index_put_replaces_the_same_uri {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, true, SYT_DEMO) == SY_PUT_OK);
+    assert(syt_row(&SYT_TAB, "alpha") != NONE);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, true, SYT_LONE) == SY_PUT_OK);
+    assert(sy_tab_units(&SYT_TAB) == 1);
+    assert(sy_tab_rows(&SYT_TAB) == 2);
+    assert(SYT_TAB.n_rows == 13);
+    assert(syt_row(&SYT_TAB, "alpha") == NONE);
+    assert(syt_row(&SYT_TAB, "lone") != NONE);
+}
+
+test index_put_two_uris_are_two_units {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, true, SYT_DEMO) == SY_PUT_OK);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_UA, false, true, SYT_LONE) == SY_PUT_OK);
+    assert(sy_tab_units(&SYT_TAB) == 2);
+    assert(sy_tab_rows(&SYT_TAB) == 13);
+    assert(sy_tab_has(&SYT_TAB, SYT_URI));
+    assert(sy_tab_has(&SYT_TAB, SYT_UA));
+    assert(syt_row(&SYT_TAB, "alpha") != NONE);
+    assert(syt_row(&SYT_TAB, "lone") != NONE);
+}
+
+test index_remove_then_add_again {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, true, SYT_DEMO) == SY_PUT_OK);
+    assert(sy_tab_remove(&SYT_TAB, SYT_URI));
+    assert(sy_tab_has(&SYT_TAB, SYT_URI) == false);
+    assert(sy_tab_units(&SYT_TAB) == 0);
+    assert(sy_tab_rows(&SYT_TAB) == 0);
+    assert(sy_tab_remove(&SYT_TAB, SYT_URI) == false);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, true, SYT_DEMO) == SY_PUT_OK);
+    assert(sy_tab_units(&SYT_TAB) == 1);
+    assert(sy_tab_rows(&SYT_TAB) == 11);
+}
+
+test index_empty_and_overlong_uris_are_refused {
+    var ub : [300]u8 = undefined;
+    sy_tab_init(&SYT_TAB);
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    assert(sy_tab_put(&SYT_TAB, jw_slice(&ub, 0), true, true, &SYT_SNAP, SYT_DEMO) == SY_PUT_URI);
+    const n : usize = syt_long_uri(&ub, 257);
+    assert(n == 257);
+    assert(sy_tab_put(&SYT_TAB, jw_slice(&ub, n), true, true, &SYT_SNAP, SYT_DEMO) == SY_PUT_URI);
+    assert(sy_tab_units(&SYT_TAB) == 0);
+    assert(SYT_TAB.n_rows == 0);
+}
+
+test index_a_uri_of_the_maximum_length_is_accepted {
+    var ub : [300]u8 = undefined;
+    sy_tab_init(&SYT_TAB);
+    assert(syt_build(&SYT_SNAP, SYT_DEMO) == ST_OK);
+    const n : usize = syt_long_uri(&ub, 256);
+    assert(n == 256);
+    assert(sy_tab_put(&SYT_TAB, jw_slice(&ub, n), true, true, &SYT_SNAP, SYT_DEMO) == SY_PUT_OK);
+    assert(sy_tab_has(&SYT_TAB, jw_slice(&ub, n)));
+    assert(sy_row_uri(&SYT_TAB, 0).len == 256);
+}
+
+test index_cancelled_snapshot_leaves_the_table_alone {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, true, SYT_DEMO) == SY_PUT_OK);
+    assert(syt_build_after(&SYT_SNAP2, SYT_LONE, 1) == ST_CANCELLED);
+    assert(sy_tab_put(&SYT_TAB, SYT_URI, true, true, &SYT_SNAP2, SYT_LONE) == SY_PUT_NOSNAP);
+    assert(sy_tab_units(&SYT_TAB) == 1);
+    assert(sy_tab_rows(&SYT_TAB) == 11);
+    assert(syt_row(&SYT_TAB, "alpha") != NONE);
+    assert(syt_row(&SYT_TAB, "lone") == NONE);
+}
+
+test index_empty_snapshot_is_refused {
+    sy_tab_init(&SYT_TAB);
+    snapshot_reset(&SYT_SNAP2, 7, 3);
+    assert(snapshot_status(&SYT_SNAP2) == ST_EMPTY);
+    assert(sy_tab_put(&SYT_TAB, SYT_URI, true, true, &SYT_SNAP2, SYT_DEMO) == SY_PUT_NOSNAP);
+    assert(sy_tab_units(&SYT_TAB) == 0);
+}
+
+test index_truncated_snapshot_is_indexed {
+    var tb : [40000]u8 = undefined;
+    var w : usize = 0;
+    while (w < 40000) {
+        w = jw_byte(&tb, w, 97);
+        w = jw_byte(&tb, w, 32);
+    }
+    const text : []const u8 = jw_slice(&tb, w);
+    sy_tab_init(&SYT_TAB);
+    assert(syt_build(&SYT_SNAP, text) == ST_TRUNCATED);
+    assert(sy_tab_put(&SYT_TAB, SYT_URI, true, true, &SYT_SNAP, text) == SY_PUT_OK);
+    assert(sy_tab_units(&SYT_TAB) == 1);
+}
+
+test index_row_accessors_for_a_variant {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, true, SYT_DEMO) == SY_PUT_OK);
+    const r : u32 = syt_row(&SYT_TAB, "off");
+    assert(r != NONE);
+    assert(sy_row_class(&SYT_TAB, r) == DC_VARIANT);
+    assert(sy_row_kind(&SYT_TAB, r) == 22);
+    assert(std.mem.eql(u8, sy_row_container(&SYT_TAB, r), "Mode"));
+    assert(std.mem.eql(u8, sy_row_uri(&SYT_TAB, r), SYT_URI));
+    assert(sy_row_flags(&SYT_TAB, r) == 0);
+}
+
+test index_row_range_is_the_location_range {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, true, SYT_DEMO) == SY_PUT_OK);
+    const r : u32 = syt_row(&SYT_TAB, "alpha");
+    const g : Range = sy_row_range(&SYT_TAB, r);
+    assert(g.start.line == 1);
+    assert(g.start.character == 7);
+    assert(g.end.line == 1);
+    assert(g.end.character == 41);
+    const v : Range = sy_row_range(&SYT_TAB, syt_row(&SYT_TAB, "off"));
+    assert(v.start.line == 4);
+    assert(v.start.character == 28);
+    assert(v.end.line == 4);
+    assert(v.end.character == 36);
+}
+
+test index_row_of_the_module_has_no_container {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, true, SYT_DEMO) == SY_PUT_OK);
+    const m : u32 = syt_row(&SYT_TAB, "Demo");
+    assert(m == 0);
+    assert(sy_row_class(&SYT_TAB, m) == DC_MODULE);
+    assert(sy_row_kind(&SYT_TAB, m) == 2);
+    assert(sy_row_container(&SYT_TAB, m).len == 0);
+    assert(std.mem.eql(u8, sy_row_container(&SYT_TAB, syt_row(&SYT_TAB, "alpha")), "Demo"));
+}
+
+test index_row_without_a_module_has_no_container {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, true, SYT_LONE) == SY_PUT_OK);
+    assert(sy_row_container(&SYT_TAB, syt_row(&SYT_TAB, "lone")).len == 0);
+    assert(sy_row_container(&SYT_TAB, syt_row(&SYT_TAB, "K")).len == 0);
+}
+
+test index_row_flags_survive_the_copy {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, true, SYT_RICH) == SY_PUT_OK);
+    assert(sy_row_flags(&SYT_TAB, syt_row(&SYT_TAB, "old_api")) == SYF_DEPRECATED);
+    assert(sy_row_flags(&SYT_TAB, syt_row(&SYT_TAB, "host_call")) == SYF_EXTERN);
+    assert(sy_row_flags(&SYT_TAB, syt_row(&SYT_TAB, "plain_api")) == 0);
+    assert(sy_row_class(&SYT_TAB, syt_row(&SYT_TAB, "host_call")) == DC_EXTERN);
+}
+
+test index_row_liveness_follows_the_unit {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, true, SYT_DEMO) == SY_PUT_OK);
+    assert(sy_row_live(&SYT_TAB, 0));
+    assert(sy_row_live(&SYT_TAB, 10));
+    assert(sy_row_live(&SYT_TAB, 11) == false);
+    assert(sy_row_live(&SYT_TAB, 4000000) == false);
+    assert(sy_tab_remove(&SYT_TAB, SYT_URI));
+    assert(sy_row_live(&SYT_TAB, 0) == false);
+    assert(sy_row_live(&SYT_TAB, 10) == false);
+}
+
+test index_long_names_are_cut_at_255_bytes {
+    var tb : [400]u8 = undefined;
+    sy_tab_init(&SYT_TAB);
+    const n : usize = syt_long_name_text(&tb, 300);
+    assert(syt_build(&SYT_SNAP, jw_slice(&tb, n)) == ST_OK);
+    assert(sy_tab_put(&SYT_TAB, SYT_URI, true, true, &SYT_SNAP, jw_slice(&tb, n)) == SY_PUT_OK);
+    assert(sy_tab_rows(&SYT_TAB) == 2);
+    assert(sy_row_name(&SYT_TAB, 1).len == 255);
+    assert(sy_row_name(&SYT_TAB, 1)[254] == 110);
+    assert(sy_row_name(&SYT_TAB, 0).len == 1);
+    assert(SY_NAME_MAX == 255);
+}
+
+test index_names_up_to_255_bytes_are_kept_whole {
+    var tb : [400]u8 = undefined;
+    sy_tab_init(&SYT_TAB);
+    const n : usize = syt_long_name_text(&tb, 254);
+    assert(syt_build(&SYT_SNAP, jw_slice(&tb, n)) == ST_OK);
+    assert(sy_tab_put(&SYT_TAB, SYT_URI, true, true, &SYT_SNAP, jw_slice(&tb, n)) == SY_PUT_OK);
+    assert(sy_row_name(&SYT_TAB, 1).len == 254);
+}
+
+test index_set_open_marks_the_roots {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, false, true, SYT_DEMO) == SY_PUT_OK);
+    assert((SYT_TAB.u_state[0] & SY_ST_OPEN) == 0);
+    assert(sy_tab_set_open(&SYT_TAB, SYT_URI, true));
+    assert((SYT_TAB.u_state[0] & SY_ST_OPEN) != 0);
+    assert(sy_tab_set_open(&SYT_TAB, SYT_URI, false));
+    assert((SYT_TAB.u_state[0] & SY_ST_OPEN) == 0);
+    assert((SYT_TAB.u_state[0] & SY_ST_LIVE) != 0);
+}
+
+test index_set_open_unknown_uri_is_false {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, false, true, SYT_DEMO) == SY_PUT_OK);
+    assert(sy_tab_set_open(&SYT_TAB, "file:///w/specs/lsp/none.t27", true) == false);
+}
+
+test index_compaction_squeezes_out_removed_files {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_UA, false, true, SYT_DEMO) == SY_PUT_OK);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_UB, false, true, SYT_RICH) == SY_PUT_OK);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_UC, false, true, SYT_LONE) == SY_PUT_OK);
+    assert(SYT_TAB.n_rows == 28);
+    assert(sy_tab_remove(&SYT_TAB, SYT_UB));
+    sy_tab_compact(&SYT_TAB);
+    assert(sy_tab_gen(&SYT_TAB) == 1);
+    assert(SYT_TAB.n_rows == 13);
+    assert(sy_tab_units(&SYT_TAB) == 2);
+    assert(sy_tab_rows(&SYT_TAB) == 13);
+    assert(sy_tab_has(&SYT_TAB, SYT_UA));
+    assert(sy_tab_has(&SYT_TAB, SYT_UC));
+    assert(sy_tab_has(&SYT_TAB, SYT_UB) == false);
+}
+
+test index_compaction_keeps_names_containers_and_uris {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_UA, false, true, SYT_DEMO) == SY_PUT_OK);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_UB, false, true, SYT_RICH) == SY_PUT_OK);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_UC, false, true, SYT_GF) == SY_PUT_OK);
+    assert(sy_tab_remove(&SYT_TAB, SYT_UA));
+    sy_tab_compact(&SYT_TAB);
+    const f : u32 = syt_row(&SYT_TAB, "x");
+    assert(f == 5);
+    assert(std.mem.eql(u8, sy_row_container(&SYT_TAB, f), "Pt"));
+    assert(std.mem.eql(u8, sy_row_uri(&SYT_TAB, f), SYT_UB));
+    const g : u32 = syt_row(&SYT_TAB, "mul_gf");
+    assert(std.mem.eql(u8, sy_row_container(&SYT_TAB, g), "Gf"));
+    assert(std.mem.eql(u8, sy_row_uri(&SYT_TAB, g), SYT_UC));
+    assert(syt_row(&SYT_TAB, "alpha") == NONE);
+}
+
+test index_compaction_moves_names_to_the_front_of_the_pool {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_UA, false, true, SYT_DEMO) == SY_PUT_OK);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_UB, false, true, SYT_LONE) == SY_PUT_OK);
+    const before : u32 = SYT_TAB.pool_used;
+    assert(sy_tab_remove(&SYT_TAB, SYT_UA));
+    sy_tab_compact(&SYT_TAB);
+    assert(SYT_TAB.pool_used == 5);
+    assert(before > SYT_TAB.pool_used);
+    assert(std.mem.eql(u8, sy_row_name(&SYT_TAB, 0), "lone"));
+    assert(std.mem.eql(u8, sy_row_name(&SYT_TAB, 1), "K"));
+}
+
+test index_capacity_is_2048_units {
+    assert(syt_fill(&SYT_TAB, &SYT_SNAP, 2048, SYT_TINY) == 0);
+    assert(sy_tab_units(&SYT_TAB) == 2048);
+    assert(sy_tab_rows(&SYT_TAB) == 4096);
+    assert(sy_tab_put(&SYT_TAB, "file:///w/specs/lsp/extra.t27", false, true, &SYT_SNAP, SYT_TINY) == SY_PUT_FULL);
+    assert(sy_tab_units(&SYT_TAB) == 2048);
+    assert(sy_tab_has(&SYT_TAB, "file:///w/specs/lsp/extra.t27") == false);
+}
+
+test index_capacity_frees_up_after_a_remove {
+    assert(syt_fill(&SYT_TAB, &SYT_SNAP, 2048, SYT_TINY) == 0);
+    assert(sy_tab_remove(&SYT_TAB, "file:///w/specs/lsp/m5.t27"));
+    assert(sy_tab_put(&SYT_TAB, "file:///w/specs/lsp/extra.t27", false, true, &SYT_SNAP, SYT_TINY) == SY_PUT_OK);
+    assert(sy_tab_units(&SYT_TAB) == 2048);
+    assert(sy_tab_has(&SYT_TAB, "file:///w/specs/lsp/extra.t27"));
+    assert(sy_tab_has(&SYT_TAB, "file:///w/specs/lsp/m5.t27") == false);
+    assert(sy_tab_has(&SYT_TAB, "file:///w/specs/lsp/m6.t27"));
+    assert(sy_tab_gen(&SYT_TAB) >= 1);
+}
+
+test index_replacing_one_file_forever_never_fills_the_table {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_build(&SYT_SNAP, SYT_TINY) == ST_OK);
+    var full : u32 = 0;
+    var k : u32 = 0;
+    while (k < 3000) {
+        if (sy_tab_put(&SYT_TAB, SYT_URI, true, true, &SYT_SNAP, SYT_TINY) != SY_PUT_OK) { full += 1; }
+        k += 1;
+    }
+    assert(full == 0);
+    assert(sy_tab_units(&SYT_TAB) == 1);
+    assert(sy_tab_rows(&SYT_TAB) == 2);
+    assert(sy_tab_gen(&SYT_TAB) >= 1);
+    assert(SYT_TAB.n_units <= 2048);
+}
+
+// ============================================================================
+// Tests: FR-003 the matchers
+// ============================================================================
+
+fn syt_setup_demo() -> u32 {
+    sy_tab_init(&SYT_TAB);
+    return syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, true, SYT_DEMO);
+}
+
+fn syt_setup_rich() -> u32 {
+    sy_tab_init(&SYT_TAB);
+    return syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, true, SYT_RICH);
+}
+
+/// golden_float_mul, GfMulState and mul_gf in one file; with two, the file with a symbol called gfmul too.
+fn syt_setup_gf(two: bool) -> u32 {
+    sy_tab_init(&SYT_TAB);
+    if (syt_put(&SYT_TAB, &SYT_SNAP, SYT_UA, false, true, SYT_GF) != SY_PUT_OK) { return 98; }
+    if (two) {
+        if (syt_put(&SYT_TAB, &SYT_SNAP, SYT_UB, false, true, SYT_GF2) != SY_PUT_OK) { return 97; }
+    }
+    return SY_PUT_OK;
+}
+
+/// DEMO, RICH and GF in three workspace files.
+fn syt_setup_mixed() -> u32 {
+    sy_tab_init(&SYT_TAB);
+    if (syt_put(&SYT_TAB, &SYT_SNAP, SYT_UA, false, true, SYT_DEMO) != SY_PUT_OK) { return 98; }
+    if (syt_put(&SYT_TAB, &SYT_SNAP, SYT_UB, false, true, SYT_RICH) != SY_PUT_OK) { return 97; }
+    if (syt_put(&SYT_TAB, &SYT_SNAP, SYT_UC, false, true, SYT_GF) != SY_PUT_OK) { return 96; }
+    return SY_PUT_OK;
+}
+
+/// Search the workspace files of SYT_TAB into SYT_HITS.
+fn syt_run(q: []const u8, m: u32, lim: u32) -> u32 {
+    return sy_search(&SYT_TAB, &SYT_HITS, q, m, lim, SY_S_WORKSPACE);
+}
+
+fn syt_runs(q: []const u8, m: u32, lim: u32, scope: u32) -> u32 {
+    return sy_search(&SYT_TAB, &SYT_HITS, q, m, lim, scope);
+}
+
+fn syt_hit_has(t: *const SymTable, h: *const SymHits, name: []const u8) -> bool {
+    var i : u32 = 0;
+    while (i < h.n) {
+        if (syt_hit_is(t, h, i, name)) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn syt_inv() -> i64 {
+    return TR_INVALID_PARAMS as i64;
+}
+
+fn syt_modified() -> i64 {
+    return TR_CONTENT_MODIFIED as i64;
+}
+
+/// params = {"data":{...}} cut from the first `data` object of a workspace/symbol response o.
+fn syt_params_from(b: []u8, o: []const u8) -> usize {
+    const p : i32 = syt_pos(o, "\"data\":");
+    if (p < 0) { return jw_str(b, 0, "{}"); }
+    var q : usize = (p as usize) + 7;
+    var w : usize = jw_str(b, 0, "{\"data\":");
+    while (q < o.len and o[q] != 125) {
+        w = jw_byte(b, w, o[q]);
+        q += 1;
+    }
+    w = jw_byte(b, w, 125);
+    return jw_byte(b, w, 125);
+}
+
+test match_fuzzy_scores_the_gfmul_ladder {
+    assert(sy_match("gfmul", "gfmul", SY_M_FUZZY) == 0);
+    assert(sy_match("GFMUL", "gfmul", SY_M_FUZZY) == 4096);
+    assert(sy_match("gfmul_x", "gfmul", SY_M_FUZZY) == 8192);
+    assert(sy_match("GfMulState", "gfmul", SY_M_FUZZY) == 12288);
+    assert(sy_match("a_gfmul", "gfmul", SY_M_FUZZY) == 16386);
+    assert(sy_match("golden_float_mul", "gfmul", SY_M_FUZZY) == 20491);
+    assert(sy_match("g_f_m_u_l", "gfmul", SY_M_FUZZY) == 20484);
+}
+
+test match_fuzzy_order_is_the_rank_order {
+    const a : i32 = sy_match("gfmul", "gfmul", SY_M_FUZZY);
+    const b : i32 = sy_match("GFMUL", "gfmul", SY_M_FUZZY);
+    const c : i32 = sy_match("gfmul_x", "gfmul", SY_M_FUZZY);
+    const d : i32 = sy_match("GfMulState", "gfmul", SY_M_FUZZY);
+    const e : i32 = sy_match("a_gfmul", "gfmul", SY_M_FUZZY);
+    const f : i32 = sy_match("golden_float_mul", "gfmul", SY_M_FUZZY);
+    assert(a < b);
+    assert(b < c);
+    assert(c < d);
+    assert(d < e);
+    assert(e < f);
+}
+
+test match_fuzzy_mul_gf_does_not_match {
+    assert(sy_match("mul_gf", "gfmul", SY_M_FUZZY) == -1);
+    assert(sy_match("mul_gf", "gfmul", SY_M_EXACT) == -1);
+    assert(sy_match("mul_gf", "gfmul", SY_M_PREFIX) == -1);
+    assert(sy_match("mul_gf", "gfmul", SY_M_CASE) == -1);
+}
+
+test match_exact_allows_only_the_name_itself {
+    assert(sy_match("gfmul", "gfmul", SY_M_EXACT) == 0);
+    assert(sy_match("GFMul", "gfmul", SY_M_EXACT) == 4096);
+    assert(sy_match("GfMulState", "gfmul", SY_M_EXACT) == -1);
+    assert(sy_match("gfmul2", "gfmul", SY_M_EXACT) == -1);
+    assert(sy_match("a_gfmul", "gfmul", SY_M_EXACT) == -1);
+    assert(sy_match("gfmu", "gfmul", SY_M_EXACT) == -1);
+}
+
+test match_prefix_allows_names_that_start_with_the_query {
+    assert(sy_match("gfmul", "gfmul", SY_M_PREFIX) == 0);
+    assert(sy_match("GFMUL", "gfmul", SY_M_PREFIX) == 4096);
+    assert(sy_match("gfmul_x", "gfmul", SY_M_PREFIX) == 8192);
+    assert(sy_match("GfMulState", "gfmul", SY_M_PREFIX) == 12288);
+    assert(sy_match("golden_float_mul", "gfmul", SY_M_PREFIX) == -1);
+    assert(sy_match("a_gfmul", "gfmul", SY_M_PREFIX) == -1);
+}
+
+test match_case_sensitive_compares_byte_for_byte {
+    assert(sy_match("gfmul", "gfmul", SY_M_CASE) == 0);
+    assert(sy_match("gfmul_x", "gfmul", SY_M_CASE) == 8192);
+    assert(sy_match("a_gfmul", "gfmul", SY_M_CASE) == 16386);
+    assert(sy_match("golden_float_mul", "gfmul", SY_M_CASE) == 20491);
+    assert(sy_match("GfMulState", "gfmul", SY_M_CASE) == -1);
+    assert(sy_match("GFMUL", "gfmul", SY_M_CASE) == -1);
+    assert(sy_match("Gfmul", "gfmul", SY_M_CASE) == -1);
+}
+
+test match_case_sensitive_negative_control_is_the_fuzzy_matcher {
+    assert(sy_match("GfMulState", "gfmul", SY_M_FUZZY) >= 0);
+    assert(sy_match("GFMUL", "gfmul", SY_M_FUZZY) >= 0);
+    assert(sy_match("Gfmul", "gfmul", SY_M_FUZZY) == 4096);
+}
+
+test match_empty_query_matches_everything_with_one_score {
+    assert(sy_match("anything", "", SY_M_FUZZY) == 12288);
+    assert(sy_match("anything", "", SY_M_EXACT) == 12288);
+    assert(sy_match("anything", "", SY_M_PREFIX) == 12288);
+    assert(sy_match("anything", "", SY_M_CASE) == 12288);
+    assert(sy_match("", "", SY_M_FUZZY) == 12288);
+}
+
+test match_query_longer_than_the_name_never_matches {
+    assert(sy_match("ab", "abc", SY_M_FUZZY) == -1);
+    assert(sy_match("", "a", SY_M_FUZZY) == -1);
+    assert(sy_match("ab", "abc", SY_M_PREFIX) == -1);
+}
+
+test match_substring_scores_by_where_it_starts {
+    assert(sy_match("xxabc", "abc", SY_M_FUZZY) == 16386);
+    assert(sy_match("xabc", "abc", SY_M_FUZZY) == 16385);
+    assert(sy_match("XXABC", "abc", SY_M_FUZZY) == 16386);
+    assert(sy_match("XXABC", "abc", SY_M_CASE) == -1);
+}
+
+test match_subsequence_scores_by_how_spread_out_it_is {
+    assert(sy_match("abxc", "abc", SY_M_FUZZY) == 20481);
+    assert(sy_match("axbxc", "abc", SY_M_FUZZY) == 20482);
+    assert(sy_match("axxxbxxxc", "abc", SY_M_FUZZY) == 20486);
+    assert(sy_match("cba", "abc", SY_M_FUZZY) == -1);
+}
+
+test match_matcher_names_from_the_settings {
+    assert(sy_matcher_from_name("exact") == SY_M_EXACT);
+    assert(sy_matcher_from_name("prefix") == SY_M_PREFIX);
+    assert(sy_matcher_from_name("case-sensitive") == SY_M_CASE);
+    assert(sy_matcher_from_name("fuzzy") == SY_M_FUZZY);
+    assert(sy_matcher_from_name("whatever") == SY_M_FUZZY);
+    assert(sy_matcher_from_name("") == SY_M_FUZZY);
+}
+
+test match_scope_names_from_the_settings {
+    assert(sy_scope_from_name("closure") == SY_S_CLOSURE);
+    assert(sy_scope_from_name("workspace") == SY_S_WORKSPACE);
+    assert(sy_scope_from_name("everything") == SY_S_WORKSPACE);
+    assert(SY_LIMIT_DEFAULT == 100);
+    assert(sy_query_default().limit == 100);
+    assert(sy_query_default().matcher == SY_M_FUZZY);
+    assert(sy_query_default().scope == SY_S_WORKSPACE);
+}
+
+// ============================================================================
+// Tests: FR-003, FR-005 search over the index
+// ============================================================================
+
+test search_gfmul_ranks_prefix_then_fuzzy_and_mul_gf_is_out {
+    assert(syt_setup_gf(false) == SY_PUT_OK);
+    assert(syt_run("gfmul", SY_M_FUZZY, 0) == 2);
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 0, "GfMulState"));
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 1, "golden_float_mul"));
+    assert(syt_hit_has(&SYT_TAB, &SYT_HITS, "mul_gf") == false);
+    assert(sy_hit_rank(&SYT_HITS, 0) == 3);
+    assert(sy_hit_rank(&SYT_HITS, 1) == 5);
+}
+
+test search_gfmul_symbol_added_gives_an_exact_hit_first {
+    assert(syt_setup_gf(true) == SY_PUT_OK);
+    assert(syt_run("gfmul", SY_M_FUZZY, 0) == 3);
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 0, "gfmul"));
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 1, "GfMulState"));
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 2, "golden_float_mul"));
+    assert(sy_hit_rank(&SYT_HITS, 0) == 0);
+    assert(sy_hit_rank(&SYT_HITS, 1) == 3);
+    assert(sy_hit_rank(&SYT_HITS, 2) == 5);
+    assert(sy_hit_score(&SYT_HITS, 0) == 0);
+    assert(sy_hit_score(&SYT_HITS, 1) == 12288);
+    assert(sy_hit_score(&SYT_HITS, 2) == 20491);
+}
+
+test search_limit_caps_the_result_after_ranking {
+    assert(syt_setup_gf(true) == SY_PUT_OK);
+    assert(syt_run("gfmul", SY_M_FUZZY, 2) == 2);
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 0, "gfmul"));
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 1, "GfMulState"));
+    assert(syt_run("gfmul", SY_M_FUZZY, 1) == 1);
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 0, "gfmul"));
+    assert(syt_run("gfmul", SY_M_FUZZY, 3) == 3);
+    assert(syt_run("gfmul", SY_M_FUZZY, 50) == 3);
+}
+
+test search_result_row_points_at_the_matching_symbol {
+    assert(syt_setup_gf(true) == SY_PUT_OK);
+    assert(syt_run("gfmul", SY_M_FUZZY, 0) == 3);
+    const r : u32 = sy_hit_row(&SYT_HITS, 0);
+    assert(r == syt_row(&SYT_TAB, "gfmul"));
+    assert(std.mem.eql(u8, sy_row_uri(&SYT_TAB, r), SYT_UB));
+    assert(std.mem.eql(u8, sy_row_container(&SYT_TAB, r), "Gf2"));
+    assert(sy_row_kind(&SYT_TAB, r) == 12);
+}
+
+test search_on_an_empty_table_finds_nothing {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_run("x", SY_M_FUZZY, 0) == 0);
+    assert(syt_run("", SY_M_FUZZY, 0) == 0);
+    assert(SYT_HITS.n == 0);
+}
+
+test search_empty_query_lists_everything_by_name_length_then_row {
+    assert(syt_setup_demo() == SY_PUT_OK);
+    assert(syt_run("", SY_M_FUZZY, 0) == 11);
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 0, "off"));
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 1, "low"));
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 2, "mid"));
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 3, "Demo"));
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 4, "beta"));
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 5, "Mode"));
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 6, "high"));
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 7, "alpha"));
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 8, "gamma"));
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 9, "beta_ok"));
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 10, "alpha_ok"));
+}
+
+test search_limit_zero_means_the_default_of_100 {
+    assert(syt_fill(&SYT_TAB, &SYT_SNAP, 100, SYT_DEMO) == 0);
+    assert(sy_tab_rows(&SYT_TAB) == 1100);
+    assert(syt_run("", SY_M_FUZZY, 0) == 100);
+    assert(syt_run("", SY_M_FUZZY, 7) == 7);
+    assert(syt_run("", SY_M_FUZZY, 1100) == 1000);
+}
+
+test search_a_thousand_specs_stay_within_the_limit {
+    assert(syt_fill(&SYT_TAB, &SYT_SNAP, 1000, SYT_DEMO) == 0);
+    assert(sy_tab_units(&SYT_TAB) == 1000);
+    assert(sy_tab_rows(&SYT_TAB) == 11000);
+    assert(syt_run("alpha", SY_M_FUZZY, 0) == 100);
+    assert(sy_hit_rank(&SYT_HITS, 0) == 0);
+    assert(syt_run("alpha", SY_M_FUZZY, 5000) == 1000);
+    assert(syt_run("gfmul", SY_M_FUZZY, 0) == 0);
+    assert(syt_run("", SY_M_FUZZY, 1000) == 1000);
+}
+
+test search_limit_above_the_maximum_is_clamped {
+    assert(syt_fill(&SYT_TAB, &SYT_SNAP, 600, SYT_DEMO) == 0);
+    assert(syt_run("", SY_M_FUZZY, 4000000) == 1000);
+    assert(SYT_HITS.n == 1000);
+    assert(SY_LIMIT_MAX == 1000);
+}
+
+test search_exact_matcher_alpha {
+    assert(syt_setup_demo() == SY_PUT_OK);
+    assert(syt_run("alpha", SY_M_EXACT, 0) == 1);
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 0, "alpha"));
+    assert(sy_hit_rank(&SYT_HITS, 0) == 0);
+}
+
+test search_exact_matcher_ignores_case_with_a_worse_rank {
+    assert(syt_setup_demo() == SY_PUT_OK);
+    assert(syt_run("ALPHA", SY_M_EXACT, 0) == 1);
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 0, "alpha"));
+    assert(sy_hit_rank(&SYT_HITS, 0) == 1);
+}
+
+test search_prefix_matcher_alpha {
+    assert(syt_setup_demo() == SY_PUT_OK);
+    assert(syt_run("alpha", SY_M_PREFIX, 0) == 2);
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 0, "alpha"));
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 1, "alpha_ok"));
+    assert(syt_run("alp", SY_M_PREFIX, 0) == 2);
+    assert(syt_run("lpha", SY_M_PREFIX, 0) == 0);
+}
+
+test search_fuzzy_matcher_finds_the_spread_out_letters {
+    assert(syt_setup_demo() == SY_PUT_OK);
+    assert(syt_run("aok", SY_M_FUZZY, 0) == 2);
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 0, "beta_ok"));
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 1, "alpha_ok"));
+    assert(syt_run("aok", SY_M_PREFIX, 0) == 0);
+    assert(syt_run("aok", SY_M_EXACT, 0) == 0);
+}
+
+test search_case_sensitive_matcher_misses_the_wrong_case {
+    assert(syt_setup_demo() == SY_PUT_OK);
+    assert(syt_run("Alpha", SY_M_CASE, 0) == 0);
+    assert(syt_run("alpha", SY_M_CASE, 0) == 2);
+    assert(syt_run("Alpha", SY_M_FUZZY, 0) == 2);
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 0, "alpha"));
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 1, "alpha_ok"));
+}
+
+test search_case_sensitive_matcher_keeps_the_capitals {
+    assert(syt_setup_demo() == SY_PUT_OK);
+    assert(syt_run("Mode", SY_M_CASE, 0) == 1);
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 0, "Mode"));
+    assert(syt_run("mode", SY_M_CASE, 0) == 0);
+    assert(syt_run("mode", SY_M_FUZZY, 0) == 1);
+}
+
+test search_keys_are_strictly_increasing {
+    assert(syt_setup_mixed() == SY_PUT_OK);
+    assert(syt_run("", SY_M_FUZZY, 1000) == 31);
+    var bad : u32 = 0;
+    var i : u32 = 1;
+    while (i < SYT_HITS.n) {
+        if (SYT_HITS.key[i] <= SYT_HITS.key[i - 1]) { bad += 1; }
+        if (sy_hit_row(&SYT_HITS, i) == sy_hit_row(&SYT_HITS, i - 1)) { bad += 1; }
+        i += 1;
+    }
+    assert(bad == 0);
+}
+
+test search_mixed_files_find_across_the_files {
+    assert(syt_setup_mixed() == SY_PUT_OK);
+    assert(syt_run("a", SY_M_PREFIX, 0) == 3);
+    assert(syt_hit_has(&SYT_TAB, &SYT_HITS, "alpha"));
+    assert(syt_hit_has(&SYT_TAB, &SYT_HITS, "acc"));
+    assert(syt_hit_has(&SYT_TAB, &SYT_HITS, "alpha_ok"));
+    assert(syt_hit_has(&SYT_TAB, &SYT_HITS, "beta") == false);
+}
+
+test search_ignores_a_removed_file {
+    assert(syt_setup_mixed() == SY_PUT_OK);
+    assert(syt_run("alpha", SY_M_PREFIX, 0) == 2);
+    assert(sy_tab_remove(&SYT_TAB, SYT_UA));
+    assert(syt_run("alpha", SY_M_PREFIX, 0) == 0);
+    assert(syt_run("gfmul", SY_M_FUZZY, 0) == 2);
+}
+
+test search_ignores_the_old_version_of_a_replaced_file {
+    assert(syt_setup_demo() == SY_PUT_OK);
+    assert(syt_run("alpha", SY_M_PREFIX, 0) == 2);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, true, SYT_LONE) == SY_PUT_OK);
+    assert(syt_run("alpha", SY_M_PREFIX, 0) == 0);
+    assert(syt_run("lone", SY_M_PREFIX, 0) == 1);
+}
+
+test search_answers_from_the_table_not_from_the_snapshot {
+    assert(syt_setup_demo() == SY_PUT_OK);
+    assert(syt_build(&SYT_SNAP, SYT_RICH) == ST_OK);
+    assert(syt_run("alpha", SY_M_FUZZY, 0) == 2);
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 0, "alpha"));
+    assert(syt_run("old_api", SY_M_FUZZY, 0) == 0);
+    snapshot_reset(&SYT_SNAP, 7, 4);
+    assert(syt_run("beta", SY_M_FUZZY, 0) == 2);
+}
+
+test search_row_range_comes_from_the_table_after_the_snapshot_changed {
+    assert(syt_setup_demo() == SY_PUT_OK);
+    assert(syt_build(&SYT_SNAP, SYT_LONE) == ST_OK);
+    const g : Range = sy_row_range(&SYT_TAB, syt_row(&SYT_TAB, "beta"));
+    assert(g.start.line == 2);
+    assert(g.start.character == 7);
+    assert(g.end.line == 2);
+    assert(g.end.character == 52);
+}
+
+test search_not_in_the_workspace_is_invisible_to_the_workspace_scope {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, false, false, SYT_DEMO) == SY_PUT_OK);
+    assert(syt_runs("alpha", SY_M_FUZZY, 0, SY_S_WORKSPACE) == 0);
+    assert(syt_runs("alpha", SY_M_FUZZY, 0, SY_S_CLOSURE) == 0);
+}
+
+test search_an_open_file_outside_the_workspace_is_in_the_closure {
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, false, SYT_DEMO) == SY_PUT_OK);
+    assert(syt_runs("alpha", SY_M_FUZZY, 0, SY_S_WORKSPACE) == 0);
+    assert(syt_runs("alpha", SY_M_FUZZY, 0, SY_S_CLOSURE) == 2);
+}
+
+test search_scope_workspace_sees_only_the_workspace_files {
+    assert(syt_closure_setup(&SYT_TAB, &SYT_SNAP) == 0);
+    assert(syt_runs("_fn", SY_M_FUZZY, 0, SY_S_WORKSPACE) == 1);
+    assert(syt_hit_is(&SYT_TAB, &SYT_HITS, 0, "alpha_fn"));
+}
+
+test search_scope_closure_follows_use_from_the_open_files {
+    assert(syt_closure_setup(&SYT_TAB, &SYT_SNAP) == 0);
+    assert(syt_runs("_fn", SY_M_FUZZY, 0, SY_S_CLOSURE) == 3);
+    assert(syt_hit_has(&SYT_TAB, &SYT_HITS, "alpha_fn"));
+    assert(syt_hit_has(&SYT_TAB, &SYT_HITS, "beta_fn"));
+    assert(syt_hit_has(&SYT_TAB, &SYT_HITS, "gamma_fn"));
+    assert(syt_hit_has(&SYT_TAB, &SYT_HITS, "delta_fn") == false);
+}
+
+test search_scope_closure_survives_a_use_cycle {
+    assert(syt_closure_setup(&SYT_TAB, &SYT_SNAP) == 0);
+    assert(syt_runs("_fn", SY_M_FUZZY, 0, SY_S_CLOSURE) == 3);
+    assert(syt_runs("_fn", SY_M_FUZZY, 0, SY_S_CLOSURE) == 3);
+    assert(syt_runs("_fn", SY_M_FUZZY, 0, SY_S_WORKSPACE) == 1);
+}
+
+test search_scope_closure_drops_a_file_that_was_removed {
+    assert(syt_closure_setup(&SYT_TAB, &SYT_SNAP) == 0);
+    assert(sy_tab_remove(&SYT_TAB, SYT_UC));
+    assert(syt_runs("_fn", SY_M_FUZZY, 0, SY_S_CLOSURE) == 2);
+    assert(syt_hit_has(&SYT_TAB, &SYT_HITS, "gamma_fn") == false);
+    assert(sy_tab_remove(&SYT_TAB, SYT_UB));
+    assert(syt_runs("_fn", SY_M_FUZZY, 0, SY_S_CLOSURE) == 1);
+}
+
+test search_scope_closure_follows_the_open_state {
+    assert(syt_closure_setup(&SYT_TAB, &SYT_SNAP) == 0);
+    assert(sy_tab_set_open(&SYT_TAB, SYT_UA, false));
+    assert(syt_runs("_fn", SY_M_FUZZY, 0, SY_S_CLOSURE) == 1);
+    assert(sy_tab_set_open(&SYT_TAB, SYT_UD, true));
+    assert(syt_runs("_fn", SY_M_FUZZY, 0, SY_S_CLOSURE) == 2);
+    assert(syt_hit_has(&SYT_TAB, &SYT_HITS, "alpha_fn"));
+    assert(syt_hit_has(&SYT_TAB, &SYT_HITS, "delta_fn"));
+    assert(sy_tab_set_open(&SYT_TAB, SYT_UA, true));
+    assert(syt_runs("_fn", SY_M_FUZZY, 0, SY_S_CLOSURE) == 4);
+}
+
+test search_scope_closure_sees_a_replaced_file {
+    assert(syt_closure_setup(&SYT_TAB, &SYT_SNAP) == 0);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_UB, false, false, SYT_CD) == SY_PUT_OK);
+    assert(syt_runs("_fn", SY_M_FUZZY, 0, SY_S_CLOSURE) == 2);
+    assert(syt_hit_has(&SYT_TAB, &SYT_HITS, "beta_fn") == false);
+    assert(syt_hit_has(&SYT_TAB, &SYT_HITS, "gamma_fn") == false);
+    assert(syt_hit_has(&SYT_TAB, &SYT_HITS, "delta_fn"));
+}
+
+// ============================================================================
+// Tests: FR-003 / FR-004 on the wire (workspace/symbol, workspaceSymbol/resolve, capabilities)
+// ============================================================================
+
+/// What every workspace/symbol answer for request id 3 starts with.
+const SYT_WS_HEAD : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[";
+
+/// The WorkspaceSymbol of beta in SYT_DEMO under SYT_URI for a client without tags, kinds beyond 18 or resolve.
+const SYT_BETA_FULL : []const u8 = "{\"name\":\"beta\",\"kind\":12,\"containerName\":\"Demo\",\"location\":{\"uri\":\"file:///w/specs/lsp/demo.t27\",\"range\":{\"start\":{\"line\":2,\"character\":7},\"end\":{\"line\":2,\"character\":52}}}}";
+
+fn syt_q(m: u32, lim: u32, scope: u32) -> SymQuery {
+    return SymQuery{ .matcher = m, .scope = scope, .limit = lim };
+}
+
+/// The workspace/symbol answer (request id 3) over SYT_TAB, written to b at 0.
+fn syt_wsr(b: []u8, params: []const u8, qo: *const SymQuery, cli: *const SymClient) -> []const u8 {
+    const n : usize = sy_ws_response(b, 0, "3", &SYT_TAB, &SYT_HITS, params, qo, cli);
+    return jw_slice(b, n);
+}
+
+/// "h":<hash of name>}} -- the tail of a resolve handle inside a workspace symbol, written to b.
+fn syt_hfrag(b: []u8, name: []const u8) -> []const u8 {
+    var w : usize = jw_str(b, 0, "\"h\":");
+    w = jw_uint(b, w, text_hash_of(name) as u64);
+    w = jw_str(b, w, "}}");
+    return jw_slice(b, w);
+}
+
+/// The handle of the row r of SYT_TAB as a client would send it back, written to b.
+fn syt_handle_of(b: []u8, t: *const SymTable, r: u32) -> usize {
+    const u : u32 = t.r_unit[r];
+    return syt_handle(b, u, r - t.u_first[u], t.gen, text_hash_of(sy_row_name(t, r)));
+}
+
+test wire_query_default_settings {
+    const q : SymQuery = sy_query_default();
+    assert(q.matcher == SY_M_FUZZY);
+    assert(q.scope == SY_S_WORKSPACE);
+    assert(q.limit == 100);
+    assert(SY_LIMIT_DEFAULT == 100);
+}
+
+test wire_query_parse_reads_the_string {
+    var qb : [16]u8 = undefined;
+    assert(sy_query_parse("{\"query\":\"abc\"}", &qb) == 3);
+    assert(std.mem.eql(u8, jw_slice(&qb, 3), "abc"));
+    assert(sy_query_parse("{\"query\":\"\"}", &qb) == 0);
+    assert(sy_query_parse("{\"other\":1,\"query\":\"gf_mul\"}", &qb) == 6);
+    assert(std.mem.eql(u8, jw_slice(&qb, 6), "gf_mul"));
+}
+
+test wire_query_parse_negative_controls {
+    var qb : [16]u8 = undefined;
+    assert(sy_query_parse("{\"query\":5}", &qb) == -1);
+    assert(sy_query_parse("{}", &qb) == -1);
+    assert(sy_query_parse("{\"q\":\"abc\"}", &qb) == -1);
+    assert(sy_query_parse("{\"query\":null}", &qb) == -1);
+    assert(sy_query_parse("{\"query\":[\"abc\"]}", &qb) == -1);
+}
+
+test wire_query_parse_cuts_at_the_buffer {
+    var qb : [2]u8 = undefined;
+    assert(sy_query_parse("{\"query\":\"abcd\"}", &qb) == 2);
+    assert(std.mem.eql(u8, jw_slice(&qb, 2), "ab"));
+}
+
+test wire_ws_response_default_client_gets_full_symbols {
+    var b : [8192]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const cli : SymClient = sy_client_default();
+    const qo : SymQuery = syt_q(SY_M_EXACT, 100, SY_S_WORKSPACE);
+    const o : []const u8 = syt_wsr(&b, "{\"query\":\"beta\"}", &qo, &cli);
+    assert(syt_starts(o, SYT_WS_HEAD));
+    assert(syt_pos(o, SYT_BETA_FULL) == (SYT_WS_HEAD.len as i32));
+    assert(syt_ends(o, "}}}}]}"));
+    assert(syt_count(o, "{\"name\":") == 1);
+    assert(syt_has(o, "\"data\"") == false);
+    assert(o.len == SYT_WS_HEAD.len + SYT_BETA_FULL.len + 2);
+}
+
+test wire_ws_response_ranks_the_exact_hit_before_the_prefix_hit {
+    var b : [8192]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const cli : SymClient = sy_client_default();
+    const qo : SymQuery = sy_query_default();
+    const o : []const u8 = syt_wsr(&b, "{\"query\":\"beta\"}", &qo, &cli);
+    assert(syt_count(o, "{\"name\":") == 2);
+    assert(syt_pos(o, SYT_BETA_FULL) == (SYT_WS_HEAD.len as i32));
+    const p1 : i32 = syt_pos(o, "{\"name\":\"beta\"");
+    const p2 : i32 = syt_pos(o, "{\"name\":\"beta_ok\",\"kind\":6,");
+    assert(p1 > 0 and p2 > p1);
+    assert(syt_has(o, "\"name\":\"alpha\"") == false);
+}
+
+test wire_ws_response_resolve_client_gets_handles_and_no_ranges {
+    var b : [8192]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const cli : SymClient = syt_cli(false, false, false, true);
+    const qo : SymQuery = sy_query_default();
+    const o : []const u8 = syt_wsr(&b, "{\"query\":\"beta\"}", &qo, &cli);
+    assert(syt_count(o, "{\"name\":") == 2);
+    assert(syt_has(o, "\"range\"") == false);
+    assert(syt_count(o, "\"data\":{\"s\":") == 2);
+    assert(syt_has(o, "\"data\":{\"s\":0,\"i\":2,\"g\":0,\"h\":"));
+    assert(syt_has(o, "\"data\":{\"s\":0,\"i\":10,\"g\":0,\"h\":"));
+    assert(syt_count(o, "\"location\":{\"uri\":\"file:///w/specs/lsp/demo.t27\"}") == 2);
+}
+
+test wire_ws_response_resolve_client_exact_shape {
+    var b : [8192]u8 = undefined;
+    var hb : [64]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const cli : SymClient = syt_cli(false, false, false, true);
+    const qo : SymQuery = syt_q(SY_M_EXACT, 100, SY_S_WORKSPACE);
+    const o : []const u8 = syt_wsr(&b, "{\"query\":\"beta\"}", &qo, &cli);
+    assert(syt_starts(o, SYT_WS_HEAD));
+    assert(syt_has(o, "{\"name\":\"beta\",\"kind\":12,\"containerName\":\"Demo\",\"location\":{\"uri\":\"file:///w/specs/lsp/demo.t27\"},\"data\":{\"s\":0,\"i\":2,\"g\":0,"));
+    assert(syt_has(o, syt_hfrag(&hb, "beta")));
+    assert(syt_ends(o, "}}]}"));
+    assert(syt_has(o, syt_hfrag(&hb, "gamma")) == false);
+}
+
+test wire_ws_response_struct_kind_follows_the_client {
+    var b : [8192]u8 = undefined;
+    assert(syt_setup_rich() == SY_PUT_OK);
+    const qo : SymQuery = syt_q(SY_M_EXACT, 100, SY_S_WORKSPACE);
+    const dflt : SymClient = syt_cli(false, false, false, false);
+    const all : SymClient = syt_cli(false, true, false, false);
+    const o1 : []const u8 = syt_wsr(&b, "{\"query\":\"Pt\"}", &qo, &dflt);
+    assert(syt_has(o1, "{\"name\":\"Pt\",\"kind\":5,\"containerName\":\"Rich\","));
+    var c : [8192]u8 = undefined;
+    const o2 : []const u8 = syt_wsr(&c, "{\"query\":\"Pt\"}", &qo, &all);
+    assert(syt_has(o2, "{\"name\":\"Pt\",\"kind\":23,\"containerName\":\"Rich\","));
+    assert(syt_has(o2, "\"kind\":5,") == false);
+}
+
+test wire_ws_response_variant_and_bench_kinds_follow_the_client {
+    var b : [8192]u8 = undefined;
+    var c : [8192]u8 = undefined;
+    assert(syt_setup_rich() == SY_PUT_OK);
+    const qo : SymQuery = syt_q(SY_M_EXACT, 100, SY_S_WORKSPACE);
+    const dflt : SymClient = syt_cli(false, false, false, false);
+    const all : SymClient = syt_cli(false, true, false, false);
+    assert(syt_has(syt_wsr(&b, "{\"query\":\"red\"}", &qo, &dflt), "{\"name\":\"red\",\"kind\":14,\"containerName\":\"Color\","));
+    assert(syt_has(syt_wsr(&c, "{\"query\":\"red\"}", &qo, &all), "{\"name\":\"red\",\"kind\":22,\"containerName\":\"Color\","));
+    assert(syt_has(syt_wsr(&b, "{\"query\":\"b_one\"}", &qo, &dflt), "{\"name\":\"b_one\",\"kind\":12,"));
+    assert(syt_has(syt_wsr(&c, "{\"query\":\"b_one\"}", &qo, &all), "{\"name\":\"b_one\",\"kind\":24,"));
+}
+
+test wire_ws_response_extern_function_is_an_interface {
+    var b : [8192]u8 = undefined;
+    assert(syt_setup_rich() == SY_PUT_OK);
+    const qo : SymQuery = syt_q(SY_M_EXACT, 100, SY_S_WORKSPACE);
+    const cli : SymClient = sy_client_default();
+    const o : []const u8 = syt_wsr(&b, "{\"query\":\"host_call\"}", &qo, &cli);
+    assert(syt_has(o, "{\"name\":\"host_call\",\"kind\":11,"));
+    const p : []const u8 = "{\"query\":\"plain_api\"}";
+    assert(syt_has(syt_wsr(&b, p, &qo, &cli), "{\"name\":\"plain_api\",\"kind\":12,"));
+}
+
+test wire_ws_response_deprecated_carries_the_tag {
+    var b : [8192]u8 = undefined;
+    assert(syt_setup_rich() == SY_PUT_OK);
+    const qo : SymQuery = syt_q(SY_M_EXACT, 100, SY_S_WORKSPACE);
+    const cli : SymClient = syt_cli(false, false, true, false);
+    const o : []const u8 = syt_wsr(&b, "{\"query\":\"old_api\"}", &qo, &cli);
+    assert(syt_has(o, "{\"name\":\"old_api\",\"kind\":12,\"tags\":[1],\"containerName\":\"Rich\","));
+    assert(syt_has(o, "\"deprecated\"") == false);
+}
+
+test wire_ws_response_deprecated_legacy_flag_without_tag_support {
+    var b : [8192]u8 = undefined;
+    assert(syt_setup_rich() == SY_PUT_OK);
+    const qo : SymQuery = syt_q(SY_M_EXACT, 100, SY_S_WORKSPACE);
+    const cli : SymClient = syt_cli(false, false, false, false);
+    const o : []const u8 = syt_wsr(&b, "{\"query\":\"old_api\"}", &qo, &cli);
+    assert(syt_has(o, "{\"name\":\"old_api\",\"kind\":12,\"deprecated\":true,\"containerName\":\"Rich\","));
+    assert(syt_has(o, "\"tags\"") == false);
+}
+
+test wire_ws_response_plain_symbol_has_neither_tag_nor_flag {
+    var b : [8192]u8 = undefined;
+    assert(syt_setup_rich() == SY_PUT_OK);
+    const qo : SymQuery = syt_q(SY_M_EXACT, 100, SY_S_WORKSPACE);
+    const cli : SymClient = syt_cli(false, false, true, false);
+    const o : []const u8 = syt_wsr(&b, "{\"query\":\"plain_api\"}", &qo, &cli);
+    assert(syt_count(o, "{\"name\":") == 1);
+    assert(syt_has(o, "\"tags\"") == false);
+    assert(syt_has(o, "\"deprecated\"") == false);
+}
+
+test wire_ws_response_container_names {
+    var b : [8192]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const qo : SymQuery = syt_q(SY_M_EXACT, 100, SY_S_WORKSPACE);
+    const cli : SymClient = sy_client_default();
+    assert(syt_has(syt_wsr(&b, "{\"query\":\"high\"}", &qo, &cli), "\"containerName\":\"Mode\""));
+    assert(syt_has(syt_wsr(&b, "{\"query\":\"Mode\"}", &qo, &cli), "\"containerName\":\"Demo\""));
+    assert(syt_has(syt_wsr(&b, "{\"query\":\"Demo\"}", &qo, &cli), "{\"name\":\"Demo\",\"kind\":2,\"location\":"));
+    assert(syt_has(syt_wsr(&b, "{\"query\":\"Demo\"}", &qo, &cli), "containerName") == false);
+}
+
+test wire_ws_response_empty_query_lists_everything_shortest_name_first {
+    var b : [8192]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const qo : SymQuery = sy_query_default();
+    const cli : SymClient = sy_client_default();
+    const o : []const u8 = syt_wsr(&b, "{\"query\":\"\"}", &qo, &cli);
+    assert(syt_count(o, "{\"name\":") == 11);
+    assert(syt_starts(o, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[{\"name\":\"off\""));
+    const p1 : i32 = syt_pos(o, "{\"name\":\"Demo\"");
+    const p2 : i32 = syt_pos(o, "{\"name\":\"alpha\"");
+    const p3 : i32 = syt_pos(o, "{\"name\":\"beta_ok\"");
+    const p4 : i32 = syt_pos(o, "{\"name\":\"alpha_ok\"");
+    assert(p1 > 0 and p1 < p2 and p2 < p3 and p3 < p4);
+}
+
+test wire_ws_response_limit_caps_the_array {
+    var b : [8192]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const cli : SymClient = sy_client_default();
+    const two : SymQuery = syt_q(SY_M_FUZZY, 2, SY_S_WORKSPACE);
+    const o : []const u8 = syt_wsr(&b, "{\"query\":\"\"}", &two, &cli);
+    assert(syt_count(o, "{\"name\":") == 2);
+    assert(syt_has(o, "{\"name\":\"off\""));
+    assert(syt_has(o, "{\"name\":\"low\""));
+    assert(syt_has(o, "{\"name\":\"mid\"") == false);
+    assert(syt_ends(o, "}}]}"));
+}
+
+test wire_ws_response_each_matcher_through_the_wire {
+    var b : [8192]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const cli : SymClient = sy_client_default();
+    const ex : SymQuery = syt_q(SY_M_EXACT, 100, SY_S_WORKSPACE);
+    const pr : SymQuery = syt_q(SY_M_PREFIX, 100, SY_S_WORKSPACE);
+    const fz : SymQuery = syt_q(SY_M_FUZZY, 100, SY_S_WORKSPACE);
+    const cs : SymQuery = syt_q(SY_M_CASE, 100, SY_S_WORKSPACE);
+    assert(syt_count(syt_wsr(&b, "{\"query\":\"ALPHA\"}", &ex, &cli), "{\"name\":") == 1);
+    assert(syt_count(syt_wsr(&b, "{\"query\":\"alp\"}", &ex, &cli), "{\"name\":") == 0);
+    assert(syt_count(syt_wsr(&b, "{\"query\":\"alp\"}", &pr, &cli), "{\"name\":") == 2);
+    assert(syt_count(syt_wsr(&b, "{\"query\":\"lph\"}", &pr, &cli), "{\"name\":") == 0);
+    assert(syt_count(syt_wsr(&b, "{\"query\":\"lph\"}", &fz, &cli), "{\"name\":") == 2);
+    assert(syt_count(syt_wsr(&b, "{\"query\":\"ALPHA\"}", &cs, &cli), "{\"name\":") == 0);
+    assert(syt_count(syt_wsr(&b, "{\"query\":\"alpha\"}", &cs, &cli), "{\"name\":") == 2);
+}
+
+test wire_ws_response_scope_comes_from_the_settings {
+    var b : [8192]u8 = undefined;
+    assert(syt_closure_setup(&SYT_TAB, &SYT_SNAP) == 0);
+    const cli : SymClient = sy_client_default();
+    const w : SymQuery = syt_q(SY_M_FUZZY, 100, SY_S_WORKSPACE);
+    const c : SymQuery = syt_q(SY_M_FUZZY, 100, SY_S_CLOSURE);
+    assert(syt_count(syt_wsr(&b, "{\"query\":\"_fn\"}", &w, &cli), "{\"name\":") == 1);
+    assert(syt_count(syt_wsr(&b, "{\"query\":\"_fn\"}", &c, &cli), "{\"name\":") == 3);
+}
+
+test wire_ws_response_no_hit_is_an_empty_array {
+    var b : [8192]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const qo : SymQuery = sy_query_default();
+    const cli : SymClient = sy_client_default();
+    const o : []const u8 = syt_wsr(&b, "{\"query\":\"zzz\"}", &qo, &cli);
+    assert(std.mem.eql(u8, o, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[]}"));
+}
+
+test wire_ws_response_empty_table_is_an_empty_array {
+    var b : [8192]u8 = undefined;
+    sy_tab_init(&SYT_TAB);
+    const qo : SymQuery = sy_query_default();
+    const cli : SymClient = sy_client_default();
+    const o : []const u8 = syt_wsr(&b, "{\"query\":\"\"}", &qo, &cli);
+    assert(std.mem.eql(u8, o, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[]}"));
+}
+
+test wire_ws_response_echoes_the_request_id {
+    var b : [8192]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const qo : SymQuery = sy_query_default();
+    const cli : SymClient = sy_client_default();
+    const n : usize = sy_ws_response(&b, 0, "\"req-7\"", &SYT_TAB, &SYT_HITS, "{\"query\":\"zzz\"}", &qo, &cli);
+    assert(std.mem.eql(u8, jw_slice(&b, n), "{\"jsonrpc\":\"2.0\",\"id\":\"req-7\",\"result\":[]}"));
+    const m : usize = sy_ws_response(&b, 0, "41", &SYT_TAB, &SYT_HITS, "{}", &qo, &cli);
+    assert(syt_starts(jw_slice(&b, m), "{\"jsonrpc\":\"2.0\",\"id\":41,\"error\":"));
+}
+
+test wire_ws_response_appends_at_the_given_offset {
+    var b : [8192]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const qo : SymQuery = sy_query_default();
+    const cli : SymClient = sy_client_default();
+    const w : usize = jw_str(&b, 0, "HDR");
+    const n : usize = sy_ws_response(&b, w, "3", &SYT_TAB, &SYT_HITS, "{\"query\":\"zzz\"}", &qo, &cli);
+    assert(std.mem.eql(u8, jw_slice(&b, n), "HDR{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[]}"));
+    const m : usize = sy_ws_response(&b, w, "3", &SYT_TAB, &SYT_HITS, "{}", &qo, &cli);
+    assert(syt_starts(jw_slice(&b, m), "HDR{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":"));
+}
+
+test wire_ws_response_params_without_a_string_query_are_invalid {
+    var b : [8192]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const qo : SymQuery = sy_query_default();
+    const cli : SymClient = sy_client_default();
+    const want : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}";
+    assert(std.mem.eql(u8, syt_wsr(&b, "{}", &qo, &cli), want));
+    assert(std.mem.eql(u8, syt_wsr(&b, "{\"query\":5}", &qo, &cli), want));
+    assert(std.mem.eql(u8, syt_wsr(&b, "{\"query\":null}", &qo, &cli), want));
+}
+
+test wire_ws_response_that_does_not_fit_is_a_request_failed_error {
+    var b : [200]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const qo : SymQuery = sy_query_default();
+    const cli : SymClient = sy_client_default();
+    const o : []const u8 = syt_wsr(&b, "{\"query\":\"\"}", &qo, &cli);
+    assert(std.mem.eql(u8, o, "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32803,\"message\":\"workspace symbols do not fit the response buffer\"}}"));
+    const small : SymQuery = syt_q(SY_M_EXACT, 100, SY_S_WORKSPACE);
+    var c : [8192]u8 = undefined;
+    const ok : []const u8 = syt_wsr(&c, "{\"query\":\"mid\"}", &small, &cli);
+    assert(syt_starts(ok, SYT_WS_HEAD));
+    assert(syt_count(ok, "{\"name\":") == 1);
+}
+
+test wire_ws_response_is_deterministic {
+    var a : [8192]u8 = undefined;
+    var b : [8192]u8 = undefined;
+    assert(syt_setup_mixed() == SY_PUT_OK);
+    const qo : SymQuery = sy_query_default();
+    const cli : SymClient = syt_cli(false, true, true, true);
+    const x : []const u8 = syt_wsr(&a, "{\"query\":\"a\"}", &qo, &cli);
+    const y : []const u8 = syt_wsr(&b, "{\"query\":\"a\"}", &qo, &cli);
+    assert(x.len > 100);
+    assert(std.mem.eql(u8, x, y));
+}
+
+test wire_ws_response_needs_no_snapshot {
+    var b : [8192]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    snapshot_reset(&SYT_SNAP, 7, 9);
+    assert(syt_build(&SYT_SNAP2, SYT_RICH) == ST_OK);
+    const qo : SymQuery = syt_q(SY_M_EXACT, 100, SY_S_WORKSPACE);
+    const cli : SymClient = sy_client_default();
+    const o : []const u8 = syt_wsr(&b, "{\"query\":\"beta\"}", &qo, &cli);
+    assert(syt_pos(o, SYT_BETA_FULL) == (SYT_WS_HEAD.len as i32));
+}
+
+test wire_capabilities_advertise_both_providers {
+    var b : [256]u8 = undefined;
+    const n : usize = sy_capabilities(&b, 0);
+    assert(std.mem.eql(u8, jw_slice(&b, n), "\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":{\"resolveProvider\":true}"));
+}
+
+test wire_capabilities_append_at_the_offset_and_report_overflow {
+    var b : [256]u8 = undefined;
+    const w : usize = jw_str(&b, 0, "{");
+    const n : usize = sy_capabilities(&b, w);
+    const o : []const u8 = jw_slice(&b, jw_byte(&b, n, 125));
+    assert(syt_starts(o, "{\"documentSymbolProvider\":true,"));
+    assert(syt_ends(o, "{\"resolveProvider\":true}}"));
+    var s : [10]u8 = undefined;
+    const m : usize = sy_capabilities(&s, 0);
+    assert(jw_ok(&s, m) == false);
+}
+
+// ============================================================================
+// Tests: FR-004 workspaceSymbol/resolve
+// ============================================================================
+
+test resolve_round_trip_fills_the_range_the_first_answer_left_out {
+    var b : [8192]u8 = undefined;
+    var pb : [256]u8 = undefined;
+    var rb : [1024]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const cli : SymClient = syt_cli(false, false, false, true);
+    const qo : SymQuery = syt_q(SY_M_EXACT, 100, SY_S_WORKSPACE);
+    const o : []const u8 = syt_wsr(&b, "{\"query\":\"beta\"}", &qo, &cli);
+    assert(syt_has(o, "\"range\"") == false);
+    const pn : usize = syt_params_from(&pb, o);
+    const params : []const u8 = jw_slice(&pb, pn);
+    assert(syt_starts(params, "{\"data\":{\"s\":0,\"i\":2,\"g\":0,\"h\":"));
+    const rn : usize = sy_resolve_response(&rb, 0, "9", &SYT_TAB, params, &cli);
+    const r : []const u8 = jw_slice(&rb, rn);
+    assert(syt_starts(r, "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":"));
+    assert(syt_has(r, SYT_BETA_FULL));
+    assert(syt_ends(r, "}}}}}"));
+    assert(syt_has(r, "\"data\"") == false);
+}
+
+test resolve_round_trip_of_a_variant {
+    var b : [8192]u8 = undefined;
+    var pb : [256]u8 = undefined;
+    var rb : [1024]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const cli : SymClient = syt_cli(false, false, false, true);
+    const qo : SymQuery = syt_q(SY_M_EXACT, 100, SY_S_WORKSPACE);
+    const o : []const u8 = syt_wsr(&b, "{\"query\":\"high\"}", &qo, &cli);
+    const pn : usize = syt_params_from(&pb, o);
+    const params : []const u8 = jw_slice(&pb, pn);
+    assert(syt_starts(params, "{\"data\":{\"s\":0,\"i\":8,"));
+    const rn : usize = sy_resolve_response(&rb, 0, "10", &SYT_TAB, params, &cli);
+    const r : []const u8 = jw_slice(&rb, rn);
+    assert(syt_has(r, "\"result\":{\"name\":\"high\",\"kind\":14,\"containerName\":\"Mode\",\"location\":{\"uri\":\"file:///w/specs/lsp/demo.t27\",\"range\":{\"start\":{\"line\":4,\"character\":"));
+}
+
+test resolve_response_kind_follows_the_client {
+    var pb : [128]u8 = undefined;
+    var rb : [1024]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const pn : usize = syt_handle_of(&pb, &SYT_TAB, syt_row(&SYT_TAB, "high"));
+    const params : []const u8 = jw_slice(&pb, pn);
+    const all : SymClient = syt_cli(false, true, false, true);
+    const dflt : SymClient = syt_cli(false, false, false, true);
+    const a : usize = sy_resolve_response(&rb, 0, "1", &SYT_TAB, params, &all);
+    assert(syt_has(jw_slice(&rb, a), "{\"name\":\"high\",\"kind\":22,"));
+    const d : usize = sy_resolve_response(&rb, 0, "1", &SYT_TAB, params, &dflt);
+    assert(syt_has(jw_slice(&rb, d), "{\"name\":\"high\",\"kind\":14,"));
+}
+
+test resolve_response_keeps_the_deprecated_tag {
+    var pb : [128]u8 = undefined;
+    var rb : [1024]u8 = undefined;
+    assert(syt_setup_rich() == SY_PUT_OK);
+    const pn : usize = syt_handle_of(&pb, &SYT_TAB, syt_row(&SYT_TAB, "old_api"));
+    const params : []const u8 = jw_slice(&pb, pn);
+    const tagged : SymClient = syt_cli(false, false, true, true);
+    const legacy : SymClient = syt_cli(false, false, false, true);
+    const a : usize = sy_resolve_response(&rb, 0, "1", &SYT_TAB, params, &tagged);
+    assert(syt_has(jw_slice(&rb, a), "\"kind\":12,\"tags\":[1],\"containerName\":\"Rich\""));
+    const d : usize = sy_resolve_response(&rb, 0, "1", &SYT_TAB, params, &legacy);
+    assert(syt_has(jw_slice(&rb, d), "\"kind\":12,\"deprecated\":true,\"containerName\":\"Rich\""));
+}
+
+test resolve_row_fresh_handle_names_its_row {
+    var pb : [128]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const n : usize = syt_handle(&pb, 0, 2, 0, text_hash_of("beta"));
+    assert(sy_resolve_row(&SYT_TAB, jw_slice(&pb, n)) == 2);
+    assert(syt_row(&SYT_TAB, "beta") == 2);
+}
+
+test resolve_row_every_item_of_a_unit_resolves_to_its_row {
+    var pb : [128]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    var i : u32 = 0;
+    var ok : u32 = 0;
+    var swapped : u32 = 0;
+    while (i < 11) {
+        const n : usize = syt_handle(&pb, 0, i, 0, text_hash_of(sy_row_name(&SYT_TAB, i)));
+        if (sy_resolve_row(&SYT_TAB, jw_slice(&pb, n)) == (i as i64)) { ok += 1; }
+        const m : usize = syt_handle(&pb, 0, i, 0, text_hash_of(sy_row_name(&SYT_TAB, (i + 1) % 11)));
+        if (sy_resolve_row(&SYT_TAB, jw_slice(&pb, m)) == syt_modified()) { swapped += 1; }
+        i += 1;
+    }
+    assert(ok == 11);
+    assert(swapped == 11);
+}
+
+test resolve_row_second_unit {
+    var pb : [128]u8 = undefined;
+    var rb : [1024]u8 = undefined;
+    assert(syt_setup_mixed() == SY_PUT_OK);
+    const pt : u32 = syt_row(&SYT_TAB, "Pt");
+    assert(pt == 15);
+    const n : usize = syt_handle(&pb, 1, 4, 0, text_hash_of("Pt"));
+    assert(sy_resolve_row(&SYT_TAB, jw_slice(&pb, n)) == 15);
+    const cli : SymClient = sy_client_default();
+    const w : usize = sy_resolve_response(&rb, 0, "5", &SYT_TAB, jw_slice(&pb, n), &cli);
+    assert(syt_has(jw_slice(&rb, w), "{\"name\":\"Pt\",\"kind\":5,\"containerName\":\"Rich\",\"location\":{\"uri\":\"file:///w/specs/lsp/b.t27\","));
+}
+
+test resolve_row_wrong_name_hash_is_content_modified {
+    var pb : [128]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const n : usize = syt_handle(&pb, 0, 2, 0, text_hash_of("gamma"));
+    assert(sy_resolve_row(&SYT_TAB, jw_slice(&pb, n)) == syt_modified());
+    const m : usize = syt_handle(&pb, 0, 2, 0, text_hash_of("beta"));
+    assert(sy_resolve_row(&SYT_TAB, jw_slice(&pb, m)) == 2);
+}
+
+test resolve_row_item_out_of_range_is_content_modified {
+    var pb : [128]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const n : usize = syt_handle(&pb, 0, 11, 0, text_hash_of("beta_ok"));
+    assert(sy_resolve_row(&SYT_TAB, jw_slice(&pb, n)) == syt_modified());
+    const m : usize = syt_handle(&pb, 0, 10, 0, text_hash_of("beta_ok"));
+    assert(sy_resolve_row(&SYT_TAB, jw_slice(&pb, m)) == 10);
+}
+
+test resolve_row_slot_out_of_range_is_content_modified {
+    var pb : [128]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const n : usize = syt_handle(&pb, 5, 2, 0, text_hash_of("beta"));
+    assert(sy_resolve_row(&SYT_TAB, jw_slice(&pb, n)) == syt_modified());
+    const m : usize = syt_handle(&pb, 1, 2, 0, text_hash_of("beta"));
+    assert(sy_resolve_row(&SYT_TAB, jw_slice(&pb, m)) == syt_modified());
+}
+
+test resolve_row_generation_mismatch_is_content_modified {
+    var pb : [128]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const n : usize = syt_handle(&pb, 0, 2, 1, text_hash_of("beta"));
+    assert(sy_resolve_row(&SYT_TAB, jw_slice(&pb, n)) == syt_modified());
+    assert(sy_tab_gen(&SYT_TAB) == 0);
+}
+
+test resolve_row_replaced_file_invalidates_the_old_handle {
+    var pb : [128]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, true, true, SYT_DEMO) == SY_PUT_OK);
+    const old : usize = syt_handle(&pb, 0, 2, 0, text_hash_of("beta"));
+    assert(sy_resolve_row(&SYT_TAB, jw_slice(&pb, old)) == syt_modified());
+    const fresh : usize = syt_handle(&pb, 1, 2, 0, text_hash_of("beta"));
+    assert(sy_resolve_row(&SYT_TAB, jw_slice(&pb, fresh)) == 13);
+}
+
+test resolve_row_removed_file_invalidates_the_handle {
+    var pb : [128]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    assert(sy_tab_remove(&SYT_TAB, SYT_URI));
+    const n : usize = syt_handle(&pb, 0, 2, 0, text_hash_of("beta"));
+    assert(sy_resolve_row(&SYT_TAB, jw_slice(&pb, n)) == syt_modified());
+}
+
+test resolve_row_compaction_invalidates_every_older_handle {
+    var pb : [128]u8 = undefined;
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_UA, false, true, SYT_DEMO) == SY_PUT_OK);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_UB, false, true, SYT_LONE) == SY_PUT_OK);
+    const before : usize = syt_handle(&pb, 1, 0, 0, text_hash_of("lone"));
+    assert(sy_resolve_row(&SYT_TAB, jw_slice(&pb, before)) == 11);
+    assert(sy_tab_remove(&SYT_TAB, SYT_UA));
+    sy_tab_compact(&SYT_TAB);
+    assert(sy_tab_gen(&SYT_TAB) == 1);
+    assert(sy_resolve_row(&SYT_TAB, jw_slice(&pb, before)) == syt_modified());
+    const stale_gen : usize = syt_handle(&pb, 0, 0, 0, text_hash_of("lone"));
+    assert(sy_resolve_row(&SYT_TAB, jw_slice(&pb, stale_gen)) == syt_modified());
+    const renamed : usize = syt_handle(&pb, 0, 1, 1, text_hash_of("alpha"));
+    assert(sy_resolve_row(&SYT_TAB, jw_slice(&pb, renamed)) == syt_modified());
+    const fresh : usize = syt_handle(&pb, 0, 0, 1, text_hash_of("lone"));
+    assert(sy_resolve_row(&SYT_TAB, jw_slice(&pb, fresh)) == 0);
+}
+
+test resolve_row_ignores_the_scope_of_the_unit {
+    var pb : [128]u8 = undefined;
+    sy_tab_init(&SYT_TAB);
+    assert(syt_put(&SYT_TAB, &SYT_SNAP, SYT_URI, false, false, SYT_DEMO) == SY_PUT_OK);
+    const n : usize = syt_handle(&pb, 0, 2, 0, text_hash_of("beta"));
+    assert(sy_resolve_row(&SYT_TAB, jw_slice(&pb, n)) == 2);
+    assert(syt_run("beta", SY_M_EXACT, 0) == 0);
+}
+
+test resolve_row_malformed_params_are_invalid_params {
+    assert(syt_setup_demo() == SY_PUT_OK);
+    assert(sy_resolve_row(&SYT_TAB, "{}") == syt_inv());
+    assert(sy_resolve_row(&SYT_TAB, "{\"name\":\"beta\"}") == syt_inv());
+    assert(sy_resolve_row(&SYT_TAB, "{\"data\":5}") == syt_inv());
+    assert(sy_resolve_row(&SYT_TAB, "{\"data\":{\"s\":-1,\"i\":0,\"g\":0,\"h\":1}}") == syt_inv());
+    assert(sy_resolve_row(&SYT_TAB, "{\"data\":{\"s\":0,\"i\":0,\"g\":0}}") == syt_inv());
+    assert(sy_resolve_row(&SYT_TAB, "{\"data\":{\"s\":\"0\",\"i\":0,\"g\":0,\"h\":1}}") == syt_inv());
+    assert(sy_resolve_row(&SYT_TAB, "{\"data\":{\"i\":0,\"g\":0,\"h\":1}}") == syt_inv());
+}
+
+test resolve_response_errors_carry_the_standard_texts {
+    var rb : [1024]u8 = undefined;
+    var pb : [128]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const cli : SymClient = syt_cli(false, false, false, true);
+    const bad : usize = sy_resolve_response(&rb, 0, "9", &SYT_TAB, "{}", &cli);
+    assert(std.mem.eql(u8, jw_slice(&rb, bad), "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}"));
+    const hn : usize = syt_handle(&pb, 0, 2, 7, text_hash_of("beta"));
+    const gone : usize = sy_resolve_response(&rb, 0, "9", &SYT_TAB, jw_slice(&pb, hn), &cli);
+    assert(std.mem.eql(u8, jw_slice(&rb, gone), "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32801,\"message\":\"Content modified\"}}"));
+}
+
+test resolve_response_that_does_not_fit_is_a_request_failed_error {
+    var rb : [150]u8 = undefined;
+    var pb : [128]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const cli : SymClient = syt_cli(false, false, false, true);
+    const hn : usize = syt_handle(&pb, 0, 2, 0, text_hash_of("beta"));
+    const n : usize = sy_resolve_response(&rb, 0, "9", &SYT_TAB, jw_slice(&pb, hn), &cli);
+    assert(std.mem.eql(u8, jw_slice(&rb, n), "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32803,\"message\":\"resolved symbol does not fit the response buffer\"}}"));
+}
+
+test resolve_response_appends_at_the_given_offset {
+    var rb : [1024]u8 = undefined;
+    var pb : [128]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    const cli : SymClient = sy_client_default();
+    const hn : usize = syt_handle(&pb, 0, 2, 0, text_hash_of("beta"));
+    const w : usize = jw_str(&rb, 0, "HDR");
+    const n : usize = sy_resolve_response(&rb, w, "9", &SYT_TAB, jw_slice(&pb, hn), &cli);
+    const o : []const u8 = jw_slice(&rb, n);
+    assert(syt_starts(o, "HDR{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"name\":\"beta\""));
+    assert(syt_has(o, SYT_BETA_FULL));
+}
+
+test resolve_needs_no_snapshot_and_no_file {
+    var pb : [128]u8 = undefined;
+    var rb : [1024]u8 = undefined;
+    assert(syt_setup_demo() == SY_PUT_OK);
+    snapshot_reset(&SYT_SNAP, 7, 9);
+    assert(syt_build(&SYT_SNAP2, SYT_LONE) == ST_OK);
+    const cli : SymClient = sy_client_default();
+    const hn : usize = syt_handle(&pb, 0, 2, 0, text_hash_of("beta"));
+    const n : usize = sy_resolve_response(&rb, 0, "9", &SYT_TAB, jw_slice(&pb, hn), &cli);
+    assert(syt_has(jw_slice(&rb, n), SYT_BETA_FULL));
+}
+
+test resolve_handle_of_a_search_hit_matches_the_hit {
+    var b : [8192]u8 = undefined;
+    var pb : [128]u8 = undefined;
+    assert(syt_setup_mixed() == SY_PUT_OK);
+    assert(syt_run("mul_gf", SY_M_EXACT, 0) == 1);
+    const r : u32 = sy_hit_row(&SYT_HITS, 0);
+    const n : usize = syt_handle_of(&pb, &SYT_TAB, r);
+    assert(sy_resolve_row(&SYT_TAB, jw_slice(&pb, n)) == (r as i64));
+    assert(std.mem.eql(u8, sy_row_name(&SYT_TAB, r), "mul_gf"));
+    const cli : SymClient = syt_cli(false, false, false, true);
+    const qo : SymQuery = syt_q(SY_M_EXACT, 100, SY_S_WORKSPACE);
+    const o : []const u8 = syt_wsr(&b, "{\"query\":\"mul_gf\"}", &qo, &cli);
+    assert(syt_has(o, "\"data\":{\"s\":2,\"i\":4,\"g\":0,\"h\":"));
+}
