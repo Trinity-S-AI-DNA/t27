@@ -1,0 +1,1913 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/lsp/transport.t27 -- the bottom layer of the T27 language server: read and write LSP messages
+; (L01, Trinity-S-AI-DNA/t27#12210; epic #12209, wave 0). Everything above this file (the server loop,
+; the method handlers, the progress and diagnostics senders) speaks JSON-RPC through the names below
+; and writes no envelope, escape or number code of its own.
+; --
+; WHAT IS HERE
+;   jw_*   a stateless JSON writer: jw_byte jw_str jw_escaped jw_string jw_key jw_int jw_uint jw_bool
+;          jw_null jw_ok jw_slice. The capacity is dst.len, the cursor w is passed in and returned.
+;          A clipped write still advances the cursor (the specs/claw/text.t27 idiom), so a write
+;          that did not fit is seen as w > dst.len (jw_ok). jw_len is the cursor itself and jw_reset
+;          is `w = 0`: there is no static buffer, see "WHY NO var" below.
+;   tr_feed / tr_event ...  the receive side: bytes in at ANY boundary, one event out (a complete
+;          frame in the caller's body buffer, or a framing error with its JSON-RPC code).
+;   tr_put_frame, tr_put_error, tr_put_result, tr_put_request, tr_put_notification  the send side.
+;   tr_classify, tr_route, tr_msg_id, tr_param  reading a decoded body (request, notification,
+;          response, batch refused with -32600, bad JSON with -32700).
+;   tr_pend_*  the pending-id table and $/cancelRequest. tr_put_progress_*, tr_put_set_trace,
+;          tr_put_log_trace, tr_trace_decode, tr_progress_token_kind  the $/ envelopes.
+; --
+; WHY NO var. `use` is a source splice (bootstrap/src/use_resolve.rs): it copies the fn, struct, enum,
+; const and type declarations an importer names, and a module-level `var` is not copied, so an
+; imported fn that read a static buffer would not compile in the importer. Every name here therefore
+; takes its storage as an argument (a []u8 buffer, a []u32 state or table), the specs/t27os/lanes_view.t27
+; idiom. The state sizes are consts: TR_ST_N for the receive state, TRP_F per pending-table slot.
+; --
+; SCOPE, said plainly. Bodies are bounded by the caller's body buffer, not only by the 16 MiB rule: a
+; frame that fits 16 MiB but not the buffer is refused with -32600 and reason TR_RS_BUFFER (there is
+; no allocator in t27c). Neither oversize case reads the body into memory; the bytes are counted and
+; dropped. The JSON check is syntactic (RFC 8259 grammar, depth 128) and does not validate UTF-8;
+; bytes of 128 and above pass through untouched, so a two-byte character survives a round trip.
+; Ids are integers of up to 18 digits or strings; the pending table keeps string ids of up to
+; TR_ID_MAX bytes. `jsonrpc` is not required to be "2.0" (lenient), the other rules are strict.
+; ASCII only (L3), English only (LANG-EN). phi^2 + 1/phi^2 = 3 | TRINITY
+
+module LspTransport;
+
+use widgets::json_scan::root;
+use widgets::json_scan::kind;
+use widgets::json_scan::obj_get;
+use widgets::json_scan::str_len;
+use widgets::json_scan::str_byte;
+use widgets::json_scan::skip_ws;
+use widgets::json_scan::span_lo;
+use widgets::json_scan::span_hi;
+use widgets::json_scan::NO_SPAN;
+use widgets::json_scan::J_OBJECT;
+use widgets::json_scan::J_ARRAY;
+use widgets::json_scan::J_STRING;
+use widgets::json_scan::J_NUMBER;
+use widgets::json_scan::J_NULL;
+
+// ---- error codes (FR-004) ----
+
+pub const TR_PARSE_ERROR : i32 = -32700;
+pub const TR_INVALID_REQUEST : i32 = -32600;
+pub const TR_METHOD_NOT_FOUND : i32 = -32601;
+pub const TR_INVALID_PARAMS : i32 = -32602;
+pub const TR_INTERNAL_ERROR : i32 = -32603;
+pub const TR_SERVER_NOT_INITIALIZED : i32 = -32002;
+pub const TR_REQUEST_CANCELLED : i32 = -32800;
+pub const TR_CONTENT_MODIFIED : i32 = -32801;
+pub const TR_SERVER_CANCELLED : i32 = -32802;
+pub const TR_REQUEST_FAILED : i32 = -32803;
+
+// ---- limits ----
+
+/// The largest frame the transport accepts, in bytes: 16 MiB. One byte more is refused with -32600.
+pub const TR_MAX_FRAME : u32 = 16777216;
+/// The longest header block, in bytes, before it is called garbage (-32700) and the stream is re-synchronised.
+pub const TR_MAX_HEADER : u32 = 8192;
+/// The deepest nesting of arrays and objects the JSON check follows.
+pub const TR_MAX_DEPTH : usize = 128;
+/// The longest string id the pending table keeps.
+pub const TR_ID_MAX : usize = 64;
+
+// ---- the JSON writer (stateless: storage and cursor are arguments) ----
+
+pub const JW_QUOTE : u8 = 34;
+pub const JW_BSLASH : u8 = 92;
+pub const JW_COLON : u8 = 58;
+pub const JW_COMMA : u8 = 44;
+
+/// One byte at w; a byte past the end is dropped but the cursor still moves.
+pub fn jw_byte(dst: []u8, w: usize, b: u8) -> usize {
+    if (w < dst.len) { dst[w] = b; }
+    return w + 1;
+}
+
+/// Raw bytes of s (already JSON text, or a fixed piece of the envelope).
+pub fn jw_str(dst: []u8, w: usize, s: []const u8) -> usize {
+    var i : usize = 0;
+    while (i < s.len) {
+        if (w + i < dst.len) { dst[w + i] = s[i]; }
+        i += 1;
+    }
+    return w + s.len;
+}
+
+/// Did every write up to cursor w fit in dst?
+pub fn jw_ok(dst: []u8, w: usize) -> bool {
+    return w <= dst.len;
+}
+
+/// What was written: dst[0 .. w], clamped to the capacity.
+pub fn jw_slice(dst: []u8, w: usize) -> []const u8 {
+    if (w > dst.len) { return dst[0 .. dst.len]; }
+    return dst[0 .. w];
+}
+
+fn jw_hex(n: u32) -> u8 {
+    if (n < 10) { return (48 + n) as u8; }
+    return (87 + n) as u8;
+}
+
+/// The CONTENT of a JSON string (no quotes): the quote, the backslash and every byte below 32 are
+/// escaped (\n \r \t \b \f by name, the rest as \u00XX); bytes of 128 and above are copied as UTF-8.
+pub fn jw_escaped(dst: []u8, w0: usize, s: []const u8) -> usize {
+    var w : usize = w0;
+    var i : usize = 0;
+    while (i < s.len) {
+        const c : u8 = s[i];
+        if (c == JW_QUOTE or c == JW_BSLASH) {
+            w = jw_byte(dst, w, JW_BSLASH);
+            w = jw_byte(dst, w, c);
+        } else if (c == 10) {
+            w = jw_str(dst, w, "\\n");
+        } else if (c == 13) {
+            w = jw_str(dst, w, "\\r");
+        } else if (c == 9) {
+            w = jw_str(dst, w, "\\t");
+        } else if (c == 8) {
+            w = jw_str(dst, w, "\\b");
+        } else if (c == 12) {
+            w = jw_str(dst, w, "\\f");
+        } else if (c < 32) {
+            w = jw_str(dst, w, "\\u00");
+            w = jw_byte(dst, w, jw_hex((c / 16) as u32));
+            w = jw_byte(dst, w, jw_hex((c % 16) as u32));
+        } else {
+            w = jw_byte(dst, w, c);
+        }
+        i += 1;
+    }
+    return w;
+}
+
+/// A quoted, escaped JSON string.
+pub fn jw_string(dst: []u8, w0: usize, s: []const u8) -> usize {
+    var w : usize = jw_byte(dst, w0, JW_QUOTE);
+    w = jw_escaped(dst, w, s);
+    return jw_byte(dst, w, JW_QUOTE);
+}
+
+/// An object key with its colon: "name":
+pub fn jw_key(dst: []u8, w0: usize, name: []const u8) -> usize {
+    const w : usize = jw_string(dst, w0, name);
+    return jw_byte(dst, w, JW_COLON);
+}
+
+/// Decimal digits of v.
+pub fn jw_uint(dst: []u8, w0: usize, v: u64) -> usize {
+    var tmp : [20]u8 = undefined;
+    var n : usize = 0;
+    var x : u64 = v;
+    var w : usize = w0;
+    if (x == 0) {
+        tmp[0] = 48;
+        n = 1;
+    }
+    while (x > 0) {
+        tmp[n] = (48 + x % 10) as u8;
+        n += 1;
+        x = x / 10;
+    }
+    var k : usize = 0;
+    while (k < n) {
+        w = jw_byte(dst, w, tmp[n - 1 - k]);
+        k += 1;
+    }
+    return w;
+}
+
+/// The magnitude of v as a u64; exact for the whole i64 range (the minimum has no positive twin in i64).
+pub fn jw_mag(v: i64) -> u64 {
+    if (v < 0) { return ((0 - (v + 1)) as u64) + 1; }
+    return v as u64;
+}
+
+/// A signed decimal integer.
+pub fn jw_int(dst: []u8, w0: usize, v: i64) -> usize {
+    var w : usize = w0;
+    if (v < 0) { w = jw_byte(dst, w, 45); }
+    return jw_uint(dst, w, jw_mag(v));
+}
+
+pub fn jw_bool(dst: []u8, w: usize, v: bool) -> usize {
+    if (v) { return jw_str(dst, w, "true"); }
+    return jw_str(dst, w, "false");
+}
+
+pub fn jw_null(dst: []u8, w: usize) -> usize {
+    return jw_str(dst, w, "null");
+}
+
+// ---- framing: the send side (FR-001) ----
+
+/// Content-Length: N CRLF CRLF body. N counts BYTES of body, so a two-byte character counts two.
+pub fn tr_put_frame(dst: []u8, w0: usize, body: []const u8) -> usize {
+    var w : usize = jw_str(dst, w0, "Content-Length: ");
+    w = jw_uint(dst, w, body.len as u64);
+    w = jw_str(dst, w, "\x0d\x0a\x0d\x0a");
+    return jw_str(dst, w, body);
+}
+
+// ---- framing: the receive side (FR-001, FR-002, FR-007) ----
+// A byte machine: the state is a []u32 of TR_ST_N fields, so input may be cut anywhere. tr_feed
+// consumes bytes from data[from ..] until one EVENT is ready or the data is used up, and returns the
+// position of the first byte it did not consume. The next call to tr_feed acknowledges the event.
+
+pub const TR_P_HEADER : u32 = 0;
+pub const TR_P_BODY : u32 = 1;
+pub const TR_P_SKIP : u32 = 2;
+pub const TR_P_RESYNC : u32 = 3;
+
+pub const TR_EV_NONE : u32 = 0;
+/// A complete frame: its tr_body_len bytes are in the caller's body buffer.
+pub const TR_EV_MESSAGE : u32 = 1;
+/// A framing error: tr_err_code is the JSON-RPC code, tr_err_reason says which rule. Answer with id null.
+pub const TR_EV_ERROR : u32 = 2;
+
+pub const TR_RS_NONE : u32 = 0;
+/// The header block ended without a usable Content-Length (-32700).
+pub const TR_RS_NO_LENGTH : u32 = 1;
+/// A Content-Length value that is not a plain decimal number (-32700).
+pub const TR_RS_BAD_LENGTH : u32 = 2;
+/// Content-Length above TR_MAX_FRAME (-32600); the body is counted and dropped.
+pub const TR_RS_TOO_LARGE : u32 = 3;
+/// Content-Length within TR_MAX_FRAME but above the caller's body buffer (-32600); counted and dropped.
+pub const TR_RS_BUFFER : u32 = 4;
+/// A header block longer than TR_MAX_HEADER bytes (-32700).
+pub const TR_RS_HEADER_LONG : u32 = 5;
+
+pub const TRF_PHASE : usize = 0;
+pub const TRF_EVENT : usize = 1;
+pub const TRF_ERR : usize = 2;
+pub const TRF_REASON : usize = 3;
+pub const TRF_LEN : usize = 4;
+pub const TRF_GOT : usize = 5;
+pub const TRF_MLEN : usize = 6;
+pub const TRF_ACC : usize = 7;
+pub const TRF_SEEN : usize = 8;
+pub const TRF_VAL : usize = 9;
+pub const TRF_BAD : usize = 10;
+pub const TRF_COL : usize = 11;
+pub const TRF_LKIND : usize = 12;
+pub const TRF_MCL : usize = 13;
+pub const TRF_VDIG : usize = 14;
+pub const TRF_VTRAIL : usize = 15;
+pub const TRF_VBAD : usize = 16;
+pub const TRF_HDRB : usize = 17;
+pub const TRF_SKIP : usize = 18;
+pub const TRF_RMATCH : usize = 19;
+/// Fields of the receive state; declare `var st : [TR_ST_N]u32` and call tr_init.
+pub const TR_ST_N : usize = 20;
+
+pub const TRL_NAME : u32 = 0;
+pub const TRL_LEN : u32 = 1;
+pub const TRL_SKIP : u32 = 2;
+
+pub fn tr_init(st: []u32) -> void {
+    var i : usize = 0;
+    while (i < st.len) {
+        st[i] = 0;
+        i += 1;
+    }
+}
+
+fn tr_lower(b: u8) -> u8 {
+    if (b >= 65 and b <= 90) { return b + 32; }
+    return b;
+}
+
+/// The i-th byte of the header name the machine looks for, lower case.
+fn tr_cl_at(i: usize) -> u8 {
+    const pat : []const u8 = "content-length";
+    return pat[i];
+}
+
+fn tr_line_reset(st: []u32) -> void {
+    st[TRF_COL] = 0;
+    st[TRF_LKIND] = TRL_NAME;
+    st[TRF_MCL] = 0;
+    st[TRF_ACC] = 0;
+    st[TRF_VDIG] = 0;
+    st[TRF_VTRAIL] = 0;
+    st[TRF_VBAD] = 0;
+}
+
+fn tr_frame_reset(st: []u32) -> void {
+    st[TRF_PHASE] = TR_P_HEADER;
+    st[TRF_LEN] = 0;
+    st[TRF_GOT] = 0;
+    st[TRF_SEEN] = 0;
+    st[TRF_VAL] = 0;
+    st[TRF_BAD] = 0;
+    st[TRF_HDRB] = 0;
+    tr_line_reset(st);
+}
+
+fn tr_fail(st: []u32, code: i32, reason: u32) -> void {
+    st[TRF_EVENT] = TR_EV_ERROR;
+    st[TRF_ERR] = (0 - code) as u32;
+    st[TRF_REASON] = reason;
+}
+
+/// The state after an error with no length to skip: look for the next "Content-Length:" anywhere.
+fn tr_enter_resync(st: []u32) -> void {
+    tr_frame_reset(st);
+    st[TRF_PHASE] = TR_P_RESYNC;
+    st[TRF_RMATCH] = 0;
+}
+
+/// A refused frame with a known length: drop that many bytes, then read headers again.
+fn tr_enter_skip(st: []u32, n: u32) -> void {
+    tr_frame_reset(st);
+    st[TRF_PHASE] = TR_P_SKIP;
+    st[TRF_SKIP] = n;
+}
+
+/// The value bytes of a Content-Length line: spaces, then digits (saturating at 4294967295), then
+/// spaces. Anything else marks the line bad.
+fn tr_len_step(st: []u32, b: u8) -> void {
+    if (b == 32 or b == 9) {
+        if (st[TRF_VDIG] > 0) { st[TRF_VTRAIL] = 1; }
+        return;
+    }
+    if (b >= 48 and b <= 57) {
+        if (st[TRF_VTRAIL] == 1) {
+            st[TRF_VBAD] = 1;
+            return;
+        }
+        var a : u64 = (st[TRF_ACC] as u64) * 10 + ((b - 48) as u64);
+        if (a > 4294967295) { a = 4294967295; }
+        st[TRF_ACC] = a as u32;
+        st[TRF_VDIG] += 1;
+        return;
+    }
+    st[TRF_VBAD] = 1;
+}
+
+/// A header line ended: a Content-Length line commits its value, any other line is ignored.
+fn tr_commit_line(st: []u32) -> void {
+    if (st[TRF_LKIND] != TRL_LEN) { return; }
+    if (st[TRF_VDIG] > 0 and st[TRF_VBAD] == 0) {
+        st[TRF_SEEN] = 1;
+        st[TRF_VAL] = st[TRF_ACC];
+    } else {
+        st[TRF_BAD] = 1;
+    }
+}
+
+/// The blank line after the headers: decide what follows. cap is the size of the body buffer.
+fn tr_finish_headers(st: []u32, cap: usize) -> void {
+    if (st[TRF_BAD] == 1) {
+        tr_fail(st, TR_PARSE_ERROR, TR_RS_BAD_LENGTH);
+        tr_enter_resync(st);
+        return;
+    }
+    if (st[TRF_SEEN] == 0) {
+        tr_fail(st, TR_PARSE_ERROR, TR_RS_NO_LENGTH);
+        tr_enter_resync(st);
+        return;
+    }
+    const n : u32 = st[TRF_VAL];
+    if (n > TR_MAX_FRAME) {
+        tr_fail(st, TR_INVALID_REQUEST, TR_RS_TOO_LARGE);
+        tr_enter_skip(st, n);
+        return;
+    }
+    if ((n as usize) > cap) {
+        tr_fail(st, TR_INVALID_REQUEST, TR_RS_BUFFER);
+        tr_enter_skip(st, n);
+        return;
+    }
+    if (n == 0) {
+        st[TRF_EVENT] = TR_EV_MESSAGE;
+        st[TRF_MLEN] = 0;
+        tr_frame_reset(st);
+        return;
+    }
+    st[TRF_LEN] = n;
+    st[TRF_GOT] = 0;
+    st[TRF_PHASE] = TR_P_BODY;
+}
+
+/// One byte of the header block. CR is ignored, LF ends a line, a line with no bytes ends the block.
+fn tr_header_byte(st: []u32, cap: usize, b: u8) -> void {
+    st[TRF_HDRB] += 1;
+    if (st[TRF_HDRB] > TR_MAX_HEADER) {
+        tr_fail(st, TR_PARSE_ERROR, TR_RS_HEADER_LONG);
+        tr_enter_resync(st);
+        return;
+    }
+    if (b == 13) { return; }
+    if (b == 10) {
+        if (st[TRF_COL] == 0) {
+            tr_finish_headers(st, cap);
+            return;
+        }
+        tr_commit_line(st);
+        tr_line_reset(st);
+        return;
+    }
+    st[TRF_COL] += 1;
+    if (st[TRF_LKIND] == TRL_NAME) {
+        if (b == 58) {
+            if (st[TRF_MCL] == 14 and st[TRF_COL] == 15) {
+                st[TRF_LKIND] = TRL_LEN;
+            } else {
+                st[TRF_LKIND] = TRL_SKIP;
+            }
+        } else {
+            const idx : u32 = st[TRF_COL] - 1;
+            if (st[TRF_MCL] == idx and idx < 14 and tr_lower(b) == tr_cl_at(idx as usize)) {
+                st[TRF_MCL] = idx + 1;
+            } else {
+                st[TRF_MCL] = 99;
+            }
+        }
+    } else if (st[TRF_LKIND] == TRL_LEN) {
+        tr_len_step(st, b);
+    }
+}
+
+/// After an error with no length: scan the raw bytes for "Content-Length:" (any case) and carry on from
+/// there as if that line had just started its value. A header name has no border, so a mismatch
+/// restarts the match at the current byte.
+fn tr_resync_byte(st: []u32, b: u8) -> void {
+    const m : u32 = st[TRF_RMATCH];
+    if (m < 14 and tr_lower(b) == tr_cl_at(m as usize)) {
+        st[TRF_RMATCH] = m + 1;
+        return;
+    }
+    if (m == 14 and b == 58) {
+        tr_frame_reset(st);
+        st[TRF_COL] = 15;
+        st[TRF_LKIND] = TRL_LEN;
+        return;
+    }
+    if (b == 99 or b == 67) {
+        st[TRF_RMATCH] = 1;
+    } else {
+        st[TRF_RMATCH] = 0;
+    }
+}
+
+/// Feed data[from ..]. The caller's body buffer receives at most its own length; a frame that would
+/// not fit is refused before any body byte is stored. Returns the next unconsumed position.
+pub fn tr_feed(st: []u32, body: []u8, data: []const u8, from: usize) -> usize {
+    st[TRF_EVENT] = TR_EV_NONE;
+    var p : usize = from;
+    while (p < data.len) {
+        const ph : u32 = st[TRF_PHASE];
+        if (ph == TR_P_BODY) {
+            var got : usize = st[TRF_GOT] as usize;
+            const want : usize = st[TRF_LEN] as usize;
+            while (p < data.len and got < want) {
+                body[got] = data[p];
+                got += 1;
+                p += 1;
+            }
+            st[TRF_GOT] = got as u32;
+            if (got == want) {
+                st[TRF_EVENT] = TR_EV_MESSAGE;
+                st[TRF_MLEN] = want as u32;
+                tr_frame_reset(st);
+                return p;
+            }
+        } else if (ph == TR_P_SKIP) {
+            var left : u32 = st[TRF_SKIP];
+            while (p < data.len and left > 0) {
+                left -= 1;
+                p += 1;
+            }
+            st[TRF_SKIP] = left;
+            if (left == 0) { tr_frame_reset(st); }
+        } else if (ph == TR_P_RESYNC) {
+            tr_resync_byte(st, data[p]);
+            p += 1;
+        } else {
+            tr_header_byte(st, body.len, data[p]);
+            p += 1;
+            if (st[TRF_EVENT] != TR_EV_NONE) { return p; }
+        }
+    }
+    return p;
+}
+
+pub fn tr_event(st: []u32) -> u32 {
+    return st[TRF_EVENT];
+}
+
+/// Bytes of the message after a TR_EV_MESSAGE; they are body[0 .. tr_body_len(st)].
+pub fn tr_body_len(st: []u32) -> usize {
+    return st[TRF_MLEN] as usize;
+}
+
+/// The JSON-RPC code of a TR_EV_ERROR (negative).
+pub fn tr_err_code(st: []u32) -> i32 {
+    return 0 - (st[TRF_ERR] as i32);
+}
+
+pub fn tr_err_reason(st: []u32) -> u32 {
+    return st[TRF_REASON];
+}
+
+pub fn tr_phase(st: []u32) -> u32 {
+    return st[TRF_PHASE];
+}
+
+/// Bytes still to be dropped of a refused frame.
+pub fn tr_skip_remaining(st: []u32) -> u32 {
+    return st[TRF_SKIP];
+}
+
+// ---- reading a decoded body: JSON check and classification (FR-003) ----
+
+pub const TR_K_REQUEST : u32 = 1;
+pub const TR_K_NOTIFICATION : u32 = 2;
+pub const TR_K_RESPONSE : u32 = 3;
+/// A JSON array: a batch, refused with -32600.
+pub const TR_K_BATCH : u32 = 4;
+/// Valid JSON that is not a JSON-RPC message: -32600.
+pub const TR_K_INVALID : u32 = 5;
+/// Not valid JSON: -32700.
+pub const TR_K_PARSE_ERROR : u32 = 6;
+
+fn tr_is_digit(c: u8) -> bool {
+    return c >= 48 and c <= 57;
+}
+
+fn tr_is_hex(c: u8) -> bool {
+    return tr_is_digit(c) or (c >= 97 and c <= 102) or (c >= 65 and c <= 70);
+}
+
+/// End (one past the closing quote) of the JSON string whose opening quote is at p; 0 when it is
+/// not a valid string: a raw control byte, a bad escape, a short \u escape or no closing quote.
+pub fn tr_json_str_end(s: []const u8, p: usize) -> usize {
+    var q : usize = p + 1;
+    while (q < s.len) {
+        const c : u8 = s[q];
+        if (c == 34) { return q + 1; }
+        if (c < 32) { return 0; }
+        if (c == 92) {
+            if (q + 1 >= s.len) { return 0; }
+            const e : u8 = s[q + 1];
+            if (e == 117) {
+                if (q + 5 >= s.len) { return 0; }
+                var k : usize = 2;
+                while (k < 6) {
+                    if (tr_is_hex(s[q + k]) == false) { return 0; }
+                    k += 1;
+                }
+                q += 6;
+            } else if (e == 34 or e == 92 or e == 47 or e == 98 or e == 102 or e == 110 or e == 114 or e == 116) {
+                q += 2;
+            } else {
+                return 0;
+            }
+        } else {
+            q += 1;
+        }
+    }
+    return 0;
+}
+
+/// End of the JSON number starting at p (RFC 8259: -?(0|[1-9]d*)(.d+)?([eE][+-]?d+)?); 0 when invalid.
+pub fn tr_json_num_end(s: []const u8, p: usize) -> usize {
+    var q : usize = p;
+    if (s[q] == 45) { q += 1; }
+    if (q >= s.len) { return 0; }
+    if (s[q] == 48) {
+        q += 1;
+    } else if (s[q] >= 49 and s[q] <= 57) {
+        while (q < s.len and tr_is_digit(s[q])) { q += 1; }
+    } else {
+        return 0;
+    }
+    if (q < s.len and s[q] == 46) {
+        q += 1;
+        var fd : usize = 0;
+        while (q < s.len and tr_is_digit(s[q])) {
+            q += 1;
+            fd += 1;
+        }
+        if (fd == 0) { return 0; }
+    }
+    if (q < s.len and (s[q] == 101 or s[q] == 69)) {
+        q += 1;
+        if (q < s.len and (s[q] == 43 or s[q] == 45)) { q += 1; }
+        var ed : usize = 0;
+        while (q < s.len and tr_is_digit(s[q])) {
+            q += 1;
+            ed += 1;
+        }
+        if (ed == 0) { return 0; }
+    }
+    return q;
+}
+
+/// Does the literal word lit stand at s[p ..]?
+fn tr_word_at(s: []const u8, p: usize, lit: []const u8) -> bool {
+    if (p + lit.len > s.len) { return false; }
+    var k : usize = 0;
+    while (k < lit.len) {
+        if (s[p + k] != lit[k]) { return false; }
+        k += 1;
+    }
+    return true;
+}
+
+pub const TRJ_VALUE : u32 = 0;
+pub const TRJ_VALUE_OR_END : u32 = 1;
+pub const TRJ_KEY_OR_END : u32 = 2;
+pub const TRJ_KEY : u32 = 3;
+pub const TRJ_COLON : u32 = 4;
+pub const TRJ_AFTER : u32 = 5;
+
+/// Is s exactly one JSON value (RFC 8259 grammar, white space around it, nesting up to
+/// TR_MAX_DEPTH)? A push-down machine over an explicit stack, no recursion.
+pub fn tr_json_ok(s: []const u8) -> bool {
+    var stack : [128]u8 = undefined;
+    var depth : usize = 0;
+    var mode : u32 = TRJ_VALUE;
+    var p : usize = skip_ws(s, 0);
+    while (p < s.len) {
+        const c : u8 = s[p];
+        if (mode == TRJ_VALUE or mode == TRJ_VALUE_OR_END) {
+            if (mode == TRJ_VALUE_OR_END and c == 93) {
+                depth -= 1;
+                mode = TRJ_AFTER;
+                p += 1;
+            } else if (c == 123 or c == 91) {
+                if (depth >= TR_MAX_DEPTH) { return false; }
+                if (c == 123) {
+                    stack[depth] = 1;
+                    mode = TRJ_KEY_OR_END;
+                } else {
+                    stack[depth] = 2;
+                    mode = TRJ_VALUE_OR_END;
+                }
+                depth += 1;
+                p += 1;
+            } else if (c == 34) {
+                const se : usize = tr_json_str_end(s, p);
+                if (se == 0) { return false; }
+                p = se;
+                mode = TRJ_AFTER;
+            } else if (c == 45 or tr_is_digit(c)) {
+                const ne : usize = tr_json_num_end(s, p);
+                if (ne == 0) { return false; }
+                p = ne;
+                mode = TRJ_AFTER;
+            } else if (c == 116 and tr_word_at(s, p, "true")) {
+                p += 4;
+                mode = TRJ_AFTER;
+            } else if (c == 102 and tr_word_at(s, p, "false")) {
+                p += 5;
+                mode = TRJ_AFTER;
+            } else if (c == 110 and tr_word_at(s, p, "null")) {
+                p += 4;
+                mode = TRJ_AFTER;
+            } else {
+                return false;
+            }
+        } else if (mode == TRJ_KEY_OR_END or mode == TRJ_KEY) {
+            if (mode == TRJ_KEY_OR_END and c == 125) {
+                depth -= 1;
+                mode = TRJ_AFTER;
+                p += 1;
+            } else if (c == 34) {
+                const ke : usize = tr_json_str_end(s, p);
+                if (ke == 0) { return false; }
+                p = ke;
+                mode = TRJ_COLON;
+            } else {
+                return false;
+            }
+        } else if (mode == TRJ_COLON) {
+            if (c != 58) { return false; }
+            mode = TRJ_VALUE;
+            p += 1;
+        } else {
+            if (depth == 0) { return false; }
+            const top : u8 = stack[depth - 1];
+            if (c == 44) {
+                if (top == 1) { mode = TRJ_KEY; } else { mode = TRJ_VALUE; }
+                p += 1;
+            } else if ((c == 125 and top == 1) or (c == 93 and top == 2)) {
+                depth -= 1;
+                p += 1;
+            } else {
+                return false;
+            }
+        }
+        p = skip_ws(s, p);
+    }
+    return mode == TRJ_AFTER and depth == 0;
+}
+
+/// Is the value at sp a usable JSON-RPC id: a string, or an integer of up to 18 digits?
+pub fn tr_id_ok(msg: []const u8, sp: i64) -> bool {
+    const k : u8 = kind(msg, sp);
+    if (k == J_STRING) { return true; }
+    if (k != J_NUMBER) { return false; }
+    const hi : usize = span_hi(sp);
+    var i : usize = span_lo(sp);
+    if (msg[i] == 45) { i += 1; }
+    if (i >= hi or hi - i > 18) { return false; }
+    while (i < hi) {
+        if (tr_is_digit(msg[i]) == false) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+/// The value of an integer id (checked by tr_id_ok).
+pub fn tr_int_of(msg: []const u8, sp: i64) -> i64 {
+    const hi : usize = span_hi(sp);
+    var i : usize = span_lo(sp);
+    var neg : bool = false;
+    if (msg[i] == 45) {
+        neg = true;
+        i += 1;
+    }
+    var v : i64 = 0;
+    while (i < hi) {
+        v = v * 10 + ((msg[i] - 48) as i64);
+        i += 1;
+    }
+    if (neg) { return 0 - v; }
+    return v;
+}
+
+/// request (method and id), notification (method, no id), response (id, no method); a batch, a
+/// non-message and bad JSON are told apart so the caller can answer -32600 or -32700.
+pub fn tr_classify(msg: []const u8) -> u32 {
+    if (tr_json_ok(msg) == false) { return TR_K_PARSE_ERROR; }
+    const r : i64 = root(msg);
+    const rk : u8 = kind(msg, r);
+    if (rk == J_ARRAY) { return TR_K_BATCH; }
+    if (rk != J_OBJECT) { return TR_K_INVALID; }
+    const m : i64 = obj_get(msg, r, "method");
+    const i : i64 = obj_get(msg, r, "id");
+    if (m != NO_SPAN) {
+        if (kind(msg, m) != J_STRING) { return TR_K_INVALID; }
+        if (i == NO_SPAN) { return TR_K_NOTIFICATION; }
+        if (tr_id_ok(msg, i)) { return TR_K_REQUEST; }
+        return TR_K_INVALID;
+    }
+    if (i == NO_SPAN) { return TR_K_INVALID; }
+    if (tr_id_ok(msg, i) or kind(msg, i) == J_NULL) { return TR_K_RESPONSE; }
+    return TR_K_INVALID;
+}
+
+/// The JSON-RPC code a classification asks the caller to answer with; 0 for a good message.
+pub fn tr_kind_error(k: u32) -> i32 {
+    if (k == TR_K_PARSE_ERROR) { return TR_PARSE_ERROR; }
+    if (k == TR_K_BATCH or k == TR_K_INVALID) { return TR_INVALID_REQUEST; }
+    return 0;
+}
+
+/// Span of the top-level "id" of a message that is a request or response; NO_SPAN otherwise.
+pub fn tr_msg_id(msg: []const u8) -> i64 {
+    if (tr_json_ok(msg) == false) { return NO_SPAN; }
+    const r : i64 = root(msg);
+    if (kind(msg, r) != J_OBJECT) { return NO_SPAN; }
+    const sp : i64 = obj_get(msg, r, "id");
+    if (tr_id_ok(msg, sp) == false) { return NO_SPAN; }
+    return sp;
+}
+
+/// The id as it must be echoed in a response: the raw JSON text of the id, or "null" when the
+/// message has no usable id (bad JSON, notification, batch).
+pub fn tr_id_raw(msg: []const u8) -> []const u8 {
+    const sp : i64 = tr_msg_id(msg);
+    if (sp == NO_SPAN) { return "null"; }
+    return msg[span_lo(sp) .. span_hi(sp)];
+}
+
+/// Span of params.key in a message (NO_SPAN when there is no params object or no such key). Call it
+/// on a message tr_classify accepted.
+pub fn tr_param(msg: []const u8, key: []const u8) -> i64 {
+    const r : i64 = root(msg);
+    return obj_get(msg, obj_get(msg, r, "params"), key);
+}
+
+/// Is the string at sp (decoded) the same bytes as lit?
+pub fn tr_str_is(msg: []const u8, sp: i64, lit: []const u8) -> bool {
+    if (str_len(msg, sp) != (lit.len as u32)) { return false; }
+    return tr_str_starts(msg, sp, lit);
+}
+
+/// Does the string at sp (decoded) start with the bytes of lit?
+pub fn tr_str_starts(msg: []const u8, sp: i64, lit: []const u8) -> bool {
+    if (kind(msg, sp) != J_STRING) { return false; }
+    if (str_len(msg, sp) < (lit.len as u32)) { return false; }
+    var k : usize = 0;
+    while (k < lit.len) {
+        if (str_byte(msg, sp, k as u32) != lit[k]) { return false; }
+        k += 1;
+    }
+    return true;
+}
+
+// ---- error codes: texts and error responses (FR-004) ----
+
+/// The standard message of a code.
+pub fn tr_code_text(code: i32) -> []const u8 {
+    if (code == TR_PARSE_ERROR) { return "Parse error"; }
+    if (code == TR_INVALID_REQUEST) { return "Invalid Request"; }
+    if (code == TR_METHOD_NOT_FOUND) { return "Method not found"; }
+    if (code == TR_INVALID_PARAMS) { return "Invalid params"; }
+    if (code == TR_INTERNAL_ERROR) { return "Internal error"; }
+    if (code == TR_SERVER_NOT_INITIALIZED) { return "Server not initialized"; }
+    if (code == TR_REQUEST_CANCELLED) { return "Request cancelled"; }
+    if (code == TR_CONTENT_MODIFIED) { return "Content modified"; }
+    if (code == TR_SERVER_CANCELLED) { return "Server cancelled"; }
+    if (code == TR_REQUEST_FAILED) { return "Request failed"; }
+    return "Unknown error";
+}
+
+/// {"jsonrpc":"2.0","id":ID,"error":{"code":C,"message":"TEXT"}} with ID the raw JSON of the id.
+pub fn tr_put_error(dst: []u8, w0: usize, id_raw: []const u8, code: i32, text: []const u8) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"jsonrpc\":\"2.0\",\"id\":");
+    w = jw_str(dst, w, id_raw);
+    w = jw_str(dst, w, ",\"error\":{\"code\":");
+    w = jw_int(dst, w, (code as i64));
+    w = jw_str(dst, w, ",\"message\":");
+    w = jw_string(dst, w, text);
+    return jw_str(dst, w, "}}");
+}
+
+/// The error response to the message msg (its id is echoed, null when it has none), with the
+/// standard text of the code.
+pub fn tr_put_error_for(dst: []u8, w: usize, msg: []const u8, code: i32) -> usize {
+    return tr_put_error(dst, w, tr_id_raw(msg), code, tr_code_text(code));
+}
+
+/// {"jsonrpc":"2.0","id":ID,"result":RESULT} with RESULT raw JSON.
+pub fn tr_put_result(dst: []u8, w0: usize, id_raw: []const u8, result_raw: []const u8) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"jsonrpc\":\"2.0\",\"id\":");
+    w = jw_str(dst, w, id_raw);
+    w = jw_str(dst, w, ",\"result\":");
+    w = jw_str(dst, w, result_raw);
+    return jw_byte(dst, w, 125);
+}
+
+/// {"jsonrpc":"2.0","method":"M","params":PARAMS}; params_raw is raw JSON, empty for none.
+pub fn tr_put_notification(dst: []u8, w0: usize, method: []const u8, params_raw: []const u8) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"jsonrpc\":\"2.0\",\"method\":");
+    w = jw_string(dst, w, method);
+    if (params_raw.len > 0) {
+        w = jw_str(dst, w, ",\"params\":");
+        w = jw_str(dst, w, params_raw);
+    }
+    return jw_byte(dst, w, 125);
+}
+
+/// A server-to-client request with an integer id.
+pub fn tr_put_request(dst: []u8, w0: usize, id: i64, method: []const u8, params_raw: []const u8) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"jsonrpc\":\"2.0\",\"id\":");
+    w = jw_int(dst, w, id);
+    w = jw_str(dst, w, ",\"method\":");
+    w = jw_string(dst, w, method);
+    if (params_raw.len > 0) {
+        w = jw_str(dst, w, ",\"params\":");
+        w = jw_str(dst, w, params_raw);
+    }
+    return jw_byte(dst, w, 125);
+}
+
+// ---- the pending-id table and $/cancelRequest (FR-005) ----
+// tab is TRP_F u32 per slot, ids is TR_ID_MAX bytes per slot (the decoded bytes of a string id). The
+// table lives as long as the caller keeps the two arrays; tr_pend_clear starts it empty.
+
+pub const TRP_STATE : usize = 0;
+pub const TRP_KIND : usize = 1;
+pub const TRP_NEG : usize = 2;
+pub const TRP_LO : usize = 3;
+pub const TRP_HI : usize = 4;
+pub const TRP_SLEN : usize = 5;
+/// u32 fields per slot.
+pub const TRP_F : usize = 6;
+
+pub const TRP_FREE : u32 = 0;
+pub const TRP_PENDING : u32 = 1;
+pub const TRP_CANCELLED : u32 = 2;
+
+/// tr_pend_add failures (negative; a slot number is 0 or more).
+pub const TR_PEND_FULL : i32 = -1;
+pub const TR_PEND_LONG : i32 = -2;
+pub const TR_PEND_DUP : i32 = -3;
+pub const TR_PEND_BAD : i32 = -4;
+
+/// tr_pend_finish results.
+pub const TR_FIN_NONE : u32 = 0;
+pub const TR_FIN_REPLY : u32 = 1;
+pub const TR_FIN_CANCELLED : u32 = 2;
+
+pub fn tr_pend_clear(tab: []u32) -> void {
+    var i : usize = 0;
+    while (i < tab.len) {
+        tab[i] = 0;
+        i += 1;
+    }
+}
+
+/// How many slots the two arrays hold together.
+pub fn tr_pend_slots(tab: []u32, ids: []u8) -> usize {
+    var n : usize = tab.len / TRP_F;
+    const m : usize = ids.len / TR_ID_MAX;
+    if (m < n) { n = m; }
+    return n;
+}
+
+/// Slots in use (pending or cancelled).
+pub fn tr_pend_count(tab: []u32) -> u32 {
+    var n : u32 = 0;
+    var s : usize = 0;
+    while (s < tab.len / TRP_F) {
+        if (tab[s * TRP_F + TRP_STATE] != TRP_FREE) { n += 1; }
+        s += 1;
+    }
+    return n;
+}
+
+/// TRP_FREE, TRP_PENDING or TRP_CANCELLED of a slot.
+pub fn tr_pend_state(tab: []u32, slot: i32) -> u32 {
+    if (slot < 0) { return TRP_FREE; }
+    return tab[(slot as usize) * TRP_F + TRP_STATE];
+}
+
+fn tr_pend_match(tab: []u32, ids: []u8, slot: usize, msg: []const u8, sp: i64) -> bool {
+    const b : usize = slot * TRP_F;
+    if (tab[b + TRP_STATE] == TRP_FREE) { return false; }
+    const k : u8 = kind(msg, sp);
+    if (k == J_NUMBER) {
+        if (tab[b + TRP_KIND] != 1) { return false; }
+        const v : i64 = tr_int_of(msg, sp);
+        const mag : u64 = jw_mag(v);
+        var neg : u32 = 0;
+        if (v < 0) { neg = 1; }
+        return tab[b + TRP_NEG] == neg and tab[b + TRP_LO] == ((mag % 4294967296) as u32) and tab[b + TRP_HI] == ((mag / 4294967296) as u32);
+    }
+    if (k == J_STRING) {
+        if (tab[b + TRP_KIND] != 2) { return false; }
+        const n : u32 = str_len(msg, sp);
+        if (n != tab[b + TRP_SLEN]) { return false; }
+        var j : u32 = 0;
+        while (j < n) {
+            if (ids[slot * TR_ID_MAX + (j as usize)] != str_byte(msg, sp, j)) { return false; }
+            j += 1;
+        }
+        return true;
+    }
+    return false;
+}
+
+/// The slot holding the id at span sp of msg (a tr_msg_id or tr_param result), or -1.
+pub fn tr_pend_find(tab: []u32, ids: []u8, msg: []const u8, sp: i64) -> i32 {
+    const n : usize = tr_pend_slots(tab, ids);
+    var s : usize = 0;
+    while (s < n) {
+        if (tr_pend_match(tab, ids, s, msg, sp)) { return (s as i32); }
+        s += 1;
+    }
+    return -1;
+}
+
+/// Record a request as pending: the slot, or TR_PEND_FULL, TR_PEND_LONG (string id over TR_ID_MAX
+/// bytes), TR_PEND_DUP (the id is already pending) or TR_PEND_BAD (sp is not an id).
+pub fn tr_pend_add(tab: []u32, ids: []u8, msg: []const u8, sp: i64) -> i32 {
+    if (tr_id_ok(msg, sp) == false) { return TR_PEND_BAD; }
+    const k : u8 = kind(msg, sp);
+    if (k == J_STRING and (str_len(msg, sp) as usize) > TR_ID_MAX) { return TR_PEND_LONG; }
+    if (tr_pend_find(tab, ids, msg, sp) >= 0) { return TR_PEND_DUP; }
+    const n : usize = tr_pend_slots(tab, ids);
+    var s : usize = 0;
+    while (s < n and tab[s * TRP_F + TRP_STATE] != TRP_FREE) { s += 1; }
+    if (s >= n) { return TR_PEND_FULL; }
+    const b : usize = s * TRP_F;
+    tab[b + TRP_STATE] = TRP_PENDING;
+    tab[b + TRP_NEG] = 0;
+    tab[b + TRP_LO] = 0;
+    tab[b + TRP_HI] = 0;
+    tab[b + TRP_SLEN] = 0;
+    if (k == J_NUMBER) {
+        const v : i64 = tr_int_of(msg, sp);
+        const mag : u64 = jw_mag(v);
+        tab[b + TRP_KIND] = 1;
+        if (v < 0) { tab[b + TRP_NEG] = 1; }
+        tab[b + TRP_LO] = (mag % 4294967296) as u32;
+        tab[b + TRP_HI] = (mag / 4294967296) as u32;
+    } else {
+        const len : u32 = str_len(msg, sp);
+        tab[b + TRP_KIND] = 2;
+        tab[b + TRP_SLEN] = len;
+        var j : u32 = 0;
+        while (j < len) {
+            ids[s * TR_ID_MAX + (j as usize)] = str_byte(msg, sp, j);
+            j += 1;
+        }
+    }
+    return (s as i32);
+}
+
+/// Mark the pending request with this id as cancelled; false when no such request is pending.
+pub fn tr_pend_cancel(tab: []u32, ids: []u8, msg: []const u8, sp: i64) -> bool {
+    const slot : i32 = tr_pend_find(tab, ids, msg, sp);
+    if (slot < 0) { return false; }
+    tab[(slot as usize) * TRP_F + TRP_STATE] = TRP_CANCELLED;
+    return true;
+}
+
+/// Handle a $/cancelRequest notification: cancel params.id. False when that id is not pending (a
+/// late or stray cancel is ignored, never an error).
+pub fn tr_cancel(tab: []u32, ids: []u8, msg: []const u8) -> bool {
+    return tr_pend_cancel(tab, ids, msg, tr_param(msg, "id"));
+}
+
+/// The handler for this id has returned. TR_FIN_REPLY: send its response. TR_FIN_CANCELLED: send
+/// -32800 instead and nothing else. TR_FIN_NONE: the id is not pending (already answered), send
+/// nothing. The slot is freed, so a request is answered exactly once.
+pub fn tr_pend_finish(tab: []u32, ids: []u8, msg: []const u8, sp: i64) -> u32 {
+    const slot : i32 = tr_pend_find(tab, ids, msg, sp);
+    if (slot < 0) { return TR_FIN_NONE; }
+    const b : usize = (slot as usize) * TRP_F;
+    const was : u32 = tab[b + TRP_STATE];
+    tab[b + TRP_STATE] = TRP_FREE;
+    if (was == TRP_CANCELLED) { return TR_FIN_CANCELLED; }
+    return TR_FIN_REPLY;
+}
+
+// ---- routing, including the $/ methods (FR-005) ----
+
+pub const TR_RT_REQUEST : u32 = 1;
+pub const TR_RT_NOTIFICATION : u32 = 2;
+pub const TR_RT_RESPONSE : u32 = 3;
+/// Bad JSON, a batch, or not a message: answer tr_kind_error(tr_classify(msg)) with id null or the id.
+pub const TR_RT_REJECT : u32 = 4;
+pub const TR_RT_CANCEL : u32 = 5;
+pub const TR_RT_PROGRESS : u32 = 6;
+pub const TR_RT_SET_TRACE : u32 = 7;
+pub const TR_RT_LOG_TRACE : u32 = 8;
+/// An unknown $/ notification: silently ignored.
+pub const TR_RT_IGNORE : u32 = 9;
+/// Any $/ request: answer -32601.
+pub const TR_RT_METHOD_NOT_FOUND : u32 = 10;
+
+/// What the server loop does with a decoded body. Methods starting with "$/" are protocol-level:
+/// $/cancelRequest, $/progress, $/setTrace and $/logTrace as notifications get their own route, an
+/// unknown $/ notification is ignored, and every $/ request (this transport defines none) is -32601.
+pub fn tr_route(msg: []const u8) -> u32 {
+    const k : u32 = tr_classify(msg);
+    if (k == TR_K_RESPONSE) { return TR_RT_RESPONSE; }
+    if (k != TR_K_REQUEST and k != TR_K_NOTIFICATION) { return TR_RT_REJECT; }
+    const m : i64 = obj_get(msg, root(msg), "method");
+    if (tr_str_starts(msg, m, "$/")) {
+        if (k == TR_K_REQUEST) { return TR_RT_METHOD_NOT_FOUND; }
+        if (tr_str_is(msg, m, "$/cancelRequest")) { return TR_RT_CANCEL; }
+        if (tr_str_is(msg, m, "$/progress")) { return TR_RT_PROGRESS; }
+        if (tr_str_is(msg, m, "$/setTrace")) { return TR_RT_SET_TRACE; }
+        if (tr_str_is(msg, m, "$/logTrace")) { return TR_RT_LOG_TRACE; }
+        return TR_RT_IGNORE;
+    }
+    if (k == TR_K_REQUEST) { return TR_RT_REQUEST; }
+    return TR_RT_NOTIFICATION;
+}
+
+// ---- $/progress, $/setTrace, $/logTrace (FR-006) ----
+
+pub const TR_TOK_NONE : u32 = 0;
+pub const TR_TOK_INT : u32 = 1;
+pub const TR_TOK_STR : u32 = 2;
+
+pub const TR_TRACE_OFF : u32 = 0;
+pub const TR_TRACE_MESSAGES : u32 = 1;
+pub const TR_TRACE_VERBOSE : u32 = 2;
+pub const TR_TRACE_BAD : u32 = 3;
+
+fn tr_put_progress_tail(dst: []u8, w0: usize, value_raw: []const u8) -> usize {
+    var w : usize = jw_str(dst, w0, ",\"value\":");
+    w = jw_str(dst, w, value_raw);
+    return jw_str(dst, w, "}}");
+}
+
+/// {"jsonrpc":"2.0","method":"$/progress","params":{"token":N,"value":VALUE}} with VALUE raw JSON.
+pub fn tr_put_progress_int(dst: []u8, w0: usize, token: i64, value_raw: []const u8) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":");
+    w = jw_int(dst, w, token);
+    return tr_put_progress_tail(dst, w, value_raw);
+}
+
+/// The same with a string token.
+pub fn tr_put_progress_str(dst: []u8, w0: usize, token: []const u8, value_raw: []const u8) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":");
+    w = jw_string(dst, w, token);
+    return tr_put_progress_tail(dst, w, value_raw);
+}
+
+/// For a $/progress notification: TR_TOK_INT or TR_TOK_STR when it carries a token of that kind and
+/// a value; TR_TOK_NONE for anything else. The token and value are tr_param(msg, "token") and
+/// tr_param(msg, "value"); the value is opaque, the caller reads it with json_scan.
+pub fn tr_progress_token_kind(msg: []const u8) -> u32 {
+    if (tr_route(msg) != TR_RT_PROGRESS) { return TR_TOK_NONE; }
+    if (tr_param(msg, "value") == NO_SPAN) { return TR_TOK_NONE; }
+    const t : i64 = tr_param(msg, "token");
+    if (kind(msg, t) == J_STRING) { return TR_TOK_STR; }
+    if (tr_id_ok(msg, t)) { return TR_TOK_INT; }
+    return TR_TOK_NONE;
+}
+
+/// off, messages or verbose from the params.value of a $/setTrace; TR_TRACE_BAD for anything else.
+pub fn tr_trace_decode(msg: []const u8) -> u32 {
+    const v : i64 = tr_param(msg, "value");
+    if (tr_str_is(msg, v, "off")) { return TR_TRACE_OFF; }
+    if (tr_str_is(msg, v, "messages")) { return TR_TRACE_MESSAGES; }
+    if (tr_str_is(msg, v, "verbose")) { return TR_TRACE_VERBOSE; }
+    return TR_TRACE_BAD;
+}
+
+pub fn tr_trace_name(level: u32) -> []const u8 {
+    if (level == TR_TRACE_MESSAGES) { return "messages"; }
+    if (level == TR_TRACE_VERBOSE) { return "verbose"; }
+    return "off";
+}
+
+/// {"jsonrpc":"2.0","method":"$/setTrace","params":{"value":"LEVEL"}}
+pub fn tr_put_set_trace(dst: []u8, w0: usize, level: u32) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"jsonrpc\":\"2.0\",\"method\":\"$/setTrace\",\"params\":{\"value\":");
+    w = jw_string(dst, w, tr_trace_name(level));
+    return jw_str(dst, w, "}}");
+}
+
+/// {"jsonrpc":"2.0","method":"$/logTrace","params":{"message":"M"}} and, only at level verbose and
+/// when verbose is not empty, "verbose":"V". At level off nothing is written and w0 comes back, so a
+/// caller sends a frame only when the returned cursor moved.
+pub fn tr_put_log_trace(dst: []u8, w0: usize, level: u32, message: []const u8, verbose: []const u8) -> usize {
+    if (level == TR_TRACE_OFF or level == TR_TRACE_BAD) { return w0; }
+    var w : usize = jw_str(dst, w0, "{\"jsonrpc\":\"2.0\",\"method\":\"$/logTrace\",\"params\":{\"message\":");
+    w = jw_string(dst, w, message);
+    if (level == TR_TRACE_VERBOSE and verbose.len > 0) {
+        w = jw_str(dst, w, ",\"verbose\":");
+        w = jw_string(dst, w, verbose);
+    }
+    return jw_str(dst, w, "}}");
+}
+
+// ---- tests ----
+
+fn tt_sum(b: []const u8) -> u32 {
+    var h : u64 = 7;
+    var i : usize = 0;
+    while (i < b.len) {
+        h = (h * 31 + (b[i] as u64)) % 1000003;
+        i += 1;
+    }
+    return h as u32;
+}
+
+/// Feed data to the machine in chunks of step bytes and log every event as three u32: 1, length,
+/// checksum of the body for a message; 2, code magnitude, reason for an error. Returns the count.
+fn tt_run(st: []u32, body: []u8, data: []const u8, step: usize, log: []u32) -> usize {
+    var n : usize = 0;
+    var from : usize = 0;
+    while (from < data.len) {
+        var to : usize = from + step;
+        if (to > data.len) { to = data.len; }
+        const chunk : []const u8 = data[from .. to];
+        var p : usize = 0;
+        while (p < chunk.len) {
+            p = tr_feed(st, body, chunk, p);
+            const ev : u32 = tr_event(st);
+            if (ev == TR_EV_MESSAGE) {
+                log[n * 3] = 1;
+                log[n * 3 + 1] = tr_body_len(st) as u32;
+                log[n * 3 + 2] = tt_sum(body[0 .. tr_body_len(st)]);
+                n += 1;
+            }
+            if (ev == TR_EV_ERROR) {
+                log[n * 3] = 2;
+                log[n * 3 + 1] = (0 - tr_err_code(st)) as u32;
+                log[n * 3 + 2] = tr_err_reason(st);
+                n += 1;
+            }
+        }
+        from = to;
+    }
+    return n;
+}
+
+fn tt_same_log(a: []u32, b: []u32, n: usize) -> bool {
+    var i : usize = 0;
+    while (i < n * 3) {
+        if (a[i] != b[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn tt_same(buf: []const u8, w: usize, expect: []const u8) -> bool {
+    if (w > buf.len) { return false; }
+    return std.mem.eql(u8, buf[0 .. w], expect);
+}
+
+test one_frame_of_52_bytes_yields_exactly_one_message_and_the_rest_is_the_next {
+    const d : []const u8 = "Content-Length: 52\x0d\x0a\x0d\x0a{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}Content-Length: 44\x0d\x0a\x0d\x0a{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shutdown\"}";
+    var st : [TR_ST_N]u32 = undefined;
+    var body : [128]u8 = undefined;
+    tr_init(&st);
+    var p : usize = tr_feed(&st, &body, d, 0);
+    assert tr_event(&st) == TR_EV_MESSAGE;
+    assert tr_body_len(&st) == 52;
+    assert p == 74;
+    assert body[0] == 123;
+    assert body[51] == 125;
+    assert tr_classify(body[0 .. 52]) == TR_K_NOTIFICATION;
+    assert tr_phase(&st) == TR_P_HEADER;
+    p = tr_feed(&st, &body, d, p);
+    assert tr_event(&st) == TR_EV_MESSAGE;
+    assert tr_body_len(&st) == 44;
+    assert tr_classify(body[0 .. 44]) == TR_K_REQUEST;
+    assert p == d.len;
+}
+
+test a_two_byte_character_is_counted_as_two_bytes_and_stays_intact {
+    const d : []const u8 = "Content-Length: 50\x0d\x0a\x0d\x0a{\"jsonrpc\":\"2.0\",\"method\":\"m\",\"params\":{\"s\":\"\xc3\xa9\"}}";
+    var st : [TR_ST_N]u32 = undefined;
+    var body : [128]u8 = undefined;
+    tr_init(&st);
+    const p : usize = tr_feed(&st, &body, d, 0);
+    assert tr_event(&st) == TR_EV_MESSAGE;
+    assert tr_body_len(&st) == 50;
+    assert p == d.len;
+    const m : []const u8 = body[0 .. 50];
+    assert tr_classify(m) == TR_K_NOTIFICATION;
+    const s : i64 = tr_param(m, "s");
+    assert str_len(m, s) == 2;
+    assert str_byte(m, s, 0) == 195;
+    assert str_byte(m, s, 1) == 169;
+    assert m[47] == 34;
+}
+
+test a_frame_written_by_tr_put_frame_counts_bytes_and_reads_back_identically {
+    const b : []const u8 = "{\"jsonrpc\":\"2.0\",\"method\":\"m\",\"params\":{\"s\":\"\xc3\xa9\"}}";
+    var out : [96]u8 = undefined;
+    const w : usize = tr_put_frame(&out, 0, b);
+    assert w == 22 + 50;
+    assert tt_same(&out, 22, "Content-Length: 50\x0d\x0a\x0d\x0a");
+    var st : [TR_ST_N]u32 = undefined;
+    var body : [64]u8 = undefined;
+    tr_init(&st);
+    const p : usize = tr_feed(&st, &body, out[0 .. w], 0);
+    assert tr_event(&st) == TR_EV_MESSAGE;
+    assert tr_body_len(&st) == b.len;
+    assert tt_same(&body, tr_body_len(&st), b);
+    assert p == w;
+}
+
+test header_names_are_case_insensitive_and_the_space_after_the_colon_is_optional {
+    const d : []const u8 = "content-length: 2\x0d\x0a\x0d\x0a{}CONTENT-LENGTH: 2\x0d\x0a\x0d\x0a{}Content-length:2\x0d\x0a\x0d\x0a{}";
+    var st : [TR_ST_N]u32 = undefined;
+    var body : [16]u8 = undefined;
+    var log : [24]u32 = undefined;
+    tr_init(&st);
+    const n : usize = tt_run(&st, &body, d, d.len, &log);
+    assert n == 3;
+    assert log[0] == 1 and log[1] == 2;
+    assert log[3] == 1 and log[4] == 2;
+    assert log[6] == 1 and log[7] == 2;
+    assert log[2] == tt_sum("{}");
+}
+
+test a_content_type_header_and_unknown_headers_are_accepted_in_any_order {
+    const d : []const u8 = "Content-Type: application/vscode-jsonrpc; charset=utf-8\x0d\x0aContent-Length: 2\x0d\x0a\x0d\x0a{}Content-Length: 2\x0d\x0aX-Note: a: b\x0d\x0aContent-Type: application/vscode-jsonrpc; charset=utf8\x0d\x0a\x0d\x0a[]";
+    var st : [TR_ST_N]u32 = undefined;
+    var body : [16]u8 = undefined;
+    var log : [24]u32 = undefined;
+    tr_init(&st);
+    const n : usize = tt_run(&st, &body, d, d.len, &log);
+    assert n == 2;
+    assert log[0] == 1 and log[1] == 2 and log[2] == tt_sum("{}");
+    assert log[3] == 1 and log[4] == 2 and log[5] == tt_sum("[]");
+}
+
+test input_split_at_any_byte_boundary_decodes_to_the_same_messages {
+    const d : []const u8 = "Content-Type: x\x0d\x0aContent-Length: 52\x0d\x0a\x0d\x0a{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}Content-Length: 50\x0d\x0a\x0d\x0a{\"jsonrpc\":\"2.0\",\"method\":\"m\",\"params\":{\"s\":\"\xc3\xa9\"}}Content-Length: 44\x0d\x0a\x0d\x0a{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shutdown\"}";
+    var st : [TR_ST_N]u32 = undefined;
+    var body : [64]u8 = undefined;
+    var ref : [24]u32 = undefined;
+    var got : [24]u32 = undefined;
+    tr_init(&st);
+    const n : usize = tt_run(&st, &body, d, d.len, &ref);
+    assert n == 3;
+    assert ref[1] == 52 and ref[4] == 50 and ref[7] == 44;
+    var step : usize = 1;
+    while (step < 40) {
+        tr_init(&st);
+        const m : usize = tt_run(&st, &body, d, step, &got);
+        assert m == 3;
+        assert tt_same_log(&ref, &got, 3);
+        step += 1;
+    }
+}
+
+test a_header_split_inside_the_name_the_colon_and_the_digits_still_decodes {
+    const d : []const u8 = "Content-Length: 44\x0d\x0a\x0d\x0a{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shutdown\"}";
+    var st : [TR_ST_N]u32 = undefined;
+    var body : [64]u8 = undefined;
+    tr_init(&st);
+    var p : usize = tr_feed(&st, &body, d[0 .. 5], 0);
+    assert tr_event(&st) == TR_EV_NONE;
+    assert p == 5;
+    p = tr_feed(&st, &body, d[5 .. 16], 0);
+    assert tr_event(&st) == TR_EV_NONE;
+    p = tr_feed(&st, &body, d[16 .. 17], 0);
+    assert tr_event(&st) == TR_EV_NONE;
+    p = tr_feed(&st, &body, d[17 .. 30], 0);
+    assert tr_event(&st) == TR_EV_NONE;
+    assert tr_phase(&st) == TR_P_BODY;
+    p = tr_feed(&st, &body, d[30 ..], 0);
+    assert tr_event(&st) == TR_EV_MESSAGE;
+    assert tr_body_len(&st) == 44;
+    assert tr_classify(body[0 .. 44]) == TR_K_REQUEST;
+}
+
+test a_header_block_without_content_length_gives_minus_32700_and_reading_goes_on {
+    const d : []const u8 = "Content-Type: x\x0d\x0a\x0d\x0aContent-Length: 44\x0d\x0a\x0d\x0a{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shutdown\"}";
+    var st : [TR_ST_N]u32 = undefined;
+    var body : [64]u8 = undefined;
+    var log : [24]u32 = undefined;
+    tr_init(&st);
+    const n : usize = tt_run(&st, &body, d, d.len, &log);
+    assert n == 2;
+    assert log[0] == 2 and log[1] == 32700 and log[2] == TR_RS_NO_LENGTH;
+    assert log[3] == 1 and log[4] == 44;
+    tr_init(&st);
+    const n1 : usize = tt_run(&st, &body, d, 1, &log);
+    assert n1 == 2;
+    assert log[0] == 2 and log[1] == 32700 and log[2] == TR_RS_NO_LENGTH;
+    assert log[3] == 1 and log[4] == 44;
+}
+
+test the_error_event_carries_the_negative_code_and_the_following_message_is_not_lost {
+    const d : []const u8 = "Foo: bar\x0d\x0a\x0d\x0a{\"junk\":1}Content-Length: 44\x0d\x0a\x0d\x0a{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shutdown\"}";
+    var st : [TR_ST_N]u32 = undefined;
+    var body : [64]u8 = undefined;
+    tr_init(&st);
+    var p : usize = tr_feed(&st, &body, d, 0);
+    assert tr_event(&st) == TR_EV_ERROR;
+    assert tr_err_code(&st) == -32700;
+    assert tr_err_reason(&st) == TR_RS_NO_LENGTH;
+    assert tr_phase(&st) == TR_P_RESYNC;
+    p = tr_feed(&st, &body, d, p);
+    assert tr_event(&st) == TR_EV_MESSAGE;
+    assert tr_body_len(&st) == 44;
+    assert p == d.len;
+    assert tr_classify(body[0 .. 44]) == TR_K_REQUEST;
+}
+
+test a_content_length_that_is_not_a_plain_number_is_a_parse_error {
+    var st : [TR_ST_N]u32 = undefined;
+    var body : [16]u8 = undefined;
+    var log : [24]u32 = undefined;
+    tr_init(&st);
+    assert tt_run(&st, &body, "Content-Length: abc\x0d\x0a\x0d\x0a", 100, &log) == 1;
+    assert log[0] == 2 and log[1] == 32700 and log[2] == TR_RS_BAD_LENGTH;
+    tr_init(&st);
+    assert tt_run(&st, &body, "Content-Length: 12x\x0d\x0a\x0d\x0a", 100, &log) == 1;
+    assert log[2] == TR_RS_BAD_LENGTH;
+    tr_init(&st);
+    assert tt_run(&st, &body, "Content-Length: -5\x0d\x0a\x0d\x0a", 100, &log) == 1;
+    assert log[2] == TR_RS_BAD_LENGTH;
+    tr_init(&st);
+    assert tt_run(&st, &body, "Content-Length: 1 2\x0d\x0a\x0d\x0a", 100, &log) == 1;
+    assert log[2] == TR_RS_BAD_LENGTH;
+    tr_init(&st);
+    assert tt_run(&st, &body, "Content-Length:\x0d\x0a\x0d\x0a", 100, &log) == 1;
+    assert log[2] == TR_RS_BAD_LENGTH;
+}
+
+test names_that_only_look_like_content_length_do_not_count {
+    var st : [TR_ST_N]u32 = undefined;
+    var body : [16]u8 = undefined;
+    var log : [24]u32 = undefined;
+    tr_init(&st);
+    assert tt_run(&st, &body, "Content-Lengthx: 2\x0d\x0a\x0d\x0a", 100, &log) == 1;
+    assert log[0] == 2 and log[2] == TR_RS_NO_LENGTH;
+    tr_init(&st);
+    assert tt_run(&st, &body, "Content-Len: 2\x0d\x0a\x0d\x0a", 100, &log) == 1;
+    assert log[2] == TR_RS_NO_LENGTH;
+    tr_init(&st);
+    assert tt_run(&st, &body, "X-Content-Length: 2\x0d\x0a\x0d\x0a", 100, &log) == 1;
+    assert log[2] == TR_RS_NO_LENGTH;
+}
+
+test the_last_content_length_wins_and_bare_line_feeds_end_lines {
+    var st : [TR_ST_N]u32 = undefined;
+    var body : [16]u8 = undefined;
+    var log : [24]u32 = undefined;
+    tr_init(&st);
+    assert tt_run(&st, &body, "Content-Length: 9\x0aContent-Length: 2\x0a\x0a{}", 100, &log) == 1;
+    assert log[0] == 1 and log[1] == 2 and log[2] == tt_sum("{}");
+    tr_init(&st);
+    assert tt_run(&st, &body, "Content-Length: 9\x0aContent-Length: 2\x0a\x0a{}", 1, &log) == 1;
+    assert log[0] == 1 and log[1] == 2;
+}
+
+test after_an_error_the_stream_is_scanned_for_the_next_content_length_even_after_near_misses {
+    const d : []const u8 = "Foo: bar\x0d\x0a\x0d\x0aCCContent-Contenx content-length: 2\x0d\x0a\x0d\x0a{}";
+    var st : [TR_ST_N]u32 = undefined;
+    var body : [16]u8 = undefined;
+    var log : [24]u32 = undefined;
+    tr_init(&st);
+    assert tt_run(&st, &body, d, d.len, &log) == 2;
+    assert log[0] == 2 and log[1] == 32700 and log[2] == TR_RS_NO_LENGTH;
+    assert log[3] == 1 and log[4] == 2 and log[5] == tt_sum("{}");
+    tr_init(&st);
+    assert tt_run(&st, &body, d, 1, &log) == 2;
+    assert log[0] == 2 and log[3] == 1 and log[4] == 2;
+}
+
+test content_length_zero_is_an_empty_message_and_an_empty_body_is_a_parse_error {
+    var st : [TR_ST_N]u32 = undefined;
+    var body : [16]u8 = undefined;
+    tr_init(&st);
+    const p : usize = tr_feed(&st, &body, "Content-Length: 0\x0d\x0a\x0d\x0a", 0);
+    assert tr_event(&st) == TR_EV_MESSAGE;
+    assert tr_body_len(&st) == 0;
+    assert p == 21;
+    assert tr_classify(body[0 .. tr_body_len(&st)]) == TR_K_PARSE_ERROR;
+}
+
+test a_header_block_longer_than_the_limit_is_a_parse_error_and_the_stream_recovers {
+    var big : [9000]u8 = undefined;
+    var i : usize = 0;
+    while (i < 9000) {
+        big[i] = 97;
+        i += 1;
+    }
+    var st : [TR_ST_N]u32 = undefined;
+    var body : [64]u8 = undefined;
+    var log : [24]u32 = undefined;
+    tr_init(&st);
+    assert tt_run(&st, &body, &big, 9000, &log) == 1;
+    assert log[0] == 2 and log[1] == 32700 and log[2] == TR_RS_HEADER_LONG;
+    assert tr_phase(&st) == TR_P_RESYNC;
+    const n : usize = tt_run(&st, &body, "Content-Length: 44\x0d\x0a\x0d\x0a{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shutdown\"}", 100, &log);
+    assert n == 1;
+    assert log[0] == 1 and log[1] == 44;
+}
+
+test a_frame_over_16_mib_is_refused_with_minus_32600_and_its_body_is_never_stored {
+    var body : [16]u8 = undefined;
+    var i : usize = 0;
+    while (i < 16) {
+        body[i] = 170;
+        i += 1;
+    }
+    var st : [TR_ST_N]u32 = undefined;
+    tr_init(&st);
+    const d : []const u8 = "Content-Length: 16777217\x0d\x0a\x0d\x0aabc";
+    var p : usize = tr_feed(&st, &body, d, 0);
+    assert tr_event(&st) == TR_EV_ERROR;
+    assert tr_err_code(&st) == -32600;
+    assert tr_err_reason(&st) == TR_RS_TOO_LARGE;
+    assert p == 28;
+    assert tr_phase(&st) == TR_P_SKIP;
+    p = tr_feed(&st, &body, d, p);
+    assert tr_event(&st) == TR_EV_NONE;
+    assert p == d.len;
+    assert tr_skip_remaining(&st) == 16777214;
+    assert body[0] == 170 and body[1] == 170 and body[2] == 170 and body[15] == 170;
+}
+
+test exactly_16_mib_is_not_over_the_limit_while_one_byte_more_is {
+    var st : [TR_ST_N]u32 = undefined;
+    var body : [16]u8 = undefined;
+    tr_init(&st);
+    assert tr_feed(&st, &body, "Content-Length: 16777216\x0d\x0a\x0d\x0a", 0) == 28;
+    assert tr_event(&st) == TR_EV_ERROR;
+    assert tr_err_code(&st) == -32600;
+    assert tr_err_reason(&st) == TR_RS_BUFFER;
+    assert tr_skip_remaining(&st) == 16777216;
+    tr_init(&st);
+    assert tr_feed(&st, &body, "Content-Length: 16777217\x0d\x0a\x0d\x0a", 0) == 28;
+    assert tr_err_code(&st) == -32600;
+    assert tr_err_reason(&st) == TR_RS_TOO_LARGE;
+    assert tr_skip_remaining(&st) == 16777217;
+}
+
+test a_huge_content_length_saturates_and_is_refused {
+    var st : [TR_ST_N]u32 = undefined;
+    var body : [16]u8 = undefined;
+    tr_init(&st);
+    const p : usize = tr_feed(&st, &body, "Content-Length: 99999999999999999999\x0d\x0a\x0d\x0a", 0);
+    assert tr_event(&st) == TR_EV_ERROR;
+    assert tr_err_reason(&st) == TR_RS_TOO_LARGE;
+    assert tr_skip_remaining(&st) == 4294967295;
+    assert p == 40;
+}
+
+test a_frame_larger_than_the_buffer_is_dropped_counted_and_the_next_frame_still_decodes {
+    const d : []const u8 = "Content-Length: 80\x0d\x0a\x0d\x0axxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxContent-Length: 44\x0d\x0a\x0d\x0a{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shutdown\"}";
+    var st : [TR_ST_N]u32 = undefined;
+    var body : [64]u8 = undefined;
+    var log : [24]u32 = undefined;
+    tr_init(&st);
+    assert tt_run(&st, &body, d, d.len, &log) == 2;
+    assert log[0] == 2 and log[1] == 32600 and log[2] == TR_RS_BUFFER;
+    assert log[3] == 1 and log[4] == 44;
+    tr_init(&st);
+    assert tt_run(&st, &body, d, 1, &log) == 2;
+    assert log[0] == 2 and log[1] == 32600 and log[2] == TR_RS_BUFFER;
+    assert log[3] == 1 and log[4] == 44;
+}
+
+test requests_notifications_and_responses_are_told_apart {
+    assert tr_classify("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shutdown\"}") == TR_K_REQUEST;
+    assert tr_classify("{\"jsonrpc\":\"2.0\",\"id\":\"abc-1\",\"method\":\"textDocument/hover\",\"params\":{}}") == TR_K_REQUEST;
+    assert tr_classify("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}") == TR_K_NOTIFICATION;
+    assert tr_classify("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":null}") == TR_K_RESPONSE;
+    assert tr_classify("{\"jsonrpc\":\"2.0\",\"id\":\"x\",\"error\":{\"code\":-32601,\"message\":\"no\"}}") == TR_K_RESPONSE;
+    assert tr_classify("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"bad\"}}") == TR_K_RESPONSE;
+    assert tr_classify("  {\"id\":-3,\"method\":\"m\"}  ") == TR_K_REQUEST;
+}
+
+test a_json_array_is_a_batch_and_is_refused_with_minus_32600 {
+    assert tr_classify("[]") == TR_K_BATCH;
+    assert tr_classify("[{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}]") == TR_K_BATCH;
+    assert tr_classify("[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"a\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"b\"}]") == TR_K_BATCH;
+    assert tr_kind_error(tr_classify("[]")) == -32600;
+    assert tr_kind_error(TR_K_BATCH) == TR_INVALID_REQUEST;
+}
+
+test bad_json_is_minus_32700 {
+    assert tr_classify("") == TR_K_PARSE_ERROR;
+    assert tr_classify("   ") == TR_K_PARSE_ERROR;
+    assert tr_classify("{\"jsonrpc\":\"2.0\",") == TR_K_PARSE_ERROR;
+    assert tr_classify("{\"a\":1,}") == TR_K_PARSE_ERROR;
+    assert tr_classify("{\"a\":1} x") == TR_K_PARSE_ERROR;
+    assert tr_classify("{'a':1}") == TR_K_PARSE_ERROR;
+    assert tr_classify("{\"a\":01}") == TR_K_PARSE_ERROR;
+    assert tr_classify("{\"a\":1.}") == TR_K_PARSE_ERROR;
+    assert tr_classify("{\"a\":\"\\q\"}") == TR_K_PARSE_ERROR;
+    assert tr_classify("{\"a\":\"\\u12g4\"}") == TR_K_PARSE_ERROR;
+    assert tr_classify("{\"a\" 1}") == TR_K_PARSE_ERROR;
+    assert tr_classify("{\"a\":[1,]}") == TR_K_PARSE_ERROR;
+    assert tr_classify("{\"a\":nul}") == TR_K_PARSE_ERROR;
+    assert tr_classify("{\"a\":truex}") == TR_K_PARSE_ERROR;
+    assert tr_classify("{\"a\":\"x\x01y\"}") == TR_K_PARSE_ERROR;
+    assert tr_classify("{\"a\":1}{\"b\":2}") == TR_K_PARSE_ERROR;
+    assert tr_kind_error(tr_classify("{")) == -32700;
+}
+
+test valid_json_that_is_not_a_message_is_minus_32600 {
+    assert tr_classify("42") == TR_K_INVALID;
+    assert tr_classify("\"text\"") == TR_K_INVALID;
+    assert tr_classify("null") == TR_K_INVALID;
+    assert tr_classify("true") == TR_K_INVALID;
+    assert tr_classify("{}") == TR_K_INVALID;
+    assert tr_classify("{\"jsonrpc\":\"2.0\"}") == TR_K_INVALID;
+    assert tr_classify("{\"id\":{},\"method\":\"m\"}") == TR_K_INVALID;
+    assert tr_classify("{\"id\":true,\"method\":\"m\"}") == TR_K_INVALID;
+    assert tr_classify("{\"id\":1.5,\"method\":\"m\"}") == TR_K_INVALID;
+    assert tr_classify("{\"id\":null,\"method\":\"m\"}") == TR_K_INVALID;
+    assert tr_classify("{\"id\":1234567890123456789,\"method\":\"m\"}") == TR_K_INVALID;
+    assert tr_classify("{\"method\":1}") == TR_K_INVALID;
+    assert tr_classify("{\"id\":[1],\"result\":0}") == TR_K_INVALID;
+    assert tr_kind_error(TR_K_INVALID) == -32600;
+    assert tr_kind_error(TR_K_REQUEST) == 0;
+}
+
+test the_json_check_follows_nesting_numbers_strings_and_the_depth_limit {
+    assert tr_json_ok("{\"jsonrpc\":\"2.0\",\"method\":\"m\",\"params\":{\"a\":[1,-2.5e+3,{\"b\":null,\"c\":true,\"d\":false}],\"s\":\"\\u00e9\\n\\\"x\\\"\",\"z\":0,\"e\":1E-2}}");
+    assert tr_json_ok("[[],[[]],{}]");
+    assert tr_json_ok("  -0  ");
+    assert tr_json_ok("0.5") and tr_json_ok("10") and tr_json_ok("\"\"");
+    assert tr_json_ok("-") == false;
+    assert tr_json_ok("1e") == false;
+    assert tr_json_ok("[") == false;
+    assert tr_json_ok("]") == false;
+    assert tr_json_ok("{\"a\":}") == false;
+    assert tr_json_ok("{,}") == false;
+    var deep : [260]u8 = undefined;
+    var n : usize = 0;
+    while (n < 128) {
+        deep[n] = 91;
+        deep[255 - n] = 93;
+        n += 1;
+    }
+    assert tr_json_ok(deep[0 .. 128]) == false;
+    var all : [256]u8 = undefined;
+    var i : usize = 0;
+    while (i < 128) {
+        all[i] = 91;
+        all[255 - i] = 93;
+        i += 1;
+    }
+    assert tr_json_ok(all[0 .. 256]);
+    var over : [260]u8 = undefined;
+    var j : usize = 0;
+    while (j < 129) {
+        over[j] = 91;
+        over[259 - j] = 93;
+        j += 1;
+    }
+    assert tr_json_ok(over[0 .. 260]) == false;
+}
+
+test the_ten_error_codes_and_their_standard_texts_are_written_as_error_responses {
+    var out : [128]u8 = undefined;
+    const q : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"m\"}";
+    var w : usize = tr_put_error_for(&out, 0, q, TR_PARSE_ERROR);
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}");
+    w = tr_put_error_for(&out, 0, q, TR_INVALID_REQUEST);
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}");
+    w = tr_put_error_for(&out, 0, q, TR_METHOD_NOT_FOUND);
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}");
+    w = tr_put_error_for(&out, 0, q, TR_INVALID_PARAMS);
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}");
+    w = tr_put_error_for(&out, 0, q, TR_INTERNAL_ERROR);
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}");
+    w = tr_put_error_for(&out, 0, q, TR_SERVER_NOT_INITIALIZED);
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32002,\"message\":\"Server not initialized\"}}");
+    w = tr_put_error_for(&out, 0, q, TR_REQUEST_CANCELLED);
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32800,\"message\":\"Request cancelled\"}}");
+    w = tr_put_error_for(&out, 0, q, TR_CONTENT_MODIFIED);
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32801,\"message\":\"Content modified\"}}");
+    w = tr_put_error_for(&out, 0, q, TR_SERVER_CANCELLED);
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32802,\"message\":\"Server cancelled\"}}");
+    w = tr_put_error_for(&out, 0, q, TR_REQUEST_FAILED);
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32803,\"message\":\"Request failed\"}}");
+}
+
+test an_error_response_echoes_the_id_text_or_says_null {
+    var out : [128]u8 = undefined;
+    var w : usize = tr_put_error_for(&out, 0, "{\"jsonrpc\":\"2.0\",\"id\":\"ab\\u0063\",\"method\":\"m\"}", TR_METHOD_NOT_FOUND);
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"id\":\"ab\\u0063\",\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}");
+    w = tr_put_error_for(&out, 0, "{\"jsonrpc\":\"2.0\",", TR_PARSE_ERROR);
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}");
+    w = tr_put_error_for(&out, 0, "[{\"id\":1,\"method\":\"m\"}]", TR_INVALID_REQUEST);
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}");
+    w = tr_put_error(&out, 0, "null", TR_REQUEST_FAILED, "no \"way\"\n");
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32803,\"message\":\"no \\\"way\\\"\\n\"}}");
+    assert tr_code_text(-1).len == 13;
+}
+
+test a_response_a_request_and_a_notification_are_built_with_the_envelope {
+    var out : [160]u8 = undefined;
+    var w : usize = tr_put_result(&out, 0, "5", "{\"ok\":true}");
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"ok\":true}}");
+    w = tr_put_request(&out, 0, 12, "window/workDoneProgress/create", "{\"token\":\"t1\"}");
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"window/workDoneProgress/create\",\"params\":{\"token\":\"t1\"}}");
+    w = tr_put_notification(&out, 0, "initialized", "");
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}");
+    w = tr_put_notification(&out, 0, "window/logMessage", "{\"type\":3}");
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"method\":\"window/logMessage\",\"params\":{\"type\":3}}");
+    assert tr_classify(out[0 .. w]) == TR_K_NOTIFICATION;
+}
+
+test a_request_that_is_cancelled_is_answered_once_with_minus_32800 {
+    var tab : [24]u32 = undefined;
+    var ids : [256]u8 = undefined;
+    tr_pend_clear(&tab);
+    const req : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/hover\"}";
+    const cancel : []const u8 = "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":5}}";
+    const slot : i32 = tr_pend_add(&tab, &ids, req, tr_msg_id(req));
+    assert slot == 0;
+    assert tr_pend_state(&tab, slot) == TRP_PENDING;
+    assert tr_route(cancel) == TR_RT_CANCEL;
+    assert tr_cancel(&tab, &ids, cancel);
+    assert tr_pend_state(&tab, slot) == TRP_CANCELLED;
+    assert tr_pend_count(&tab) == 1;
+    assert tr_pend_finish(&tab, &ids, req, tr_msg_id(req)) == TR_FIN_CANCELLED;
+    var out : [128]u8 = undefined;
+    const w : usize = tr_put_error_for(&out, 0, req, TR_REQUEST_CANCELLED);
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32800,\"message\":\"Request cancelled\"}}");
+    assert tr_pend_finish(&tab, &ids, req, tr_msg_id(req)) == TR_FIN_NONE;
+    assert tr_pend_count(&tab) == 0;
+}
+
+test a_request_that_is_not_cancelled_is_answered_once_with_its_result {
+    var tab : [24]u32 = undefined;
+    var ids : [256]u8 = undefined;
+    tr_pend_clear(&tab);
+    const a : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"a\"}";
+    const b : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"b\"}";
+    assert tr_pend_add(&tab, &ids, a, tr_msg_id(a)) == 0;
+    assert tr_pend_add(&tab, &ids, b, tr_msg_id(b)) == 1;
+    assert tr_pend_count(&tab) == 2;
+    assert tr_pend_find(&tab, &ids, b, tr_msg_id(b)) == 1;
+    assert tr_pend_finish(&tab, &ids, b, tr_msg_id(b)) == TR_FIN_REPLY;
+    assert tr_pend_count(&tab) == 1;
+    assert tr_pend_finish(&tab, &ids, b, tr_msg_id(b)) == TR_FIN_NONE;
+    assert tr_pend_finish(&tab, &ids, a, tr_msg_id(a)) == TR_FIN_REPLY;
+    assert tr_pend_count(&tab) == 0;
+}
+
+test a_cancel_for_an_unknown_or_finished_id_is_ignored {
+    var tab : [24]u32 = undefined;
+    var ids : [256]u8 = undefined;
+    tr_pend_clear(&tab);
+    const req : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"m\"}";
+    assert tr_pend_add(&tab, &ids, req, tr_msg_id(req)) == 0;
+    assert tr_cancel(&tab, &ids, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":6}}") == false;
+    assert tr_cancel(&tab, &ids, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":\"5\"}}") == false;
+    assert tr_cancel(&tab, &ids, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{}}") == false;
+    assert tr_cancel(&tab, &ids, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\"}") == false;
+    assert tr_pend_state(&tab, 0) == TRP_PENDING;
+    assert tr_pend_finish(&tab, &ids, req, tr_msg_id(req)) == TR_FIN_REPLY;
+    assert tr_cancel(&tab, &ids, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":5}}") == false;
+}
+
+test a_string_id_is_cancelled_by_its_decoded_bytes_and_a_number_never_equals_a_string {
+    var tab : [24]u32 = undefined;
+    var ids : [256]u8 = undefined;
+    tr_pend_clear(&tab);
+    const a : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":\"ab\\u0063\",\"method\":\"m\"}";
+    const b : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"m\"}";
+    assert tr_pend_add(&tab, &ids, a, tr_msg_id(a)) == 0;
+    assert tr_pend_add(&tab, &ids, b, tr_msg_id(b)) == 1;
+    assert tr_cancel(&tab, &ids, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":\"abc\"}}");
+    assert tr_pend_state(&tab, 0) == TRP_CANCELLED;
+    assert tr_pend_state(&tab, 1) == TRP_PENDING;
+    assert tr_cancel(&tab, &ids, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":\"1\"}}") == false;
+    assert tr_pend_state(&tab, 1) == TRP_PENDING;
+    assert tr_cancel(&tab, &ids, "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":1}}");
+    assert tr_pend_state(&tab, 1) == TRP_CANCELLED;
+}
+
+test the_pending_table_refuses_a_full_table_a_duplicate_a_long_id_and_a_non_id {
+    var tab : [12]u32 = undefined;
+    var ids : [128]u8 = undefined;
+    tr_pend_clear(&tab);
+    assert tr_pend_slots(&tab, &ids) == 2;
+    const a : []const u8 = "{\"id\":1,\"method\":\"m\"}";
+    const b : []const u8 = "{\"id\":-2,\"method\":\"m\"}";
+    const c : []const u8 = "{\"id\":4294967297,\"method\":\"m\"}";
+    assert tr_pend_add(&tab, &ids, a, tr_msg_id(a)) == 0;
+    assert tr_pend_add(&tab, &ids, a, tr_msg_id(a)) == TR_PEND_DUP;
+    assert tr_pend_add(&tab, &ids, b, tr_msg_id(b)) == 1;
+    assert tr_pend_add(&tab, &ids, c, tr_msg_id(c)) == TR_PEND_FULL;
+    assert tr_pend_finish(&tab, &ids, a, tr_msg_id(a)) == TR_FIN_REPLY;
+    assert tr_pend_add(&tab, &ids, c, tr_msg_id(c)) == 0;
+    assert tr_pend_find(&tab, &ids, c, tr_msg_id(c)) == 0;
+    assert tr_pend_find(&tab, &ids, a, tr_msg_id(a)) == -1;
+    const big : []const u8 = "{\"id\":\"0123456789012345678901234567890123456789012345678901234567890123456789\",\"method\":\"m\"}";
+    assert tr_pend_finish(&tab, &ids, c, tr_msg_id(c)) == TR_FIN_REPLY;
+    assert tr_pend_add(&tab, &ids, big, tr_msg_id(big)) == TR_PEND_LONG;
+    const none : []const u8 = "{\"method\":\"m\"}";
+    assert tr_pend_add(&tab, &ids, none, tr_msg_id(none)) == TR_PEND_BAD;
+    assert tr_pend_count(&tab) == 1;
+}
+
+test dollar_methods_are_routed_unknown_notifications_are_ignored_and_unknown_requests_are_minus_32601 {
+    assert tr_route("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$/unknown\"}") == TR_RT_METHOD_NOT_FOUND;
+    assert tr_route("{\"jsonrpc\":\"2.0\",\"id\":\"s\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":1}}") == TR_RT_METHOD_NOT_FOUND;
+    assert tr_route("{\"jsonrpc\":\"2.0\",\"method\":\"$/unknown\",\"params\":{}}") == TR_RT_IGNORE;
+    assert tr_route("{\"jsonrpc\":\"2.0\",\"method\":\"$/\"}") == TR_RT_IGNORE;
+    assert tr_route("{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":1}}") == TR_RT_CANCEL;
+    assert tr_route("{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":1,\"value\":{}}}") == TR_RT_PROGRESS;
+    assert tr_route("{\"jsonrpc\":\"2.0\",\"method\":\"$/setTrace\",\"params\":{\"value\":\"off\"}}") == TR_RT_SET_TRACE;
+    assert tr_route("{\"jsonrpc\":\"2.0\",\"method\":\"$/logTrace\",\"params\":{\"message\":\"m\"}}") == TR_RT_LOG_TRACE;
+    var out : [128]u8 = undefined;
+    const q : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$/unknown\"}";
+    const w : usize = tr_put_error_for(&out, 0, q, TR_METHOD_NOT_FOUND);
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}");
+}
+
+test ordinary_methods_and_responses_and_rejects_are_routed_to_the_server_loop {
+    assert tr_route("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\"}") == TR_RT_REQUEST;
+    assert tr_route("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\"}") == TR_RT_NOTIFICATION;
+    assert tr_route("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}") == TR_RT_NOTIFICATION;
+    assert tr_route("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[]}") == TR_RT_RESPONSE;
+    assert tr_route("[]") == TR_RT_REJECT;
+    assert tr_route("{") == TR_RT_REJECT;
+    assert tr_route("7") == TR_RT_REJECT;
+    assert tr_route("{\"jsonrpc\":\"2.0\",\"method\":\"$x\"}") == TR_RT_NOTIFICATION;
+}
+
+test progress_is_encoded_with_an_integer_or_a_string_token_and_an_opaque_value {
+    var out : [192]u8 = undefined;
+    var w : usize = tr_put_progress_int(&out, 0, 7, "{\"kind\":\"begin\",\"title\":\"Indexing\"}");
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":7,\"value\":{\"kind\":\"begin\",\"title\":\"Indexing\"}}}");
+    assert tr_classify(out[0 .. w]) == TR_K_NOTIFICATION;
+    w = tr_put_progress_str(&out, 0, "idx \"1\"", "{\"kind\":\"end\"}");
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":\"idx \\\"1\\\"\",\"value\":{\"kind\":\"end\"}}}");
+    assert tr_classify(out[0 .. w]) == TR_K_NOTIFICATION;
+}
+
+test progress_is_decoded_back_to_its_token_and_value {
+    var out : [192]u8 = undefined;
+    var w : usize = tr_put_progress_int(&out, 0, 7, "{\"kind\":\"begin\",\"title\":\"Indexing\"}");
+    var m : []const u8 = out[0 .. w];
+    assert tr_progress_token_kind(m) == TR_TOK_INT;
+    assert tr_int_of(m, tr_param(m, "token")) == 7;
+    const v : i64 = tr_param(m, "value");
+    assert kind(m, v) == J_OBJECT;
+    assert tr_str_is(m, obj_get(m, v, "kind"), "begin");
+    assert tr_str_is(m, obj_get(m, v, "title"), "Indexing");
+    w = tr_put_progress_str(&out, 0, "tok-1", "42");
+    m = out[0 .. w];
+    assert tr_progress_token_kind(m) == TR_TOK_STR;
+    assert tr_str_is(m, tr_param(m, "token"), "tok-1");
+    assert kind(m, tr_param(m, "value")) == J_NUMBER;
+    assert tr_progress_token_kind("{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":{},\"value\":1}}") == TR_TOK_NONE;
+    assert tr_progress_token_kind("{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":1}}") == TR_TOK_NONE;
+    assert tr_progress_token_kind("{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\"}") == TR_TOK_NONE;
+    assert tr_progress_token_kind("{\"jsonrpc\":\"2.0\",\"method\":\"other\",\"params\":{\"token\":1,\"value\":1}}") == TR_TOK_NONE;
+}
+
+test set_trace_carries_off_messages_or_verbose_and_nothing_else {
+    var out : [128]u8 = undefined;
+    var w : usize = tr_put_set_trace(&out, 0, TR_TRACE_VERBOSE);
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"method\":\"$/setTrace\",\"params\":{\"value\":\"verbose\"}}");
+    assert tr_route(out[0 .. w]) == TR_RT_SET_TRACE;
+    assert tr_trace_decode(out[0 .. w]) == TR_TRACE_VERBOSE;
+    w = tr_put_set_trace(&out, 0, TR_TRACE_MESSAGES);
+    assert tr_trace_decode(out[0 .. w]) == TR_TRACE_MESSAGES;
+    w = tr_put_set_trace(&out, 0, TR_TRACE_OFF);
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"method\":\"$/setTrace\",\"params\":{\"value\":\"off\"}}");
+    assert tr_trace_decode(out[0 .. w]) == TR_TRACE_OFF;
+    assert tr_trace_decode("{\"jsonrpc\":\"2.0\",\"method\":\"$/setTrace\",\"params\":{\"value\":\"loud\"}}") == TR_TRACE_BAD;
+    assert tr_trace_decode("{\"jsonrpc\":\"2.0\",\"method\":\"$/setTrace\",\"params\":{\"value\":1}}") == TR_TRACE_BAD;
+    assert tr_trace_decode("{\"jsonrpc\":\"2.0\",\"method\":\"$/setTrace\",\"params\":{}}") == TR_TRACE_BAD;
+    assert tr_trace_decode("{\"jsonrpc\":\"2.0\",\"method\":\"$/setTrace\"}") == TR_TRACE_BAD;
+}
+
+test log_trace_follows_the_trace_level {
+    var out : [192]u8 = undefined;
+    assert tr_put_log_trace(&out, 3, TR_TRACE_OFF, "m", "v") == 3;
+    var w : usize = tr_put_log_trace(&out, 0, TR_TRACE_MESSAGES, "Sending request", "Params: {}");
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"method\":\"$/logTrace\",\"params\":{\"message\":\"Sending request\"}}");
+    assert tr_route(out[0 .. w]) == TR_RT_LOG_TRACE;
+    w = tr_put_log_trace(&out, 0, TR_TRACE_VERBOSE, "Sending request", "Params: {}");
+    assert tt_same(&out, w, "{\"jsonrpc\":\"2.0\",\"method\":\"$/logTrace\",\"params\":{\"message\":\"Sending request\",\"verbose\":\"Params: {}\"}}");
+    const m : []const u8 = out[0 .. w];
+    assert tr_classify(m) == TR_K_NOTIFICATION;
+    assert tr_str_is(m, tr_param(m, "message"), "Sending request");
+    assert tr_str_is(m, tr_param(m, "verbose"), "Params: {}");
+    w = tr_put_log_trace(&out, 0, TR_TRACE_VERBOSE, "only message", "");
+    assert tr_param(out[0 .. w], "verbose") == NO_SPAN;
+    assert tr_put_log_trace(&out, 0, TR_TRACE_BAD, "m", "v") == 0;
+}
+
+test the_writer_escapes_quotes_backslashes_and_control_bytes {
+    var out : [64]u8 = undefined;
+    var w : usize = jw_string(&out, 0, "a\"b\\c");
+    assert tt_same(&out, w, "\"a\\\"b\\\\c\"");
+    w = jw_escaped(&out, 0, "\x01\x0a\x09\x0d\x08\x0c\x1f");
+    assert tt_same(&out, w, "\\u0001\\n\\t\\r\\b\\f\\u001f");
+    w = jw_key(&out, 0, "k\"");
+    assert tt_same(&out, w, "\"k\\\"\":");
+    w = jw_escaped(&out, 0, "\xc3\xa9 ok");
+    assert tt_same(&out, w, "\xc3\xa9 ok");
+    assert w == 5;
+}
+
+test the_writer_writes_integers_booleans_and_null {
+    var out : [64]u8 = undefined;
+    var w : usize = jw_int(&out, 0, 0);
+    assert tt_same(&out, w, "0");
+    w = jw_int(&out, 0, 42);
+    assert tt_same(&out, w, "42");
+    w = jw_int(&out, 0, -7);
+    assert tt_same(&out, w, "-7");
+    var lo : i64 = -9223372036854775807;
+    lo = lo - 1;
+    w = jw_int(&out, 0, lo);
+    assert tt_same(&out, w, "-9223372036854775808");
+    w = jw_int(&out, 0, 9223372036854775807);
+    assert tt_same(&out, w, "9223372036854775807");
+    w = jw_uint(&out, 0, 18446744073709551615);
+    assert tt_same(&out, w, "18446744073709551615");
+    w = jw_bool(&out, 0, true);
+    assert tt_same(&out, w, "true");
+    w = jw_bool(&out, 0, false);
+    assert tt_same(&out, w, "false");
+    w = jw_null(&out, 0);
+    assert tt_same(&out, w, "null");
+}
+
+test a_clipped_write_advances_the_cursor_and_jw_ok_says_it_did_not_fit {
+    var out : [5]u8 = undefined;
+    var w : usize = jw_str(&out, 0, "abcdefgh");
+    assert w == 8;
+    assert jw_ok(&out, w) == false;
+    assert tt_same(&out, 5, "abcde");
+    assert jw_slice(&out, w).len == 5;
+    w = jw_str(&out, 0, "abc");
+    assert jw_ok(&out, w);
+    assert jw_slice(&out, w).len == 3;
+    w = jw_byte(&out, w, 100);
+    w = jw_byte(&out, w, 101);
+    assert jw_ok(&out, w);
+    assert tt_same(&out, w, "abcde");
+    w = jw_byte(&out, w, 102);
+    assert jw_ok(&out, w) == false;
+    assert w == 6;
+}
