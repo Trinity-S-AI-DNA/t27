@@ -1,0 +1,2857 @@
+// SPDX-License-Identifier: Apache-2.0
+; LSP analysis snapshot (L05, issue 12215, epic 12209).
+; A Snapshot is the immutable result of analysing ONE version of ONE document: the token table,
+; the outline (module, fn, struct, enum, const, var, test, invariant, bench, fields, variants), the
+; `use` rows and a typed diagnostics list. It is built from the document text alone (no file system,
+; no clock, no randomness), so building the same text twice gives the same snapshot.
+; The module is the only place that scans text. It exports exactly one parse entry point,
+; snapshot_build; every provider receives the finished snapshot as an argument and reads it through
+; the accessors below. The scanner, the bracket pass and the outline pass are private on purpose.
+; Memory model: the caller owns the Snapshot (about 0.4 MB) and the text; nothing is allocated here.
+; Capacity is fixed (MAX_TOKENS, MAX_ITEMS, MAX_USES, MAX_DIAGS, POOL_CAP). A document that needs more
+; is analysed up to the limit and the snapshot says so: status ST_TRUNCATED, a FL_* bit and a
+; diagnostic 2010. Nothing is dropped silently.
+; What the diagnostics are. t27c has no span-carrying API: `check` and `lint` print text only, and the
+; type and lint passes print no column (gap repro: gaps/analysis_typecheck_spans.t27). So this module
+; reports the STRUCTURAL errors it can see itself (unterminated literals, unbalanced brackets, a
+; declaration keyword inside an open block, a bodiless fn, a stray semicolon, a dangling pub) with the
+; compiler's own wording, and it accepts the compiler's printed lines through ingest_compiler_line,
+; which turns them into typed rows (type error, lint finding) and de-duplicates them against the rows
+; the scanner already made. It does not re-implement the parser or the type checker.
+; Positions are LSP positions: 0-based line, 0-based UTF-16 column. The compiler prints 1-based
+; byte columns; they agree on ASCII lines and the difference is documented where it shows.
+; Cancellation: a build polls a cancel flag between passes (checkpoints 1..5). A cancelled build
+; returns ST_CANCELLED and leaves an EMPTY snapshot (no partial result); is_current is false for it.
+
+module LspAnalysis;
+
+use lsp::schema::Range;
+use lsp::schema::range_create;
+use lsp::transport::jw_byte;
+use lsp::transport::jw_str;
+use lsp::transport::jw_uint;
+use lsp::transport::jw_ok;
+
+// ============================================================================
+// Capacities, sentinels, enumerations (plain integers so they can sit in tables)
+// ============================================================================
+
+pub const MAX_TOKENS : u32 = 16384;
+pub const MAX_ITEMS : u32 = 512;
+pub const MAX_USES : u32 = 256;
+pub const MAX_DIAGS : u32 = 256;
+pub const POOL_CAP : u32 = 16384;
+const STACK_CAP : u32 = 64;
+/// Rows and pool bytes kept back for the closing diagnostics (truncation notices, missing module).
+const DIAG_RESERVE : u32 = 8;
+const POOL_RESERVE : u32 = 768;
+
+/// "No token", "no item", "no parent": the all-ones u32.
+pub const NONE : u32 = 4294967295;
+/// End column meaning "to the end of the line" (an LSP client clamps it to the line length).
+pub const COL_EOL : u32 = 2147483647;
+
+pub const ST_EMPTY : u32 = 0;
+pub const ST_OK : u32 = 1;
+pub const ST_CANCELLED : u32 = 2;
+pub const ST_TRUNCATED : u32 = 3;
+
+pub const FL_TOKENS : u32 = 1;
+pub const FL_ITEMS : u32 = 2;
+pub const FL_USES : u32 = 4;
+pub const FL_DIAGS : u32 = 8;
+pub const FL_DEPTH : u32 = 16;
+pub const FL_POOL : u32 = 32;
+
+pub const K_NONE : u8 = 0;
+pub const K_IDENT : u8 = 1;
+pub const K_KEYWORD : u8 = 2;
+pub const K_NUMBER : u8 = 3;
+pub const K_STRING : u8 = 4;
+pub const K_CHAR : u8 = 5;
+pub const K_COMMENT : u8 = 6;
+pub const K_PUNCT : u8 = 7;
+pub const K_OP : u8 = 8;
+pub const K_BUILTIN : u8 = 9;
+pub const K_UNKNOWN : u8 = 10;
+pub const K_LBRACE : u8 = 11;
+pub const K_RBRACE : u8 = 12;
+pub const K_LPAREN : u8 = 13;
+pub const K_RPAREN : u8 = 14;
+pub const K_LBRACKET : u8 = 15;
+pub const K_RBRACKET : u8 = 16;
+pub const K_SEMI : u8 = 17;
+
+// Keyword ids (the token sub field): index + 1 into KW.
+pub const KW_PUB : u8 = 1;
+pub const KW_CONST : u8 = 2;
+pub const KW_LET : u8 = 3;
+pub const KW_FN : u8 = 4;
+pub const KW_ENUM : u8 = 5;
+pub const KW_STRUCT : u8 = 6;
+pub const KW_TEST : u8 = 7;
+pub const KW_INVARIANT : u8 = 8;
+pub const KW_BENCH : u8 = 9;
+pub const KW_MODULE : u8 = 10;
+pub const KW_VAR : u8 = 20;
+pub const KW_USING : u8 = 21;
+pub const KW_USE : u8 = 22;
+pub const KW_PRAGMA : u8 = 23;
+const KW_COUNT : u32 = 29;
+
+const KW : [29]str = ["pub", "const", "let", "fn", "enum", "struct", "test", "invariant", "bench", "module", "if", "else", "for", "while", "or", "and", "try", "switch", "return", "var", "using", "use", "pragma", "void", "true", "false", "break", "continue", "in"];
+
+const OPS2_COUNT : u32 = 24;
+const OPS2 : [24]str = ["->", "=>", "**", "<=", ">=", "==", "!=", "<<", ">>", "++", "+=", "-=", "*=", "/=", "|=", "%=", "&=", "^=", "+%", "-%", "*%", "..", "&&", "||"];
+
+const SUFFIX_COUNT : u32 = 14;
+const SUFFIXES : [14]str = ["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "f16", "f32", "f64", "comptime_int"];
+
+const PUNCT_CHARS : str = ":,=.!+-*/%&|^~<>?";
+
+// Compiler token names, indexed by token kind (a keyword is named Kw + the word).
+const KIND_NAMES : [18]str = ["None", "Ident", "Keyword", "Number", "StringLit", "CharLit", "Comment", "Punct", "Op", "Builtin", "Unknown", "LBrace", "RBrace", "LParen", "RParen", "LBracket", "RBracket", "Semicolon"];
+
+pub const I_MODULE : u8 = 1;
+pub const I_FN : u8 = 2;
+pub const I_STRUCT : u8 = 3;
+pub const I_ENUM : u8 = 4;
+pub const I_CONST : u8 = 5;
+pub const I_VAR : u8 = 6;
+pub const I_TEST : u8 = 7;
+pub const I_INVARIANT : u8 = 8;
+pub const I_BENCH : u8 = 9;
+pub const I_FIELD : u8 = 10;
+pub const I_VARIANT : u8 = 11;
+
+pub const IF_PUB : u8 = 1;
+pub const IF_BODY : u8 = 2;
+
+// Severity uses the numbering of schema.t27 (hint 0 .. error 3); lsp_severity gives the wire value.
+pub const SEV_HINT : u8 = 0;
+pub const SEV_INFO : u8 = 1;
+pub const SEV_WARNING : u8 = 2;
+pub const SEV_ERROR : u8 = 3;
+
+pub const SRC_ANALYSIS : u8 = 0;
+pub const SRC_LEX : u8 = 1;
+pub const SRC_PARSE : u8 = 2;
+pub const SRC_TYPE : u8 = 3;
+pub const SRC_LINT : u8 = 4;
+pub const SRC_COMPILER : u8 = 5;
+const SOURCES : [6]str = ["t27", "t27-lex", "t27-parse", "t27c-check", "t27c-lint", "t27c"];
+
+pub const D_UNTERM_LITERAL : u32 = 1001;
+pub const D_UNTERM_COMMENT : u32 = 1002;
+pub const D_UNKNOWN_CHAR : u32 = 1003;
+pub const D_UNCLOSED : u32 = 2001;
+pub const D_MISMATCH : u32 = 2002;
+pub const D_STRAY_CLOSER : u32 = 2003;
+pub const D_DECL_IN_BLOCK : u32 = 2004;
+pub const D_NO_BODY : u32 = 2005;
+pub const D_STRAY_SEMI : u32 = 2006;
+pub const D_DANGLING_PUB : u32 = 2007;
+pub const D_NO_MODULE : u32 = 2008;
+pub const D_USE_NO_SEMI : u32 = 2009;
+pub const D_TRUNCATED : u32 = 2010;
+pub const D_SEMI_IN_PARENS : u32 = 2011;
+pub const D_COMPILER : u32 = 9000;
+pub const D_TYPE : u32 = 9001;
+pub const D_LINT : u32 = 9002;
+
+/// Rule id 1: the lint finding "fn has no test or invariant". 0 means "no rule".
+pub const RULE_NONE : u32 = 0;
+pub const RULE_NO_TEST : u32 = 1;
+
+pub const ING_IGNORED : u32 = 0;
+pub const ING_ADDED : u32 = 1;
+pub const ING_DEDUPED : u32 = 2;
+pub const ING_DROPPED : u32 = 3;
+
+// ============================================================================
+// The snapshot
+// ============================================================================
+
+pub const Snapshot = struct {
+    uri_id : u32,
+    version : i64,
+    status : u32,
+    flags : u32,
+    text_len : u32,
+    text_hash : u32,
+    line_count : u32,
+    eof_line : u32,
+    eof_col : u32,
+    n_tokens : u32,
+    n_items : u32,
+    n_uses : u32,
+    n_diags : u32,
+    dropped_diags : u32,
+    pool_len : u32,
+    pool_cap : u32,
+    diag_limit : u32,
+    scan_ok : u32,
+    stop_tok : u32,
+    tk_kind : [MAX_TOKENS]u8,
+    tk_sub : [MAX_TOKENS]u8,
+    tk_start : [MAX_TOKENS]u32,
+    tk_end : [MAX_TOKENS]u32,
+    tk_line : [MAX_TOKENS]u32,
+    tk_col : [MAX_TOKENS]u32,
+    tk_match : [MAX_TOKENS]u32,
+    it_kind : [MAX_ITEMS]u8,
+    it_flags : [MAX_ITEMS]u8,
+    it_depth : [MAX_ITEMS]u8,
+    it_nfirst : [MAX_ITEMS]u32,
+    it_nlast : [MAX_ITEMS]u32,
+    it_first : [MAX_ITEMS]u32,
+    it_last : [MAX_ITEMS]u32,
+    it_parent : [MAX_ITEMS]u32,
+    us_mfirst : [MAX_USES]u32,
+    us_mlast : [MAX_USES]u32,
+    us_name : [MAX_USES]u32,
+    us_first : [MAX_USES]u32,
+    us_last : [MAX_USES]u32,
+    dg_code : [MAX_DIAGS]u32,
+    dg_sev : [MAX_DIAGS]u8,
+    dg_src : [MAX_DIAGS]u8,
+    dg_sl : [MAX_DIAGS]u32,
+    dg_sc : [MAX_DIAGS]u32,
+    dg_el : [MAX_DIAGS]u32,
+    dg_ec : [MAX_DIAGS]u32,
+    dg_rel : [MAX_DIAGS]u32,
+    dg_rule : [MAX_DIAGS]u32,
+    dg_moff : [MAX_DIAGS]u32,
+    dg_mlen : [MAX_DIAGS]u32,
+    dg_order : [MAX_DIAGS]u32,
+    pool : [POOL_CAP]u8,
+};
+
+const Pos = struct {
+    line : u32,
+    col : u32,
+};
+
+// ============================================================================
+// Byte helpers
+// ============================================================================
+
+/// Class bits of a byte: 1 digit, 2 identifier start, 4 identifier continue, 8 hex digit.
+fn cls(c: u8) -> u8 {
+    var r : u8 = 0;
+    if (c >= 48 and c <= 57) {
+        r = 13;
+    } else if (c >= 65 and c <= 90) {
+        r = 6;
+    } else if (c >= 97 and c <= 122) {
+        r = 6;
+    } else if (c == 95 or c == 64) {
+        r = 6;
+    }
+    if (c >= 65 and c <= 70) { r = r | 8; }
+    if (c >= 97 and c <= 102) { r = r | 8; }
+    return r;
+}
+
+/// UTF-16 code units a byte adds to a column: a continuation byte adds 0, a 4-byte lead adds 2.
+fn utf16_units(b: u8) -> u32 {
+    if ((b & 192) == 128) { return 0; }
+    if (b >= 240) { return 2; }
+    return 1;
+}
+
+/// Move p over text[from .. to]: a newline starts the next line, every other byte adds its units.
+fn walk(text: []const u8, from: u32, to: u32, p: *Pos) -> void {
+    var i : u32 = from;
+    while (i < to) {
+        const b : u8 = text[i];
+        if (b == 10) {
+            p.line = p.line + 1;
+            p.col = 0;
+        } else {
+            p.col = p.col + utf16_units(b);
+        }
+        i += 1;
+    }
+}
+
+/// Offset of the end of the line that holds text[i] (the newline itself, or n).
+fn eol(text: []const u8, i: u32, n: u32) -> u32 {
+    var j : u32 = i;
+    while (j < n and text[j] != 10) { j += 1; }
+    return j;
+}
+
+fn in_set(set: []const u8, c: u8) -> bool {
+    var k : u32 = 0;
+    while (k < set.len) {
+        if (set[k] == c) { return true; }
+        k += 1;
+    }
+    return false;
+}
+
+/// Polynomial hash of the text modulo the prime 4294967291; cheap change detector, not a security hash.
+pub fn text_hash_of(text: []const u8) -> u32 {
+    var h : u64 = 7;
+    var i : u32 = 0;
+    while (i < text.len) {
+        h = (h * 131 + @as(u64, text[i]) + 1) % 4294967291;
+        i += 1;
+    }
+    return @as(u32, @intCast(h));
+}
+
+fn kw_lookup(w: []const u8) -> u8 {
+    var i : u32 = 0;
+    while (i < KW_COUNT) {
+        if (std.mem.eql(u8, w, KW[i])) { return @as(u8, @intCast(i + 1)); }
+        i += 1;
+    }
+    return 0;
+}
+
+fn op2_at(text: []const u8, i: u32, n: u32) -> bool {
+    if (i + 1 >= n) { return false; }
+    var k : u32 = 0;
+    while (k < OPS2_COUNT) {
+        const o : []const u8 = OPS2[k];
+        if (text[i] == o[0] and text[i + 1] == o[1]) { return true; }
+        k += 1;
+    }
+    return false;
+}
+
+fn punct_kind(c: u8) -> u8 {
+    if (c == 123) { return K_LBRACE; }
+    if (c == 125) { return K_RBRACE; }
+    if (c == 40) { return K_LPAREN; }
+    if (c == 41) { return K_RPAREN; }
+    if (c == 91) { return K_LBRACKET; }
+    if (c == 93) { return K_RBRACKET; }
+    if (c == 59) { return K_SEMI; }
+    if (in_set(PUNCT_CHARS, c)) { return K_PUNCT; }
+    return 0;
+}
+
+// ============================================================================
+// Message pool and diagnostic rows
+// ============================================================================
+
+fn pool_buf(s: *Snapshot) -> []u8 {
+    return s.pool[0 .. s.pool_cap];
+}
+
+fn put_str(s: *Snapshot, w: usize, m: []const u8) -> usize {
+    return jw_str(pool_buf(s), w, m);
+}
+
+fn put_byte(s: *Snapshot, w: usize, b: u8) -> usize {
+    return jw_byte(pool_buf(s), w, b);
+}
+
+fn put_uint(s: *Snapshot, w: usize, v: u32) -> usize {
+    return jw_uint(pool_buf(s), w, @as(u64, v));
+}
+
+/// The order key of two rows: line, column, code. Equal keys keep insertion order.
+fn row_le(s: *const Snapshot, a: u32, b: u32) -> bool {
+    if (s.dg_sl[a] != s.dg_sl[b]) { return s.dg_sl[a] < s.dg_sl[b]; }
+    if (s.dg_sc[a] != s.dg_sc[b]) { return s.dg_sc[a] < s.dg_sc[b]; }
+    return s.dg_code[a] <= s.dg_code[b];
+}
+
+/// The default severity of a code (schema.t27 numbering).
+pub fn sev_of(code: u32) -> u8 {
+    if (code == D_UNTERM_COMMENT or code == D_UNKNOWN_CHAR or code == D_STRAY_CLOSER or code == D_USE_NO_SEMI) { return SEV_WARNING; }
+    if (code == D_NO_MODULE) { return SEV_HINT; }
+    if (code == D_TRUNCATED) { return SEV_INFO; }
+    if (code == D_LINT) { return SEV_WARNING; }
+    return SEV_ERROR;
+}
+
+/// The default source of a code.
+pub fn src_of(code: u32) -> u8 {
+    if (code == D_NO_MODULE or code == D_TRUNCATED) { return SRC_ANALYSIS; }
+    if (code >= 1000 and code < 2000) { return SRC_LEX; }
+    if (code >= 2000 and code < 3000) { return SRC_PARSE; }
+    if (code == D_TYPE) { return SRC_TYPE; }
+    if (code == D_LINT) { return SRC_LINT; }
+    if (code == D_COMPILER) { return SRC_COMPILER; }
+    return SRC_ANALYSIS;
+}
+
+/// The fields of one diagnostic row before it is stored.
+const Row = struct {
+    code : u32,
+    sev : u8,
+    src : u8,
+    sl : u32,
+    sc : u32,
+    el : u32,
+    ec : u32,
+    rel : u32,
+    rule : u32,
+};
+
+fn row_at(code: u32, sl: u32, sc: u32, el: u32, ec: u32, rel: u32) -> Row {
+    return Row{ .code = code, .sev = sev_of(code), .src = src_of(code), .sl = sl, .sc = sc, .el = el, .ec = ec, .rel = rel, .rule = 0 };
+}
+
+/// Append one row whose message sits in the pool at [w0, w). Returns false (and counts the drop)
+/// when the message did not fit or the table is full.
+fn diag_row(s: *Snapshot, w0: usize, w: usize, d: *const Row) -> bool {
+    if (!jw_ok(pool_buf(s), w)) {
+        s.flags = s.flags | FL_POOL;
+        s.dropped_diags = s.dropped_diags + 1;
+        return false;
+    }
+    if (s.n_diags >= s.diag_limit) {
+        s.flags = s.flags | FL_DIAGS;
+        s.dropped_diags = s.dropped_diags + 1;
+        return false;
+    }
+    const r : u32 = s.n_diags;
+    s.dg_code[r] = d.code;
+    s.dg_sev[r] = d.sev;
+    s.dg_src[r] = d.src;
+    s.dg_sl[r] = d.sl;
+    s.dg_sc[r] = d.sc;
+    s.dg_el[r] = d.el;
+    s.dg_ec[r] = d.ec;
+    s.dg_rel[r] = d.rel;
+    s.dg_rule[r] = d.rule;
+    s.dg_moff[r] = @as(u32, @intCast(w0));
+    s.dg_mlen[r] = @as(u32, @intCast(w - w0));
+    s.pool_len = @as(u32, @intCast(w));
+    var p : u32 = r;
+    while (p > 0) {
+        const q : u32 = s.dg_order[p - 1];
+        if (row_le(s, q, r)) { break; }
+        s.dg_order[p] = q;
+        p -= 1;
+    }
+    s.dg_order[p] = r;
+    s.n_diags = r + 1;
+    return true;
+}
+
+/// A row over token t.
+fn diag_tok(s: *Snapshot, text: []const u8, w0: usize, w: usize, code: u32, t: u32, rel: u32) -> bool {
+    var e : Pos = Pos{ .line = s.tk_line[t], .col = s.tk_col[t] };
+    walk(text, s.tk_start[t], s.tk_end[t], &e);
+    const d : Row = row_at(code, s.tk_line[t], s.tk_col[t], e.line, e.col, rel);
+    return diag_row(s, w0, w, &d);
+}
+
+/// A zero-width row at the end of the document.
+fn diag_eof(s: *Snapshot, w0: usize, w: usize, code: u32, rel: u32) -> bool {
+    const d : Row = row_at(code, s.eof_line, s.eof_col, s.eof_line, s.eof_col, rel);
+    return diag_row(s, w0, w, &d);
+}
+
+/// Write "Name ('lexeme')" for token t, or "Eof ('')" for NONE: the compiler's way to print a token.
+fn put_tok_desc(s: *Snapshot, text: []const u8, w0: usize, t: u32) -> usize {
+    var w : usize = w0;
+    if (t == NONE) { return put_str(s, w, "Eof ('')"); }
+    const k : u8 = s.tk_kind[t];
+    const a : u32 = s.tk_start[t];
+    const b : u32 = s.tk_end[t];
+    if (k == K_KEYWORD) {
+        w = put_str(s, w, "Kw");
+        w = put_byte(s, w, text[a] - 32);
+        w = put_str(s, w, text[a + 1 .. b]);
+    } else {
+        w = put_str(s, w, KIND_NAMES[k]);
+    }
+    w = put_str(s, w, " ('");
+    w = put_str(s, w, text[a .. b]);
+    w = put_str(s, w, "')");
+    return w;
+}
+
+// ============================================================================
+// Pass 1: the scanner (private)
+// ============================================================================
+
+fn emit(s: *Snapshot, kind: u8, sub: u8, start: u32, end: u32, line: u32, col: u32) -> bool {
+    if (s.n_tokens >= MAX_TOKENS) {
+        s.flags = s.flags | FL_TOKENS;
+        return false;
+    }
+    const k : u32 = s.n_tokens;
+    s.tk_kind[k] = kind;
+    s.tk_sub[k] = sub;
+    s.tk_start[k] = start;
+    s.tk_end[k] = end;
+    s.tk_line[k] = line;
+    s.tk_col[k] = col;
+    s.tk_match[k] = NONE;
+    s.n_tokens = k + 1;
+    return true;
+}
+
+/// Block comment starting at i (the slash-star): nested, ends at the matching close or at n.
+/// scan_ok is 1 when it was closed.
+fn scan_block(s: *Snapshot, text: []const u8, i: u32, n: u32) -> u32 {
+    var j : u32 = i + 2;
+    var depth : u32 = 1;
+    s.scan_ok = 0;
+    while (j < n) {
+        if (text[j] == 47 and j + 1 < n and text[j + 1] == 42) {
+            depth += 1;
+            j += 2;
+        } else if (text[j] == 42 and j + 1 < n and text[j + 1] == 47) {
+            depth -= 1;
+            j += 2;
+            if (depth == 0) {
+                s.scan_ok = 1;
+                return j;
+            }
+        } else {
+            j += 1;
+        }
+    }
+    return n;
+}
+
+/// Double-quoted string at i: a backslash skips the next byte, the literal may span lines. An
+/// unterminated one (scan_ok 0) ends at the end of its opening line so one typo does not swallow the file.
+fn scan_string(s: *Snapshot, text: []const u8, i: u32, n: u32) -> u32 {
+    var j : u32 = i + 1;
+    s.scan_ok = 0;
+    while (j < n) {
+        const d : u8 = text[j];
+        if (d == 92) {
+            j += 2;
+        } else if (d == 34) {
+            s.scan_ok = 1;
+            return j + 1;
+        } else {
+            j += 1;
+        }
+    }
+    return eol(text, i, n);
+}
+
+/// Single-quoted literal at i: never spans a line. Unterminated (scan_ok 0) ends at the line end.
+fn scan_char(s: *Snapshot, text: []const u8, i: u32, n: u32) -> u32 {
+    var j : u32 = i + 1;
+    s.scan_ok = 0;
+    while (j < n and text[j] != 10) {
+        const d : u8 = text[j];
+        if (d == 92) {
+            if (j + 1 < n and text[j + 1] != 10) { j += 2; } else { j += 1; }
+        } else if (d == 39) {
+            s.scan_ok = 1;
+            return j + 1;
+        } else {
+            j += 1;
+        }
+    }
+    return j;
+}
+
+/// A closed single-quoted literal is a char when its content is one character (or a backslash and one).
+fn char_or_string(text: []const u8, i: u32, end: u32, closed: u32) -> u8 {
+    if (closed == 0) { return K_CHAR; }
+    const len : u32 = end - i - 2;
+    var count : u32 = 0;
+    var j : u32 = i + 1;
+    while (j < end - 1) {
+        if ((text[j] & 192) != 128) { count += 1; }
+        j += 1;
+    }
+    if (count == 1) { return K_CHAR; }
+    if (len == 2 and text[i + 1] == 92) { return K_CHAR; }
+    return K_STRING;
+}
+
+/// Number at i: digits, dots (not before another dot), x X b B _, hex letters after an x, a decimal
+/// exponent, then an optional type suffix. The same rules as the compiler's lexer.
+fn scan_number(text: []const u8, i: u32, n: u32) -> u32 {
+    var j : u32 = i;
+    var hex : bool = false;
+    while (j < n) {
+        const c : u8 = text[j];
+        const k : u8 = cls(c);
+        if ((k & 1) != 0 or c == 95 or c == 120 or c == 88 or c == 98 or c == 66) {
+            if (c == 120 or c == 88) { hex = true; }
+            j += 1;
+        } else if (c == 46 and !(j + 1 < n and text[j + 1] == 46)) {
+            j += 1;
+        } else if (hex and (k & 8) != 0) {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    if (!hex and j < n and (text[j] == 101 or text[j] == 69)) {
+        var ahead : u32 = j + 1;
+        if (ahead < n and (text[ahead] == 43 or text[ahead] == 45)) { ahead += 1; }
+        if (ahead < n and (cls(text[ahead]) & 1) != 0) {
+            j = ahead;
+            while (j < n and (cls(text[j]) & 1) != 0) { j += 1; }
+        }
+    }
+    var q : u32 = 0;
+    while (q < SUFFIX_COUNT) {
+        const sf : []const u8 = SUFFIXES[q];
+        const e : u32 = j + @as(u32, @intCast(sf.len));
+        if (e <= n and std.mem.eql(u8, text[j .. e], sf)) {
+            var nx : u8 = 0;
+            if (e < n) { nx = text[e]; }
+            if ((cls(nx) & 4) == 0 or nx == 64) { j = e; }
+            break;
+        }
+        q += 1;
+    }
+    return j;
+}
+
+/// Row for a lexical problem at (sl, sc) .. (el, ec).
+fn lex_diag(s: *Snapshot, code: u32, sl: u32, sc: u32, el: u32, ec: u32) -> bool {
+    const w0 : usize = @as(usize, s.pool_len);
+    var w : usize = w0;
+    if (code == D_UNTERM_LITERAL) {
+        w = put_str(s, w, "unterminated string literal opened at line ");
+        w = put_uint(s, w, sl + 1);
+        w = put_byte(s, w, 58);
+        w = put_uint(s, w, sc + 1);
+    } else if (code == D_UNTERM_COMMENT) {
+        w = put_str(s, w, "unterminated block comment");
+    } else {
+        w = put_str(s, w, "unknown character");
+    }
+    const d : Row = row_at(code, sl, sc, el, ec, NONE);
+    return diag_row(s, w0, w, &d);
+}
+
+/// Split the text into tokens. Whitespace is skipped; comments, unknown bytes and everything else
+/// become tokens so a provider can colour them; the later passes skip comments and unknown bytes.
+fn lex(s: *Snapshot, text: []const u8) -> void {
+    const n : u32 = @as(u32, @intCast(text.len));
+    var p : Pos = Pos{ .line = 0, .col = 0 };
+    var i : u32 = 0;
+    if (n >= 3 and text[0] == 239 and text[1] == 187 and text[2] == 191) {
+        i = 3;
+        p.col = 1;
+    }
+    while (i < n) {
+        const c : u8 = text[i];
+        if (c == 32 or c == 9 or c == 10 or c == 13) {
+            if (c == 10) {
+                p.line = p.line + 1;
+                p.col = 0;
+            } else {
+                p.col = p.col + 1;
+            }
+            i += 1;
+            continue;
+        }
+        var kind : u8 = K_NONE;
+        var sub : u8 = 0;
+        var end : u32 = i;
+        var dcode : u32 = 0;
+        const at_bol : bool = (i == 0 or text[i - 1] == 10);
+        if (c == 47 and i + 1 < n and text[i + 1] == 47) {
+            kind = K_COMMENT;
+            end = eol(text, i, n);
+        } else if (c == 35) {
+            kind = K_COMMENT;
+            end = eol(text, i, n);
+        } else if (c == 59 and at_bol and i + 1 < n and (text[i + 1] == 32 or text[i + 1] == 9)) {
+            kind = K_COMMENT;
+            end = eol(text, i, n);
+        } else if (c == 47 and i + 1 < n and text[i + 1] == 42) {
+            kind = K_COMMENT;
+            end = scan_block(s, text, i, n);
+            if (s.scan_ok == 0) { dcode = D_UNTERM_COMMENT; }
+        } else if (c == 34) {
+            kind = K_STRING;
+            end = scan_string(s, text, i, n);
+            if (s.scan_ok == 0) { dcode = D_UNTERM_LITERAL; }
+        } else if (c == 39) {
+            end = scan_char(s, text, i, n);
+            kind = char_or_string(text, i, end, s.scan_ok);
+            if (s.scan_ok == 0) { dcode = D_UNTERM_LITERAL; }
+        } else if (op2_at(text, i, n)) {
+            kind = K_OP;
+            sub = c;
+            end = i + 2;
+        } else if ((cls(c) & 2) != 0) {
+            end = i + 1;
+            while (end < n and (cls(text[end]) & 4) != 0) { end += 1; }
+            const kw : u8 = kw_lookup(text[i .. end]);
+            if (kw != 0) {
+                kind = K_KEYWORD;
+                sub = kw;
+            } else if (c == 64) {
+                kind = K_BUILTIN;
+            } else {
+                kind = K_IDENT;
+            }
+        } else if ((cls(c) & 1) != 0) {
+            kind = K_NUMBER;
+            end = scan_number(text, i, n);
+        } else if (punct_kind(c) != 0) {
+            kind = punct_kind(c);
+            if (kind == K_PUNCT) { sub = c; }
+            end = i + 1;
+        } else {
+            kind = K_UNKNOWN;
+            dcode = D_UNKNOWN_CHAR;
+            end = i + 1;
+            while (end < n and (text[end] & 192) == 128) { end += 1; }
+        }
+        const sl : u32 = p.line;
+        const sc : u32 = p.col;
+        if (!emit(s, kind, sub, i, end, sl, sc)) { break; }
+        walk(text, i, end, &p);
+        if (dcode == D_UNTERM_LITERAL) {
+            lex_diag(s, dcode, sl, sc, sl, sc + 1);
+        } else if (dcode == D_UNTERM_COMMENT) {
+            lex_diag(s, dcode, sl, sc, sl, sc + 2);
+        } else if (dcode != 0) {
+            lex_diag(s, dcode, sl, sc, p.line, p.col);
+        }
+        i = end;
+    }
+    walk(text, i, n, &p);
+    s.eof_line = p.line;
+    s.eof_col = p.col;
+    s.line_count = p.line + 1;
+}
+
+// ============================================================================
+// Pass 2: bracket balance (private)
+// ============================================================================
+
+fn is_open(k: u8) -> bool {
+    return k == K_LBRACE or k == K_LPAREN or k == K_LBRACKET;
+}
+
+fn is_close(k: u8) -> bool {
+    return k == K_RBRACE or k == K_RPAREN or k == K_RBRACKET;
+}
+
+fn open_of(k: u8) -> u8 {
+    if (k == K_RBRACE) { return K_LBRACE; }
+    if (k == K_RPAREN) { return K_LPAREN; }
+    return K_LBRACKET;
+}
+
+/// A token the later passes look at: not a comment and not a stray unknown byte.
+fn is_sig(k: u8) -> bool {
+    return k != K_COMMENT and k != K_UNKNOWN;
+}
+
+/// The keywords that start a top-level declaration which can never sit inside a block.
+fn is_decl_kw(sub: u8) -> bool {
+    return sub == KW_TEST or sub == KW_INVARIANT or sub == KW_BENCH or sub == KW_MODULE;
+}
+
+/// Report one structural problem. top is the innermost open bracket (or NONE); got is the token that
+/// broke the rule (NONE means the end of the document).
+fn bal_report(s: *Snapshot, text: []const u8, code: u32, top: u32, got: u32) -> void {
+    const w0 : usize = @as(usize, s.pool_len);
+    var w : usize = w0;
+    if (code == D_STRAY_CLOSER) {
+        w = put_str(s, w, "Unmatched ");
+        w = put_tok_desc(s, text, w, got);
+    } else if (code == D_DECL_IN_BLOCK) {
+        w = put_str(s, w, "Unexpected token in expression: ");
+        w = put_tok_desc(s, text, w, got);
+    } else {
+        w = put_str(s, w, "Expected ");
+        if (s.tk_kind[top] == K_LBRACE) {
+            w = put_str(s, w, "RBrace");
+        } else if (s.tk_kind[top] == K_LPAREN) {
+            w = put_str(s, w, "RParen");
+        } else {
+            w = put_str(s, w, "RBracket");
+        }
+        w = put_str(s, w, ", got ");
+        w = put_tok_desc(s, text, w, got);
+    }
+    var ok : bool = false;
+    if (got == NONE) {
+        ok = diag_eof(s, w0, w, code, top);
+    } else {
+        ok = diag_tok(s, text, w0, w, code, got, top);
+    }
+}
+
+/// Pair every bracket with its partner (tk_match, both ways) and report what does not pair.
+/// Recovery never drops tokens: an opener that is closed by recovery gets, as its match, the last
+/// significant token before the recovery point, so "the end of the block" is always a real token.
+fn balance(s: *Snapshot, text: []const u8) -> void {
+    var stack : [64]u32 = undefined;
+    var sp : u32 = 0;
+    var last : u32 = NONE;
+    var i : u32 = 0;
+    while (i < s.n_tokens) {
+        const k : u8 = s.tk_kind[i];
+        if (!is_sig(k)) {
+            i += 1;
+            continue;
+        }
+        if (is_open(k)) {
+            if (sp >= STACK_CAP) {
+                s.flags = s.flags | FL_DEPTH;
+                sp = 0;
+                break;
+            }
+            stack[sp] = i;
+            sp += 1;
+        } else if (is_close(k)) {
+            var found : u32 = NONE;
+            var d : u32 = sp;
+            while (d > 0) {
+                d -= 1;
+                if (s.tk_kind[stack[d]] == open_of(k)) {
+                    found = d;
+                    break;
+                }
+            }
+            if (sp == 0) {
+                bal_report(s, text, D_STRAY_CLOSER, NONE, i);
+            } else if (found == NONE) {
+                bal_report(s, text, D_MISMATCH, stack[sp - 1], i);
+            } else {
+                if (found != sp - 1) {
+                    bal_report(s, text, D_MISMATCH, stack[sp - 1], i);
+                }
+                while (sp - 1 > found) {
+                    sp -= 1;
+                    s.tk_match[stack[sp]] = last;
+                }
+                sp -= 1;
+                s.tk_match[stack[sp]] = i;
+                s.tk_match[i] = stack[sp];
+            }
+        } else if (k == K_SEMI and sp > 0 and s.tk_kind[stack[sp - 1]] == K_LPAREN) {
+            bal_report(s, text, D_SEMI_IN_PARENS, stack[sp - 1], i);
+            while (sp > 0 and s.tk_kind[stack[sp - 1]] == K_LPAREN) {
+                sp -= 1;
+                s.tk_match[stack[sp]] = last;
+            }
+        } else if (k == K_KEYWORD and sp > 0 and is_decl_kw(s.tk_sub[i])) {
+            bal_report(s, text, D_DECL_IN_BLOCK, stack[sp - 1], i);
+            while (sp > 0) {
+                sp -= 1;
+                s.tk_match[stack[sp]] = last;
+            }
+        }
+        last = i;
+        i += 1;
+    }
+    while (sp > 0) {
+        sp -= 1;
+        s.tk_match[stack[sp]] = last;
+        bal_report(s, text, D_UNCLOSED, stack[sp], NONE);
+    }
+}
+
+// ============================================================================
+// Pass 3: outline and `use` rows (private)
+// ============================================================================
+
+/// First significant token at or after t (n_tokens when there is none).
+fn sg(s: *const Snapshot, t: u32) -> u32 {
+    var i : u32 = t;
+    while (i < s.n_tokens and !is_sig(s.tk_kind[i])) { i += 1; }
+    return i;
+}
+
+/// Last significant token before e (NONE when there is none).
+fn prev_sig(s: *const Snapshot, e: u32) -> u32 {
+    var i : u32 = e;
+    if (i > s.n_tokens) { i = s.n_tokens; }
+    while (i > 0) {
+        i -= 1;
+        if (is_sig(s.tk_kind[i])) { return i; }
+    }
+    return NONE;
+}
+
+/// The token after the group opened at t: after its partner, or after the recovery point.
+fn skip_group(s: *const Snapshot, t: u32) -> u32 {
+    const m : u32 = s.tk_match[t];
+    if (m == NONE) { return s.n_tokens; }
+    return m + 1;
+}
+
+fn is_punct(s: *const Snapshot, t: u32, c: u8) -> bool {
+    return t < s.n_tokens and s.tk_kind[t] == K_PUNCT and s.tk_sub[t] == c;
+}
+
+fn is_kw(s: *const Snapshot, t: u32, kw: u8) -> bool {
+    return t < s.n_tokens and s.tk_kind[t] == K_KEYWORD and s.tk_sub[t] == kw;
+}
+
+/// Keywords that end a binding whose `;` is missing.
+fn ends_decl(s: *const Snapshot, t: u32) -> bool {
+    if (s.tk_kind[t] != K_KEYWORD) { return false; }
+    const kw : u8 = s.tk_sub[t];
+    return is_decl_kw(kw) or kw == KW_USE or kw == KW_PUB;
+}
+
+fn add_item(s: *Snapshot, kind: u8, flags: u8, depth: u8, parent: u32) -> u32 {
+    if (s.n_items >= MAX_ITEMS) {
+        s.flags = s.flags | FL_ITEMS;
+        return NONE;
+    }
+    const r : u32 = s.n_items;
+    s.it_kind[r] = kind;
+    s.it_flags[r] = flags;
+    s.it_depth[r] = depth;
+    s.it_parent[r] = parent;
+    s.it_nfirst[r] = NONE;
+    s.it_nlast[r] = NONE;
+    s.it_first[r] = NONE;
+    s.it_last[r] = NONE;
+    s.n_items = r + 1;
+    return r;
+}
+
+fn item_set_name(s: *Snapshot, r: u32, a: u32, b: u32) -> void {
+    if (r != NONE) {
+        s.it_nfirst[r] = a;
+        s.it_nlast[r] = b;
+    }
+}
+
+fn item_set_span(s: *Snapshot, r: u32, a: u32, b: u32) -> void {
+    if (r != NONE) {
+        s.it_first[r] = a;
+        s.it_last[r] = b;
+    }
+}
+
+fn add_use(s: *Snapshot, mfirst: u32, mlast: u32, name: u32, first: u32, last: u32) -> void {
+    if (s.n_uses >= MAX_USES) {
+        s.flags = s.flags | FL_USES;
+        return;
+    }
+    const r : u32 = s.n_uses;
+    s.us_mfirst[r] = mfirst;
+    s.us_mlast[r] = mlast;
+    s.us_name[r] = name;
+    s.us_first[r] = first;
+    s.us_last[r] = last;
+    s.n_uses = r + 1;
+}
+
+/// Report a problem at token t whose message is prefix + the compiler's token description.
+fn tok_report(s: *Snapshot, text: []const u8, code: u32, t: u32, rel: u32, prefix: []const u8) -> void {
+    const w0 : usize = @as(usize, s.pool_len);
+    var w : usize = put_str(s, w0, prefix);
+    var ok : bool = false;
+    if (t == NONE) {
+        w = put_str(s, w, "Eof ('')");
+        ok = diag_eof(s, w0, w, code, rel);
+    } else {
+        w = put_tok_desc(s, text, w, t);
+        ok = diag_tok(s, text, w0, w, code, t, rel);
+    }
+}
+
+/// From token n0 find the `{` that opens a body. Parenthesised and bracketed groups are skipped.
+/// Returns NONE and leaves in s.stop_tok the token that ended the search (limit when it ran out).
+fn find_body(s: *Snapshot, n0: u32, limit: u32) -> u32 {
+    var n : u32 = n0;
+    while (n < limit) {
+        const k : u8 = s.tk_kind[n];
+        if (k == K_LBRACE) { return n; }
+        if (k == K_LPAREN or k == K_LBRACKET) {
+            n = sg(s, skip_group(s, n));
+            continue;
+        }
+        if (k == K_SEMI or is_close(k) or ends_decl(s, n)) {
+            s.stop_tok = n;
+            return NONE;
+        }
+        n = sg(s, n + 1);
+    }
+    s.stop_tok = limit;
+    return NONE;
+}
+
+/// End (exclusive) of a binding or pragma statement that starts scanning at from: after its `;`, or
+/// at the keyword or closer that shows the `;` was forgotten.
+fn decl_end(s: *const Snapshot, from: u32) -> u32 {
+    var j : u32 = from;
+    while (j < s.n_tokens) {
+        const k : u8 = s.tk_kind[j];
+        if (is_open(k)) {
+            j = sg(s, skip_group(s, j));
+            continue;
+        }
+        if (is_close(k)) { return j; }
+        if (k == K_SEMI) { return j + 1; }
+        if (ends_decl(s, j)) { return j; }
+        j = sg(s, j + 1);
+    }
+    return j;
+}
+
+/// End (inclusive) of a dotted or hyphenated name that starts at the identifier t.
+fn name_end(s: *const Snapshot, t: u32) -> u32 {
+    var e : u32 = t;
+    while (e + 2 < s.n_tokens) {
+        const a : u32 = e + 1;
+        const b : u32 = e + 2;
+        const joiner : bool = s.tk_kind[a] == K_PUNCT and (s.tk_sub[a] == 45 or s.tk_sub[a] == 46);
+        const part : bool = s.tk_kind[b] == K_IDENT or s.tk_kind[b] == K_NUMBER;
+        if (joiner and part and s.tk_start[a] == s.tk_end[e] and s.tk_start[b] == s.tk_end[a]) {
+            e = b;
+        } else {
+            break;
+        }
+    }
+    return e;
+}
+
+fn parse_module(s: *Snapshot, t: u32) -> u32 {
+    const it : u32 = add_item(s, I_MODULE, 0, 0, NONE);
+    var n : u32 = sg(s, t + 1);
+    var last : u32 = t;
+    if (n < s.n_tokens and s.tk_kind[n] == K_IDENT) {
+        const e : u32 = name_end(s, n);
+        item_set_name(s, it, n, e);
+        last = e;
+        n = sg(s, e + 1);
+    }
+    if (n < s.n_tokens and s.tk_kind[n] == K_SEMI) { last = n; }
+    item_set_span(s, it, t, last);
+    return last + 1;
+}
+
+/// use a::b::Name;   use a::b::{X, Y};   one row per imported name.
+fn parse_use(s: *Snapshot, text: []const u8, t: u32) -> u32 {
+    const n0 : u32 = sg(s, t + 1);
+    if (n0 >= s.n_tokens or s.tk_kind[n0] != K_IDENT) { return t + 1; }
+    var cur : u32 = n0;
+    var prev : u32 = NONE;
+    var end : u32 = n0;
+    var grp : u32 = NONE;
+    var m : u32 = sg(s, n0 + 1);
+    while (is_punct(s, m, 58) and is_punct(s, m + 1, 58)) {
+        const a : u32 = sg(s, m + 2);
+        if (a < s.n_tokens and s.tk_kind[a] == K_IDENT) {
+            prev = cur;
+            cur = a;
+            end = a;
+            m = sg(s, a + 1);
+        } else if (a < s.n_tokens and s.tk_kind[a] == K_LBRACE) {
+            grp = a;
+            end = prev_sig(s, skip_group(s, a));
+            break;
+        } else {
+            break;
+        }
+    }
+    const nx : u32 = sg(s, end + 1);
+    var last : u32 = end;
+    if (nx < s.n_tokens and s.tk_kind[nx] == K_SEMI) {
+        last = nx;
+    } else {
+        tok_report(s, text, D_USE_NO_SEMI, end, t, "use declaration should end with ';' after ");
+    }
+    if (grp == NONE) {
+        var mf : u32 = NONE;
+        if (prev != NONE) { mf = n0; }
+        add_use(s, mf, prev, cur, t, last);
+    } else {
+        var g : u32 = grp + 1;
+        while (g < end) {
+            if (s.tk_kind[g] == K_IDENT) { add_use(s, n0, cur, g, t, last); }
+            g += 1;
+        }
+    }
+    return last + 1;
+}
+
+/// Report a fn with no body. got is the token that ended the signature search.
+fn no_body_report(s: *Snapshot, text: []const u8, fn_tok: u32, stop: u32, limit: u32) -> void {
+    var got : u32 = NONE;
+    if (stop < limit) {
+        got = stop;
+    } else if (limit < s.n_tokens) {
+        got = limit;
+    }
+    tok_report(s, text, D_NO_BODY, got, fn_tok, "Expected LBrace, got ");
+}
+
+/// fn name(...) -> T { ... }. first is the pub token (or t); limit is the end of the enclosing group.
+fn parse_fn(s: *Snapshot, text: []const u8, first: u32, t: u32, depth: u8, parent: u32, limit: u32) -> u32 {
+    var n : u32 = sg(s, t + 1);
+    var name : u32 = NONE;
+    if (n < limit and s.tk_kind[n] == K_IDENT) {
+        name = n;
+        n = sg(s, n + 1);
+    }
+    const body : u32 = find_body(s, n, limit);
+    const stop : u32 = s.stop_tok;
+    var fl : u8 = 0;
+    if (first != t) { fl = IF_PUB; }
+    if (body != NONE) { fl = fl | IF_BODY; }
+    const it : u32 = add_item(s, I_FN, fl, depth, parent);
+    if (name != NONE) { item_set_name(s, it, name, name); }
+    if (body != NONE) {
+        const end : u32 = skip_group(s, body);
+        item_set_span(s, it, first, prev_sig(s, end));
+        return end;
+    }
+    no_body_report(s, text, t, stop, limit);
+    item_set_span(s, it, first, prev_sig(s, stop));
+    if (stop < limit and s.tk_kind[stop] == K_SEMI) { return stop + 1; }
+    return stop;
+}
+
+/// Index after a struct or enum member: past the next `,` or `;` at its own level, or at end.
+fn skip_member(s: *const Snapshot, i: u32, end: u32) -> u32 {
+    var j : u32 = i;
+    while (j < end) {
+        const k : u8 = s.tk_kind[j];
+        if (is_open(k)) {
+            j = skip_group(s, j);
+            continue;
+        }
+        if (k == K_SEMI or is_punct(s, j, 44)) { return j + 1; }
+        j += 1;
+    }
+    return j;
+}
+
+/// Members of the struct or enum item owner whose body opens at open.
+fn parse_members(s: *Snapshot, text: []const u8, owner: u32, open: u32, kind: u8, depth: u8) -> void {
+    const m : u32 = s.tk_match[open];
+    var end : u32 = s.n_tokens;
+    if (m != NONE) {
+        end = m + 1;
+        if (s.tk_match[m] == open) { end = m; }
+    }
+    const d1 : u8 = depth + 1;
+    var i : u32 = sg(s, open + 1);
+    while (i < end) {
+        var j : u32 = i;
+        if (is_kw(s, i, KW_PUB)) { j = sg(s, i + 1); }
+        if (j < end and is_kw(s, j, KW_FN)) {
+            const nx : u32 = parse_fn(s, text, i, j, d1, owner, end);
+            if (nx <= i) { i += 1; } else { i = sg(s, nx); }
+        } else if (kind == I_STRUCT and j < end and s.tk_kind[j] == K_IDENT and is_punct(s, sg(s, j + 1), 58)) {
+            const it : u32 = add_item(s, I_FIELD, 0, d1, owner);
+            item_set_name(s, it, j, j);
+            const e : u32 = skip_member(s, j, end);
+            item_set_span(s, it, i, prev_sig(s, e));
+            i = sg(s, e);
+        } else if (kind == I_ENUM and j < end and s.tk_kind[j] == K_IDENT) {
+            const it : u32 = add_item(s, I_VARIANT, 0, d1, owner);
+            item_set_name(s, it, j, j);
+            const e : u32 = skip_member(s, j, end);
+            item_set_span(s, it, i, prev_sig(s, e));
+            i = sg(s, e);
+        } else {
+            i = sg(s, skip_member(s, i, end));
+        }
+    }
+}
+
+/// struct / enum at the keyword kw: the item, its members, an optional trailing `;`.
+fn parse_type(s: *Snapshot, text: []const u8, first: u32, kw: u32, name: u32) -> u32 {
+    var kind : u8 = I_STRUCT;
+    if (s.tk_sub[kw] == KW_ENUM) { kind = I_ENUM; }
+    var n : u32 = sg(s, kw + 1);
+    var nm : u32 = name;
+    if (nm == NONE and n < s.n_tokens and s.tk_kind[n] == K_IDENT) {
+        nm = n;
+        n = sg(s, n + 1);
+    }
+    const body : u32 = find_body(s, n, s.n_tokens);
+    const stop : u32 = s.stop_tok;
+    var fl : u8 = 0;
+    if (first != kw and s.tk_sub[first] == KW_PUB) { fl = IF_PUB; }
+    if (body != NONE) { fl = fl | IF_BODY; }
+    const it : u32 = add_item(s, kind, fl, 0, NONE);
+    if (nm != NONE) { item_set_name(s, it, nm, nm); }
+    if (body == NONE) {
+        item_set_span(s, it, first, prev_sig(s, stop));
+        if (stop < s.n_tokens and s.tk_kind[stop] == K_SEMI) { return stop + 1; }
+        return stop;
+    }
+    parse_members(s, text, it, body, kind, 0);
+    var end : u32 = sg(s, skip_group(s, body));
+    var last : u32 = prev_sig(s, end);
+    if (end < s.n_tokens and s.tk_kind[end] == K_SEMI) {
+        last = end;
+        end += 1;
+    }
+    item_set_span(s, it, first, last);
+    return end;
+}
+
+/// const / let / var at t: a plain binding, or a struct / enum when the value is one.
+fn parse_binding(s: *Snapshot, text: []const u8, first: u32, t: u32) -> u32 {
+    var n : u32 = sg(s, t + 1);
+    var name : u32 = NONE;
+    if (n < s.n_tokens and s.tk_kind[n] == K_IDENT) {
+        name = n;
+        n = sg(s, n + 1);
+    }
+    var j : u32 = n;
+    while (j < s.n_tokens) {
+        const k : u8 = s.tk_kind[j];
+        if (is_open(k)) {
+            j = sg(s, skip_group(s, j));
+            continue;
+        }
+        if (is_punct(s, j, 61)) {
+            const r : u32 = sg(s, j + 1);
+            if (is_kw(s, r, KW_STRUCT) or is_kw(s, r, KW_ENUM)) {
+                return parse_type(s, text, first, r, name);
+            }
+            break;
+        }
+        if (k == K_SEMI or is_close(k) or ends_decl(s, j)) { break; }
+        j = sg(s, j + 1);
+    }
+    var kind : u8 = I_CONST;
+    if (s.tk_sub[t] == KW_VAR) { kind = I_VAR; }
+    var fl : u8 = 0;
+    if (first != t) { fl = IF_PUB; }
+    const it : u32 = add_item(s, kind, fl, 0, NONE);
+    if (name != NONE) { item_set_name(s, it, name, name); }
+    const end : u32 = decl_end(s, j);
+    item_set_span(s, it, first, prev_sig(s, end));
+    return end;
+}
+
+/// test / invariant / bench: a name (identifier or string) and a body.
+fn parse_test(s: *Snapshot, t: u32) -> u32 {
+    var kind : u8 = I_TEST;
+    if (s.tk_sub[t] == KW_INVARIANT) { kind = I_INVARIANT; }
+    if (s.tk_sub[t] == KW_BENCH) { kind = I_BENCH; }
+    var n : u32 = sg(s, t + 1);
+    var name : u32 = NONE;
+    if (n < s.n_tokens and (s.tk_kind[n] == K_IDENT or s.tk_kind[n] == K_STRING)) {
+        name = n;
+        n = sg(s, n + 1);
+    }
+    const body : u32 = find_body(s, n, s.n_tokens);
+    const stop : u32 = s.stop_tok;
+    var fl : u8 = 0;
+    if (body != NONE) { fl = IF_BODY; }
+    const it : u32 = add_item(s, kind, fl, 0, NONE);
+    if (name != NONE) { item_set_name(s, it, name, name); }
+    if (body != NONE) {
+        const end : u32 = skip_group(s, body);
+        item_set_span(s, it, t, prev_sig(s, end));
+        return end;
+    }
+    item_set_span(s, it, t, prev_sig(s, stop));
+    if (stop < s.n_tokens and s.tk_kind[stop] == K_SEMI) { return stop + 1; }
+    return stop;
+}
+
+/// pub with nothing after it: the range runs from the pub to the end of the document.
+fn report_dangling_pub(s: *Snapshot, t: u32) -> void {
+    const w0 : usize = @as(usize, s.pool_len);
+    const w : usize = put_str(s, w0, "Unexpected top-level token: Eof ('')");
+    const d : Row = row_at(D_DANGLING_PUB, s.tk_line[t], s.tk_col[t], s.eof_line, s.eof_col, t);
+    var ok : bool = diag_row(s, w0, w, &d);
+}
+
+/// One top-level construct that starts at the significant token t. Returns the next index (> t).
+fn top_item(s: *Snapshot, text: []const u8, t: u32) -> u32 {
+    const k : u8 = s.tk_kind[t];
+    if (is_open(k)) { return skip_group(s, t); }
+    if (k == K_SEMI) {
+        tok_report(s, text, D_STRAY_SEMI, t, NONE, "Unexpected token in expression: ");
+        return t + 1;
+    }
+    if (k != K_KEYWORD) { return t + 1; }
+    var h : u32 = t;
+    if (s.tk_sub[t] == KW_PUB) {
+        h = sg(s, t + 1);
+        if (h >= s.n_tokens) {
+            report_dangling_pub(s, t);
+            return h;
+        }
+        if (s.tk_kind[h] != K_KEYWORD) { return h; }
+    }
+    const kw : u8 = s.tk_sub[h];
+    if (kw == KW_MODULE) { return parse_module(s, h); }
+    if (kw == KW_USE) { return parse_use(s, text, h); }
+    if (kw == KW_FN) { return parse_fn(s, text, t, h, 0, NONE, s.n_tokens); }
+    if (kw == KW_STRUCT or kw == KW_ENUM) { return parse_type(s, text, t, h, NONE); }
+    if (kw == KW_CONST or kw == KW_LET or kw == KW_VAR) { return parse_binding(s, text, t, h); }
+    if (kw == KW_TEST or kw == KW_INVARIANT or kw == KW_BENCH) { return parse_test(s, h); }
+    if (kw == KW_PRAGMA or kw == KW_USING) { return decl_end(s, h + 1); }
+    return h + 1;
+}
+
+fn outline(s: *Snapshot, text: []const u8) -> void {
+    var t : u32 = sg(s, 0);
+    while (t < s.n_tokens) {
+        var nx : u32 = top_item(s, text, t);
+        if (nx <= t) { nx = t + 1; }
+        t = sg(s, nx);
+    }
+}
+
+// ============================================================================
+// Builder, cancellation, currency
+// ============================================================================
+
+/// The hand-over between a host and a running build. The host raises `cancelled` (or sets
+/// cancel_after for a deterministic test or lab run: raise it when that many checkpoints were
+/// passed; 0 = never); the builder counts the checkpoints it passed in `polls`.
+pub const CancelToken = struct {
+    cancelled : bool,
+    polls : u32,
+    cancel_after : u32,
+};
+
+pub fn cancel_token_init(c: *CancelToken, cancel_after: u32) -> void {
+    c.cancelled = false;
+    c.polls = 0;
+    c.cancel_after = cancel_after;
+}
+
+pub fn cancel_request(c: *CancelToken) -> void {
+    c.cancelled = true;
+}
+
+/// One checkpoint between two passes: true when the build must stop.
+fn checkpoint(c: *CancelToken) -> bool {
+    c.polls = c.polls + 1;
+    if (c.cancel_after != 0 and c.polls >= c.cancel_after) { c.cancelled = true; }
+    return c.cancelled;
+}
+
+/// Empty the snapshot for (uri_id, version). The big tables are not cleared: the counts say what is live.
+pub fn snapshot_reset(s: *Snapshot, uri_id: u32, version: i64) -> void {
+    s.uri_id = uri_id;
+    s.version = version;
+    s.status = ST_EMPTY;
+    s.flags = 0;
+    s.text_len = 0;
+    s.text_hash = 0;
+    s.line_count = 0;
+    s.eof_line = 0;
+    s.eof_col = 0;
+    s.n_tokens = 0;
+    s.n_items = 0;
+    s.n_uses = 0;
+    s.n_diags = 0;
+    s.dropped_diags = 0;
+    s.pool_len = 0;
+    s.pool_cap = POOL_CAP - POOL_RESERVE;
+    s.diag_limit = MAX_DIAGS - DIAG_RESERVE;
+    s.scan_ok = 0;
+    s.stop_tok = 0;
+}
+
+fn snapshot_cancelled(s: *Snapshot) -> u32 {
+    snapshot_reset(s, s.uri_id, s.version);
+    s.status = ST_CANCELLED;
+    return ST_CANCELLED;
+}
+
+/// No module declaration: a hint on the first real token. Runs after the outline.
+fn module_rules(s: *Snapshot, text: []const u8) -> void {
+    s.pool_cap = POOL_CAP - 256;
+    s.diag_limit = MAX_DIAGS - 2;
+    const first : u32 = sg(s, 0);
+    if (first >= s.n_tokens) { return; }
+    var i : u32 = 0;
+    while (i < s.n_items) {
+        if (s.it_kind[i] == I_MODULE) { return; }
+        i += 1;
+    }
+    tok_report(s, text, D_NO_MODULE, first, NONE, "file has no module declaration, first token is ");
+}
+
+fn limit_notice(s: *Snapshot, flag: u32, what: []const u8, cap: u32) -> void {
+    if ((s.flags & flag) == 0) { return; }
+    const w0 : usize = @as(usize, s.pool_len);
+    var w : usize = put_str(s, w0, "analysis limit reached: ");
+    w = put_str(s, w, what);
+    w = put_str(s, w, " capacity of ");
+    w = put_uint(s, w, cap);
+    w = put_str(s, w, " exceeded, the rest of the document is not fully analysed");
+    var ok : bool = diag_eof(s, w0, w, D_TRUNCATED, NONE);
+}
+
+fn finalize(s: *Snapshot) -> void {
+    s.pool_cap = POOL_CAP;
+    s.diag_limit = MAX_DIAGS;
+    limit_notice(s, FL_TOKENS, "token table", MAX_TOKENS);
+    limit_notice(s, FL_ITEMS, "outline table", MAX_ITEMS);
+    limit_notice(s, FL_USES, "use table", MAX_USES);
+    limit_notice(s, FL_DIAGS, "diagnostics table", MAX_DIAGS);
+    limit_notice(s, FL_POOL, "message pool", POOL_CAP);
+    limit_notice(s, FL_DEPTH, "bracket nesting", STACK_CAP);
+    if (s.flags != 0) {
+        s.status = ST_TRUNCATED;
+    } else {
+        s.status = ST_OK;
+    }
+}
+
+/// Analyse one version of one document. The only parse entry point of the module. Text in, snapshot
+/// out: no file system, no clock. Returns the status (ST_OK, ST_TRUNCATED or ST_CANCELLED); a cancelled
+/// build leaves an empty snapshot that keeps only uri_id and version.
+/// Checkpoints, in order: 1 before the scan, 2 after the scan, 3 after the bracket pass,
+/// 4 after the outline pass, 5 after the module rules (just before the snapshot is sealed).
+pub fn snapshot_build(s: *Snapshot, uri_id: u32, version: i64, text: []const u8, cancel: *CancelToken) -> u32 {
+    snapshot_reset(s, uri_id, version);
+    if (checkpoint(cancel)) { return snapshot_cancelled(s); }
+    s.text_len = @as(u32, @intCast(text.len));
+    s.text_hash = text_hash_of(text);
+    lex(s, text);
+    if (checkpoint(cancel)) { return snapshot_cancelled(s); }
+    balance(s, text);
+    if (checkpoint(cancel)) { return snapshot_cancelled(s); }
+    outline(s, text);
+    if (checkpoint(cancel)) { return snapshot_cancelled(s); }
+    module_rules(s, text);
+    if (checkpoint(cancel)) { return snapshot_cancelled(s); }
+    finalize(s);
+    return s.status;
+}
+
+/// Does the snapshot answer version `version` of its document? False for a cancelled or empty one.
+pub fn is_current(s: *const Snapshot, version: i64) -> bool {
+    if (s.status != ST_OK and s.status != ST_TRUNCATED) { return false; }
+    return s.version == version;
+}
+
+/// Is this the text the snapshot was built from? (length and hash, not a byte comparison)
+pub fn text_matches(s: *const Snapshot, text: []const u8) -> bool {
+    return s.text_len == @as(u32, @intCast(text.len)) and s.text_hash == text_hash_of(text);
+}
+
+pub fn snapshot_status(s: *const Snapshot) -> u32 {
+    return s.status;
+}
+
+pub fn snapshot_flags(s: *const Snapshot) -> u32 {
+    return s.flags;
+}
+
+pub fn snapshot_version(s: *const Snapshot) -> i64 {
+    return s.version;
+}
+
+pub fn snapshot_uri(s: *const Snapshot) -> u32 {
+    return s.uri_id;
+}
+
+pub fn snapshot_line_count(s: *const Snapshot) -> u32 {
+    return s.line_count;
+}
+
+pub fn snapshot_hash(s: *const Snapshot) -> u32 {
+    return s.text_hash;
+}
+
+// ============================================================================
+// Accessors (providers read the snapshot only through these)
+// ============================================================================
+
+fn pos_range(sl: u32, sc: u32, el: u32, ec: u32) -> Range {
+    return range_create(@as(usize, sl), @as(usize, sc), @as(usize, el), @as(usize, ec));
+}
+
+/// Range of the tokens first .. last (inclusive) in the text.
+fn span_range(s: *const Snapshot, text: []const u8, first: u32, last: u32) -> Range {
+    if (first == NONE or last == NONE or first >= s.n_tokens or last >= s.n_tokens) { return pos_range(0, 0, 0, 0); }
+    var e : Pos = Pos{ .line = s.tk_line[last], .col = s.tk_col[last] };
+    walk(text, s.tk_start[last], s.tk_end[last], &e);
+    return pos_range(s.tk_line[first], s.tk_col[first], e.line, e.col);
+}
+
+fn tok_slice(s: *const Snapshot, text: []const u8, t: u32) -> []const u8 {
+    if (t >= s.n_tokens) { return text[0 .. 0]; }
+    return text[s.tk_start[t] .. s.tk_end[t]];
+}
+
+pub fn token_count(s: *const Snapshot) -> u32 {
+    return s.n_tokens;
+}
+
+pub fn token_kind(s: *const Snapshot, i: u32) -> u8 {
+    if (i >= s.n_tokens) { return K_NONE; }
+    return s.tk_kind[i];
+}
+
+/// Keyword id (KW_*), or the first byte for an operator or punctuation token; 0 otherwise.
+pub fn token_sub(s: *const Snapshot, i: u32) -> u8 {
+    if (i >= s.n_tokens) { return 0; }
+    return s.tk_sub[i];
+}
+
+pub fn token_text(s: *const Snapshot, text: []const u8, i: u32) -> []const u8 {
+    return tok_slice(s, text, i);
+}
+
+pub fn token_range(s: *const Snapshot, text: []const u8, i: u32) -> Range {
+    return span_range(s, text, i, i);
+}
+
+/// Partner of a bracket token (NONE when it has none). A recovered opener points at the last token
+/// of the block it was given.
+pub fn token_match(s: *const Snapshot, i: u32) -> u32 {
+    if (i >= s.n_tokens) { return NONE; }
+    return s.tk_match[i];
+}
+
+pub fn item_count(s: *const Snapshot) -> u32 {
+    return s.n_items;
+}
+
+pub fn item_kind(s: *const Snapshot, i: u32) -> u8 {
+    if (i >= s.n_items) { return 0; }
+    return s.it_kind[i];
+}
+
+pub fn item_flags(s: *const Snapshot, i: u32) -> u8 {
+    if (i >= s.n_items) { return 0; }
+    return s.it_flags[i];
+}
+
+pub fn item_depth(s: *const Snapshot, i: u32) -> u8 {
+    if (i >= s.n_items) { return 0; }
+    return s.it_depth[i];
+}
+
+/// Owning item (struct or enum for a field, a variant or a method), NONE at the top level.
+pub fn item_parent(s: *const Snapshot, i: u32) -> u32 {
+    if (i >= s.n_items) { return NONE; }
+    return s.it_parent[i];
+}
+
+/// The item's name; a string-literal name (a test) comes without its quotes. Empty if unnamed.
+pub fn item_name(s: *const Snapshot, text: []const u8, i: u32) -> []const u8 {
+    if (i >= s.n_items or s.it_nfirst[i] == NONE) { return text[0 .. 0]; }
+    const a : u32 = s.tk_start[s.it_nfirst[i]];
+    const b : u32 = s.tk_end[s.it_nlast[i]];
+    if (s.tk_kind[s.it_nfirst[i]] == K_STRING) {
+        if (b - a >= 2 and text[b - 1] == 34) { return text[a + 1 .. b - 1]; }
+        return text[a + 1 .. b];
+    }
+    return text[a .. b];
+}
+
+pub fn item_name_range(s: *const Snapshot, text: []const u8, i: u32) -> Range {
+    if (i >= s.n_items) { return pos_range(0, 0, 0, 0); }
+    return span_range(s, text, s.it_nfirst[i], s.it_nlast[i]);
+}
+
+/// The whole declaration, from its first token to its last.
+pub fn item_range(s: *const Snapshot, text: []const u8, i: u32) -> Range {
+    if (i >= s.n_items) { return pos_range(0, 0, 0, 0); }
+    return span_range(s, text, s.it_first[i], s.it_last[i]);
+}
+
+pub fn use_count(s: *const Snapshot) -> u32 {
+    return s.n_uses;
+}
+
+/// The module path of a use row (`lsp::schema` for `use lsp::schema::Range;`), empty when there is none.
+pub fn use_module(s: *const Snapshot, text: []const u8, i: u32) -> []const u8 {
+    if (i >= s.n_uses or s.us_mfirst[i] == NONE) { return text[0 .. 0]; }
+    return text[s.tk_start[s.us_mfirst[i]] .. s.tk_end[s.us_mlast[i]]];
+}
+
+/// The imported name (`Range`).
+pub fn use_name(s: *const Snapshot, text: []const u8, i: u32) -> []const u8 {
+    if (i >= s.n_uses) { return text[0 .. 0]; }
+    return tok_slice(s, text, s.us_name[i]);
+}
+
+pub fn use_range(s: *const Snapshot, text: []const u8, i: u32) -> Range {
+    if (i >= s.n_uses) { return pos_range(0, 0, 0, 0); }
+    return span_range(s, text, s.us_first[i], s.us_last[i]);
+}
+
+pub fn use_name_range(s: *const Snapshot, text: []const u8, i: u32) -> Range {
+    if (i >= s.n_uses) { return pos_range(0, 0, 0, 0); }
+    return span_range(s, text, s.us_name[i], s.us_name[i]);
+}
+
+/// LSP wire severity of a severity in schema.t27 numbering: error 1, warning 2, information 3, hint 4.
+pub fn lsp_severity(sev: u8) -> u32 {
+    if (sev >= SEV_ERROR) { return 1; }
+    if (sev == SEV_WARNING) { return 2; }
+    if (sev == SEV_INFO) { return 3; }
+    return 4;
+}
+
+pub fn source_name(src: u8) -> []const u8 {
+    if (src > SRC_COMPILER) { return SOURCES[0]; }
+    return SOURCES[src];
+}
+
+pub fn diag_count(s: *const Snapshot) -> u32 {
+    return s.n_diags;
+}
+
+pub fn diag_dropped(s: *const Snapshot) -> u32 {
+    return s.dropped_diags;
+}
+
+/// Diagnostics are read in document order (line, column, code); k is the position in that order.
+fn dg(s: *const Snapshot, k: u32) -> u32 {
+    if (k >= s.n_diags) { return NONE; }
+    return s.dg_order[k];
+}
+
+pub fn diag_code(s: *const Snapshot, k: u32) -> u32 {
+    if (dg(s, k) == NONE) { return 0; }
+    return s.dg_code[dg(s, k)];
+}
+
+pub fn diag_severity(s: *const Snapshot, k: u32) -> u8 {
+    if (dg(s, k) == NONE) { return SEV_HINT; }
+    return s.dg_sev[dg(s, k)];
+}
+
+pub fn diag_lsp_severity(s: *const Snapshot, k: u32) -> u32 {
+    return lsp_severity(diag_severity(s, k));
+}
+
+pub fn diag_source_id(s: *const Snapshot, k: u32) -> u8 {
+    if (dg(s, k) == NONE) { return SRC_ANALYSIS; }
+    return s.dg_src[dg(s, k)];
+}
+
+pub fn diag_source(s: *const Snapshot, k: u32) -> []const u8 {
+    return source_name(diag_source_id(s, k));
+}
+
+pub fn diag_message(s: *const Snapshot, k: u32) -> []const u8 {
+    const r : u32 = dg(s, k);
+    if (r == NONE) { return s.pool[0 .. 0]; }
+    return s.pool[s.dg_moff[r] .. s.dg_moff[r] + s.dg_mlen[r]];
+}
+
+pub fn diag_range(s: *const Snapshot, k: u32) -> Range {
+    const r : u32 = dg(s, k);
+    if (r == NONE) { return pos_range(0, 0, 0, 0); }
+    return pos_range(s.dg_sl[r], s.dg_sc[r], s.dg_el[r], s.dg_ec[r]);
+}
+
+/// Rule id of a lint finding (RULE_*), 0 when the row is not a lint finding.
+pub fn diag_rule(s: *const Snapshot, k: u32) -> u32 {
+    if (dg(s, k) == NONE) { return 0; }
+    return s.dg_rule[dg(s, k)];
+}
+
+pub fn diag_has_related(s: *const Snapshot, k: u32) -> bool {
+    const r : u32 = dg(s, k);
+    return r != NONE and s.dg_rel[r] != NONE;
+}
+
+/// Where the related token sits (the opening bracket, the fn, the use): the second half of an LSP
+/// relatedInformation entry.
+pub fn diag_related_range(s: *const Snapshot, text: []const u8, k: u32) -> Range {
+    const r : u32 = dg(s, k);
+    if (r == NONE) { return pos_range(0, 0, 0, 0); }
+    return span_range(s, text, s.dg_rel[r], s.dg_rel[r]);
+}
+
+/// Text of the related entry: what the related token is.
+pub fn diag_related_message(s: *const Snapshot, k: u32) -> []const u8 {
+    const c : u32 = diag_code(s, k);
+    if (c == D_NO_BODY) { return "fn declared here"; }
+    if (c == D_USE_NO_SEMI) { return "use declaration starts here"; }
+    if (c == D_DANGLING_PUB) { return "pub without a declaration"; }
+    return "block opened here";
+}
+
+// ============================================================================
+// Compiler output -> rows (ingest_compiler_line)
+// ============================================================================
+
+fn starts_with(a: []const u8, p: []const u8) -> bool {
+    return a.len >= p.len and std.mem.eql(u8, a[0 .. p.len], p);
+}
+
+fn ends_with(a: []const u8, p: []const u8) -> bool {
+    return a.len >= p.len and std.mem.eql(u8, a[a.len - p.len .. a.len], p);
+}
+
+/// Index of the first occurrence of needle in hay at or after from (NONE when absent).
+fn find_from(hay: []const u8, needle: []const u8, from: u32) -> u32 {
+    var i : u32 = from;
+    while (i + needle.len <= hay.len) {
+        if (std.mem.eql(u8, hay[i .. i + needle.len], needle)) { return i; }
+        i += 1;
+    }
+    return NONE;
+}
+
+/// Index of the last occurrence of needle in hay (NONE when absent).
+fn find_last(hay: []const u8, needle: []const u8) -> u32 {
+    var found : u32 = NONE;
+    var i : u32 = find_from(hay, needle, 0);
+    while (i != NONE) {
+        found = i;
+        i = find_from(hay, needle, i + 1);
+    }
+    return found;
+}
+
+/// End of the run of decimal digits that starts at from, never past to.
+fn digits_end(t: []const u8, from: u32, to: u32) -> u32 {
+    var j : u32 = from;
+    while (j < to and t[j] >= 48 and t[j] <= 57) { j += 1; }
+    return j;
+}
+
+fn number_of(t: []const u8, from: u32, to: u32) -> u32 {
+    var v : u32 = 0;
+    var j : u32 = from;
+    while (j < to) {
+        v = v * 10 + @as(u32, t[j] - 48);
+        j += 1;
+    }
+    return v;
+}
+
+/// One compiler line cut into its parts: what kind of line, where the message sits in it, and the
+/// 1-based line and column it names (0 when it names none).
+const Parsed = struct {
+    kind : u8,
+    mfrom : u32,
+    mto : u32,
+    line : u32,
+    col : u32,
+};
+
+const PK_NONE : u8 = 0;
+const PK_ERROR : u8 = 1;
+const PK_TYPE : u8 = 2;
+const PK_LINT : u8 = 3;
+
+fn parse_line(t: []const u8) -> Parsed {
+    var p : Parsed = Parsed{ .kind = PK_NONE, .mfrom = 0, .mto = 0, .line = 0, .col = 0 };
+    var kind : u8 = PK_NONE;
+    var from : u32 = 0;
+    if (starts_with(t, "Error: ")) {
+        kind = PK_ERROR;
+        from = 7;
+    } else if (starts_with(t, "  - ")) {
+        kind = PK_TYPE;
+        from = 4;
+    } else if (starts_with(t, "WARN: ")) {
+        kind = PK_LINT;
+        from = 6;
+    } else {
+        return p;
+    }
+    var to : u32 = @as(u32, @intCast(t.len));
+    while (to > from and (t[to - 1] == 10 or t[to - 1] == 13 or t[to - 1] == 32)) { to -= 1; }
+    if (to <= from) { return p; }
+    if (kind == PK_ERROR and starts_with(t[from .. to], "parse error")) {
+        const c : u32 = find_from(t[0 .. to], ": ", from);
+        if (c != NONE) { from = c + 2; }
+    }
+    if (kind != PK_LINT) {
+        const at : u32 = find_last(t[from .. to], " at line ");
+        if (at != NONE) {
+            const d1 : u32 = from + at + 9;
+            const e1 : u32 = digits_end(t, d1, to);
+            if (e1 > d1) {
+                p.line = number_of(t, d1, e1);
+                if (e1 + 1 < to and t[e1] == 58) {
+                    const e2 : u32 = digits_end(t, e1 + 1, to);
+                    if (e2 > e1 + 1) { p.col = number_of(t, e1 + 1, e2); }
+                }
+                if (!starts_with(t[from .. to], "unterminated ")) { to = from + at; }
+            }
+        }
+    }
+    p.kind = kind;
+    p.mfrom = from;
+    p.mto = to;
+    return p;
+}
+
+fn row_has_msg(s: *const Snapshot, r: u32, msg: []const u8) -> bool {
+    return std.mem.eql(u8, s.pool[s.dg_moff[r] .. s.dg_moff[r] + s.dg_mlen[r]], msg);
+}
+
+/// Is this compiler finding already a row? Same message, and the compiler's position is the row's
+/// start or end (an error row) or its start line (a type row); a lint row has no position.
+fn already_there(s: *const Snapshot, kind: u8, msg: []const u8, sl: u32, sc: u32) -> bool {
+    var r : u32 = 0;
+    while (r < s.n_diags) {
+        if (row_has_msg(s, r, msg)) {
+            if (kind == PK_LINT) { return true; }
+            if (kind == PK_TYPE and s.dg_sl[r] == sl) { return true; }
+            if (kind == PK_ERROR) {
+                if (s.dg_sl[r] == sl and s.dg_sc[r] == sc) { return true; }
+                if (s.dg_el[r] == sl and s.dg_ec[r] == sc) { return true; }
+            }
+        }
+        r += 1;
+    }
+    return false;
+}
+
+/// Turn one line printed by t27c into a row. The compiler prints no code and (for check and lint)
+/// no column, so: `Error: ... at line L:C` becomes code 9000 (error, source t27c) at that position;
+/// `  - ... at line L` (a type error) becomes 9001 (source t27c-check) over line L; `WARN: ...` (a lint
+/// finding) becomes 9002 (source t27c-lint, rule id 1 for "has no test or invariant") at the top of the
+/// file. A finding the scanner already reported (same message, same position) is not added twice.
+/// Returns ING_IGNORED for any other line, ING_ADDED, ING_DEDUPED, or ING_DROPPED when the row did not fit.
+pub fn ingest_compiler_line(s: *Snapshot, line: []const u8) -> u32 {
+    if (s.status != ST_OK and s.status != ST_TRUNCATED) { return ING_IGNORED; }
+    const p : Parsed = parse_line(line);
+    if (p.kind == PK_NONE) { return ING_IGNORED; }
+    const msg : []const u8 = line[p.mfrom .. p.mto];
+    var sl : u32 = 0;
+    var sc : u32 = 0;
+    if (p.line > 0) { sl = p.line - 1; }
+    if (p.col > 0) { sc = p.col - 1; }
+    if (already_there(s, p.kind, msg, sl, sc)) { return ING_DEDUPED; }
+    var d : Row = row_at(D_COMPILER, sl, sc, sl, sc, NONE);
+    if (p.kind == PK_ERROR) {
+        if (p.line > 0) { d.ec = sc + 1; }
+    } else if (p.kind == PK_TYPE) {
+        d = row_at(D_TYPE, sl, 0, sl, COL_EOL, NONE);
+    } else {
+        d = row_at(D_LINT, 0, 0, 0, 0, NONE);
+        if (ends_with(msg, "has no test or invariant")) { d.rule = RULE_NO_TEST; }
+    }
+    const w0 : usize = @as(usize, s.pool_len);
+    const w : usize = put_str(s, w0, msg);
+    if (diag_row(s, w0, w, &d)) { return ING_ADDED; }
+    return ING_DROPPED;
+}
+
+/// Ingest a whole compiler output (lines split at newlines). Returns how many rows were added.
+pub fn ingest_compiler_output(s: *Snapshot, out: []const u8) -> u32 {
+    var added : u32 = 0;
+    var a : u32 = 0;
+    var i : u32 = 0;
+    const n : u32 = @as(u32, @intCast(out.len));
+    while (i <= n) {
+        if (i == n or out[i] == 10) {
+            if (i > a and ingest_compiler_line(s, out[a .. i]) == ING_ADDED) { added += 1; }
+            a = i + 1;
+        }
+        i += 1;
+    }
+    return added;
+}
+
+// ============================================================================
+// Test support (private)
+// ============================================================================
+
+fn build(s: *Snapshot, text: []const u8) -> u32 {
+    var c : CancelToken = undefined;
+    cancel_token_init(&c, 0);
+    return snapshot_build(s, 7, 3, text, &c);
+}
+
+fn build_cancel(s: *Snapshot, text: []const u8, after: u32) -> u32 {
+    var c : CancelToken = undefined;
+    cancel_token_init(&c, after);
+    return snapshot_build(s, 9, 5, text, &c);
+}
+
+fn rng(r: Range, sl: usize, sc: usize, el: usize, ec: usize) -> bool {
+    return r.start.line == sl and r.start.character == sc and r.end.line == el and r.end.character == ec;
+}
+
+fn ranges_equal(a: Range, b: Range) -> bool {
+    return rng(a, b.start.line, b.start.character, b.end.line, b.end.character);
+}
+
+/// Token i has this kind and this exact text.
+fn tok_is(s: *const Snapshot, text: []const u8, i: u32, kind: u8, want: []const u8) -> bool {
+    if (token_kind(s, i) != kind) { return false; }
+    return std.mem.eql(u8, token_text(s, text, i), want);
+}
+
+/// Row k (document order) has this code and this range.
+fn diag_is(s: *const Snapshot, k: u32, code: u32, sl: usize, sc: usize, el: usize, ec: usize) -> bool {
+    if (diag_code(s, k) != code) { return false; }
+    return rng(diag_range(s, k), sl, sc, el, ec);
+}
+
+fn msg_is(s: *const Snapshot, k: u32, want: []const u8) -> bool {
+    return std.mem.eql(u8, diag_message(s, k), want);
+}
+
+/// Position of the first row with this code (document order), NONE when there is none.
+fn find_diag(s: *const Snapshot, code: u32) -> u32 {
+    var k : u32 = 0;
+    while (k < diag_count(s)) {
+        if (diag_code(s, k) == code) { return k; }
+        k += 1;
+    }
+    return NONE;
+}
+
+fn count_code(s: *const Snapshot, code: u32) -> u32 {
+    var n : u32 = 0;
+    var k : u32 = 0;
+    while (k < diag_count(s)) {
+        if (diag_code(s, k) == code) { n += 1; }
+        k += 1;
+    }
+    return n;
+}
+
+/// Build text, then hand the compiler's own output line to the ingest. Returns the ingest result
+/// (99 when the build itself did not finish OK).
+fn fr4(s: *Snapshot, text: []const u8, line: []const u8) -> u32 {
+    if (build(s, text) != ST_OK) { return 99; }
+    return ingest_compiler_line(s, line);
+}
+
+/// Write pat reps times into buf, return the byte count.
+fn fill_pat(buf: []u8, reps: u32, pat: []const u8) -> u32 {
+    var w : u32 = 0;
+    var r : u32 = 0;
+    while (r < reps) {
+        var i : u32 = 0;
+        while (i < pat.len) {
+            buf[w] = pat[i];
+            w += 1;
+            i += 1;
+        }
+        r += 1;
+    }
+    return w;
+}
+
+fn same_snapshots(a: *const Snapshot, b: *const Snapshot) -> bool {
+    if (a.status != b.status or a.flags != b.flags or a.text_hash != b.text_hash) { return false; }
+    if (a.n_tokens != b.n_tokens or a.n_items != b.n_items or a.n_uses != b.n_uses or a.n_diags != b.n_diags) { return false; }
+    var i : u32 = 0;
+    while (i < a.n_tokens) {
+        if (a.tk_kind[i] != b.tk_kind[i] or a.tk_start[i] != b.tk_start[i] or a.tk_end[i] != b.tk_end[i]) { return false; }
+        if (a.tk_line[i] != b.tk_line[i] or a.tk_col[i] != b.tk_col[i] or a.tk_match[i] != b.tk_match[i]) { return false; }
+        i += 1;
+    }
+    var k : u32 = 0;
+    while (k < a.n_diags) {
+        if (diag_code(a, k) != diag_code(b, k)) { return false; }
+        if (!std.mem.eql(u8, diag_message(a, k), diag_message(b, k))) { return false; }
+        if (!ranges_equal(diag_range(a, k), diag_range(b, k))) { return false; }
+        k += 1;
+    }
+    return true;
+}
+
+/// 300 stray closers, one per line: more findings than the table holds.
+fn build_overflow(s: *Snapshot) -> u32 {
+    var buf : [700]u8 = undefined;
+    const n : u32 = fill_pat(buf[0 .. 700], 300, "}\n");
+    return build(s, buf[0 .. n]);
+}
+
+/// Hand the ingest the type finding "e" on line n (1 .. 99), as the compiler prints it.
+fn ingest_type_at(s: *Snapshot, n: u32) -> u32 {
+    var buf : [24]u8 = undefined;
+    var w : u32 = fill_pat(buf[0 .. 24], 1, "  - e at line ");
+    if (n >= 10) {
+        buf[w] = @as(u8, @intCast(48 + n / 10));
+        w += 1;
+    }
+    buf[w] = @as(u8, @intCast(48 + n - (n / 10) * 10));
+    w += 1;
+    return ingest_compiler_line(s, buf[0 .. w]);
+}
+
+// ============================================================================
+// Tests: scanner
+// ============================================================================
+
+test lex_kinds_and_positions {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module M;\nfn f(a: u32) -> u32 { return a + 1; }\n";
+    assert(build(&s, text) == ST_OK);
+    assert(token_count(&s) == 19);
+    assert(tok_is(&s, text, 0, K_KEYWORD, "module"));
+    assert(token_sub(&s, 0) == KW_MODULE);
+    assert(tok_is(&s, text, 1, K_IDENT, "M"));
+    assert(tok_is(&s, text, 2, K_SEMI, ";"));
+    assert(tok_is(&s, text, 10, K_OP, "->"));
+    assert(tok_is(&s, text, 15, K_PUNCT, "+"));
+    assert(tok_is(&s, text, 16, K_NUMBER, "1"));
+    assert(tok_is(&s, text, 18, K_RBRACE, "}"));
+    assert(rng(token_range(&s, text, 0), 0, 0, 0, 6));
+    assert(rng(token_range(&s, text, 13), 1, 22, 1, 28));
+    assert(snapshot_line_count(&s) == 3);
+    assert(diag_count(&s) == 0);
+}
+
+test lex_utf16_columns {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "\"\xc3\xa9\xf0\x9f\x98\x80\" x\n";
+    assert(build(&s, text) == ST_OK);
+    assert(token_count(&s) == 2);
+    assert(token_kind(&s, 0) == K_STRING);
+    assert(rng(token_range(&s, text, 0), 0, 0, 0, 5));
+    assert(tok_is(&s, text, 1, K_IDENT, "x"));
+    assert(rng(token_range(&s, text, 1), 0, 6, 0, 7));
+    assert(text_matches(&s, text));
+}
+
+test lex_keywords_and_builtins {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "pub fn let test invariant bench using use pragma var if @as true";
+    assert(build(&s, text) == ST_OK);
+    assert(token_count(&s) == 13);
+    assert(token_sub(&s, 0) == KW_PUB);
+    assert(token_sub(&s, 1) == KW_FN);
+    assert(token_sub(&s, 2) == KW_LET);
+    assert(token_sub(&s, 3) == KW_TEST);
+    assert(token_sub(&s, 4) == KW_INVARIANT);
+    assert(token_sub(&s, 5) == KW_BENCH);
+    assert(token_sub(&s, 6) == KW_USING);
+    assert(token_sub(&s, 7) == KW_USE);
+    assert(token_sub(&s, 8) == KW_PRAGMA);
+    assert(token_sub(&s, 9) == KW_VAR);
+    assert(token_sub(&s, 10) == 11);
+    assert(tok_is(&s, text, 11, K_BUILTIN, "@as"));
+    assert(tok_is(&s, text, 12, K_KEYWORD, "true"));
+    assert(token_sub(&s, 12) == 25);
+}
+
+test lex_numbers_and_suffixes {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "0xFF 1.5e-3 42u32 1_000 3..5";
+    assert(build(&s, text) == ST_OK);
+    assert(token_count(&s) == 7);
+    assert(tok_is(&s, text, 0, K_NUMBER, "0xFF"));
+    assert(tok_is(&s, text, 1, K_NUMBER, "1.5e-3"));
+    assert(tok_is(&s, text, 2, K_NUMBER, "42u32"));
+    assert(tok_is(&s, text, 3, K_NUMBER, "1_000"));
+    assert(tok_is(&s, text, 4, K_NUMBER, "3"));
+    assert(tok_is(&s, text, 5, K_OP, ".."));
+    assert(tok_is(&s, text, 6, K_NUMBER, "5"));
+}
+
+test lex_comments_and_line_semicolon {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "# hash\n// slash\n/* a /* n */ b */ x\n; semi comment\ny ;\n";
+    assert(build(&s, text) == ST_OK);
+    assert(token_count(&s) == 7);
+    assert(tok_is(&s, text, 0, K_COMMENT, "# hash"));
+    assert(tok_is(&s, text, 1, K_COMMENT, "// slash"));
+    assert(tok_is(&s, text, 2, K_COMMENT, "/* a /* n */ b */"));
+    assert(tok_is(&s, text, 3, K_IDENT, "x"));
+    assert(rng(token_range(&s, text, 3), 2, 18, 2, 19));
+    assert(tok_is(&s, text, 4, K_COMMENT, "; semi comment"));
+    assert(tok_is(&s, text, 5, K_IDENT, "y"));
+    assert(tok_is(&s, text, 6, K_SEMI, ";"));
+    assert(count_code(&s, D_UNTERM_COMMENT) == 0);
+    assert(snapshot_line_count(&s) == 6);
+}
+
+test lex_char_and_string_literals {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "'a' 'ab' '\\n' \"x\"";
+    assert(build(&s, text) == ST_OK);
+    assert(token_count(&s) == 4);
+    assert(token_kind(&s, 0) == K_CHAR);
+    assert(token_kind(&s, 1) == K_STRING);
+    assert(token_kind(&s, 2) == K_CHAR);
+    assert(token_kind(&s, 3) == K_STRING);
+    assert(diag_count(&s) == 1);
+    assert(find_diag(&s, D_NO_MODULE) == 0);
+}
+
+test lex_string_spanning_lines {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module M;\nconst S = \"ab\ncd\";\n";
+    assert(build(&s, text) == ST_OK);
+    assert(token_count(&s) == 8);
+    assert(token_kind(&s, 6) == K_STRING);
+    assert(rng(token_range(&s, text, 6), 1, 10, 2, 3));
+    assert(diag_count(&s) == 0);
+    assert(snapshot_line_count(&s) == 4);
+}
+
+test lex_crlf_line_ends {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module M;\x0d\nconst X = 1;\x0d\n";
+    assert(build(&s, text) == ST_OK);
+    assert(token_count(&s) == 8);
+    assert(tok_is(&s, text, 3, K_KEYWORD, "const"));
+    assert(rng(token_range(&s, text, 3), 1, 0, 1, 5));
+    assert(snapshot_line_count(&s) == 3);
+    assert(diag_count(&s) == 0);
+}
+
+test lex_byte_order_mark {
+    var s : Snapshot = undefined;
+    const bom : []const u8 = "\xef\xbb\xbfmodule M;\n";
+    assert(build(&s, bom) == ST_OK);
+    assert(token_count(&s) == 3);
+    assert(tok_is(&s, bom, 0, K_KEYWORD, "module"));
+    assert(rng(token_range(&s, bom, 0), 0, 1, 0, 7));
+    assert(diag_count(&s) == 0);
+}
+
+test lex_unterminated_string_row {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module M;\nfn f() -> u32 {\n    const s = \"abc;\n    return 1;\n}\n";
+    assert(build(&s, text) == ST_OK);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_UNTERM_LITERAL, 2, 14, 2, 15));
+    assert(msg_is(&s, 0, "unterminated string literal opened at line 3:15"));
+    assert(diag_severity(&s, 0) == SEV_ERROR);
+    assert(diag_lsp_severity(&s, 0) == 1);
+    assert(std.mem.eql(u8, diag_source(&s, 0), "t27-lex"));
+    assert(!diag_has_related(&s, 0));
+}
+
+test lex_unterminated_block_comment_row {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module M;\n/* open\nfn f() -> u32 { return 1; }\n";
+    assert(build(&s, text) == ST_OK);
+    assert(token_count(&s) == 4);
+    assert(token_kind(&s, 3) == K_COMMENT);
+    assert(item_count(&s) == 1);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_UNTERM_COMMENT, 1, 0, 1, 2));
+    assert(msg_is(&s, 0, "unterminated block comment"));
+    assert(diag_severity(&s, 0) == SEV_WARNING);
+    assert(diag_lsp_severity(&s, 0) == 2);
+}
+
+test lex_unknown_character_row {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module M;\nconst X = 1 $ 2;\n";
+    assert(build(&s, text) == ST_OK);
+    assert(token_count(&s) == 10);
+    assert(token_kind(&s, 7) == K_UNKNOWN);
+    assert(item_count(&s) == 2);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_UNKNOWN_CHAR, 1, 12, 1, 13));
+    assert(msg_is(&s, 0, "unknown character"));
+    assert(diag_severity(&s, 0) == SEV_WARNING);
+}
+
+// ============================================================================
+// Tests: bracket balance
+// ============================================================================
+
+test balance_pairs_both_ways {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "fn f(a) { [1] }";
+    assert(build(&s, text) == ST_OK);
+    assert(token_count(&s) == 10);
+    assert(token_match(&s, 2) == 4);
+    assert(token_match(&s, 4) == 2);
+    assert(token_match(&s, 5) == 9);
+    assert(token_match(&s, 9) == 5);
+    assert(token_match(&s, 6) == 8);
+    assert(token_match(&s, 0) == NONE);
+    assert(diag_count(&s) == 1);
+    assert(find_diag(&s, D_NO_MODULE) == 0);
+}
+
+test balance_stray_closer_row {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module M;\nfn f() -> u32 { return 1; }\n}\n";
+    assert(build(&s, text) == ST_OK);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_STRAY_CLOSER, 2, 0, 2, 1));
+    assert(msg_is(&s, 0, "Unmatched RBrace ('}')"));
+    assert(diag_severity(&s, 0) == SEV_WARNING);
+    assert(!diag_has_related(&s, 0));
+    assert(item_count(&s) == 2);
+}
+
+test balance_mismatch_rows {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module M;\nfn f() -> u32 { return [1, 2); }\n";
+    assert(build(&s, text) == ST_OK);
+    assert(diag_count(&s) == 2);
+    assert(diag_is(&s, 0, D_MISMATCH, 1, 28, 1, 29));
+    assert(msg_is(&s, 0, "Expected RBracket, got RParen (')')"));
+    assert(diag_is(&s, 1, D_MISMATCH, 1, 31, 1, 32));
+    assert(msg_is(&s, 1, "Expected RBracket, got RBrace ('}')"));
+    assert(diag_has_related(&s, 0));
+    assert(rng(diag_related_range(&s, text, 0), 1, 23, 1, 24));
+    assert(std.mem.eql(u8, diag_related_message(&s, 0), "block opened here"));
+}
+
+test balance_unclosed_at_end {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module M;\nfn f() -> u32 {\n";
+    assert(build(&s, text) == ST_OK);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_UNCLOSED, 2, 0, 2, 0));
+    assert(msg_is(&s, 0, "Expected RBrace, got Eof ('')"));
+    assert(rng(diag_related_range(&s, text, 0), 1, 14, 1, 15));
+    assert(diag_severity(&s, 0) == SEV_ERROR);
+    assert(item_count(&s) == 2);
+}
+
+test balance_order_is_document_order {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n}\nconst A = 1;\nconst B = 2 $ 3;\n";
+    assert(build(&s, text) == ST_OK);
+    assert(diag_count(&s) == 2);
+    assert(diag_is(&s, 0, D_STRAY_CLOSER, 1, 0, 1, 1));
+    assert(diag_is(&s, 1, D_UNKNOWN_CHAR, 3, 12, 3, 13));
+}
+
+// ============================================================================
+// Tests: outline and use rows
+// ============================================================================
+
+fn item_is(s: *const Snapshot, text: []const u8, i: u32, kind: u8, flags: u8, depth: u8, parent: u32, name: []const u8) -> bool {
+    if (item_kind(s, i) != kind or item_flags(s, i) != flags) { return false; }
+    if (item_depth(s, i) != depth or item_parent(s, i) != parent) { return false; }
+    return std.mem.eql(u8, item_name(s, text, i), name);
+}
+
+const OUTLINE_TEXT : []const u8 = "module M;\nuse lsp::schema::Range;\npub const Pt = struct { x : u32, y : u32, };\npub const Color = enum(u8) { red = 0, green = 1, };\npub fn dist(a: Pt) -> u32 { return a.x; }\nconst LIMIT : u32 = 10;\nvar counter : u32 = 0;\ntest t_dist { assert(dist(p) == 1); }\ninvariant inv_one { }\nbench b_dist { }\n";
+
+test outline_item_kinds_names_and_nesting {
+    var s : Snapshot = undefined;
+    const text : []const u8 = OUTLINE_TEXT;
+    assert(build(&s, text) == ST_OK);
+    assert(diag_count(&s) == 0);
+    assert(item_count(&s) == 13);
+    assert(item_is(&s, text, 0, I_MODULE, 0, 0, NONE, "M"));
+    assert(item_is(&s, text, 1, I_STRUCT, 3, 0, NONE, "Pt"));
+    assert(item_is(&s, text, 2, I_FIELD, 0, 1, 1, "x"));
+    assert(item_is(&s, text, 3, I_FIELD, 0, 1, 1, "y"));
+    assert(item_is(&s, text, 4, I_ENUM, 3, 0, NONE, "Color"));
+    assert(item_is(&s, text, 5, I_VARIANT, 0, 1, 4, "red"));
+    assert(item_is(&s, text, 6, I_VARIANT, 0, 1, 4, "green"));
+    assert(item_is(&s, text, 7, I_FN, 3, 0, NONE, "dist"));
+    assert(item_is(&s, text, 8, I_CONST, 0, 0, NONE, "LIMIT"));
+    assert(item_is(&s, text, 9, I_VAR, 0, 0, NONE, "counter"));
+    assert(item_is(&s, text, 10, I_TEST, 2, 0, NONE, "t_dist"));
+    assert(item_is(&s, text, 11, I_INVARIANT, 2, 0, NONE, "inv_one"));
+    assert(item_is(&s, text, 12, I_BENCH, 2, 0, NONE, "b_dist"));
+}
+
+test outline_ranges {
+    var s : Snapshot = undefined;
+    const text : []const u8 = OUTLINE_TEXT;
+    assert(build(&s, text) == ST_OK);
+    assert(rng(item_range(&s, text, 1), 2, 0, 2, 44));
+    assert(rng(item_name_range(&s, text, 1), 2, 10, 2, 12));
+    assert(rng(item_name_range(&s, text, 2), 2, 24, 2, 25));
+    assert(rng(item_range(&s, text, 7), 4, 0, 4, 41));
+    assert(rng(item_name_range(&s, text, 7), 4, 7, 4, 11));
+    assert(rng(item_name_range(&s, text, 10), 7, 5, 7, 11));
+    assert(rng(item_range(&s, text, 8), 5, 0, 5, 23));
+}
+
+test outline_string_named_test {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module M;\ntest \"adds two\" { assert(1 == 1); }\n";
+    assert(build(&s, text) == ST_OK);
+    assert(item_count(&s) == 2);
+    assert(item_is(&s, text, 1, I_TEST, 2, 0, NONE, "adds two"));
+    assert(rng(item_name_range(&s, text, 1), 1, 5, 1, 15));
+    assert(rng(item_range(&s, text, 1), 1, 0, 1, 35));
+    assert(diag_count(&s) == 0);
+}
+
+test outline_realistic_module_has_no_rows {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module Geo;\n\nuse lsp::schema::Range;\n\npub const MAX : u32 = 100;\npub const NAMES : [3]str = [\"a\", \"b\", \"c\"];\n\npub const Pos = struct {\n    line : u32,\n    col : u32,\n};\n\npub fn at(l: u32, c: u32) -> Pos {\n    return Pos{ .line = l, .col = c };\n}\n\nfn clamp(v: u32) -> u32 {\n    if (v > MAX) { return MAX; }\n    return v;\n}\n\ntest at_basic {\n    assert(at(1, 2).line == 1);\n}\n\ninvariant max_pos {\n    @compileAssert(MAX > 0);\n}\n";
+    assert(build(&s, text) == ST_OK);
+    assert(diag_count(&s) == 0);
+    assert(item_count(&s) == 10);
+    assert(use_count(&s) == 1);
+    assert(item_is(&s, text, 2, I_CONST, 1, 0, NONE, "NAMES"));
+    assert(item_is(&s, text, 5, I_FIELD, 0, 1, 3, "col"));
+    assert(item_is(&s, text, 6, I_FN, 3, 0, NONE, "at"));
+    assert(item_is(&s, text, 7, I_FN, 2, 0, NONE, "clamp"));
+    assert(item_is(&s, text, 9, I_INVARIANT, 2, 0, NONE, "max_pos"));
+}
+
+test use_rows_modules_names_and_groups {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module M;\nuse lsp::schema::Range;\nuse lsp::transport::{jw_byte, jw_str};\nuse a::b\nfn f() -> u32 { return 1; }\n";
+    assert(build(&s, text) == ST_OK);
+    assert(use_count(&s) == 4);
+    assert(std.mem.eql(u8, use_module(&s, text, 0), "lsp::schema"));
+    assert(std.mem.eql(u8, use_name(&s, text, 0), "Range"));
+    assert(std.mem.eql(u8, use_module(&s, text, 1), "lsp::transport"));
+    assert(std.mem.eql(u8, use_name(&s, text, 1), "jw_byte"));
+    assert(std.mem.eql(u8, use_module(&s, text, 2), "lsp::transport"));
+    assert(std.mem.eql(u8, use_name(&s, text, 2), "jw_str"));
+    assert(std.mem.eql(u8, use_module(&s, text, 3), "a"));
+    assert(std.mem.eql(u8, use_name(&s, text, 3), "b"));
+    assert(rng(use_range(&s, text, 0), 1, 0, 1, 23));
+    assert(rng(use_name_range(&s, text, 0), 1, 17, 1, 22));
+    assert(item_count(&s) == 2);
+}
+
+test use_without_semicolon_row {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module M;\nuse lsp::schema::Range;\nuse lsp::transport::{jw_byte, jw_str};\nuse a::b\nfn f() -> u32 { return 1; }\n";
+    assert(build(&s, text) == ST_OK);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_USE_NO_SEMI, 3, 7, 3, 8));
+    assert(msg_is(&s, 0, "use declaration should end with ';' after Ident ('b')"));
+    assert(diag_severity(&s, 0) == SEV_WARNING);
+    assert(diag_has_related(&s, 0));
+    assert(rng(diag_related_range(&s, text, 0), 3, 0, 3, 3));
+    assert(std.mem.eql(u8, diag_related_message(&s, 0), "use declaration starts here"));
+}
+
+test module_rule_missing_module_hint {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "fn f() -> u32 { return 1; }\n";
+    assert(build(&s, text) == ST_OK);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_NO_MODULE, 0, 0, 0, 2));
+    assert(msg_is(&s, 0, "file has no module declaration, first token is KwFn ('fn')"));
+    assert(diag_severity(&s, 0) == SEV_HINT);
+    assert(diag_lsp_severity(&s, 0) == 4);
+    assert(std.mem.eql(u8, diag_source(&s, 0), "t27"));
+    assert(build(&s, "") == ST_OK);
+    assert(diag_count(&s) == 0);
+    assert(build(&s, "// x\n") == ST_OK);
+    assert(diag_count(&s) == 0);
+    assert(token_count(&s) == 1);
+}
+
+// ============================================================================
+// Tests: FR-004, the snapshot against what the compiler prints for the same text
+// Each compiler line below was printed by `t27c check` for the text above it.
+// ============================================================================
+
+test fr4_c1_fn_without_body {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n\nfn f(a: u32) -> u32;\n";
+    assert(fr4(&s, text, "Error: Expected LBrace, got Semicolon (';') at line 3:20") == ING_DEDUPED);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_NO_BODY, 2, 19, 2, 20));
+    assert(msg_is(&s, 0, "Expected LBrace, got Semicolon (';')"));
+    assert(rng(diag_related_range(&s, text, 0), 2, 0, 2, 2));
+    assert(std.mem.eql(u8, diag_related_message(&s, 0), "fn declared here"));
+}
+
+test fr4_c2_unterminated_string {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n\nconst X : str = \"abc;\n";
+    assert(fr4(&s, text, "Error: unterminated string literal opened at line 3:17") == ING_DEDUPED);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_UNTERM_LITERAL, 2, 16, 2, 17));
+    assert(msg_is(&s, 0, "unterminated string literal opened at line 3:17"));
+}
+
+test fr4_c3_stray_semicolon_at_top {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n;\n";
+    assert(fr4(&s, text, "Error: parse error at module level near line 2: Unexpected token in expression: Semicolon (';') at line 2:1") == ING_DEDUPED);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_STRAY_SEMI, 1, 0, 1, 1));
+    assert(msg_is(&s, 0, "Unexpected token in expression: Semicolon (';')"));
+}
+
+test fr4_c4_semicolon_after_fn_body {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n\nfn f() -> u32 { return 1; };\n";
+    assert(fr4(&s, text, "Error: parse error at module level near line 3: Unexpected token in expression: Semicolon (';') at line 3:28") == ING_DEDUPED);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_STRAY_SEMI, 2, 27, 2, 28));
+}
+
+test fr4_c5_test_inside_a_block {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n\nfn f() -> u32 {\n    return 1;\n\ntest t1 { assert(1 == 1); }\n";
+    assert(fr4(&s, text, "Error: parse error in fn 'f' near line 6: Unexpected token in expression: KwTest ('test') at line 6:1") == ING_DEDUPED);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_DECL_IN_BLOCK, 5, 0, 5, 4));
+    assert(msg_is(&s, 0, "Unexpected token in expression: KwTest ('test')"));
+    assert(token_match(&s, 9) == 12);
+    assert(token_match(&s, 12) == NONE);
+    assert(item_count(&s) == 3);
+    assert(std.mem.eql(u8, item_name(&s, text, 2), "t1"));
+}
+
+test fr4_c6_semicolon_inside_parentheses {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n\nfn f() -> u32 {\n    return (1 + 2;\n}\n";
+    assert(fr4(&s, text, "Error: parse error in fn 'f' near line 4: Expected RParen, got Semicolon (';') at line 4:18") == ING_DEDUPED);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_SEMI_IN_PARENS, 3, 17, 3, 18));
+    assert(msg_is(&s, 0, "Expected RParen, got Semicolon (';')"));
+}
+
+test fr4_c7_unterminated_char {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n\nconst C : u8 = 'a;\n";
+    assert(fr4(&s, text, "Error: unterminated string literal opened at line 3:16") == ING_DEDUPED);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_UNTERM_LITERAL, 2, 15, 2, 16));
+    assert(msg_is(&s, 0, "unterminated string literal opened at line 3:16"));
+}
+
+test fr4_c8_dangling_pub {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n\nfn f() -> u32 { return 1; }\n\npub\n";
+    assert(fr4(&s, text, "Error: Unexpected top-level token: Eof ('') at line 6:1") == ING_DEDUPED);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_DANGLING_PUB, 4, 0, 5, 0));
+    assert(msg_is(&s, 0, "Unexpected top-level token: Eof ('')"));
+    assert(rng(diag_related_range(&s, text, 0), 4, 0, 4, 3));
+    assert(std.mem.eql(u8, diag_related_message(&s, 0), "pub without a declaration"));
+}
+
+test fr4_c9_wrong_closer_in_parameters {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n\nfn f(a: u32] -> u32 { return a; }\n";
+    assert(fr4(&s, text, "Error: Expected RParen, got Eof ('') at line 4:1") == ING_DEDUPED);
+    assert(diag_count(&s) == 3);
+    assert(diag_is(&s, 0, D_MISMATCH, 2, 11, 2, 12));
+    assert(msg_is(&s, 0, "Expected RParen, got RBracket (']')"));
+    assert(diag_is(&s, 1, D_UNCLOSED, 3, 0, 3, 0));
+    assert(msg_is(&s, 1, "Expected RParen, got Eof ('')"));
+    assert(diag_is(&s, 2, D_NO_BODY, 3, 0, 3, 0));
+    assert(msg_is(&s, 2, "Expected LBrace, got Eof ('')"));
+}
+
+test fr4_c10_block_never_closed {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n\nfn f() -> u32 { return 1;\n\nfn g() -> u32 { return 2; }\n";
+    assert(fr4(&s, text, "Error: Expected RBrace, got Eof ('') at line 6:1") == ING_DEDUPED);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_UNCLOSED, 5, 0, 5, 0));
+    assert(msg_is(&s, 0, "Expected RBrace, got Eof ('')"));
+    assert(diag_has_related(&s, 0));
+    assert(rng(diag_related_range(&s, text, 0), 2, 14, 2, 15));
+    assert(std.mem.eql(u8, diag_related_message(&s, 0), "block opened here"));
+}
+
+test fr4_negative_control_wrong_position_is_new {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n\nfn f(a: u32) -> u32;\n";
+    assert(fr4(&s, text, "Error: Expected LBrace, got Semicolon (';') at line 9:1") == ING_ADDED);
+    assert(diag_count(&s) == 2);
+    assert(diag_is(&s, 1, D_COMPILER, 8, 0, 8, 1));
+    assert(diag_severity(&s, 1) == SEV_ERROR);
+    assert(std.mem.eql(u8, diag_source(&s, 1), "t27c"));
+}
+
+test diag_row_carries_every_field {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module M;\nfn f() -> u32 { return [1, 2); }\n";
+    assert(build(&s, text) == ST_OK);
+    assert(diag_code(&s, 0) == D_MISMATCH);
+    assert(diag_severity(&s, 0) == SEV_ERROR);
+    assert(diag_lsp_severity(&s, 0) == 1);
+    assert(diag_source_id(&s, 0) == SRC_PARSE);
+    assert(std.mem.eql(u8, diag_source(&s, 0), "t27-parse"));
+    assert(diag_rule(&s, 0) == RULE_NONE);
+    assert(diag_has_related(&s, 0));
+    assert(rng(diag_range(&s, 0), 1, 28, 1, 29));
+    assert(msg_is(&s, 0, "Expected RBracket, got RParen (')')"));
+}
+
+// ============================================================================
+// Tests: compiler lines turned into rows (ingest)
+// ============================================================================
+
+test ingest_type_error_row {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n\nconst X = 1;\n";
+    assert(build(&s, text) == ST_OK);
+    assert(diag_count(&s) == 0);
+    assert(ingest_compiler_line(&s, "  - function 'g' expects 1 args, got 3 at line 5") == ING_ADDED);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_TYPE, 4, 0, 4, @as(usize, COL_EOL)));
+    assert(msg_is(&s, 0, "function 'g' expects 1 args, got 3"));
+    assert(diag_severity(&s, 0) == SEV_ERROR);
+    assert(diag_source_id(&s, 0) == SRC_TYPE);
+    assert(std.mem.eql(u8, diag_source(&s, 0), "t27c-check"));
+    assert(!diag_has_related(&s, 0));
+    assert(ingest_compiler_line(&s, "  - function 'g' expects 1 args, got 3 at line 5") == ING_DEDUPED);
+    assert(diag_count(&s) == 1);
+    assert(ingest_compiler_line(&s, "  - function 'g' expects 1 args, got 3 at line 7") == ING_ADDED);
+    assert(diag_count(&s) == 2);
+}
+
+test ingest_lint_row_and_rule {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n\nconst X = 1;\n";
+    assert(build(&s, text) == ST_OK);
+    assert(ingest_compiler_line(&s, "WARN: fn 'g' has no test or invariant") == ING_ADDED);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_LINT, 0, 0, 0, 0));
+    assert(msg_is(&s, 0, "fn 'g' has no test or invariant"));
+    assert(diag_severity(&s, 0) == SEV_WARNING);
+    assert(diag_lsp_severity(&s, 0) == 2);
+    assert(std.mem.eql(u8, diag_source(&s, 0), "t27c-lint"));
+    assert(diag_rule(&s, 0) == RULE_NO_TEST);
+    assert(ingest_compiler_line(&s, "WARN: fn 'g' has no test or invariant") == ING_DEDUPED);
+    assert(diag_count(&s) == 1);
+    assert(ingest_compiler_line(&s, "WARN: something else") == ING_ADDED);
+    assert(diag_count(&s) == 2);
+    assert(diag_rule(&s, 1) == RULE_NONE);
+    assert(msg_is(&s, 1, "something else"));
+}
+
+test ingest_parse_error_wrapper_is_stripped {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n\nconst X = 1;\n";
+    assert(build(&s, text) == ST_OK);
+    assert(ingest_compiler_line(&s, "Error: parse error at module level near line 2: Unexpected token in expression: Semicolon (';') at line 2:1") == ING_ADDED);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_COMPILER, 1, 0, 1, 1));
+    assert(msg_is(&s, 0, "Unexpected token in expression: Semicolon (';')"));
+    assert(diag_severity(&s, 0) == SEV_ERROR);
+    assert(diag_source_id(&s, 0) == SRC_COMPILER);
+    assert(std.mem.eql(u8, diag_source(&s, 0), "t27c"));
+}
+
+test ingest_error_without_a_position {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n\nconst X = 1;\n";
+    assert(build(&s, text) == ST_OK);
+    assert(ingest_compiler_line(&s, "Error: file not found\x0d\x0a") == ING_ADDED);
+    assert(diag_count(&s) == 1);
+    assert(diag_is(&s, 0, D_COMPILER, 0, 0, 0, 0));
+    assert(msg_is(&s, 0, "file not found"));
+}
+
+test ingest_unterminated_literal_keeps_its_position_text {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n\nconst X = 1;\n";
+    assert(build(&s, text) == ST_OK);
+    assert(ingest_compiler_line(&s, "Error: unterminated string literal opened at line 3:17") == ING_ADDED);
+    assert(diag_is(&s, 0, D_COMPILER, 2, 16, 2, 17));
+    assert(msg_is(&s, 0, "unterminated string literal opened at line 3:17"));
+}
+
+test ingest_ignores_other_lines {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n\nconst X = 1;\n";
+    assert(build(&s, text) == ST_OK);
+    assert(ingest_compiler_line(&s, "hello") == ING_IGNORED);
+    assert(ingest_compiler_line(&s, "Error: ") == ING_IGNORED);
+    assert(ingest_compiler_line(&s, "") == ING_IGNORED);
+    assert(ingest_compiler_line(&s, "Typecheck OK (0 errors, 0 warnings)") == ING_IGNORED);
+    assert(ingest_compiler_line(&s, "WARN: ") == ING_IGNORED);
+    assert(diag_count(&s) == 0);
+}
+
+test ingest_into_unfinished_snapshot_is_ignored {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n\nconst X = 1;\n";
+    assert(build_cancel(&s, text, 3) == ST_CANCELLED);
+    assert(ingest_compiler_line(&s, "WARN: fn 'g' has no test or invariant") == ING_IGNORED);
+    assert(diag_count(&s) == 0);
+    snapshot_reset(&s, 1, 1);
+    assert(ingest_compiler_line(&s, "WARN: fn 'g' has no test or invariant") == ING_IGNORED);
+    assert(diag_count(&s) == 0);
+}
+
+test ingest_whole_compiler_output {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module S;\n\nfn f(a: u32) -> u32;\n";
+    assert(build(&s, text) == ST_OK);
+    assert(diag_count(&s) == 1);
+    const out : []const u8 = "Error: Expected LBrace, got Semicolon (';') at line 3:20\n  - function 'g' expects 1 args, got 3 at line 2\nWARN: fn 'g' has no test or invariant\nTypecheck OK\n";
+    assert(ingest_compiler_output(&s, out) == 2);
+    assert(diag_count(&s) == 3);
+    assert(find_diag(&s, D_LINT) == 0);
+    assert(find_diag(&s, D_TYPE) == 1);
+    assert(find_diag(&s, D_NO_BODY) == 2);
+    assert(count_code(&s, D_COMPILER) == 0);
+}
+
+test ingest_into_truncated_snapshot_until_full {
+    var s : Snapshot = undefined;
+    assert(build_overflow(&s) == ST_TRUNCATED);
+    assert(diag_count(&s) == 250);
+    assert(ingest_type_at(&s, 1) == ING_ADDED);
+    assert(ingest_type_at(&s, 2) == ING_ADDED);
+    assert(ingest_type_at(&s, 3) == ING_ADDED);
+    assert(ingest_type_at(&s, 4) == ING_ADDED);
+    assert(ingest_type_at(&s, 5) == ING_ADDED);
+    assert(ingest_type_at(&s, 6) == ING_ADDED);
+    assert(diag_count(&s) == 256);
+    assert(ingest_type_at(&s, 7) == ING_DROPPED);
+    assert(diag_count(&s) == 256);
+    assert(ingest_type_at(&s, 6) == ING_DEDUPED);
+}
+
+// ============================================================================
+// Tests: determinism, reuse, currency
+// ============================================================================
+
+test determinism_same_text_same_snapshot {
+    var a : Snapshot = undefined;
+    var b : Snapshot = undefined;
+    const text : []const u8 = "module S;\n\nfn f(a: u32] -> u32 { return a; }\n";
+    assert(build(&a, text) == ST_OK);
+    assert(build_cancel(&b, text, 0) == ST_OK);
+    assert(same_snapshots(&a, &b));
+    assert(snapshot_hash(&a) == snapshot_hash(&b));
+    assert(snapshot_uri(&a) == 7);
+    assert(snapshot_uri(&b) == 9);
+    assert(diag_count(&a) == 3);
+    assert(build(&b, "module T;\n") == ST_OK);
+    assert(!same_snapshots(&a, &b));
+}
+
+test determinism_reuse_leaves_no_residue {
+    var a : Snapshot = undefined;
+    var b : Snapshot = undefined;
+    const small : []const u8 = "module S;\nfn f() -> u32 { return 1; }\n";
+    assert(build(&b, OUTLINE_TEXT) == ST_OK);
+    assert(item_count(&b) == 13);
+    assert(build(&b, "module S;\n}\n") == ST_OK);
+    assert(diag_count(&b) == 1);
+    assert(build(&b, small) == ST_OK);
+    assert(build(&a, small) == ST_OK);
+    assert(same_snapshots(&a, &b));
+    assert(item_count(&b) == 2);
+    assert(use_count(&b) == 0);
+    assert(diag_count(&b) == 0);
+}
+
+test currency_follows_version_and_status {
+    var s : Snapshot = undefined;
+    assert(build(&s, "module M;\n") == ST_OK);
+    assert(snapshot_uri(&s) == 7);
+    assert(snapshot_version(&s) == 3);
+    assert(is_current(&s, 3));
+    assert(!is_current(&s, 4));
+    assert(!is_current(&s, 2));
+    snapshot_reset(&s, 7, 4);
+    assert(snapshot_status(&s) == ST_EMPTY);
+    assert(!is_current(&s, 4));
+    assert(build_cancel(&s, "module M;\n", 2) == ST_CANCELLED);
+    assert(!is_current(&s, 5));
+}
+
+test currency_truncated_snapshot_is_still_current {
+    var s : Snapshot = undefined;
+    assert(build_overflow(&s) == ST_TRUNCATED);
+    assert(snapshot_status(&s) == ST_TRUNCATED);
+    assert(is_current(&s, 3));
+    assert(!is_current(&s, 4));
+}
+
+test text_hash_and_match {
+    var s : Snapshot = undefined;
+    assert(text_hash_of("") == 7);
+    assert(text_hash_of("a") == 1015);
+    assert(text_hash_of("ab") == 133064);
+    assert(build(&s, "module M;\n") == ST_OK);
+    assert(snapshot_hash(&s) == text_hash_of("module M;\n"));
+    assert(text_matches(&s, "module M;\n"));
+    assert(!text_matches(&s, "module N;\n"));
+    assert(!text_matches(&s, "module M;"));
+    assert(snapshot_line_count(&s) == 2);
+}
+
+// ============================================================================
+// Tests: cancellation
+// ============================================================================
+
+fn cancelled_ok(s: *Snapshot, text: []const u8, after: u32) -> bool {
+    if (build_cancel(s, text, after) != ST_CANCELLED) { return false; }
+    if (snapshot_status(s) != ST_CANCELLED or snapshot_flags(s) != 0) { return false; }
+    if (token_count(s) != 0 or item_count(s) != 0 or use_count(s) != 0 or diag_count(s) != 0) { return false; }
+    if (snapshot_uri(s) != 9 or snapshot_version(s) != 5) { return false; }
+    return !is_current(s, 5);
+}
+
+test cancel_at_each_checkpoint_gives_an_empty_snapshot {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module M;\nfn f() -> u32 { return 1; }\n}\n";
+    assert(cancelled_ok(&s, text, 1));
+    assert(cancelled_ok(&s, text, 2));
+    assert(cancelled_ok(&s, text, 3));
+    assert(cancelled_ok(&s, text, 4));
+    assert(cancelled_ok(&s, text, 5));
+}
+
+test cancel_after_the_last_checkpoint_finishes {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module M;\nfn f() -> u32 { return 1; }\n}\n";
+    assert(build_cancel(&s, text, 6) == ST_OK);
+    assert(diag_count(&s) == 1);
+    assert(is_current(&s, 5));
+}
+
+test cancel_flag_set_before_the_build {
+    var s : Snapshot = undefined;
+    var c : CancelToken = undefined;
+    cancel_token_init(&c, 0);
+    cancel_request(&c);
+    assert(snapshot_build(&s, 4, 8, "module M;\n", &c) == ST_CANCELLED);
+    assert(c.polls == 1);
+    assert(c.cancelled);
+    assert(snapshot_uri(&s) == 4);
+    assert(snapshot_version(&s) == 8);
+    assert(token_count(&s) == 0);
+}
+
+test cancel_polls_between_passes {
+    var s : Snapshot = undefined;
+    var c : CancelToken = undefined;
+    cancel_token_init(&c, 0);
+    assert(snapshot_build(&s, 4, 8, "module M;\n", &c) == ST_OK);
+    assert(c.polls == 5);
+    assert(!c.cancelled);
+    cancel_token_init(&c, 3);
+    assert(snapshot_build(&s, 4, 9, "module M;\n", &c) == ST_CANCELLED);
+    assert(c.polls == 3);
+    assert(c.cancelled);
+}
+
+test cancelled_snapshot_can_be_rebuilt {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module M;\nfn f() -> u32 { return 1; }\n";
+    assert(build_cancel(&s, text, 3) == ST_CANCELLED);
+    assert(build_cancel(&s, text, 0) == ST_OK);
+    assert(is_current(&s, 5));
+    assert(item_count(&s) == 2);
+    assert(diag_count(&s) == 0);
+}
+
+// ============================================================================
+// Tests: fixed capacities
+// ============================================================================
+
+test overflow_rows_are_counted {
+    var s : Snapshot = undefined;
+    assert(build_overflow(&s) == ST_TRUNCATED);
+    assert(snapshot_flags(&s) == FL_DIAGS);
+    assert(diag_count(&s) == 250);
+    assert(diag_dropped(&s) == 52);
+    assert(count_code(&s, D_STRAY_CLOSER) == 248);
+    assert(count_code(&s, D_NO_MODULE) == 1);
+    assert(count_code(&s, D_TRUNCATED) == 1);
+    assert(diag_is(&s, 249, D_TRUNCATED, 300, 0, 300, 0));
+    assert(msg_is(&s, 249, "analysis limit reached: diagnostics table capacity of 256 exceeded, the rest of the document is not fully analysed"));
+    assert(diag_severity(&s, 249) == SEV_INFO);
+    assert(diag_lsp_severity(&s, 249) == 3);
+}
+
+test overflow_tokens_are_counted {
+    var s : Snapshot = undefined;
+    var buf : [40000]u8 = undefined;
+    const n : u32 = fill_pat(buf[0 .. 40000], 20000, "a ");
+    assert(n == 40000);
+    assert(build(&s, buf[0 .. n]) == ST_TRUNCATED);
+    assert(snapshot_flags(&s) == FL_TOKENS);
+    assert(token_count(&s) == MAX_TOKENS);
+    assert(token_kind(&s, MAX_TOKENS - 1) == K_IDENT);
+    assert(token_kind(&s, MAX_TOKENS) == K_NONE);
+    assert(diag_count(&s) == 2);
+    assert(diag_code(&s, 0) == D_NO_MODULE);
+    assert(diag_is(&s, 1, D_TRUNCATED, 0, 40000, 0, 40000));
+    assert(msg_is(&s, 1, "analysis limit reached: token table capacity of 16384 exceeded, the rest of the document is not fully analysed"));
+}
+
+test overflow_nesting_depth {
+    var s : Snapshot = undefined;
+    var buf : [128]u8 = undefined;
+    const n : u32 = fill_pat(buf[0 .. 128], 70, "{");
+    assert(n == 70);
+    assert(build(&s, buf[0 .. n]) == ST_TRUNCATED);
+    assert(snapshot_flags(&s) == FL_DEPTH);
+    assert(diag_count(&s) == 2);
+    assert(diag_code(&s, 0) == D_NO_MODULE);
+    assert(diag_is(&s, 1, D_TRUNCATED, 0, 70, 0, 70));
+    assert(msg_is(&s, 1, "analysis limit reached: bracket nesting capacity of 64 exceeded, the rest of the document is not fully analysed"));
+}
+
+// ============================================================================
+// Tests: mappings and accessors
+// ============================================================================
+
+test severity_wire_values {
+    assert(lsp_severity(SEV_ERROR) == 1);
+    assert(lsp_severity(SEV_WARNING) == 2);
+    assert(lsp_severity(SEV_INFO) == 3);
+    assert(lsp_severity(SEV_HINT) == 4);
+    assert(sev_of(D_UNTERM_LITERAL) == SEV_ERROR);
+    assert(sev_of(D_UNTERM_COMMENT) == SEV_WARNING);
+    assert(sev_of(D_UNKNOWN_CHAR) == SEV_WARNING);
+    assert(sev_of(D_UNCLOSED) == SEV_ERROR);
+    assert(sev_of(D_STRAY_CLOSER) == SEV_WARNING);
+    assert(sev_of(D_USE_NO_SEMI) == SEV_WARNING);
+    assert(sev_of(D_NO_MODULE) == SEV_HINT);
+    assert(sev_of(D_TRUNCATED) == SEV_INFO);
+    assert(sev_of(D_TYPE) == SEV_ERROR);
+    assert(sev_of(D_LINT) == SEV_WARNING);
+}
+
+test source_names_and_codes {
+    assert(std.mem.eql(u8, source_name(SRC_ANALYSIS), "t27"));
+    assert(std.mem.eql(u8, source_name(SRC_LEX), "t27-lex"));
+    assert(std.mem.eql(u8, source_name(SRC_PARSE), "t27-parse"));
+    assert(std.mem.eql(u8, source_name(SRC_TYPE), "t27c-check"));
+    assert(std.mem.eql(u8, source_name(SRC_LINT), "t27c-lint"));
+    assert(std.mem.eql(u8, source_name(SRC_COMPILER), "t27c"));
+    assert(std.mem.eql(u8, source_name(99), "t27"));
+    assert(src_of(D_UNTERM_LITERAL) == SRC_LEX);
+    assert(src_of(D_UNKNOWN_CHAR) == SRC_LEX);
+    assert(src_of(D_UNCLOSED) == SRC_PARSE);
+    assert(src_of(D_SEMI_IN_PARENS) == SRC_PARSE);
+    assert(src_of(D_NO_MODULE) == SRC_ANALYSIS);
+    assert(src_of(D_TRUNCATED) == SRC_ANALYSIS);
+    assert(src_of(D_TYPE) == SRC_TYPE);
+    assert(src_of(D_LINT) == SRC_LINT);
+    assert(src_of(D_COMPILER) == SRC_COMPILER);
+}
+
+test accessors_out_of_range_are_neutral {
+    var s : Snapshot = undefined;
+    const text : []const u8 = "module M;\n";
+    assert(build(&s, text) == ST_OK);
+    assert(token_kind(&s, 999) == K_NONE);
+    assert(token_sub(&s, 999) == 0);
+    assert(token_match(&s, 999) == NONE);
+    assert(token_text(&s, text, 999).len == 0);
+    assert(rng(token_range(&s, text, 999), 0, 0, 0, 0));
+    assert(item_kind(&s, 99) == 0);
+    assert(item_parent(&s, 99) == NONE);
+    assert(item_name(&s, text, 99).len == 0);
+    assert(rng(item_range(&s, text, 99), 0, 0, 0, 0));
+    assert(use_module(&s, text, 5).len == 0);
+    assert(use_name(&s, text, 5).len == 0);
+    assert(rng(use_range(&s, text, 5), 0, 0, 0, 0));
+    assert(diag_code(&s, 9) == 0);
+    assert(diag_message(&s, 9).len == 0);
+    assert(diag_rule(&s, 9) == RULE_NONE);
+    assert(!diag_has_related(&s, 9));
+    assert(rng(diag_range(&s, 9), 0, 0, 0, 0));
+}
+
+invariant capacities_are_fixed {
+    // The tables are fixed-size, the reserves are smaller than the tables, and the ids are distinct.
+    @compileAssert(MAX_TOKENS == 16384);
+    @compileAssert(MAX_DIAGS == 256);
+    @compileAssert(DIAG_RESERVE < MAX_DIAGS);
+    @compileAssert(POOL_RESERVE < POOL_CAP);
+    @compileAssert(D_UNCLOSED != D_MISMATCH);
+    @compileAssert(ST_OK != ST_TRUNCATED);
+}
+
+invariant severity_numbering_matches_schema {
+    // schema.t27 numbers severities hint 0 .. error 3.
+    @compileAssert(SEV_HINT == 0);
+    @compileAssert(SEV_ERROR == 3);
+}
