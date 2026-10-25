@@ -1441,10 +1441,9 @@ pub fn data_section(out: &mut [u8], at: usize, count: u32, entries_joined: &[u8]
         return at;
     }
     let mut body_len: u64 = ((uleb_len((count as u64)) + entries_joined.len()) as u64);
-    let mut hl: usize = uleb_len(body_len);
     out[(at) as usize] = SEC_DATA;
     let mut k: usize = uleb(out, (at + 1), body_len);
-    let mut n: usize = vec_prefix(out, ((at + 1) + hl), count);
+    let mut n: usize = vec_prefix(out, k, count);
     let mut i: usize = 0;
     while (i < entries_joined.len()) {
         out[(n) as usize] = entries_joined[(i) as usize];
