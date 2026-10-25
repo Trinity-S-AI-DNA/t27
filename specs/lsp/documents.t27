@@ -4,10 +4,14 @@
 ; Per URI the store keeps languageId, version, text and a line-start index; it handles
 ; didOpen, didChange (full and incremental), willSave, willSaveWaitUntil, didSave and
 ; didClose, and answers "is this result still current" with ContentModified (-32801).
-; Memory model: t27c has no allocator, so every buffer is a static array with a named
+; Memory model: t27c has no allocator, so every buffer is a fixed array with a named
 ; capacity (MAX_DOCS, DOC_CAP, MAX_LINES, URI_CAP, LANG_CAP). A request that does not fit
 ; is refused with a status code and the stored text is left exactly as it was.
-; Call docs_reset() once at server start. Position/Range come from lsp::schema.
+; The store is a struct (DocStore) that the CALLER owns: `use` does not splice a module's
+; own module-level `var`, so state kept here could not be reached from an importer.
+; Declare one `var store : DocStore = undefined;` in the importing module, call
+; docs_reset(&store) once at server start, and pass &store first to every call.
+; Position/Range come from lsp::schema.
 ; phi^2 + 1/phi^2 = 3 | TRINITY
 
 module LspDocuments;
@@ -15,6 +19,7 @@ module LspDocuments;
 use lsp::schema::Position;
 use lsp::schema::Range;
 use lsp::schema::range_create;
+use lsp::transport::TR_CONTENT_MODIFIED;
 
 // ============================================================================
 // Capacities, encodings and status codes
@@ -53,55 +58,66 @@ pub const DOC_ERR_NO_TX : u32 = 11;
 pub const DOC_OK_RESYNCED : u32 = 16;
 
 /// JSON-RPC error code for a result computed against an older document
-/// (kept here until the transport module exports the shared constant)
-pub const CONTENT_MODIFIED : i32 = -32801;
+/// (the one constant lives in lsp::transport; this is its name in this module)
+pub const CONTENT_MODIFIED : i32 = TR_CONTENT_MODIFIED;
 
 // ============================================================================
-// Static state
+// The store: owned by the caller
 // ============================================================================
 
-var D_USED : [MAX_DOCS]bool = undefined;
-var D_VERSION : [MAX_DOCS]i32 = undefined;
-var D_SAVED : [MAX_DOCS]i32 = undefined;
-var D_REV : [MAX_DOCS]u32 = undefined;
-var D_LEN : [MAX_DOCS]u32 = undefined;
-var D_LINES : [MAX_DOCS]u32 = undefined;
-var D_URI_LEN : [MAX_DOCS]u32 = undefined;
-var D_LANG_LEN : [MAX_DOCS]u32 = undefined;
-var D_URI : [MAX_DOCS * URI_CAP]u8 = undefined;
-var D_LANG : [MAX_DOCS * LANG_CAP]u8 = undefined;
-var D_TEXT : [MAX_DOCS * DOC_CAP]u8 = undefined;
-var D_STARTS : [MAX_DOCS * MAX_LINES]u32 = undefined;
-
-var ENCODING : u32 = 0;
-var REV_COUNTER : u32 = 0;
-
-/// The change transaction: a backup of the document being edited, so that any failing
-/// edit restores the text and the line index exactly as they were at doc_change_begin.
-var TX_SLOT : i32 = -1;
-var TX_VERSION : i32 = 0;
-var TX_LEN : u32 = 0;
-var TX_LINES : u32 = 0;
-var TX_TEXT : [DOC_CAP]u8 = undefined;
-var TX_STARTS : [MAX_LINES]u32 = undefined;
+/// Everything the store knows. The caller declares one (about 740 KB, so a module-level
+/// `var` is the safe place), calls docs_reset(&store) once, and passes `&store` as the
+/// first argument of every call below. Nothing lives at module level, which is what makes
+/// the store usable by an importer: `use` does not splice a module's own `var`.
+/// A returned slice aliases the store and is valid until the next call that changes it.
+pub struct DocStore {
+    /// slot table: one entry per open document
+    d_used : [MAX_DOCS]bool,
+    d_version : [MAX_DOCS]i32,
+    d_saved : [MAX_DOCS]i32,
+    d_rev : [MAX_DOCS]u32,
+    d_len : [MAX_DOCS]u32,
+    d_lines : [MAX_DOCS]u32,
+    d_uri_len : [MAX_DOCS]u32,
+    d_lang_len : [MAX_DOCS]u32,
+    /// per-slot buffers, slot k at [k * CAP, (k + 1) * CAP)
+    d_uri : [MAX_DOCS * URI_CAP]u8,
+    d_lang : [MAX_DOCS * LANG_CAP]u8,
+    d_text : [MAX_DOCS * DOC_CAP]u8,
+    d_starts : [MAX_DOCS * MAX_LINES]u32,
+    /// negotiated position encoding (ENC_*) and the revision stamp counter
+    encoding : u32,
+    rev_counter : u32,
+    /// the change transaction: a backup of the document being edited, so that any failing
+    /// edit restores the text and the line index exactly as they were at doc_change_begin
+    tx_slot : i32,
+    tx_version : i32,
+    tx_len : u32,
+    tx_lines : u32,
+    tx_text : [DOC_CAP]u8,
+    tx_starts : [MAX_LINES]u32,
+}
 
 /// Reset the whole store: no document open, encoding utf-16, no transaction.
-pub fn docs_reset() -> void {
+pub fn docs_reset(s: *DocStore) -> void {
     var i : u32 = 0;
     while (i < MAX_DOCS) {
-        D_USED[i as usize] = false;
-        D_VERSION[i as usize] = 0;
-        D_SAVED[i as usize] = -1;
-        D_REV[i as usize] = 0;
-        D_LEN[i as usize] = 0;
-        D_LINES[i as usize] = 1;
-        D_URI_LEN[i as usize] = 0;
-        D_LANG_LEN[i as usize] = 0;
+        s.d_used[i as usize] = false;
+        s.d_version[i as usize] = 0;
+        s.d_saved[i as usize] = -1;
+        s.d_rev[i as usize] = 0;
+        s.d_len[i as usize] = 0;
+        s.d_lines[i as usize] = 1;
+        s.d_uri_len[i as usize] = 0;
+        s.d_lang_len[i as usize] = 0;
         i = i + 1;
     }
-    ENCODING = ENC_UTF16;
-    REV_COUNTER = 0;
-    TX_SLOT = -1;
+    s.encoding = ENC_UTF16;
+    s.rev_counter = 0;
+    s.tx_slot = -1;
+    s.tx_version = 0;
+    s.tx_len = 0;
+    s.tx_lines = 0;
 }
 
 // ============================================================================
@@ -117,14 +133,14 @@ pub fn encoding_from_name(name: []const u8) -> i32 {
 }
 
 /// Set the encoding negotiated by the lifecycle module (applies to all documents).
-pub fn docs_set_encoding(enc: u32) -> u32 {
+pub fn docs_set_encoding(s: *DocStore, enc: u32) -> u32 {
     if (enc > ENC_UTF32) { return DOC_ERR_ENCODING; }
-    ENCODING = enc;
+    s.encoding = enc;
     return DOC_OK;
 }
 
-pub fn docs_encoding() -> u32 {
-    return ENCODING;
+pub fn docs_encoding(s: *DocStore) -> u32 {
+    return s.encoding;
 }
 
 // ============================================================================
@@ -173,9 +189,9 @@ fn clamp32(v: usize) -> u32 {
 // Slot level: text, line index, positions
 // ============================================================================
 
-fn slot_text(slot: u32) -> []const u8 {
+fn slot_text(s: *DocStore, slot: u32) -> []const u8 {
     const a = slot * DOC_CAP;
-    return D_TEXT[a as usize..(a + D_LEN[slot as usize]) as usize];
+    return s.d_text[a as usize..(a + s.d_len[slot as usize]) as usize];
 }
 
 fn put_bytes(dst: []u8, src: []const u8) -> void {
@@ -188,11 +204,11 @@ fn put_bytes(dst: []u8, src: []const u8) -> void {
 
 /// Rebuild the line-start index of a slot from its text. Lines end at \n, \r\n or a
 /// lone \r; a final terminator leaves an empty last line. False if MAX_LINES is exceeded.
-fn index_rebuild(slot: u32) -> bool {
-    const t = slot_text(slot);
+fn index_rebuild(s: *DocStore, slot: u32) -> bool {
+    const t = slot_text(s, slot);
     const n = t.len as u32;
     const sb = slot * MAX_LINES;
-    D_STARTS[sb as usize] = 0;
+    s.d_starts[sb as usize] = 0;
     var lines : u32 = 1;
     var i : u32 = 0;
     while (i < n) {
@@ -206,42 +222,42 @@ fn index_rebuild(slot: u32) -> bool {
         }
         if (next > 0) {
             if (lines >= MAX_LINES) { return false; }
-            D_STARTS[(sb + lines) as usize] = next;
+            s.d_starts[(sb + lines) as usize] = next;
             lines = lines + 1;
             i = next;
         } else {
             i = i + 1;
         }
     }
-    D_LINES[slot as usize] = lines;
+    s.d_lines[slot as usize] = lines;
     return true;
 }
 
 /// Byte offset where `line` starts; a line past the last one gives the end of the text.
-fn slot_line_start(slot: u32, line: u32) -> u32 {
-    if (line >= D_LINES[slot as usize]) { return D_LEN[slot as usize]; }
-    return D_STARTS[(slot * MAX_LINES + line) as usize];
+fn slot_line_start(s: *DocStore, slot: u32, line: u32) -> u32 {
+    if (line >= s.d_lines[slot as usize]) { return s.d_len[slot as usize]; }
+    return s.d_starts[(slot * MAX_LINES + line) as usize];
 }
 
 /// Byte offset where the content of `line` ends, before its terminator.
-fn slot_line_end(slot: u32, line: u32) -> u32 {
-    const total = D_LINES[slot as usize];
-    if (line + 1 >= total) { return D_LEN[slot as usize]; }
-    const s = D_STARTS[(slot * MAX_LINES + line) as usize];
-    const nx = D_STARTS[(slot * MAX_LINES + line + 1) as usize];
-    const t = slot_text(slot);
-    if (t[(nx - 1) as usize] == 10 and nx >= s + 2 and t[(nx - 2) as usize] == 13) { return nx - 2; }
+fn slot_line_end(s: *DocStore, slot: u32, line: u32) -> u32 {
+    const total = s.d_lines[slot as usize];
+    if (line + 1 >= total) { return s.d_len[slot as usize]; }
+    const st = s.d_starts[(slot * MAX_LINES + line) as usize];
+    const nx = s.d_starts[(slot * MAX_LINES + line + 1) as usize];
+    const t = slot_text(s, slot);
+    if (t[(nx - 1) as usize] == 10 and nx >= st + 2 and t[(nx - 2) as usize] == 13) { return nx - 2; }
     return nx - 1;
 }
 
 /// Byte offset of (line, character), character counted in `enc`. A character past the
 /// end of the line gives the end of the line; a line past the end gives the end of the
 /// text; a character that points into the middle of a code point rounds down to its start.
-fn slot_offset_at(slot: u32, line: u32, character: u32, enc: u32) -> u32 {
-    if (line >= D_LINES[slot as usize]) { return D_LEN[slot as usize]; }
-    const t = slot_text(slot);
-    const stop = slot_line_end(slot, line);
-    var i = slot_line_start(slot, line);
+fn slot_offset_at(s: *DocStore, slot: u32, line: u32, character: u32, enc: u32) -> u32 {
+    if (line >= s.d_lines[slot as usize]) { return s.d_len[slot as usize]; }
+    const t = slot_text(s, slot);
+    const stop = slot_line_end(s, slot, line);
+    var i = slot_line_start(s, slot, line);
     var u : u32 = 0;
     var go : bool = true;
     while (go and i < stop) {
@@ -260,24 +276,24 @@ fn slot_offset_at(slot: u32, line: u32, character: u32, enc: u32) -> u32 {
 /// Position of a byte offset, character counted in `enc`. An offset past the end of the
 /// text clamps to the end; an offset inside the terminator clamps to the line end; an
 /// offset inside a code point rounds down to its start.
-fn slot_position_at(slot: u32, offset: u32, enc: u32) -> Position {
+fn slot_position_at(s: *DocStore, slot: u32, offset: u32, enc: u32) -> Position {
     var off = offset;
-    if (off > D_LEN[slot as usize]) { off = D_LEN[slot as usize]; }
+    if (off > s.d_len[slot as usize]) { off = s.d_len[slot as usize]; }
     var lo : u32 = 0;
-    var hi : u32 = D_LINES[slot as usize];
+    var hi : u32 = s.d_lines[slot as usize];
     while (hi - lo > 1) {
         const mid = lo + (hi - lo) / 2;
-        if (D_STARTS[(slot * MAX_LINES + mid) as usize] <= off) {
+        if (s.d_starts[(slot * MAX_LINES + mid) as usize] <= off) {
             lo = mid;
         } else {
             hi = mid;
         }
     }
     var lim = off;
-    const stop = slot_line_end(slot, lo);
+    const stop = slot_line_end(s, slot, lo);
     if (lim > stop) { lim = stop; }
-    const t = slot_text(slot);
-    var i = slot_line_start(slot, lo);
+    const t = slot_text(s, slot);
+    var i = slot_line_start(s, slot, lo);
     var u : u32 = 0;
     var go : bool = true;
     while (go and i < lim) {
@@ -292,49 +308,49 @@ fn slot_position_at(slot: u32, offset: u32, enc: u32) -> Position {
     return Position{ .line = lo as usize, .character = u as usize };
 }
 
-fn slot_convert(slot: u32, p: Position, from_enc: u32, to_enc: u32) -> Position {
-    const off = slot_offset_at(slot, clamp32(p.line), clamp32(p.character), from_enc);
-    return slot_position_at(slot, off, to_enc);
+fn slot_convert(s: *DocStore, slot: u32, p: Position, from_enc: u32, to_enc: u32) -> Position {
+    const off = slot_offset_at(s, slot, clamp32(p.line), clamp32(p.character), from_enc);
+    return slot_position_at(s, slot, off, to_enc);
 }
 
 // ============================================================================
 // Lookup
 // ============================================================================
 
-fn slot_uri_eq(slot: u32, uri: []const u8) -> bool {
-    if (D_URI_LEN[slot as usize] != (uri.len as u32)) { return false; }
+fn slot_uri_eq(s: *DocStore, slot: u32, uri: []const u8) -> bool {
+    if (s.d_uri_len[slot as usize] != (uri.len as u32)) { return false; }
     const a = slot * URI_CAP;
-    return std.mem.eql(u8, D_URI[a as usize..(a + D_URI_LEN[slot as usize]) as usize], uri);
+    return std.mem.eql(u8, s.d_uri[a as usize..(a + s.d_uri_len[slot as usize]) as usize], uri);
 }
 
-fn free_slot() -> i32 {
+fn free_slot(s: *DocStore) -> i32 {
     var i : u32 = 0;
     while (i < MAX_DOCS) {
-        if (!D_USED[i as usize]) { return i as i32; }
+        if (!s.d_used[i as usize]) { return i as i32; }
         i = i + 1;
     }
     return -1;
 }
 
 /// Slot of an open URI, or -1.
-pub fn doc_find(uri: []const u8) -> i32 {
+pub fn doc_find(s: *DocStore, uri: []const u8) -> i32 {
     var i : u32 = 0;
     while (i < MAX_DOCS) {
-        if (D_USED[i as usize] and slot_uri_eq(i, uri)) { return i as i32; }
+        if (s.d_used[i as usize] and slot_uri_eq(s, i, uri)) { return i as i32; }
         i = i + 1;
     }
     return -1;
 }
 
-pub fn doc_is_open(uri: []const u8) -> bool {
-    return doc_find(uri) >= 0;
+pub fn doc_is_open(s: *DocStore, uri: []const u8) -> bool {
+    return doc_find(s, uri) >= 0;
 }
 
-pub fn doc_open_count() -> u32 {
+pub fn doc_open_count(s: *DocStore) -> u32 {
     var n : u32 = 0;
     var i : u32 = 0;
     while (i < MAX_DOCS) {
-        if (D_USED[i as usize]) { n = n + 1; }
+        if (s.d_used[i as usize]) { n = n + 1; }
         i = i + 1;
     }
     return n;
@@ -345,45 +361,45 @@ pub fn doc_open_count() -> u32 {
 // ============================================================================
 
 /// didOpen: store languageId, version and text under the URI and index the lines.
-pub fn doc_open(uri: []const u8, language_id: []const u8, version: i32, text: []const u8) -> u32 {
+pub fn doc_open(s: *DocStore, uri: []const u8, language_id: []const u8, version: i32, text: []const u8) -> u32 {
     if (uri.len == 0 or uri.len > URI_CAP) { return DOC_ERR_BAD_URI; }
     if (language_id.len > LANG_CAP) { return DOC_ERR_BAD_LANGUAGE; }
     if (version < 0) { return DOC_ERR_VERSION; }
-    if (doc_find(uri) >= 0) { return DOC_ERR_ALREADY_OPEN; }
+    if (doc_find(s, uri) >= 0) { return DOC_ERR_ALREADY_OPEN; }
     if (text.len > DOC_CAP) { return DOC_ERR_TOO_LARGE; }
-    const found = free_slot();
+    const found = free_slot(s);
     if (found < 0) { return DOC_ERR_STORE_FULL; }
-    const s = found as u32;
-    put_bytes(D_TEXT[(s * DOC_CAP) as usize..((s + 1) * DOC_CAP) as usize], text);
-    D_LEN[s as usize] = text.len as u32;
-    if (!index_rebuild(s)) {
-        D_LEN[s as usize] = 0;
-        D_LINES[s as usize] = 1;
+    const k = found as u32;
+    put_bytes(s.d_text[(k * DOC_CAP) as usize..((k + 1) * DOC_CAP) as usize], text);
+    s.d_len[k as usize] = text.len as u32;
+    if (!index_rebuild(s, k)) {
+        s.d_len[k as usize] = 0;
+        s.d_lines[k as usize] = 1;
         return DOC_ERR_TOO_LARGE;
     }
-    put_bytes(D_URI[(s * URI_CAP) as usize..((s + 1) * URI_CAP) as usize], uri);
-    put_bytes(D_LANG[(s * LANG_CAP) as usize..((s + 1) * LANG_CAP) as usize], language_id);
-    D_URI_LEN[s as usize] = uri.len as u32;
-    D_LANG_LEN[s as usize] = language_id.len as u32;
-    D_VERSION[s as usize] = version;
-    D_SAVED[s as usize] = version;
-    REV_COUNTER = REV_COUNTER + 1;
-    D_REV[s as usize] = REV_COUNTER;
-    D_USED[s as usize] = true;
+    put_bytes(s.d_uri[(k * URI_CAP) as usize..((k + 1) * URI_CAP) as usize], uri);
+    put_bytes(s.d_lang[(k * LANG_CAP) as usize..((k + 1) * LANG_CAP) as usize], language_id);
+    s.d_uri_len[k as usize] = uri.len as u32;
+    s.d_lang_len[k as usize] = language_id.len as u32;
+    s.d_version[k as usize] = version;
+    s.d_saved[k as usize] = version;
+    s.rev_counter = s.rev_counter + 1;
+    s.d_rev[k as usize] = s.rev_counter;
+    s.d_used[k as usize] = true;
     return DOC_OK;
 }
 
 /// didClose: forget the document. An open change transaction on it is cancelled.
-pub fn doc_close(uri: []const u8) -> u32 {
-    const found = doc_find(uri);
+pub fn doc_close(s: *DocStore, uri: []const u8) -> u32 {
+    const found = doc_find(s, uri);
     if (found < 0) { return DOC_ERR_NOT_OPEN; }
-    if (TX_SLOT == found) { TX_SLOT = -1; }
-    const s = found as u32;
-    D_USED[s as usize] = false;
-    D_LEN[s as usize] = 0;
-    D_LINES[s as usize] = 1;
-    D_URI_LEN[s as usize] = 0;
-    D_LANG_LEN[s as usize] = 0;
+    if (s.tx_slot == found) { s.tx_slot = -1; }
+    const k = found as u32;
+    s.d_used[k as usize] = false;
+    s.d_len[k as usize] = 0;
+    s.d_lines[k as usize] = 1;
+    s.d_uri_len[k as usize] = 0;
+    s.d_lang_len[k as usize] = 0;
     return DOC_OK;
 }
 
@@ -391,152 +407,152 @@ pub fn doc_close(uri: []const u8) -> u32 {
 // didChange: a transaction of full and incremental edits
 // ============================================================================
 
-fn tx_save(s: u32) -> void {
-    const n = D_LEN[s as usize];
-    const tb = s * DOC_CAP;
+fn tx_save(s: *DocStore, slot: u32) -> void {
+    const n = s.d_len[slot as usize];
+    const tb = slot * DOC_CAP;
     var i : u32 = 0;
     while (i < n) {
-        TX_TEXT[i as usize] = D_TEXT[(tb + i) as usize];
+        s.tx_text[i as usize] = s.d_text[(tb + i) as usize];
         i = i + 1;
     }
-    const lines = D_LINES[s as usize];
-    const sb = s * MAX_LINES;
+    const lines = s.d_lines[slot as usize];
+    const sb = slot * MAX_LINES;
     var k : u32 = 0;
     while (k < lines) {
-        TX_STARTS[k as usize] = D_STARTS[(sb + k) as usize];
+        s.tx_starts[k as usize] = s.d_starts[(sb + k) as usize];
         k = k + 1;
     }
-    TX_LEN = n;
-    TX_LINES = lines;
+    s.tx_len = n;
+    s.tx_lines = lines;
 }
 
-fn tx_restore(s: u32) -> void {
-    const tb = s * DOC_CAP;
+fn tx_restore(s: *DocStore, slot: u32) -> void {
+    const tb = slot * DOC_CAP;
     var i : u32 = 0;
-    while (i < TX_LEN) {
-        D_TEXT[(tb + i) as usize] = TX_TEXT[i as usize];
+    while (i < s.tx_len) {
+        s.d_text[(tb + i) as usize] = s.tx_text[i as usize];
         i = i + 1;
     }
-    const sb = s * MAX_LINES;
+    const sb = slot * MAX_LINES;
     var k : u32 = 0;
-    while (k < TX_LINES) {
-        D_STARTS[(sb + k) as usize] = TX_STARTS[k as usize];
+    while (k < s.tx_lines) {
+        s.d_starts[(sb + k) as usize] = s.tx_starts[k as usize];
         k = k + 1;
     }
-    D_LEN[s as usize] = TX_LEN;
-    D_LINES[s as usize] = TX_LINES;
+    s.d_len[slot as usize] = s.tx_len;
+    s.d_lines[slot as usize] = s.tx_lines;
 }
 
 /// A failing edit restores the document and ends the transaction; returns `code`.
-fn tx_fail(code: u32) -> u32 {
-    tx_restore(TX_SLOT as u32);
-    TX_SLOT = -1;
+fn tx_fail(s: *DocStore, code: u32) -> u32 {
+    tx_restore(s, s.tx_slot as u32);
+    s.tx_slot = -1;
     return code;
 }
 
 /// Replace bytes [a, b) of a slot by `ins` and rebuild the index. Nothing is written
 /// when the result would not fit; `ins` must not alias the store.
-fn splice(s: u32, a: u32, b: u32, ins: []const u8) -> u32 {
-    const len = D_LEN[s as usize];
+fn splice(s: *DocStore, slot: u32, a: u32, b: u32, ins: []const u8) -> u32 {
+    const len = s.d_len[slot as usize];
     const ilen = ins.len as u32;
     const removed = b - a;
     const nlen = len - removed + ilen;
     if (nlen > DOC_CAP) { return DOC_ERR_TOO_LARGE; }
-    const base = s * DOC_CAP;
+    const base = slot * DOC_CAP;
     const tail = len - b;
     if (ilen > removed) {
         var k : u32 = tail;
         while (k > 0) {
             k = k - 1;
-            D_TEXT[(base + a + ilen + k) as usize] = D_TEXT[(base + b + k) as usize];
+            s.d_text[(base + a + ilen + k) as usize] = s.d_text[(base + b + k) as usize];
         }
     } else if (ilen < removed) {
         var k : u32 = 0;
         while (k < tail) {
-            D_TEXT[(base + a + ilen + k) as usize] = D_TEXT[(base + b + k) as usize];
+            s.d_text[(base + a + ilen + k) as usize] = s.d_text[(base + b + k) as usize];
             k = k + 1;
         }
     }
     var j : u32 = 0;
     while (j < ilen) {
-        D_TEXT[(base + a + j) as usize] = ins[j as usize];
+        s.d_text[(base + a + j) as usize] = ins[j as usize];
         j = j + 1;
     }
-    D_LEN[s as usize] = nlen;
-    if (!index_rebuild(s)) { return DOC_ERR_TOO_LARGE; }
+    s.d_len[slot as usize] = nlen;
+    if (!index_rebuild(s, slot)) { return DOC_ERR_TOO_LARGE; }
     return DOC_OK;
 }
 
 /// Start the edits of one didChange notification. The version must be greater than the
 /// stored one. Only one transaction can be open at a time.
-pub fn doc_change_begin(uri: []const u8, version: i32) -> u32 {
-    if (TX_SLOT >= 0) { return DOC_ERR_TX_ACTIVE; }
-    const found = doc_find(uri);
+pub fn doc_change_begin(s: *DocStore, uri: []const u8, version: i32) -> u32 {
+    if (s.tx_slot >= 0) { return DOC_ERR_TX_ACTIVE; }
+    const found = doc_find(s, uri);
     if (found < 0) { return DOC_ERR_NOT_OPEN; }
-    const s = found as u32;
-    if (version <= D_VERSION[s as usize]) { return DOC_ERR_VERSION; }
-    tx_save(s);
-    TX_SLOT = found;
-    TX_VERSION = version;
+    const k = found as u32;
+    if (version <= s.d_version[k as usize]) { return DOC_ERR_VERSION; }
+    tx_save(s, k);
+    s.tx_slot = found;
+    s.tx_version = version;
     return DOC_OK;
 }
 
 /// Full-document change inside a transaction: the whole text is replaced.
-pub fn doc_change_full(text: []const u8) -> u32 {
-    if (TX_SLOT < 0) { return DOC_ERR_NO_TX; }
-    const s = TX_SLOT as u32;
-    const rc = splice(s, 0, D_LEN[s as usize], text);
-    if (rc != DOC_OK) { return tx_fail(rc); }
+pub fn doc_change_full(s: *DocStore, text: []const u8) -> u32 {
+    if (s.tx_slot < 0) { return DOC_ERR_NO_TX; }
+    const k = s.tx_slot as u32;
+    const rc = splice(s, k, 0, s.d_len[k as usize], text);
+    if (rc != DOC_OK) { return tx_fail(s, rc); }
     return DOC_OK;
 }
 
 /// Incremental change inside a transaction. The range is in the negotiated encoding and
 /// refers to the text as left by the previous edit. Positions past the end clamp; a
 /// range whose start lies after its end is refused (and the transaction is rolled back).
-pub fn doc_change_range(r: Range, text: []const u8) -> u32 {
-    if (TX_SLOT < 0) { return DOC_ERR_NO_TX; }
-    const s = TX_SLOT as u32;
-    const a = slot_offset_at(s, clamp32(r.start.line), clamp32(r.start.character), ENCODING);
-    const b = slot_offset_at(s, clamp32(r.end.line), clamp32(r.end.character), ENCODING);
-    if (a > b) { return tx_fail(DOC_ERR_RANGE); }
-    const rc = splice(s, a, b, text);
-    if (rc != DOC_OK) { return tx_fail(rc); }
+pub fn doc_change_range(s: *DocStore, r: Range, text: []const u8) -> u32 {
+    if (s.tx_slot < 0) { return DOC_ERR_NO_TX; }
+    const k = s.tx_slot as u32;
+    const a = slot_offset_at(s, k, clamp32(r.start.line), clamp32(r.start.character), s.encoding);
+    const b = slot_offset_at(s, k, clamp32(r.end.line), clamp32(r.end.character), s.encoding);
+    if (a > b) { return tx_fail(s, DOC_ERR_RANGE); }
+    const rc = splice(s, k, a, b, text);
+    if (rc != DOC_OK) { return tx_fail(s, rc); }
     return DOC_OK;
 }
 
 /// Finish the transaction: the version becomes the one given to doc_change_begin.
-pub fn doc_change_commit() -> u32 {
-    if (TX_SLOT < 0) { return DOC_ERR_NO_TX; }
-    const s = TX_SLOT as u32;
-    D_VERSION[s as usize] = TX_VERSION;
-    REV_COUNTER = REV_COUNTER + 1;
-    D_REV[s as usize] = REV_COUNTER;
-    TX_SLOT = -1;
+pub fn doc_change_commit(s: *DocStore) -> u32 {
+    if (s.tx_slot < 0) { return DOC_ERR_NO_TX; }
+    const k = s.tx_slot as u32;
+    s.d_version[k as usize] = s.tx_version;
+    s.rev_counter = s.rev_counter + 1;
+    s.d_rev[k as usize] = s.rev_counter;
+    s.tx_slot = -1;
     return DOC_OK;
 }
 
 /// Throw the transaction away: text, index and version are as before doc_change_begin.
-pub fn doc_change_abort() -> u32 {
-    if (TX_SLOT < 0) { return DOC_ERR_NO_TX; }
-    return tx_fail(DOC_OK);
+pub fn doc_change_abort(s: *DocStore) -> u32 {
+    if (s.tx_slot < 0) { return DOC_ERR_NO_TX; }
+    return tx_fail(s, DOC_OK);
 }
 
 /// One full-sync change as a single call (begin, full, commit).
-pub fn doc_replace(uri: []const u8, version: i32, text: []const u8) -> u32 {
-    const rc = doc_change_begin(uri, version);
+pub fn doc_replace(s: *DocStore, uri: []const u8, version: i32, text: []const u8) -> u32 {
+    const rc = doc_change_begin(s, uri, version);
     if (rc != DOC_OK) { return rc; }
-    const rc2 = doc_change_full(text);
+    const rc2 = doc_change_full(s, text);
     if (rc2 != DOC_OK) { return rc2; }
-    return doc_change_commit();
+    return doc_change_commit(s);
 }
 
 /// One incremental change as a single call (begin, range, commit).
-pub fn doc_edit(uri: []const u8, version: i32, r: Range, text: []const u8) -> u32 {
-    const rc = doc_change_begin(uri, version);
+pub fn doc_edit(s: *DocStore, uri: []const u8, version: i32, r: Range, text: []const u8) -> u32 {
+    const rc = doc_change_begin(s, uri, version);
     if (rc != DOC_OK) { return rc; }
-    const rc2 = doc_change_range(r, text);
+    const rc2 = doc_change_range(s, r, text);
     if (rc2 != DOC_OK) { return rc2; }
-    return doc_change_commit();
+    return doc_change_commit(s);
 }
 
 // ============================================================================
@@ -550,56 +566,56 @@ pub struct SaveAnswer {
 }
 
 /// willSave: DOC_OK for an open document.
-pub fn doc_will_save(uri: []const u8) -> u32 {
-    if (doc_find(uri) < 0) { return DOC_ERR_NOT_OPEN; }
+pub fn doc_will_save(s: *DocStore, uri: []const u8) -> u32 {
+    if (doc_find(s, uri) < 0) { return DOC_ERR_NOT_OPEN; }
     return DOC_OK;
 }
 
 /// willSaveWaitUntil: the store itself holds no provider, so an open document answers
 /// DOC_OK with 0 edits (the caller renders an empty list, not an error). The version is
 /// the one the answer is valid for.
-pub fn doc_will_save_wait_until(uri: []const u8) -> SaveAnswer {
-    const found = doc_find(uri);
+pub fn doc_will_save_wait_until(s: *DocStore, uri: []const u8) -> SaveAnswer {
+    const found = doc_find(s, uri);
     if (found < 0) { return SaveAnswer{ .status = DOC_ERR_NOT_OPEN, .edit_count = 0, .version = -1 }; }
-    return SaveAnswer{ .status = DOC_OK, .edit_count = 0, .version = D_VERSION[found as usize] };
+    return SaveAnswer{ .status = DOC_OK, .edit_count = 0, .version = s.d_version[found as usize] };
 }
 
 /// didSave, with (has_text) or without includeText. Text equal to the store changes
 /// nothing; different text replaces the stored text without a version change and
 /// returns DOC_OK_RESYNCED. The saved version becomes the current one.
-pub fn doc_did_save(uri: []const u8, has_text: bool, text: []const u8) -> u32 {
-    if (TX_SLOT >= 0) { return DOC_ERR_TX_ACTIVE; }
-    const found = doc_find(uri);
+pub fn doc_did_save(s: *DocStore, uri: []const u8, has_text: bool, text: []const u8) -> u32 {
+    if (s.tx_slot >= 0) { return DOC_ERR_TX_ACTIVE; }
+    const found = doc_find(s, uri);
     if (found < 0) { return DOC_ERR_NOT_OPEN; }
-    const s = found as u32;
+    const k = found as u32;
     var rc : u32 = DOC_OK;
-    if (has_text and !std.mem.eql(u8, text, slot_text(s))) {
-        tx_save(s);
-        const r = splice(s, 0, D_LEN[s as usize], text);
+    if (has_text and !std.mem.eql(u8, text, slot_text(s, k))) {
+        tx_save(s, k);
+        const r = splice(s, k, 0, s.d_len[k as usize], text);
         if (r != DOC_OK) {
-            tx_restore(s);
+            tx_restore(s, k);
             return r;
         }
-        REV_COUNTER = REV_COUNTER + 1;
-        D_REV[s as usize] = REV_COUNTER;
+        s.rev_counter = s.rev_counter + 1;
+        s.d_rev[k as usize] = s.rev_counter;
         rc = DOC_OK_RESYNCED;
     }
-    D_SAVED[s as usize] = D_VERSION[s as usize];
+    s.d_saved[k as usize] = s.d_version[k as usize];
     return rc;
 }
 
 /// Version recorded by the last didSave (or didOpen); -1 if not open.
-pub fn doc_saved_version(uri: []const u8) -> i32 {
-    const found = doc_find(uri);
+pub fn doc_saved_version(s: *DocStore, uri: []const u8) -> i32 {
+    const found = doc_find(s, uri);
     if (found < 0) { return -1; }
-    return D_SAVED[found as usize];
+    return s.d_saved[found as usize];
 }
 
 /// True if the document changed since it was opened or last saved.
-pub fn doc_is_dirty(uri: []const u8) -> bool {
-    const found = doc_find(uri);
+pub fn doc_is_dirty(s: *DocStore, uri: []const u8) -> bool {
+    const found = doc_find(s, uri);
     if (found < 0) { return false; }
-    return D_VERSION[found as usize] != D_SAVED[found as usize];
+    return s.d_version[found as usize] != s.d_saved[found as usize];
 }
 
 // ============================================================================
@@ -615,67 +631,67 @@ pub struct DocView {
 }
 
 /// Snapshot for a provider: text together with the version and revision it belongs to.
-pub fn doc_read(uri: []const u8) -> DocView {
-    const found = doc_find(uri);
+pub fn doc_read(s: *DocStore, uri: []const u8) -> DocView {
+    const found = doc_find(s, uri);
     if (found < 0) {
-        return DocView{ .status = DOC_ERR_NOT_OPEN, .version = -1, .revision = 0, .line_count = 0, .text = D_TEXT[0..0] };
+        return DocView{ .status = DOC_ERR_NOT_OPEN, .version = -1, .revision = 0, .line_count = 0, .text = s.d_text[0..0] };
     }
-    const s = found as u32;
-    return DocView{ .status = DOC_OK, .version = D_VERSION[s as usize], .revision = D_REV[s as usize], .line_count = D_LINES[s as usize], .text = slot_text(s) };
+    const k = found as u32;
+    return DocView{ .status = DOC_OK, .version = s.d_version[k as usize], .revision = s.d_rev[k as usize], .line_count = s.d_lines[k as usize], .text = slot_text(s, k) };
 }
 
 /// Version of an open document; -1 if not open.
-pub fn doc_version(uri: []const u8) -> i32 {
-    const found = doc_find(uri);
+pub fn doc_version(s: *DocStore, uri: []const u8) -> i32 {
+    const found = doc_find(s, uri);
     if (found < 0) { return -1; }
-    return D_VERSION[found as usize];
+    return s.d_version[found as usize];
 }
 
 /// Revision stamp: changes on every open, committed change and text resync, so a
 /// close followed by a reopen at the same version is still told apart. 0 if not open.
-pub fn doc_revision(uri: []const u8) -> u32 {
-    const found = doc_find(uri);
+pub fn doc_revision(s: *DocStore, uri: []const u8) -> u32 {
+    const found = doc_find(s, uri);
     if (found < 0) { return 0; }
-    return D_REV[found as usize];
+    return s.d_rev[found as usize];
 }
 
 /// Text of an open document (empty if not open).
-pub fn doc_text(uri: []const u8) -> []const u8 {
-    const found = doc_find(uri);
-    if (found < 0) { return D_TEXT[0..0]; }
-    return slot_text(found as u32);
+pub fn doc_text(s: *DocStore, uri: []const u8) -> []const u8 {
+    const found = doc_find(s, uri);
+    if (found < 0) { return s.d_text[0..0]; }
+    return slot_text(s, found as u32);
 }
 
-pub fn doc_language_id(uri: []const u8) -> []const u8 {
-    const found = doc_find(uri);
-    if (found < 0) { return D_LANG[0..0]; }
+pub fn doc_language_id(s: *DocStore, uri: []const u8) -> []const u8 {
+    const found = doc_find(s, uri);
+    if (found < 0) { return s.d_lang[0..0]; }
     const a = (found as u32) * LANG_CAP;
-    return D_LANG[a as usize..(a + D_LANG_LEN[found as usize]) as usize];
+    return s.d_lang[a as usize..(a + s.d_lang_len[found as usize]) as usize];
 }
 
 /// Number of lines (a final terminator leaves an empty last line); 0 if not open.
-pub fn doc_line_count(uri: []const u8) -> u32 {
-    const found = doc_find(uri);
+pub fn doc_line_count(s: *DocStore, uri: []const u8) -> u32 {
+    const found = doc_find(s, uri);
     if (found < 0) { return 0; }
-    return D_LINES[found as usize];
+    return s.d_lines[found as usize];
 }
 
 /// Byte offset where a line starts (the end of the text for a line past the last one);
 /// -1 if not open.
-pub fn doc_line_start(uri: []const u8, line: u32) -> i32 {
-    const found = doc_find(uri);
+pub fn doc_line_start(s: *DocStore, uri: []const u8, line: u32) -> i32 {
+    const found = doc_find(s, uri);
     if (found < 0) { return -1; }
-    return slot_line_start(found as u32, line) as i32;
+    return slot_line_start(s, found as u32, line) as i32;
 }
 
 /// Text of one line without its terminator (empty if not open or past the last line).
-pub fn doc_line_text(uri: []const u8, line: u32) -> []const u8 {
-    const found = doc_find(uri);
-    if (found < 0) { return D_TEXT[0..0]; }
-    const s = found as u32;
-    if (line >= D_LINES[s as usize]) { return D_TEXT[0..0]; }
-    const base = s * DOC_CAP;
-    return D_TEXT[(base + slot_line_start(s, line)) as usize..(base + slot_line_end(s, line)) as usize];
+pub fn doc_line_text(s: *DocStore, uri: []const u8, line: u32) -> []const u8 {
+    const found = doc_find(s, uri);
+    if (found < 0) { return s.d_text[0..0]; }
+    const k = found as u32;
+    if (line >= s.d_lines[k as usize]) { return s.d_text[0..0]; }
+    const base = k * DOC_CAP;
+    return s.d_text[(base + slot_line_start(s, k, line)) as usize..(base + slot_line_end(s, k, line)) as usize];
 }
 
 // ============================================================================
@@ -683,24 +699,24 @@ pub fn doc_line_text(uri: []const u8, line: u32) -> []const u8 {
 // ============================================================================
 
 /// Byte offset of a position (clamped as the protocol requires); -1 if not open.
-pub fn doc_offset_at(uri: []const u8, p: Position) -> i32 {
-    const found = doc_find(uri);
+pub fn doc_offset_at(s: *DocStore, uri: []const u8, p: Position) -> i32 {
+    const found = doc_find(s, uri);
     if (found < 0) { return -1; }
-    return slot_offset_at(found as u32, clamp32(p.line), clamp32(p.character), ENCODING) as i32;
+    return slot_offset_at(s, found as u32, clamp32(p.line), clamp32(p.character), s.encoding) as i32;
 }
 
 /// Position of a byte offset (clamped); (0, 0) if not open.
-pub fn doc_position_at(uri: []const u8, offset: u32) -> Position {
-    const found = doc_find(uri);
+pub fn doc_position_at(s: *DocStore, uri: []const u8, offset: u32) -> Position {
+    const found = doc_find(s, uri);
     if (found < 0) { return Position{ .line = 0, .character = 0 }; }
-    return slot_position_at(found as u32, offset, ENCODING);
+    return slot_position_at(s, found as u32, offset, s.encoding);
 }
 
 /// Convert a position between two encodings; (0, 0) if not open or an encoding is unknown.
-pub fn doc_convert(uri: []const u8, p: Position, from_enc: u32, to_enc: u32) -> Position {
-    const found = doc_find(uri);
+pub fn doc_convert(s: *DocStore, uri: []const u8, p: Position, from_enc: u32, to_enc: u32) -> Position {
+    const found = doc_find(s, uri);
     if (found < 0 or from_enc > ENC_UTF32 or to_enc > ENC_UTF32) { return Position{ .line = 0, .character = 0 }; }
-    return slot_convert(found as u32, p, from_enc, to_enc);
+    return slot_convert(s, found as u32, p, from_enc, to_enc);
 }
 
 // ============================================================================
@@ -708,18 +724,18 @@ pub fn doc_convert(uri: []const u8, p: Position, from_enc: u32, to_enc: u32) -> 
 // ============================================================================
 
 /// 0 if the document is still at `version`; CONTENT_MODIFIED if it moved on or was closed.
-pub fn doc_stale(uri: []const u8, version: i32) -> i32 {
-    const found = doc_find(uri);
+pub fn doc_stale(s: *DocStore, uri: []const u8, version: i32) -> i32 {
+    const found = doc_find(s, uri);
     if (found < 0) { return CONTENT_MODIFIED; }
-    if (D_VERSION[found as usize] != version) { return CONTENT_MODIFIED; }
+    if (s.d_version[found as usize] != version) { return CONTENT_MODIFIED; }
     return 0;
 }
 
 /// Stricter form that also compares the revision stamp from doc_read.
-pub fn doc_stale_rev(uri: []const u8, version: i32, revision: u32) -> i32 {
-    const found = doc_find(uri);
+pub fn doc_stale_rev(s: *DocStore, uri: []const u8, version: i32, revision: u32) -> i32 {
+    const found = doc_find(s, uri);
     if (found < 0) { return CONTENT_MODIFIED; }
-    if (D_VERSION[found as usize] != version or D_REV[found as usize] != revision) { return CONTENT_MODIFIED; }
+    if (s.d_version[found as usize] != version or s.d_rev[found as usize] != revision) { return CONTENT_MODIFIED; }
     return 0;
 }
 
@@ -763,23 +779,23 @@ fn pos(l: u32, c: u32) -> Position {
     return Position{ .line = l as usize, .character = c as usize };
 }
 
-fn txt_eq(uri: []const u8, expect: []const u8) -> bool {
-    return std.mem.eql(u8, doc_text(uri), expect);
+fn txt_eq(s: *DocStore, uri: []const u8, expect: []const u8) -> bool {
+    return std.mem.eql(u8, doc_text(s, uri), expect);
 }
 
-fn line_eq(uri: []const u8, line: u32, expect: []const u8) -> bool {
-    return std.mem.eql(u8, doc_line_text(uri, line), expect);
+fn line_eq(s: *DocStore, uri: []const u8, line: u32, expect: []const u8) -> bool {
+    return std.mem.eql(u8, doc_line_text(s, uri, line), expect);
 }
 
-fn tlen(uri: []const u8) -> u32 {
-    return doc_text(uri).len as u32;
+fn tlen(s: *DocStore, uri: []const u8) -> u32 {
+    return doc_text(s, uri).len as u32;
 }
 
 /// Count disagreements of a conversion round trip over every code point boundary of
 /// the document, for every pair of encodings: a -> b -> a must give the same position,
 /// and the offset of the converted position must be the offset we started from.
-fn roundtrip_mismatches(uri: []const u8) -> u32 {
-    const t = doc_text(uri);
+fn roundtrip_mismatches(s: *DocStore, uri: []const u8) -> u32 {
+    const t = doc_text(s, uri);
     const n = t.len as u32;
     var bad : u32 = 0;
     var a : u32 = 0;
@@ -792,12 +808,12 @@ fn roundtrip_mismatches(uri: []const u8) -> u32 {
                 if (o < n and is_cont(t[o as usize])) { skip = true; }
                 if (o > 0 and o < n and t[o as usize] == 10 and t[(o - 1) as usize] == 13) { skip = true; }
                 if (!skip) {
-                    const e0 = docs_set_encoding(a);
-                    const pa = doc_position_at(uri, o);
-                    const pb = doc_convert(uri, pa, a, b);
-                    const pc = doc_convert(uri, pb, b, a);
-                    const e1 = docs_set_encoding(b);
-                    const ob = doc_offset_at(uri, pb);
+                    const e0 = docs_set_encoding(s, a);
+                    const pa = doc_position_at(s, uri, o);
+                    const pb = doc_convert(s, uri, pa, a, b);
+                    const pc = doc_convert(s, uri, pb, b, a);
+                    const e1 = docs_set_encoding(s, b);
+                    const ob = doc_offset_at(s, uri, pb);
                     RT_CHECKED = RT_CHECKED + 1;
                     if (e0 != DOC_OK or e1 != DOC_OK) { bad = bad + 1; }
                     if (pa.line != pc.line or pa.character != pc.character) { bad = bad + 1; }
@@ -817,86 +833,93 @@ fn roundtrip_mismatches(uri: []const u8) -> u32 {
 // ============================================================================
 
 test open_reads_back_version_text_language {
-    docs_reset();
-    const rc = doc_open("file:///a.t27", "t27", 3, "hello");
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    const rc = doc_open(&s, "file:///a.t27", "t27", 3, "hello");
     assert(rc == DOC_OK);
-    assert(doc_is_open("file:///a.t27"));
-    assert(doc_version("file:///a.t27") == 3);
-    assert(txt_eq("file:///a.t27", "hello"));
-    assert(std.mem.eql(u8, doc_language_id("file:///a.t27"), "t27"));
-    assert(doc_line_count("file:///a.t27") == 1);
-    assert(doc_revision("file:///a.t27") > 0);
-    assert(doc_open_count() == 1);
-    assert(!doc_is_open("file:///other.t27"));
+    assert(doc_is_open(&s, "file:///a.t27"));
+    assert(doc_version(&s, "file:///a.t27") == 3);
+    assert(txt_eq(&s, "file:///a.t27", "hello"));
+    assert(std.mem.eql(u8, doc_language_id(&s, "file:///a.t27"), "t27"));
+    assert(doc_line_count(&s, "file:///a.t27") == 1);
+    assert(doc_revision(&s, "file:///a.t27") > 0);
+    assert(doc_open_count(&s) == 1);
+    assert(!doc_is_open(&s, "file:///other.t27"));
 }
 
 test open_twice_is_refused_and_keeps_text {
-    docs_reset();
-    const rc = doc_open("file:///a.t27", "t27", 1, "first");
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    const rc = doc_open(&s, "file:///a.t27", "t27", 1, "first");
     assert(rc == DOC_OK);
-    const rc2 = doc_open("file:///a.t27", "t27", 2, "second");
+    const rc2 = doc_open(&s, "file:///a.t27", "t27", 2, "second");
     assert(rc2 == DOC_ERR_ALREADY_OPEN);
-    assert(txt_eq("file:///a.t27", "first"));
-    assert(doc_version("file:///a.t27") == 1);
-    assert(doc_open_count() == 1);
+    assert(txt_eq(&s, "file:///a.t27", "first"));
+    assert(doc_version(&s, "file:///a.t27") == 1);
+    assert(doc_open_count(&s) == 1);
 }
 
 test open_refuses_bad_uri_language_and_version {
-    docs_reset();
-    assert(doc_open("", "t27", 1, "x") == DOC_ERR_BAD_URI);
-    assert(doc_open(fill(URI_CAP + 1, 117), "t27", 1, "x") == DOC_ERR_BAD_URI);
-    assert(doc_open(fill(URI_CAP, 117), "t27", 1, "x") == DOC_OK);
-    assert(doc_open("file:///b.t27", fill(LANG_CAP + 1, 120), 1, "x") == DOC_ERR_BAD_LANGUAGE);
-    assert(doc_open("file:///b.t27", "t27", -1, "x") == DOC_ERR_VERSION);
-    assert(doc_open("file:///b.t27", "t27", 0, "x") == DOC_OK);
-    assert(doc_open_count() == 2);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "", "t27", 1, "x") == DOC_ERR_BAD_URI);
+    assert(doc_open(&s, fill(URI_CAP + 1, 117), "t27", 1, "x") == DOC_ERR_BAD_URI);
+    assert(doc_open(&s, fill(URI_CAP, 117), "t27", 1, "x") == DOC_OK);
+    assert(doc_open(&s, "file:///b.t27", fill(LANG_CAP + 1, 120), 1, "x") == DOC_ERR_BAD_LANGUAGE);
+    assert(doc_open(&s, "file:///b.t27", "t27", -1, "x") == DOC_ERR_VERSION);
+    assert(doc_open(&s, "file:///b.t27", "t27", 0, "x") == DOC_OK);
+    assert(doc_open_count(&s) == 2);
 }
 
 test store_full_is_refused_until_a_document_closes {
-    docs_reset();
+    var s : DocStore = undefined;
+    docs_reset(&s);
     var i : u32 = 0;
     while (i < MAX_DOCS) {
-        const rc = doc_open(uri_n(i), "t27", 1, "x");
+        const rc = doc_open(&s, uri_n(i), "t27", 1, "x");
         assert(rc == DOC_OK);
         i = i + 1;
     }
-    assert(doc_open_count() == MAX_DOCS);
-    assert(doc_open("file:///extra", "t27", 1, "y") == DOC_ERR_STORE_FULL);
-    assert(!doc_is_open("file:///extra"));
-    assert(doc_open_count() == MAX_DOCS);
-    assert(doc_close(uri_n(3)) == DOC_OK);
-    assert(doc_open("file:///extra", "t27", 1, "y") == DOC_OK);
-    assert(txt_eq("file:///extra", "y"));
-    assert(txt_eq(uri_n(4), "x"));
+    assert(doc_open_count(&s) == MAX_DOCS);
+    assert(doc_open(&s, "file:///extra", "t27", 1, "y") == DOC_ERR_STORE_FULL);
+    assert(!doc_is_open(&s, "file:///extra"));
+    assert(doc_open_count(&s) == MAX_DOCS);
+    assert(doc_close(&s, uri_n(3)) == DOC_OK);
+    assert(doc_open(&s, "file:///extra", "t27", 1, "y") == DOC_OK);
+    assert(txt_eq(&s, "file:///extra", "y"));
+    assert(txt_eq(&s, uri_n(4), "x"));
 }
 
 test close_forgets_the_document {
-    docs_reset();
-    assert(doc_open("file:///a.t27", "t27", 4, "abc") == DOC_OK);
-    assert(doc_close("file:///a.t27") == DOC_OK);
-    assert(!doc_is_open("file:///a.t27"));
-    assert(doc_version("file:///a.t27") == -1);
-    assert(doc_text("file:///a.t27").len == 0);
-    assert(doc_close("file:///a.t27") == DOC_ERR_NOT_OPEN);
-    assert(doc_open("file:///a.t27", "t27", 1, "again") == DOC_OK);
-    assert(txt_eq("file:///a.t27", "again"));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a.t27", "t27", 4, "abc") == DOC_OK);
+    assert(doc_close(&s, "file:///a.t27") == DOC_OK);
+    assert(!doc_is_open(&s, "file:///a.t27"));
+    assert(doc_version(&s, "file:///a.t27") == -1);
+    assert(doc_text(&s, "file:///a.t27").len == 0);
+    assert(doc_close(&s, "file:///a.t27") == DOC_ERR_NOT_OPEN);
+    assert(doc_open(&s, "file:///a.t27", "t27", 1, "again") == DOC_OK);
+    assert(txt_eq(&s, "file:///a.t27", "again"));
 }
 
 test text_size_limit_is_exact {
-    docs_reset();
-    assert(doc_open("file:///big", "t27", 1, fill(DOC_CAP + 1, 97)) == DOC_ERR_TOO_LARGE);
-    assert(!doc_is_open("file:///big"));
-    assert(doc_open("file:///big", "t27", 1, fill(DOC_CAP, 97)) == DOC_OK);
-    assert(tlen("file:///big") == DOC_CAP);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///big", "t27", 1, fill(DOC_CAP + 1, 97)) == DOC_ERR_TOO_LARGE);
+    assert(!doc_is_open(&s, "file:///big"));
+    assert(doc_open(&s, "file:///big", "t27", 1, fill(DOC_CAP, 97)) == DOC_OK);
+    assert(tlen(&s, "file:///big") == DOC_CAP);
 }
 
 test line_limit_is_exact {
-    docs_reset();
-    assert(doc_open("file:///l", "t27", 1, fill(MAX_LINES, 10)) == DOC_ERR_TOO_LARGE);
-    assert(!doc_is_open("file:///l"));
-    assert(doc_open("file:///l", "t27", 1, fill(MAX_LINES - 1, 10)) == DOC_OK);
-    assert(doc_line_count("file:///l") == MAX_LINES);
-    assert(doc_line_start("file:///l", MAX_LINES - 1) == ((MAX_LINES - 1) as i32));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///l", "t27", 1, fill(MAX_LINES, 10)) == DOC_ERR_TOO_LARGE);
+    assert(!doc_is_open(&s, "file:///l"));
+    assert(doc_open(&s, "file:///l", "t27", 1, fill(MAX_LINES - 1, 10)) == DOC_OK);
+    assert(doc_line_count(&s, "file:///l") == MAX_LINES);
+    assert(doc_line_start(&s, "file:///l", MAX_LINES - 1) == ((MAX_LINES - 1) as i32));
 }
 
 // ============================================================================
@@ -904,74 +927,80 @@ test line_limit_is_exact {
 // ============================================================================
 
 test line_index_lf {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "a\nbb\n\nccc") == DOC_OK);
-    assert(doc_line_count("file:///a") == 4);
-    assert(doc_line_start("file:///a", 0) == 0);
-    assert(doc_line_start("file:///a", 1) == 2);
-    assert(doc_line_start("file:///a", 2) == 5);
-    assert(doc_line_start("file:///a", 3) == 6);
-    assert(doc_line_start("file:///a", 9) == 9);
-    assert(line_eq("file:///a", 0, "a"));
-    assert(line_eq("file:///a", 1, "bb"));
-    assert(line_eq("file:///a", 2, ""));
-    assert(line_eq("file:///a", 3, "ccc"));
-    assert(line_eq("file:///a", 4, ""));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "a\nbb\n\nccc") == DOC_OK);
+    assert(doc_line_count(&s, "file:///a") == 4);
+    assert(doc_line_start(&s, "file:///a", 0) == 0);
+    assert(doc_line_start(&s, "file:///a", 1) == 2);
+    assert(doc_line_start(&s, "file:///a", 2) == 5);
+    assert(doc_line_start(&s, "file:///a", 3) == 6);
+    assert(doc_line_start(&s, "file:///a", 9) == 9);
+    assert(line_eq(&s, "file:///a", 0, "a"));
+    assert(line_eq(&s, "file:///a", 1, "bb"));
+    assert(line_eq(&s, "file:///a", 2, ""));
+    assert(line_eq(&s, "file:///a", 3, "ccc"));
+    assert(line_eq(&s, "file:///a", 4, ""));
 }
 
 test line_index_crlf {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "a\x0D\nbb\x0D\n") == DOC_OK);
-    assert(doc_line_count("file:///a") == 3);
-    assert(doc_line_start("file:///a", 1) == 3);
-    assert(doc_line_start("file:///a", 2) == 7);
-    assert(line_eq("file:///a", 0, "a"));
-    assert(line_eq("file:///a", 1, "bb"));
-    assert(line_eq("file:///a", 2, ""));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "a\x0D\nbb\x0D\n") == DOC_OK);
+    assert(doc_line_count(&s, "file:///a") == 3);
+    assert(doc_line_start(&s, "file:///a", 1) == 3);
+    assert(doc_line_start(&s, "file:///a", 2) == 7);
+    assert(line_eq(&s, "file:///a", 0, "a"));
+    assert(line_eq(&s, "file:///a", 1, "bb"));
+    assert(line_eq(&s, "file:///a", 2, ""));
 }
 
 test line_index_lone_cr {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "a\x0Dbb\x0Dc") == DOC_OK);
-    assert(doc_line_count("file:///a") == 3);
-    assert(doc_line_start("file:///a", 1) == 2);
-    assert(doc_line_start("file:///a", 2) == 5);
-    assert(line_eq("file:///a", 0, "a"));
-    assert(line_eq("file:///a", 1, "bb"));
-    assert(line_eq("file:///a", 2, "c"));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "a\x0Dbb\x0Dc") == DOC_OK);
+    assert(doc_line_count(&s, "file:///a") == 3);
+    assert(doc_line_start(&s, "file:///a", 1) == 2);
+    assert(doc_line_start(&s, "file:///a", 2) == 5);
+    assert(line_eq(&s, "file:///a", 0, "a"));
+    assert(line_eq(&s, "file:///a", 1, "bb"));
+    assert(line_eq(&s, "file:///a", 2, "c"));
 }
 
 test line_index_mixed_endings {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "a\nb\x0D\nc\x0Dd") == DOC_OK);
-    assert(doc_line_count("file:///a") == 4);
-    assert(line_eq("file:///a", 0, "a"));
-    assert(line_eq("file:///a", 1, "b"));
-    assert(line_eq("file:///a", 2, "c"));
-    assert(line_eq("file:///a", 3, "d"));
-    assert(doc_open("file:///b", "t27", 1, "x\x0D\x0D\ny") == DOC_OK);
-    assert(doc_line_count("file:///b") == 3);
-    assert(line_eq("file:///b", 0, "x"));
-    assert(line_eq("file:///b", 1, ""));
-    assert(line_eq("file:///b", 2, "y"));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "a\nb\x0D\nc\x0Dd") == DOC_OK);
+    assert(doc_line_count(&s, "file:///a") == 4);
+    assert(line_eq(&s, "file:///a", 0, "a"));
+    assert(line_eq(&s, "file:///a", 1, "b"));
+    assert(line_eq(&s, "file:///a", 2, "c"));
+    assert(line_eq(&s, "file:///a", 3, "d"));
+    assert(doc_open(&s, "file:///b", "t27", 1, "x\x0D\x0D\ny") == DOC_OK);
+    assert(doc_line_count(&s, "file:///b") == 3);
+    assert(line_eq(&s, "file:///b", 0, "x"));
+    assert(line_eq(&s, "file:///b", 1, ""));
+    assert(line_eq(&s, "file:///b", 2, "y"));
 }
 
 test empty_document_has_one_empty_line {
-    docs_reset();
-    assert(doc_open("file:///e", "t27", 1, "") == DOC_OK);
-    assert(doc_line_count("file:///e") == 1);
-    assert(doc_offset_at("file:///e", pos(0, 0)) == 0);
-    assert(doc_offset_at("file:///e", pos(5, 5)) == 0);
-    assert(at(doc_position_at("file:///e", 0), 0, 0));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///e", "t27", 1, "") == DOC_OK);
+    assert(doc_line_count(&s, "file:///e") == 1);
+    assert(doc_offset_at(&s, "file:///e", pos(0, 0)) == 0);
+    assert(doc_offset_at(&s, "file:///e", pos(5, 5)) == 0);
+    assert(at(doc_position_at(&s, "file:///e", 0), 0, 0));
 }
 
 test trailing_newline_leaves_an_empty_last_line {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "a\n") == DOC_OK);
-    assert(doc_line_count("file:///a") == 2);
-    assert(line_eq("file:///a", 1, ""));
-    assert(at(doc_position_at("file:///a", 2), 1, 0));
-    assert(doc_offset_at("file:///a", pos(1, 0)) == 2);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "a\n") == DOC_OK);
+    assert(doc_line_count(&s, "file:///a") == 2);
+    assert(line_eq(&s, "file:///a", 1, ""));
+    assert(at(doc_position_at(&s, "file:///a", 2), 1, 0));
+    assert(doc_offset_at(&s, "file:///a", pos(1, 0)) == 2);
 }
 
 // ============================================================================
@@ -980,176 +1009,193 @@ test trailing_newline_leaves_an_empty_last_line {
 // ============================================================================
 
 test multibyte_utf16_positions {
-    docs_reset();
-    assert(doc_open("file:///m", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z") == DOC_OK);
-    assert(tlen("file:///m") == 11);
-    assert(at(doc_position_at("file:///m", 1), 0, 1));
-    assert(at(doc_position_at("file:///m", 3), 0, 2));
-    assert(at(doc_position_at("file:///m", 6), 0, 3));
-    assert(at(doc_position_at("file:///m", 10), 0, 5));
-    assert(at(doc_position_at("file:///m", 11), 0, 6));
-    assert(doc_offset_at("file:///m", pos(0, 3)) == 6);
-    assert(doc_offset_at("file:///m", pos(0, 5)) == 10);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///m", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z") == DOC_OK);
+    assert(tlen(&s, "file:///m") == 11);
+    assert(at(doc_position_at(&s, "file:///m", 1), 0, 1));
+    assert(at(doc_position_at(&s, "file:///m", 3), 0, 2));
+    assert(at(doc_position_at(&s, "file:///m", 6), 0, 3));
+    assert(at(doc_position_at(&s, "file:///m", 10), 0, 5));
+    assert(at(doc_position_at(&s, "file:///m", 11), 0, 6));
+    assert(doc_offset_at(&s, "file:///m", pos(0, 3)) == 6);
+    assert(doc_offset_at(&s, "file:///m", pos(0, 5)) == 10);
 }
 
 test multibyte_utf8_positions {
-    docs_reset();
-    assert(doc_open("file:///m", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z") == DOC_OK);
-    assert(docs_set_encoding(ENC_UTF8) == DOC_OK);
-    assert(at(doc_position_at("file:///m", 3), 0, 3));
-    assert(at(doc_position_at("file:///m", 6), 0, 6));
-    assert(at(doc_position_at("file:///m", 10), 0, 10));
-    assert(doc_offset_at("file:///m", pos(0, 10)) == 10);
-    assert(doc_offset_at("file:///m", pos(0, 6)) == 6);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///m", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z") == DOC_OK);
+    assert(docs_set_encoding(&s, ENC_UTF8) == DOC_OK);
+    assert(at(doc_position_at(&s, "file:///m", 3), 0, 3));
+    assert(at(doc_position_at(&s, "file:///m", 6), 0, 6));
+    assert(at(doc_position_at(&s, "file:///m", 10), 0, 10));
+    assert(doc_offset_at(&s, "file:///m", pos(0, 10)) == 10);
+    assert(doc_offset_at(&s, "file:///m", pos(0, 6)) == 6);
 }
 
 test multibyte_utf32_positions {
-    docs_reset();
-    assert(doc_open("file:///m", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z") == DOC_OK);
-    assert(docs_set_encoding(ENC_UTF32) == DOC_OK);
-    assert(at(doc_position_at("file:///m", 6), 0, 3));
-    assert(at(doc_position_at("file:///m", 10), 0, 4));
-    assert(at(doc_position_at("file:///m", 11), 0, 5));
-    assert(doc_offset_at("file:///m", pos(0, 4)) == 10);
-    assert(doc_offset_at("file:///m", pos(0, 5)) == 11);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///m", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z") == DOC_OK);
+    assert(docs_set_encoding(&s, ENC_UTF32) == DOC_OK);
+    assert(at(doc_position_at(&s, "file:///m", 6), 0, 3));
+    assert(at(doc_position_at(&s, "file:///m", 10), 0, 4));
+    assert(at(doc_position_at(&s, "file:///m", 11), 0, 5));
+    assert(doc_offset_at(&s, "file:///m", pos(0, 4)) == 10);
+    assert(doc_offset_at(&s, "file:///m", pos(0, 5)) == 11);
 }
 
 test position_after_emoji_differs_by_the_expected_amounts {
-    docs_reset();
-    assert(doc_open("file:///m", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z") == DOC_OK);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///m", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z") == DOC_OK);
     const p16 = pos(0, 5);
-    const p8 = doc_convert("file:///m", p16, ENC_UTF16, ENC_UTF8);
-    const p32 = doc_convert("file:///m", p16, ENC_UTF16, ENC_UTF32);
+    const p8 = doc_convert(&s, "file:///m", p16, ENC_UTF16, ENC_UTF8);
+    const p32 = doc_convert(&s, "file:///m", p16, ENC_UTF16, ENC_UTF32);
     assert(at(p8, 0, 10));
     assert(at(p32, 0, 4));
     assert(p8.character - p16.character == 5);
     assert(p16.character - p32.character == 1);
-    assert(at(doc_convert("file:///m", p8, ENC_UTF8, ENC_UTF16), 0, 5));
-    assert(at(doc_convert("file:///m", p32, ENC_UTF32, ENC_UTF16), 0, 5));
-    assert(at(doc_convert("file:///m", p8, ENC_UTF8, ENC_UTF32), 0, 4));
+    assert(at(doc_convert(&s, "file:///m", p8, ENC_UTF8, ENC_UTF16), 0, 5));
+    assert(at(doc_convert(&s, "file:///m", p32, ENC_UTF32, ENC_UTF16), 0, 5));
+    assert(at(doc_convert(&s, "file:///m", p8, ENC_UTF8, ENC_UTF32), 0, 4));
 }
 
 test position_inside_a_surrogate_pair_rounds_down {
-    docs_reset();
-    assert(doc_open("file:///m", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z") == DOC_OK);
-    assert(doc_offset_at("file:///m", pos(0, 4)) == 6);
-    assert(at(doc_position_at("file:///m", 7), 0, 3));
-    assert(at(doc_position_at("file:///m", 9), 0, 3));
-    assert(at(doc_convert("file:///m", pos(0, 4), ENC_UTF16, ENC_UTF32), 0, 3));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///m", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z") == DOC_OK);
+    assert(doc_offset_at(&s, "file:///m", pos(0, 4)) == 6);
+    assert(at(doc_position_at(&s, "file:///m", 7), 0, 3));
+    assert(at(doc_position_at(&s, "file:///m", 9), 0, 3));
+    assert(at(doc_convert(&s, "file:///m", pos(0, 4), ENC_UTF16, ENC_UTF32), 0, 3));
 }
 
 test position_inside_a_two_byte_character_rounds_down_in_utf8 {
-    docs_reset();
-    assert(doc_open("file:///m", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z") == DOC_OK);
-    assert(docs_set_encoding(ENC_UTF8) == DOC_OK);
-    assert(doc_offset_at("file:///m", pos(0, 2)) == 1);
-    assert(doc_offset_at("file:///m", pos(0, 4)) == 3);
-    assert(doc_offset_at("file:///m", pos(0, 8)) == 6);
-    assert(at(doc_position_at("file:///m", 2), 0, 1));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///m", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z") == DOC_OK);
+    assert(docs_set_encoding(&s, ENC_UTF8) == DOC_OK);
+    assert(doc_offset_at(&s, "file:///m", pos(0, 2)) == 1);
+    assert(doc_offset_at(&s, "file:///m", pos(0, 4)) == 3);
+    assert(doc_offset_at(&s, "file:///m", pos(0, 8)) == 6);
+    assert(at(doc_position_at(&s, "file:///m", 2), 0, 1));
 }
 
 test character_past_end_of_line_clamps_to_line_end {
-    docs_reset();
-    assert(doc_open("file:///m", "t27", 1, "ab\xC3\xA9\x0D\ncd") == DOC_OK);
-    assert(doc_line_count("file:///m") == 2);
-    assert(doc_offset_at("file:///m", pos(0, 99)) == 4);
-    assert(doc_offset_at("file:///m", pos(0, 3)) == 4);
-    assert(at(doc_convert("file:///m", pos(0, 99), ENC_UTF16, ENC_UTF16), 0, 3));
-    assert(at(doc_convert("file:///m", pos(0, 99), ENC_UTF16, ENC_UTF8), 0, 4));
-    assert(doc_offset_at("file:///m", pos(1, 1)) == 7);
-    assert(doc_offset_at("file:///m", pos(1, 99)) == 8);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///m", "t27", 1, "ab\xC3\xA9\x0D\ncd") == DOC_OK);
+    assert(doc_line_count(&s, "file:///m") == 2);
+    assert(doc_offset_at(&s, "file:///m", pos(0, 99)) == 4);
+    assert(doc_offset_at(&s, "file:///m", pos(0, 3)) == 4);
+    assert(at(doc_convert(&s, "file:///m", pos(0, 99), ENC_UTF16, ENC_UTF16), 0, 3));
+    assert(at(doc_convert(&s, "file:///m", pos(0, 99), ENC_UTF16, ENC_UTF8), 0, 4));
+    assert(doc_offset_at(&s, "file:///m", pos(1, 1)) == 7);
+    assert(doc_offset_at(&s, "file:///m", pos(1, 99)) == 8);
 }
 
 test line_past_end_of_document_clamps_to_document_end {
-    docs_reset();
-    assert(doc_open("file:///m", "t27", 1, "ab\xC3\xA9\x0D\ncd") == DOC_OK);
-    assert(doc_offset_at("file:///m", pos(99, 0)) == 8);
-    assert(at(doc_convert("file:///m", pos(99, 0), ENC_UTF16, ENC_UTF16), 1, 2));
-    assert(at(doc_position_at("file:///m", 500), 1, 2));
-    assert(doc_offset_at("file:///m", Position{ .line = 9999999999, .character = 9999999999 }) == 8);
-    assert(doc_offset_at("file:///m", Position{ .line = 1, .character = 9999999999 }) == 8);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///m", "t27", 1, "ab\xC3\xA9\x0D\ncd") == DOC_OK);
+    assert(doc_offset_at(&s, "file:///m", pos(99, 0)) == 8);
+    assert(at(doc_convert(&s, "file:///m", pos(99, 0), ENC_UTF16, ENC_UTF16), 1, 2));
+    assert(at(doc_position_at(&s, "file:///m", 500), 1, 2));
+    assert(doc_offset_at(&s, "file:///m", Position{ .line = 9999999999, .character = 9999999999 }) == 8);
+    assert(doc_offset_at(&s, "file:///m", Position{ .line = 1, .character = 9999999999 }) == 8);
 }
 
 test offset_inside_a_crlf_clamps_to_the_line_end {
-    docs_reset();
-    assert(doc_open("file:///c", "t27", 1, "ab\x0D\ncd") == DOC_OK);
-    assert(at(doc_position_at("file:///c", 2), 0, 2));
-    assert(at(doc_position_at("file:///c", 3), 0, 2));
-    assert(at(doc_position_at("file:///c", 4), 1, 0));
-    assert(doc_offset_at("file:///c", pos(1, 0)) == 4);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///c", "t27", 1, "ab\x0D\ncd") == DOC_OK);
+    assert(at(doc_position_at(&s, "file:///c", 2), 0, 2));
+    assert(at(doc_position_at(&s, "file:///c", 3), 0, 2));
+    assert(at(doc_position_at(&s, "file:///c", 4), 1, 0));
+    assert(doc_offset_at(&s, "file:///c", pos(1, 0)) == 4);
 }
 
 test line_starts_after_each_kind_of_ending {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "a\nb\x0D\nc\x0Dd") == DOC_OK);
-    assert(doc_offset_at("file:///a", pos(1, 0)) == 2);
-    assert(doc_offset_at("file:///a", pos(2, 0)) == 5);
-    assert(doc_offset_at("file:///a", pos(3, 0)) == 7);
-    assert(at(doc_position_at("file:///a", 7), 3, 0));
-    assert(at(doc_position_at("file:///a", 8), 3, 1));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "a\nb\x0D\nc\x0Dd") == DOC_OK);
+    assert(doc_offset_at(&s, "file:///a", pos(1, 0)) == 2);
+    assert(doc_offset_at(&s, "file:///a", pos(2, 0)) == 5);
+    assert(doc_offset_at(&s, "file:///a", pos(3, 0)) == 7);
+    assert(at(doc_position_at(&s, "file:///a", 7), 3, 0));
+    assert(at(doc_position_at(&s, "file:///a", 8), 3, 1));
 }
 
 test ascii_positions_are_the_same_in_every_encoding {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "let x = 1;\nreturn x;") == DOC_OK);
-    assert(at(doc_convert("file:///a", pos(1, 4), ENC_UTF16, ENC_UTF8), 1, 4));
-    assert(at(doc_convert("file:///a", pos(1, 4), ENC_UTF16, ENC_UTF32), 1, 4));
-    assert(at(doc_convert("file:///a", pos(0, 7), ENC_UTF8, ENC_UTF32), 0, 7));
-    assert(doc_offset_at("file:///a", pos(1, 4)) == 15);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "let x = 1;\nreturn x;") == DOC_OK);
+    assert(at(doc_convert(&s, "file:///a", pos(1, 4), ENC_UTF16, ENC_UTF8), 1, 4));
+    assert(at(doc_convert(&s, "file:///a", pos(1, 4), ENC_UTF16, ENC_UTF32), 1, 4));
+    assert(at(doc_convert(&s, "file:///a", pos(0, 7), ENC_UTF8, ENC_UTF32), 0, 7));
+    assert(doc_offset_at(&s, "file:///a", pos(1, 4)) == 15);
 }
 
 test round_trip_mixed_endings_has_no_mismatch {
-    docs_reset();
-    assert(doc_open("file:///r", "t27", 1, "ab\xC3\xA9 \xE2\x82\xAC\x0D\n\xF0\x9F\x98\x80x\x0Dz\n\xCE\xBB\xF0\x9F\x8E\x89end") == DOC_OK);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///r", "t27", 1, "ab\xC3\xA9 \xE2\x82\xAC\x0D\n\xF0\x9F\x98\x80x\x0Dz\n\xCE\xBB\xF0\x9F\x8E\x89end") == DOC_OK);
     RT_CHECKED = 0;
-    const bad = roundtrip_mismatches("file:///r");
+    const bad = roundtrip_mismatches(&s, "file:///r");
     assert(bad == 0);
     assert(RT_CHECKED > 0);
 }
 
 test round_trip_mixed_endings_covers_over_100_positions {
-    docs_reset();
-    assert(doc_open("file:///r", "t27", 1, "ab\xC3\xA9 \xE2\x82\xAC\x0D\n\xF0\x9F\x98\x80x\x0Dz\n\xCE\xBB\xF0\x9F\x8E\x89end") == DOC_OK);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///r", "t27", 1, "ab\xC3\xA9 \xE2\x82\xAC\x0D\n\xF0\x9F\x98\x80x\x0Dz\n\xCE\xBB\xF0\x9F\x8E\x89end") == DOC_OK);
     RT_CHECKED = 0;
-    const bad = roundtrip_mismatches("file:///r");
+    const bad = roundtrip_mismatches(&s, "file:///r");
     assert(bad == 0);
     assert(RT_CHECKED >= 100);
 }
 
 test round_trip_one_char_of_each_width_has_no_mismatch {
-    docs_reset();
-    assert(doc_open("file:///r", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80\na\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80\nz") == DOC_OK);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///r", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80\na\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80\nz") == DOC_OK);
     RT_CHECKED = 0;
-    const bad = roundtrip_mismatches("file:///r");
+    const bad = roundtrip_mismatches(&s, "file:///r");
     assert(bad == 0);
     assert(RT_CHECKED > 0);
 }
 
 test round_trip_one_char_of_each_width_covers_over_100_positions {
-    docs_reset();
-    assert(doc_open("file:///r", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80\na\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80\nz") == DOC_OK);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///r", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80\na\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80\nz") == DOC_OK);
     RT_CHECKED = 0;
-    const bad = roundtrip_mismatches("file:///r");
+    const bad = roundtrip_mismatches(&s, "file:///r");
     assert(bad == 0);
     assert(RT_CHECKED >= 100);
 }
 
 test conversion_with_unknown_encoding_or_closed_document_is_origin {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "abc") == DOC_OK);
-    assert(at(doc_convert("file:///a", pos(0, 2), 7, ENC_UTF8), 0, 0));
-    assert(at(doc_convert("file:///a", pos(0, 2), ENC_UTF8, 7), 0, 0));
-    assert(at(doc_convert("file:///none", pos(0, 2), ENC_UTF8, ENC_UTF16), 0, 0));
-    assert(doc_offset_at("file:///none", pos(0, 2)) == -1);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "abc") == DOC_OK);
+    assert(at(doc_convert(&s, "file:///a", pos(0, 2), 7, ENC_UTF8), 0, 0));
+    assert(at(doc_convert(&s, "file:///a", pos(0, 2), ENC_UTF8, 7), 0, 0));
+    assert(at(doc_convert(&s, "file:///none", pos(0, 2), ENC_UTF8, ENC_UTF16), 0, 0));
+    assert(doc_offset_at(&s, "file:///none", pos(0, 2)) == -1);
 }
 
 test malformed_utf8_counts_one_unit_per_byte {
-    docs_reset();
-    assert(doc_open("file:///bad", "t27", 1, "\xFF\xFEa\x80") == DOC_OK);
-    assert(doc_offset_at("file:///bad", pos(0, 2)) == 2);
-    assert(at(doc_position_at("file:///bad", 3), 0, 3));
-    assert(at(doc_convert("file:///bad", pos(0, 4), ENC_UTF16, ENC_UTF8), 0, 4));
-    assert(at(doc_convert("file:///bad", pos(0, 4), ENC_UTF16, ENC_UTF32), 0, 4));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///bad", "t27", 1, "\xFF\xFEa\x80") == DOC_OK);
+    assert(doc_offset_at(&s, "file:///bad", pos(0, 2)) == 2);
+    assert(at(doc_position_at(&s, "file:///bad", 3), 0, 3));
+    assert(at(doc_convert(&s, "file:///bad", pos(0, 4), ENC_UTF16, ENC_UTF8), 0, 4));
+    assert(at(doc_convert(&s, "file:///bad", pos(0, 4), ENC_UTF16, ENC_UTF32), 0, 4));
 }
 
 // ============================================================================
@@ -1157,19 +1203,20 @@ test malformed_utf8_counts_one_unit_per_byte {
 // ============================================================================
 
 test encoding_names_and_negotiation {
-    docs_reset();
-    assert(docs_encoding() == ENC_UTF16);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(docs_encoding(&s) == ENC_UTF16);
     assert(encoding_from_name("utf-16") == 0);
     assert(encoding_from_name("utf-8") == 1);
     assert(encoding_from_name("utf-32") == 2);
     assert(encoding_from_name("UTF-8") == -1);
     assert(encoding_from_name("ascii") == -1);
-    assert(docs_set_encoding(ENC_UTF32) == DOC_OK);
-    assert(docs_encoding() == ENC_UTF32);
-    assert(docs_set_encoding(3) == DOC_ERR_ENCODING);
-    assert(docs_encoding() == ENC_UTF32);
-    docs_reset();
-    assert(docs_encoding() == ENC_UTF16);
+    assert(docs_set_encoding(&s, ENC_UTF32) == DOC_OK);
+    assert(docs_encoding(&s) == ENC_UTF32);
+    assert(docs_set_encoding(&s, 3) == DOC_ERR_ENCODING);
+    assert(docs_encoding(&s) == ENC_UTF32);
+    docs_reset(&s);
+    assert(docs_encoding(&s) == ENC_UTF16);
 }
 
 test unit_width_table {
@@ -1203,101 +1250,112 @@ test utf8_sequence_lengths {
 // ============================================================================
 
 test full_sync_replaces_text_and_bumps_version {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 3, "abc") == DOC_OK);
-    const before = doc_revision("file:///a");
-    assert(doc_replace("file:///a", 4, "xyz\n123") == DOC_OK);
-    assert(txt_eq("file:///a", "xyz\n123"));
-    assert(doc_version("file:///a") == 4);
-    assert(doc_line_count("file:///a") == 2);
-    assert(line_eq("file:///a", 1, "123"));
-    assert(doc_revision("file:///a") != before);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 3, "abc") == DOC_OK);
+    const before = doc_revision(&s, "file:///a");
+    assert(doc_replace(&s, "file:///a", 4, "xyz\n123") == DOC_OK);
+    assert(txt_eq(&s, "file:///a", "xyz\n123"));
+    assert(doc_version(&s, "file:///a") == 4);
+    assert(doc_line_count(&s, "file:///a") == 2);
+    assert(line_eq(&s, "file:///a", 1, "123"));
+    assert(doc_revision(&s, "file:///a") != before);
 }
 
 test incremental_two_edits_apply_in_order {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 3, "hello world") == DOC_OK);
-    assert(doc_change_begin("file:///a", 4) == DOC_OK);
-    assert(doc_change_range(rg(0, 6, 0, 11), "there") == DOC_OK);
-    assert(doc_change_range(rg(0, 0, 0, 5), "Hi") == DOC_OK);
-    assert(doc_change_commit() == DOC_OK);
-    assert(txt_eq("file:///a", "Hi there"));
-    assert(doc_version("file:///a") == 4);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 3, "hello world") == DOC_OK);
+    assert(doc_change_begin(&s, "file:///a", 4) == DOC_OK);
+    assert(doc_change_range(&s, rg(0, 6, 0, 11), "there") == DOC_OK);
+    assert(doc_change_range(&s, rg(0, 0, 0, 5), "Hi") == DOC_OK);
+    assert(doc_change_commit(&s) == DOC_OK);
+    assert(txt_eq(&s, "file:///a", "Hi there"));
+    assert(doc_version(&s, "file:///a") == 4);
 }
 
 test incremental_second_edit_sees_the_text_left_by_the_first {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "hello") == DOC_OK);
-    assert(doc_change_begin("file:///a", 2) == DOC_OK);
-    assert(doc_change_range(rg(0, 0, 0, 0), "XX") == DOC_OK);
-    assert(doc_change_range(rg(0, 2, 0, 3), "") == DOC_OK);
-    assert(doc_change_commit() == DOC_OK);
-    assert(txt_eq("file:///a", "XXello"));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "hello") == DOC_OK);
+    assert(doc_change_begin(&s, "file:///a", 2) == DOC_OK);
+    assert(doc_change_range(&s, rg(0, 0, 0, 0), "XX") == DOC_OK);
+    assert(doc_change_range(&s, rg(0, 2, 0, 3), "") == DOC_OK);
+    assert(doc_change_commit(&s) == DOC_OK);
+    assert(txt_eq(&s, "file:///a", "XXello"));
 }
 
 test incremental_edit_spanning_lines {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "one\ntwo\nthree") == DOC_OK);
-    assert(doc_edit("file:///a", 2, rg(0, 2, 2, 2), "-") == DOC_OK);
-    assert(txt_eq("file:///a", "on-ree"));
-    assert(doc_line_count("file:///a") == 1);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "one\ntwo\nthree") == DOC_OK);
+    assert(doc_edit(&s, "file:///a", 2, rg(0, 2, 2, 2), "-") == DOC_OK);
+    assert(txt_eq(&s, "file:///a", "on-ree"));
+    assert(doc_line_count(&s, "file:///a") == 1);
 }
 
 test incremental_insert_of_a_newline_grows_the_index {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "ab") == DOC_OK);
-    assert(doc_edit("file:///a", 2, rg(0, 1, 0, 1), "\n") == DOC_OK);
-    assert(doc_line_count("file:///a") == 2);
-    assert(line_eq("file:///a", 0, "a"));
-    assert(line_eq("file:///a", 1, "b"));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "ab") == DOC_OK);
+    assert(doc_edit(&s, "file:///a", 2, rg(0, 1, 0, 1), "\n") == DOC_OK);
+    assert(doc_line_count(&s, "file:///a") == 2);
+    assert(line_eq(&s, "file:///a", 0, "a"));
+    assert(line_eq(&s, "file:///a", 1, "b"));
 }
 
 test incremental_delete_of_a_crlf_joins_lines {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "a\x0D\nb") == DOC_OK);
-    assert(doc_edit("file:///a", 2, rg(0, 1, 1, 0), "") == DOC_OK);
-    assert(txt_eq("file:///a", "ab"));
-    assert(doc_line_count("file:///a") == 1);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "a\x0D\nb") == DOC_OK);
+    assert(doc_edit(&s, "file:///a", 2, rg(0, 1, 1, 0), "") == DOC_OK);
+    assert(txt_eq(&s, "file:///a", "ab"));
+    assert(doc_line_count(&s, "file:///a") == 1);
 }
 
 test incremental_edit_with_utf16_positions_replaces_an_emoji {
-    docs_reset();
-    assert(doc_open("file:///m", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z") == DOC_OK);
-    assert(doc_edit("file:///m", 2, rg(0, 3, 0, 5), "X") == DOC_OK);
-    assert(txt_eq("file:///m", "a\xC3\xA9\xE2\x82\xACXz"));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///m", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z") == DOC_OK);
+    assert(doc_edit(&s, "file:///m", 2, rg(0, 3, 0, 5), "X") == DOC_OK);
+    assert(txt_eq(&s, "file:///m", "a\xC3\xA9\xE2\x82\xACXz"));
 }
 
 test incremental_edit_with_utf8_positions_replaces_an_emoji {
-    docs_reset();
-    assert(docs_set_encoding(ENC_UTF8) == DOC_OK);
-    assert(doc_open("file:///m", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z") == DOC_OK);
-    assert(doc_edit("file:///m", 2, rg(0, 6, 0, 10), "X") == DOC_OK);
-    assert(txt_eq("file:///m", "a\xC3\xA9\xE2\x82\xACXz"));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(docs_set_encoding(&s, ENC_UTF8) == DOC_OK);
+    assert(doc_open(&s, "file:///m", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z") == DOC_OK);
+    assert(doc_edit(&s, "file:///m", 2, rg(0, 6, 0, 10), "X") == DOC_OK);
+    assert(txt_eq(&s, "file:///m", "a\xC3\xA9\xE2\x82\xACXz"));
 }
 
 test incremental_edit_with_utf32_positions_replaces_an_emoji {
-    docs_reset();
-    assert(docs_set_encoding(ENC_UTF32) == DOC_OK);
-    assert(doc_open("file:///m", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z") == DOC_OK);
-    assert(doc_edit("file:///m", 2, rg(0, 3, 0, 4), "X") == DOC_OK);
-    assert(txt_eq("file:///m", "a\xC3\xA9\xE2\x82\xACXz"));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(docs_set_encoding(&s, ENC_UTF32) == DOC_OK);
+    assert(doc_open(&s, "file:///m", "t27", 1, "a\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80z") == DOC_OK);
+    assert(doc_edit(&s, "file:///m", 2, rg(0, 3, 0, 4), "X") == DOC_OK);
+    assert(txt_eq(&s, "file:///m", "a\xC3\xA9\xE2\x82\xACXz"));
 }
 
 test incremental_insert_of_multibyte_text_shifts_the_tail {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "ab\ncd") == DOC_OK);
-    assert(doc_edit("file:///a", 2, rg(0, 1, 0, 1), "\xF0\x9F\x98\x80\xC3\xA9") == DOC_OK);
-    assert(txt_eq("file:///a", "a\xF0\x9F\x98\x80\xC3\xA9b\ncd"));
-    assert(tlen("file:///a") == 11);
-    assert(line_eq("file:///a", 1, "cd"));
-    assert(at(doc_position_at("file:///a", 7), 0, 4));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "ab\ncd") == DOC_OK);
+    assert(doc_edit(&s, "file:///a", 2, rg(0, 1, 0, 1), "\xF0\x9F\x98\x80\xC3\xA9") == DOC_OK);
+    assert(txt_eq(&s, "file:///a", "a\xF0\x9F\x98\x80\xC3\xA9b\ncd"));
+    assert(tlen(&s, "file:///a") == 11);
+    assert(line_eq(&s, "file:///a", 1, "cd"));
+    assert(at(doc_position_at(&s, "file:///a", 7), 0, 4));
 }
 
 test incremental_edit_past_the_end_appends {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "ab") == DOC_OK);
-    assert(doc_edit("file:///a", 2, rg(5, 5, 5, 5), "!") == DOC_OK);
-    assert(txt_eq("file:///a", "ab!"));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "ab") == DOC_OK);
+    assert(doc_edit(&s, "file:///a", 2, rg(5, 5, 5, 5), "!") == DOC_OK);
+    assert(txt_eq(&s, "file:///a", "ab!"));
 }
 
 // ============================================================================
@@ -1305,130 +1363,140 @@ test incremental_edit_past_the_end_appends {
 // ============================================================================
 
 test range_with_start_after_end_is_refused_and_text_is_intact {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "abcdef") == DOC_OK);
-    assert(doc_edit("file:///a", 2, rg(0, 3, 0, 1), "X") == DOC_ERR_RANGE);
-    assert(txt_eq("file:///a", "abcdef"));
-    assert(doc_version("file:///a") == 1);
-    assert(doc_change_commit() == DOC_ERR_NO_TX);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "abcdef") == DOC_OK);
+    assert(doc_edit(&s, "file:///a", 2, rg(0, 3, 0, 1), "X") == DOC_ERR_RANGE);
+    assert(txt_eq(&s, "file:///a", "abcdef"));
+    assert(doc_version(&s, "file:///a") == 1);
+    assert(doc_change_commit(&s) == DOC_ERR_NO_TX);
 }
 
 test non_increasing_version_is_refused_and_text_is_intact {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 5, "keep") == DOC_OK);
-    assert(doc_replace("file:///a", 5, "same") == DOC_ERR_VERSION);
-    assert(doc_replace("file:///a", 4, "older") == DOC_ERR_VERSION);
-    assert(doc_edit("file:///a", 3, rg(0, 0, 0, 1), "X") == DOC_ERR_VERSION);
-    assert(txt_eq("file:///a", "keep"));
-    assert(doc_version("file:///a") == 5);
-    assert(doc_replace("file:///a", 6, "new") == DOC_OK);
-    assert(txt_eq("file:///a", "new"));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 5, "keep") == DOC_OK);
+    assert(doc_replace(&s, "file:///a", 5, "same") == DOC_ERR_VERSION);
+    assert(doc_replace(&s, "file:///a", 4, "older") == DOC_ERR_VERSION);
+    assert(doc_edit(&s, "file:///a", 3, rg(0, 0, 0, 1), "X") == DOC_ERR_VERSION);
+    assert(txt_eq(&s, "file:///a", "keep"));
+    assert(doc_version(&s, "file:///a") == 5);
+    assert(doc_replace(&s, "file:///a", 6, "new") == DOC_OK);
+    assert(txt_eq(&s, "file:///a", "new"));
 }
 
 test change_for_a_document_that_is_not_open_is_refused {
-    docs_reset();
-    assert(doc_replace("file:///none", 1, "x") == DOC_ERR_NOT_OPEN);
-    assert(doc_edit("file:///none", 1, rg(0, 0, 0, 0), "x") == DOC_ERR_NOT_OPEN);
-    assert(doc_change_begin("file:///none", 1) == DOC_ERR_NOT_OPEN);
-    assert(doc_open_count() == 0);
-    assert(doc_change_full("x") == DOC_ERR_NO_TX);
-    assert(doc_change_range(rg(0, 0, 0, 0), "x") == DOC_ERR_NO_TX);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_replace(&s, "file:///none", 1, "x") == DOC_ERR_NOT_OPEN);
+    assert(doc_edit(&s, "file:///none", 1, rg(0, 0, 0, 0), "x") == DOC_ERR_NOT_OPEN);
+    assert(doc_change_begin(&s, "file:///none", 1) == DOC_ERR_NOT_OPEN);
+    assert(doc_open_count(&s) == 0);
+    assert(doc_change_full(&s, "x") == DOC_ERR_NO_TX);
+    assert(doc_change_range(&s, rg(0, 0, 0, 0), "x") == DOC_ERR_NO_TX);
 }
 
 test a_failing_second_edit_rolls_back_the_first {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "abcdef\nline2") == DOC_OK);
-    assert(doc_change_begin("file:///a", 2) == DOC_OK);
-    assert(doc_change_range(rg(0, 0, 0, 1), "X\nY\nZ") == DOC_OK);
-    assert(doc_line_count("file:///a") == 4);
-    assert(doc_change_range(rg(2, 3, 2, 1), "Q") == DOC_ERR_RANGE);
-    assert(txt_eq("file:///a", "abcdef\nline2"));
-    assert(doc_version("file:///a") == 1);
-    assert(doc_line_count("file:///a") == 2);
-    assert(line_eq("file:///a", 1, "line2"));
-    assert(doc_change_commit() == DOC_ERR_NO_TX);
-    assert(doc_change_begin("file:///a", 2) == DOC_OK);
-    assert(doc_change_abort() == DOC_OK);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "abcdef\nline2") == DOC_OK);
+    assert(doc_change_begin(&s, "file:///a", 2) == DOC_OK);
+    assert(doc_change_range(&s, rg(0, 0, 0, 1), "X\nY\nZ") == DOC_OK);
+    assert(doc_line_count(&s, "file:///a") == 4);
+    assert(doc_change_range(&s, rg(2, 3, 2, 1), "Q") == DOC_ERR_RANGE);
+    assert(txt_eq(&s, "file:///a", "abcdef\nline2"));
+    assert(doc_version(&s, "file:///a") == 1);
+    assert(doc_line_count(&s, "file:///a") == 2);
+    assert(line_eq(&s, "file:///a", 1, "line2"));
+    assert(doc_change_commit(&s) == DOC_ERR_NO_TX);
+    assert(doc_change_begin(&s, "file:///a", 2) == DOC_OK);
+    assert(doc_change_abort(&s) == DOC_OK);
 }
 
 test an_edit_that_would_exceed_the_text_capacity_is_refused {
-    docs_reset();
-    assert(doc_open("file:///big", "t27", 1, fill(DOC_CAP, 97)) == DOC_OK);
-    assert(doc_edit("file:///big", 2, rg(0, DOC_CAP, 0, DOC_CAP), "b") == DOC_ERR_TOO_LARGE);
-    assert(tlen("file:///big") == DOC_CAP);
-    assert(doc_version("file:///big") == 1);
-    assert(doc_edit("file:///big", 2, rg(0, 0, 0, 1), "b") == DOC_OK);
-    assert(tlen("file:///big") == DOC_CAP);
-    assert(doc_text("file:///big")[0] == 98);
-    assert(doc_replace("file:///big", 3, fill(DOC_CAP + 1, 99)) == DOC_ERR_TOO_LARGE);
-    assert(doc_version("file:///big") == 2);
-    assert(doc_text("file:///big")[1] == 97);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///big", "t27", 1, fill(DOC_CAP, 97)) == DOC_OK);
+    assert(doc_edit(&s, "file:///big", 2, rg(0, DOC_CAP, 0, DOC_CAP), "b") == DOC_ERR_TOO_LARGE);
+    assert(tlen(&s, "file:///big") == DOC_CAP);
+    assert(doc_version(&s, "file:///big") == 1);
+    assert(doc_edit(&s, "file:///big", 2, rg(0, 0, 0, 1), "b") == DOC_OK);
+    assert(tlen(&s, "file:///big") == DOC_CAP);
+    assert(doc_text(&s, "file:///big")[0] == 98);
+    assert(doc_replace(&s, "file:///big", 3, fill(DOC_CAP + 1, 99)) == DOC_ERR_TOO_LARGE);
+    assert(doc_version(&s, "file:///big") == 2);
+    assert(doc_text(&s, "file:///big")[1] == 97);
 }
 
 test an_edit_that_would_exceed_the_line_capacity_rolls_back {
-    docs_reset();
-    assert(doc_open("file:///l", "t27", 1, fill(MAX_LINES - 1, 10)) == DOC_OK);
-    assert(doc_line_count("file:///l") == MAX_LINES);
-    assert(doc_edit("file:///l", 2, rg(0, 0, 0, 0), "\n") == DOC_ERR_TOO_LARGE);
-    assert(doc_line_count("file:///l") == MAX_LINES);
-    assert(tlen("file:///l") == MAX_LINES - 1);
-    assert(doc_version("file:///l") == 1);
-    assert(doc_line_start("file:///l", MAX_LINES - 1) == ((MAX_LINES - 1) as i32));
-    assert(doc_edit("file:///l", 2, rg(0, 0, 1, 0), "") == DOC_OK);
-    assert(doc_line_count("file:///l") == MAX_LINES - 1);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///l", "t27", 1, fill(MAX_LINES - 1, 10)) == DOC_OK);
+    assert(doc_line_count(&s, "file:///l") == MAX_LINES);
+    assert(doc_edit(&s, "file:///l", 2, rg(0, 0, 0, 0), "\n") == DOC_ERR_TOO_LARGE);
+    assert(doc_line_count(&s, "file:///l") == MAX_LINES);
+    assert(tlen(&s, "file:///l") == MAX_LINES - 1);
+    assert(doc_version(&s, "file:///l") == 1);
+    assert(doc_line_start(&s, "file:///l", MAX_LINES - 1) == ((MAX_LINES - 1) as i32));
+    assert(doc_edit(&s, "file:///l", 2, rg(0, 0, 1, 0), "") == DOC_OK);
+    assert(doc_line_count(&s, "file:///l") == MAX_LINES - 1);
 }
 
 test abort_restores_text_index_and_version {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "abc\ndef") == DOC_OK);
-    assert(doc_change_begin("file:///a", 2) == DOC_OK);
-    assert(doc_change_full("zzz") == DOC_OK);
-    assert(txt_eq("file:///a", "zzz"));
-    assert(doc_change_abort() == DOC_OK);
-    assert(txt_eq("file:///a", "abc\ndef"));
-    assert(doc_version("file:///a") == 1);
-    assert(doc_line_count("file:///a") == 2);
-    assert(doc_change_abort() == DOC_ERR_NO_TX);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "abc\ndef") == DOC_OK);
+    assert(doc_change_begin(&s, "file:///a", 2) == DOC_OK);
+    assert(doc_change_full(&s, "zzz") == DOC_OK);
+    assert(txt_eq(&s, "file:///a", "zzz"));
+    assert(doc_change_abort(&s) == DOC_OK);
+    assert(txt_eq(&s, "file:///a", "abc\ndef"));
+    assert(doc_version(&s, "file:///a") == 1);
+    assert(doc_line_count(&s, "file:///a") == 2);
+    assert(doc_change_abort(&s) == DOC_ERR_NO_TX);
 }
 
 test only_one_transaction_at_a_time {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "a") == DOC_OK);
-    assert(doc_open("file:///b", "t27", 1, "b") == DOC_OK);
-    assert(doc_change_begin("file:///a", 2) == DOC_OK);
-    assert(doc_change_begin("file:///a", 3) == DOC_ERR_TX_ACTIVE);
-    assert(doc_change_begin("file:///b", 2) == DOC_ERR_TX_ACTIVE);
-    assert(doc_did_save("file:///b", true, "x") == DOC_ERR_TX_ACTIVE);
-    assert(doc_change_commit() == DOC_OK);
-    assert(doc_change_begin("file:///b", 2) == DOC_OK);
-    assert(doc_change_abort() == DOC_OK);
-    assert(doc_version("file:///a") == 2);
-    assert(doc_version("file:///b") == 1);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "a") == DOC_OK);
+    assert(doc_open(&s, "file:///b", "t27", 1, "b") == DOC_OK);
+    assert(doc_change_begin(&s, "file:///a", 2) == DOC_OK);
+    assert(doc_change_begin(&s, "file:///a", 3) == DOC_ERR_TX_ACTIVE);
+    assert(doc_change_begin(&s, "file:///b", 2) == DOC_ERR_TX_ACTIVE);
+    assert(doc_did_save(&s, "file:///b", true, "x") == DOC_ERR_TX_ACTIVE);
+    assert(doc_change_commit(&s) == DOC_OK);
+    assert(doc_change_begin(&s, "file:///b", 2) == DOC_OK);
+    assert(doc_change_abort(&s) == DOC_OK);
+    assert(doc_version(&s, "file:///a") == 2);
+    assert(doc_version(&s, "file:///b") == 1);
 }
 
 test closing_a_document_cancels_its_transaction {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "a") == DOC_OK);
-    assert(doc_change_begin("file:///a", 2) == DOC_OK);
-    assert(doc_close("file:///a") == DOC_OK);
-    assert(doc_change_commit() == DOC_ERR_NO_TX);
-    assert(doc_open("file:///a", "t27", 1, "fresh") == DOC_OK);
-    assert(doc_replace("file:///a", 2, "next") == DOC_OK);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "a") == DOC_OK);
+    assert(doc_change_begin(&s, "file:///a", 2) == DOC_OK);
+    assert(doc_close(&s, "file:///a") == DOC_OK);
+    assert(doc_change_commit(&s) == DOC_ERR_NO_TX);
+    assert(doc_open(&s, "file:///a", "t27", 1, "fresh") == DOC_OK);
+    assert(doc_replace(&s, "file:///a", 2, "next") == DOC_OK);
 }
 
 test documents_are_independent {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "alpha") == DOC_OK);
-    assert(doc_open("file:///b", "md", 7, "beta\nline") == DOC_OK);
-    assert(doc_edit("file:///a", 2, rg(0, 0, 0, 5), "ALPHA") == DOC_OK);
-    assert(txt_eq("file:///a", "ALPHA"));
-    assert(txt_eq("file:///b", "beta\nline"));
-    assert(doc_version("file:///a") == 2);
-    assert(doc_version("file:///b") == 7);
-    assert(std.mem.eql(u8, doc_language_id("file:///b"), "md"));
-    assert(doc_line_count("file:///b") == 2);
-    assert(doc_close("file:///a") == DOC_OK);
-    assert(txt_eq("file:///b", "beta\nline"));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "alpha") == DOC_OK);
+    assert(doc_open(&s, "file:///b", "md", 7, "beta\nline") == DOC_OK);
+    assert(doc_edit(&s, "file:///a", 2, rg(0, 0, 0, 5), "ALPHA") == DOC_OK);
+    assert(txt_eq(&s, "file:///a", "ALPHA"));
+    assert(txt_eq(&s, "file:///b", "beta\nline"));
+    assert(doc_version(&s, "file:///a") == 2);
+    assert(doc_version(&s, "file:///b") == 7);
+    assert(std.mem.eql(u8, doc_language_id(&s, "file:///b"), "md"));
+    assert(doc_line_count(&s, "file:///b") == 2);
+    assert(doc_close(&s, "file:///a") == DOC_OK);
+    assert(txt_eq(&s, "file:///b", "beta\nline"));
 }
 
 // ============================================================================
@@ -1436,74 +1504,81 @@ test documents_are_independent {
 // ============================================================================
 
 test will_save_needs_an_open_document {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "a") == DOC_OK);
-    assert(doc_will_save("file:///a") == DOC_OK);
-    assert(doc_will_save("file:///none") == DOC_ERR_NOT_OPEN);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "a") == DOC_OK);
+    assert(doc_will_save(&s, "file:///a") == DOC_OK);
+    assert(doc_will_save(&s, "file:///none") == DOC_ERR_NOT_OPEN);
 }
 
 test will_save_wait_until_without_provider_answers_an_empty_list {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 4, "a") == DOC_OK);
-    const ans = doc_will_save_wait_until("file:///a");
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 4, "a") == DOC_OK);
+    const ans = doc_will_save_wait_until(&s, "file:///a");
     assert(ans.status == DOC_OK);
     assert(ans.edit_count == 0);
     assert(ans.version == 4);
-    const none = doc_will_save_wait_until("file:///none");
+    const none = doc_will_save_wait_until(&s, "file:///none");
     assert(none.status == DOC_ERR_NOT_OPEN);
     assert(none.edit_count == 0);
 }
 
 test did_save_without_text_marks_the_document_clean {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "abc") == DOC_OK);
-    assert(!doc_is_dirty("file:///a"));
-    assert(doc_replace("file:///a", 2, "abd") == DOC_OK);
-    assert(doc_is_dirty("file:///a"));
-    assert(doc_saved_version("file:///a") == 1);
-    assert(doc_did_save("file:///a", false, "") == DOC_OK);
-    assert(doc_saved_version("file:///a") == 2);
-    assert(!doc_is_dirty("file:///a"));
-    assert(txt_eq("file:///a", "abd"));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "abc") == DOC_OK);
+    assert(!doc_is_dirty(&s, "file:///a"));
+    assert(doc_replace(&s, "file:///a", 2, "abd") == DOC_OK);
+    assert(doc_is_dirty(&s, "file:///a"));
+    assert(doc_saved_version(&s, "file:///a") == 1);
+    assert(doc_did_save(&s, "file:///a", false, "") == DOC_OK);
+    assert(doc_saved_version(&s, "file:///a") == 2);
+    assert(!doc_is_dirty(&s, "file:///a"));
+    assert(txt_eq(&s, "file:///a", "abd"));
 }
 
 test did_save_with_the_same_text_changes_nothing {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "abc") == DOC_OK);
-    const rev = doc_revision("file:///a");
-    assert(doc_did_save("file:///a", true, "abc") == DOC_OK);
-    assert(doc_revision("file:///a") == rev);
-    assert(txt_eq("file:///a", "abc"));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "abc") == DOC_OK);
+    const rev = doc_revision(&s, "file:///a");
+    assert(doc_did_save(&s, "file:///a", true, "abc") == DOC_OK);
+    assert(doc_revision(&s, "file:///a") == rev);
+    assert(txt_eq(&s, "file:///a", "abc"));
 }
 
 test did_save_with_different_text_resyncs_without_a_version_change {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "abc") == DOC_OK);
-    assert(doc_replace("file:///a", 2, "abd") == DOC_OK);
-    const rev = doc_revision("file:///a");
-    assert(doc_did_save("file:///a", true, "xyz\n!") == DOC_OK_RESYNCED);
-    assert(txt_eq("file:///a", "xyz\n!"));
-    assert(doc_version("file:///a") == 2);
-    assert(doc_revision("file:///a") != rev);
-    assert(doc_line_count("file:///a") == 2);
-    assert(doc_saved_version("file:///a") == 2);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "abc") == DOC_OK);
+    assert(doc_replace(&s, "file:///a", 2, "abd") == DOC_OK);
+    const rev = doc_revision(&s, "file:///a");
+    assert(doc_did_save(&s, "file:///a", true, "xyz\n!") == DOC_OK_RESYNCED);
+    assert(txt_eq(&s, "file:///a", "xyz\n!"));
+    assert(doc_version(&s, "file:///a") == 2);
+    assert(doc_revision(&s, "file:///a") != rev);
+    assert(doc_line_count(&s, "file:///a") == 2);
+    assert(doc_saved_version(&s, "file:///a") == 2);
 }
 
 test did_save_resync_that_does_not_fit_is_refused_and_text_is_intact {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "abc") == DOC_OK);
-    assert(doc_did_save("file:///a", true, fill(DOC_CAP + 1, 97)) == DOC_ERR_TOO_LARGE);
-    assert(txt_eq("file:///a", "abc"));
-    assert(doc_did_save("file:///a", true, fill(MAX_LINES, 10)) == DOC_ERR_TOO_LARGE);
-    assert(txt_eq("file:///a", "abc"));
-    assert(doc_line_count("file:///a") == 1);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "abc") == DOC_OK);
+    assert(doc_did_save(&s, "file:///a", true, fill(DOC_CAP + 1, 97)) == DOC_ERR_TOO_LARGE);
+    assert(txt_eq(&s, "file:///a", "abc"));
+    assert(doc_did_save(&s, "file:///a", true, fill(MAX_LINES, 10)) == DOC_ERR_TOO_LARGE);
+    assert(txt_eq(&s, "file:///a", "abc"));
+    assert(doc_line_count(&s, "file:///a") == 1);
 }
 
 test did_save_for_an_unknown_document_is_refused {
-    docs_reset();
-    assert(doc_did_save("file:///none", false, "") == DOC_ERR_NOT_OPEN);
-    assert(doc_saved_version("file:///none") == -1);
-    assert(!doc_is_dirty("file:///none"));
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_did_save(&s, "file:///none", false, "") == DOC_ERR_NOT_OPEN);
+    assert(doc_saved_version(&s, "file:///none") == -1);
+    assert(!doc_is_dirty(&s, "file:///none"));
 }
 
 // ============================================================================
@@ -1511,52 +1586,95 @@ test did_save_for_an_unknown_document_is_refused {
 // ============================================================================
 
 test read_exposes_the_version_with_the_text {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 9, "one\ntwo") == DOC_OK);
-    const v = doc_read("file:///a");
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 9, "one\ntwo") == DOC_OK);
+    const v = doc_read(&s, "file:///a");
     assert(v.status == DOC_OK);
     assert(v.version == 9);
     assert(v.line_count == 2);
-    assert(v.revision == doc_revision("file:///a"));
+    assert(v.revision == doc_revision(&s, "file:///a"));
     assert(std.mem.eql(u8, v.text, "one\ntwo"));
-    const gone = doc_read("file:///none");
+    const gone = doc_read(&s, "file:///none");
     assert(gone.status == DOC_ERR_NOT_OPEN);
     assert(gone.version == -1);
     assert(gone.text.len == 0);
 }
 
 test a_result_for_an_older_version_is_content_modified {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "abc") == DOC_OK);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "abc") == DOC_OK);
     assert(CONTENT_MODIFIED == -32801);
-    assert(doc_stale("file:///a", 1) == 0);
-    assert(doc_replace("file:///a", 2, "abd") == DOC_OK);
-    assert(doc_stale("file:///a", 1) == CONTENT_MODIFIED);
-    assert(doc_stale("file:///a", 2) == 0);
-    assert(doc_close("file:///a") == DOC_OK);
-    assert(doc_stale("file:///a", 2) == CONTENT_MODIFIED);
+    assert(doc_stale(&s, "file:///a", 1) == 0);
+    assert(doc_replace(&s, "file:///a", 2, "abd") == DOC_OK);
+    assert(doc_stale(&s, "file:///a", 1) == CONTENT_MODIFIED);
+    assert(doc_stale(&s, "file:///a", 2) == 0);
+    assert(doc_close(&s, "file:///a") == DOC_OK);
+    assert(doc_stale(&s, "file:///a", 2) == CONTENT_MODIFIED);
 }
 
 test a_reopen_at_the_same_version_is_told_apart_by_the_revision {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 1, "abc") == DOC_OK);
-    const old = doc_read("file:///a");
-    assert(doc_stale_rev("file:///a", old.version, old.revision) == 0);
-    assert(doc_close("file:///a") == DOC_OK);
-    assert(doc_open("file:///a", "t27", 1, "abc") == DOC_OK);
-    assert(doc_stale("file:///a", 1) == 0);
-    assert(doc_stale_rev("file:///a", old.version, old.revision) == CONTENT_MODIFIED);
-    const fresh = doc_read("file:///a");
-    assert(doc_stale_rev("file:///a", fresh.version, fresh.revision) == 0);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 1, "abc") == DOC_OK);
+    const old = doc_read(&s, "file:///a");
+    assert(doc_stale_rev(&s, "file:///a", old.version, old.revision) == 0);
+    assert(doc_close(&s, "file:///a") == DOC_OK);
+    assert(doc_open(&s, "file:///a", "t27", 1, "abc") == DOC_OK);
+    assert(doc_stale(&s, "file:///a", 1) == 0);
+    assert(doc_stale_rev(&s, "file:///a", old.version, old.revision) == CONTENT_MODIFIED);
+    const fresh = doc_read(&s, "file:///a");
+    assert(doc_stale_rev(&s, "file:///a", fresh.version, fresh.revision) == 0);
 }
 
 test a_refused_change_does_not_change_version_or_revision {
-    docs_reset();
-    assert(doc_open("file:///a", "t27", 3, "abc") == DOC_OK);
-    const rev = doc_revision("file:///a");
-    assert(doc_replace("file:///a", 3, "zzz") == DOC_ERR_VERSION);
-    assert(doc_edit("file:///a", 4, rg(0, 2, 0, 0), "q") == DOC_ERR_RANGE);
-    assert(doc_revision("file:///a") == rev);
-    assert(doc_version("file:///a") == 3);
-    assert(doc_stale("file:///a", 3) == 0);
+    var s : DocStore = undefined;
+    docs_reset(&s);
+    assert(doc_open(&s, "file:///a", "t27", 3, "abc") == DOC_OK);
+    const rev = doc_revision(&s, "file:///a");
+    assert(doc_replace(&s, "file:///a", 3, "zzz") == DOC_ERR_VERSION);
+    assert(doc_edit(&s, "file:///a", 4, rg(0, 2, 0, 0), "q") == DOC_ERR_RANGE);
+    assert(doc_revision(&s, "file:///a") == rev);
+    assert(doc_version(&s, "file:///a") == 3);
+    assert(doc_stale(&s, "file:///a", 3) == 0);
+}
+
+// ============================================================================
+// Tests: the caller owns the store
+// ============================================================================
+
+test an_importer_style_caller_owns_the_store {
+    var s1 : DocStore = undefined;
+    var s2 : DocStore = undefined;
+    docs_reset(&s1);
+    docs_reset(&s2);
+    assert(doc_open(&s1, "file:///a", "t27", 1, "alpha") == DOC_OK);
+    assert(doc_open(&s2, "file:///a", "md", 7, "beta") == DOC_OK);
+    assert(doc_open_count(&s1) == 1);
+    assert(doc_open_count(&s2) == 1);
+    assert(txt_eq(&s1, "file:///a", "alpha"));
+    assert(txt_eq(&s2, "file:///a", "beta"));
+    assert(docs_set_encoding(&s1, ENC_UTF8) == DOC_OK);
+    assert(doc_edit(&s1, "file:///a", 2, rg(0, 0, 0, 5), "ALPHA!") == DOC_OK);
+    assert(txt_eq(&s1, "file:///a", "ALPHA!"));
+    assert(doc_version(&s1, "file:///a") == 2);
+    assert(txt_eq(&s2, "file:///a", "beta"));
+    assert(doc_version(&s2, "file:///a") == 7);
+    assert(doc_revision(&s2, "file:///a") == 1);
+    assert(docs_encoding(&s2) == ENC_UTF16);
+    assert(std.mem.eql(u8, doc_language_id(&s2, "file:///a"), "md"));
+    assert(doc_open(&s1, "file:///only1", "t27", 1, "x") == DOC_OK);
+    assert(doc_is_open(&s1, "file:///only1"));
+    assert(!doc_is_open(&s2, "file:///only1"));
+    assert(doc_change_begin(&s1, "file:///a", 3) == DOC_OK);
+    assert(doc_change_begin(&s2, "file:///a", 8) == DOC_OK);
+    assert(doc_change_abort(&s1) == DOC_OK);
+    assert(doc_change_commit(&s2) == DOC_OK);
+    assert(doc_version(&s1, "file:///a") == 2);
+    assert(doc_version(&s2, "file:///a") == 8);
+    assert(doc_close(&s1, "file:///a") == DOC_OK);
+    assert(!doc_is_open(&s1, "file:///a"));
+    assert(doc_is_open(&s2, "file:///a"));
+    assert(txt_eq(&s2, "file:///a", "beta"));
 }
