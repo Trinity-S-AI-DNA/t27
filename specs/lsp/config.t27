@@ -1,0 +1,3437 @@
+// SPDX-License-Identifier: Apache-2.0
+; LspConfig (L36, Refs #12209): the language server's settings, written in t27's own format.
+; The truth about every setting lives once, in CFG_SETTINGS below: key, type, default, doc line and
+; stability. The VS Code contributes.configuration object and the settings page are rendered from
+; that table by cfg_put_vscode and cfg_put_docs, and cfg_gate_vscode / cfg_gate_docs compare a
+; committed copy with a fresh render, so a second hand-written copy cannot drift unnoticed.
+; -
+; LAYERS, lowest to highest (FR-002): built-in defaults < user < project file < client settings.
+; Every value that is not a default is one tagged rule in a caller-owned store, so the merge order
+; is a function of the layer tag and never of the order in which the layers were loaded. Inside one
+; layer the later rule wins. cfg_get_* resolves one key for one scope, cfg_merge resolves all of
+; them into a snapshot.
+; -
+; PROJECT FILE (FR-003): a t27 module at the workspace root, t27.config.t27. Only top-level
+; statements are read; the compiler accepts the whole file (t27c check, t27c parse). Grammar:
+;     file   = { item }
+;     item   = "module" ... ";"  |  "use" ... ";"  |  assign  |  cond
+;     assign = key "=" value [";"]        key = letters, digits, "_" and "." (inlayHints.types)
+;     value  = true | false | integer | "string"
+;     cond   = "if" ["("] "path_match" "(" "glob" ")" [")"] "{" { assign } "}"
+; Comments are // and # to the end of the line, /* */ (nested), and a ; in column 1 followed by a
+; space or tab. Strings are read raw: no escape is decoded. A block applies only where the glob
+; matches the path of the file being served, given relative to the workspace root with / as the
+; separator. The glob language of path_match: * is any run of characters except /, ** is any run
+; including /, "**/" also matches zero directories, ? is one character except /, all other bytes are
+; literal, and a path longer than 512 bytes never matches. Conditions do not nest. Example:
+;     inlayHints.types = false;
+;     if (path_match("specs/numeric/**")) { check.onSave = "lint"; }
+; Later wins: a block that comes after an unconditional assignment overrides it where it matches,
+; and an unconditional assignment after a block overrides it everywhere.
+; -
+; DIAGNOSTICS (FR-004): cfg_load_t27 and cfg_load_json never stop and never fail. Each problem is one
+; record in a caller-owned diagnostics store and the offending value is dropped, so the lower layers
+; stand: unknown key (code unknown-key, warning, names the nearest known key), wrong type (wrong-type,
+; error), out-of-range value or enum member that is not allowed (out-of-range, error), and syntax
+; (syntax, error) for statements that cannot be read. A condition that cannot be read drops the whole
+; block; it never leaks its assignments to every path. cfg_put_diag_json renders one record as an LSP
+; Diagnostic with source t27-config, wire severities (error 1, warning 2).
+; -
+; CLIENT SETTINGS: cfg_load_json reads a JSON object, flat ("inlayHints.types": false), nested
+; ("inlayHints": {"types": false}) or wrapped in a "t27" member; null means "not set". The user layer
+; is read from either source (cfg_load_t27 or cfg_load_json with layer CFG_L_USER).
+; -
+; HONEST SCOPE: t27c gen-json is a fixed emitter for one event and cannot express this table; the
+; renderers here are the generator, and the committed copy is checked by the gates. Per-rule lint
+; levels are one string setting, lint.overrides, read by cfg_override_level. Settings of modules that
+; do not exist yet are not declared: add a row, the tests count rows.
+; Storage rule: use splices only fn, const and type, so every function takes caller-owned storage.
+; ASCII only (L3). phi^2 + 1/phi^2 = 3 | TRINITY
+
+module LspConfig;
+
+use lsp::transport::jw_byte;
+use lsp::transport::jw_str;
+use lsp::transport::jw_escaped;
+use lsp::transport::jw_string;
+use lsp::transport::jw_key;
+use lsp::transport::jw_int;
+use lsp::transport::jw_uint;
+use lsp::transport::jw_bool;
+use lsp::transport::jw_null;
+use lsp::transport::jw_ok;
+use lsp::transport::jw_slice;
+use widgets::json_scan::NO_SPAN;
+use widgets::json_scan::J_OBJECT;
+use widgets::json_scan::J_ARRAY;
+use widgets::json_scan::J_STRING;
+use widgets::json_scan::J_NUMBER;
+use widgets::json_scan::J_TRUE;
+use widgets::json_scan::J_FALSE;
+use widgets::json_scan::J_NULL;
+use widgets::json_scan::root;
+use widgets::json_scan::kind;
+use widgets::json_scan::obj_get;
+use widgets::json_scan::arr_len;
+use widgets::json_scan::arr_at;
+use widgets::json_scan::skip_ws;
+use widgets::json_scan::string_end;
+use widgets::json_scan::value_end;
+use widgets::json_scan::jspan;
+use widgets::json_scan::span_lo;
+use widgets::json_scan::span_hi;
+use widgets::json_scan::str_len;
+use widgets::json_scan::str_byte;
+use widgets::json_scan::num_i64;
+use claw::text::str_eq;
+
+/// Setting types.
+pub const CFG_BOOL : u32 = 1;
+pub const CFG_INT : u32 = 2;
+pub const CFG_ENUM : u32 = 3;
+pub const CFG_STR : u32 = 4;
+
+/// Stability labels.
+pub const CFG_STABLE : u32 = 1;
+pub const CFG_EXPERIMENTAL : u32 = 2;
+
+/// Layers, lowest to highest.
+pub const CFG_L_DEFAULT : u32 = 0;
+pub const CFG_L_USER : u32 = 1;
+pub const CFG_L_PROJECT : u32 = 2;
+pub const CFG_L_CLIENT : u32 = 3;
+
+/// Kinds of a value read from a file (the dynamic type of what the user wrote).
+pub const CFG_V_NULL : u32 = 0;
+pub const CFG_V_BOOL : u32 = 1;
+pub const CFG_V_INT : u32 = 2;
+pub const CFG_V_STR : u32 = 3;
+pub const CFG_V_OTHER : u32 = 4;
+
+/// Diagnostic codes.
+pub const CFG_D_UNKNOWN : u32 = 1;
+pub const CFG_D_TYPE : u32 = 2;
+pub const CFG_D_RANGE : u32 = 3;
+pub const CFG_D_SYNTAX : u32 = 4;
+
+/// Syntax diagnostic kinds (the aux field of a record).
+pub const CFG_S_STMT : u32 = 1;
+pub const CFG_S_NOEQ : u32 = 2;
+pub const CFG_S_COND : u32 = 3;
+pub const CFG_S_BRACE : u32 = 4;
+pub const CFG_S_UNCLOSED : u32 = 5;
+pub const CFG_S_NESTED : u32 = 6;
+pub const CFG_S_FULL : u32 = 7;
+pub const CFG_S_JSON : u32 = 8;
+
+/// cfg_set result when the rule store or the byte pool is full (0 is success, CFG_D_TYPE and CFG_D_RANGE refuse the value).
+pub const CFG_FULL : u32 = 9;
+
+/// cfg_merge result when the snapshot array is too small; cfg_gate_* result when the scratch buffer is too small.
+pub const CFG_BAD : u32 = 4294967295;
+
+/// Longest accepted string value, in bytes.
+pub const CFG_STR_MAX : usize = 256;
+
+/// Rule store layout: CFG_HDR header words (count, pool bytes used), then CFG_STRIDE words per rule:
+/// layer, setting index, glob offset, glob length, value, string offset, string length, value kind.
+pub const CFG_HDR : usize = 4;
+pub const CFG_STRIDE : usize = 8;
+
+/// Snapshot layout: CFG_SNAP_STRIDE words per setting: value, string offset, string length, layer.
+pub const CFG_SNAP_STRIDE : usize = 4;
+
+/// Diagnostics store layout: CFG_DHDR header words (count, dropped), then CFG_DSTRIDE words per record:
+/// code, start byte, end byte, subject (setting index or nearest key, -1 for none), value, found kind, aux.
+pub const CFG_DHDR : usize = 2;
+pub const CFG_DSTRIDE : usize = 7;
+
+/// Number of declared settings.
+pub const CFG_COUNT : usize = 34;
+
+/// The severity words of lint.overrides, in level order.
+pub const CFG_LEVELS : str = "off|hint|info|warning|error";
+
+/// One declared setting. For an enum, `def` is the index of the default in `choices` ("a|b|c"); for a bool it is 0 or 1;
+/// for an int it is the default and [lo, hi] is the accepted range; for a string the default is `def_s`.
+pub struct CfgSetting {
+    key: str,
+    ty: u32,
+    def: i64,
+    def_s: str,
+    lo: i64,
+    hi: i64,
+    choices: str,
+    doc: str,
+    stab: u32,
+}
+
+/// The settings of every LSP module, once. Rows are grouped by module; keys are unique (a test).
+pub const CFG_SETTINGS : [34]CfgSetting = [
+    CfgSetting { .key = "server.path", .ty = CFG_STR, .def = 0, .def_s = "", .lo = 0, .hi = 0, .choices = "", .doc = "Path to the t27c binary the client starts; empty means the t27c found on the PATH.", .stab = CFG_STABLE },
+    CfgSetting { .key = "server.logLevel", .ty = CFG_ENUM, .def = 2, .def_s = "", .lo = 0, .hi = 0, .choices = "error|warning|info|log", .doc = "Lowest message level the server writes to the client log.", .stab = CFG_STABLE },
+    CfgSetting { .key = "server.trace", .ty = CFG_ENUM, .def = 0, .def_s = "", .lo = 0, .hi = 0, .choices = "off|messages|verbose", .doc = "Trace of the JSON-RPC traffic: off, message names only, or full messages.", .stab = CFG_STABLE },
+    CfgSetting { .key = "server.telemetry", .ty = CFG_BOOL, .def = 0, .def_s = "", .lo = 0, .hi = 1, .choices = "", .doc = "Send usage data. Off by default; nothing is sent while this is off.", .stab = CFG_STABLE },
+    CfgSetting { .key = "diagnostics.debounceMs", .ty = CFG_INT, .def = 150, .def_s = "", .lo = 0, .hi = 5000, .choices = "", .doc = "Milliseconds to wait after the last edit before diagnostics are published.", .stab = CFG_STABLE },
+    CfgSetting { .key = "completion.budgetMs", .ty = CFG_INT, .def = 100, .def_s = "", .lo = 10, .hi = 5000, .choices = "", .doc = "Deadline for one completion answer; after it the server returns what it has and marks the list incomplete.", .stab = CFG_STABLE },
+    CfgSetting { .key = "completion.autoUse", .ty = CFG_BOOL, .def = 1, .def_s = "", .lo = 0, .hi = 1, .choices = "", .doc = "Offer items from modules that are not imported yet and add the use line with the chosen item.", .stab = CFG_EXPERIMENTAL },
+    CfgSetting { .key = "completion.snippets", .ty = CFG_BOOL, .def = 1, .def_s = "", .lo = 0, .hi = 1, .choices = "", .doc = "Offer snippet completions for items that take arguments.", .stab = CFG_STABLE },
+    CfgSetting { .key = "completion.model", .ty = CFG_BOOL, .def = 0, .def_s = "", .lo = 0, .hi = 1, .choices = "", .doc = "Allow the model-backed inline completion source; its items are marked as generated.", .stab = CFG_EXPERIMENTAL },
+    CfgSetting { .key = "semanticTokens.mode", .ty = CFG_ENUM, .def = 0, .def_s = "", .lo = 0, .hi = 0, .choices = "full|partial", .doc = "full sends every token; partial sends only what the TextMate grammar cannot know.", .stab = CFG_STABLE },
+    CfgSetting { .key = "inlayHints.types", .ty = CFG_BOOL, .def = 1, .def_s = "", .lo = 0, .hi = 1, .choices = "", .doc = "Show the inferred type after a binding that has no annotation.", .stab = CFG_STABLE },
+    CfgSetting { .key = "inlayHints.parameters", .ty = CFG_BOOL, .def = 1, .def_s = "", .lo = 0, .hi = 1, .choices = "", .doc = "Show parameter names before call arguments.", .stab = CFG_STABLE },
+    CfgSetting { .key = "inlayHints.constantValues", .ty = CFG_BOOL, .def = 0, .def_s = "", .lo = 0, .hi = 1, .choices = "", .doc = "Show the value of a named constant after its use.", .stab = CFG_EXPERIMENTAL },
+    CfgSetting { .key = "inlayHints.bitWidths", .ty = CFG_BOOL, .def = 0, .def_s = "", .lo = 0, .hi = 1, .choices = "", .doc = "Show the bit width of an expression in hardware code.", .stab = CFG_EXPERIMENTAL },
+    CfgSetting { .key = "inlayHints.closingLabels", .ty = CFG_BOOL, .def = 0, .def_s = "", .lo = 0, .hi = 1, .choices = "", .doc = "Show the name of a block after its closing brace.", .stab = CFG_EXPERIMENTAL },
+    CfgSetting { .key = "inlayHints.discriminants", .ty = CFG_BOOL, .def = 0, .def_s = "", .lo = 0, .hi = 1, .choices = "", .doc = "Show the numeric value of enum variants.", .stab = CFG_EXPERIMENTAL },
+    CfgSetting { .key = "inlayHints.maxPerResponse", .ty = CFG_INT, .def = 500, .def_s = "", .lo = 1, .hi = 10000, .choices = "", .doc = "Most hints sent in one response.", .stab = CFG_STABLE },
+    CfgSetting { .key = "check.onSave", .ty = CFG_ENUM, .def = 1, .def_s = "", .lo = 0, .hi = 0, .choices = "off|check|typecheck|lint", .doc = "Command run when a spec is saved: off, check, typecheck or lint.", .stab = CFG_STABLE },
+    CfgSetting { .key = "check.overrideCommand", .ty = CFG_STR, .def = 0, .def_s = "", .lo = 0, .hi = 0, .choices = "", .doc = "Command line that replaces the built-in check command; empty keeps the built-in one.", .stab = CFG_EXPERIMENTAL },
+    CfgSetting { .key = "lint.profile", .ty = CFG_ENUM, .def = 1, .def_s = "", .lo = 0, .hi = 0, .choices = "relaxed|standard|strict", .doc = "How strict the lint rules are: relaxed, standard or strict.", .stab = CFG_STABLE },
+    CfgSetting { .key = "lint.overrides", .ty = CFG_STR, .def = 0, .def_s = "", .lo = 0, .hi = 0, .choices = "", .doc = "Per-rule levels as a comma separated list of rule=level pairs; the level is off, hint, info, warning or error.", .stab = CFG_STABLE },
+    CfgSetting { .key = "lint.missingDocs", .ty = CFG_BOOL, .def = 0, .def_s = "", .lo = 0, .hi = 1, .choices = "", .doc = "Report public items that have no doc comment.", .stab = CFG_EXPERIMENTAL },
+    CfgSetting { .key = "hierarchy.maxItems", .ty = CFG_INT, .def = 200, .def_s = "", .lo = 1, .hi = 10000, .choices = "", .doc = "Most items returned by one call hierarchy or type hierarchy answer.", .stab = CFG_STABLE },
+    CfgSetting { .key = "workspaceSymbol.limit", .ty = CFG_INT, .def = 100, .def_s = "", .lo = 1, .hi = 1000, .choices = "", .doc = "Most results returned for one workspace symbol query.", .stab = CFG_STABLE },
+    CfgSetting { .key = "workspaceSymbol.matcher", .ty = CFG_ENUM, .def = 2, .def_s = "", .lo = 0, .hi = 0, .choices = "exact|prefix|fuzzy|case-sensitive", .doc = "How a query is matched against names: exact, prefix, fuzzy or case-sensitive.", .stab = CFG_STABLE },
+    CfgSetting { .key = "workspaceSymbol.scope", .ty = CFG_ENUM, .def = 0, .def_s = "", .lo = 0, .hi = 0, .choices = "workspace|closure", .doc = "Search the workspace only, or the workspace plus the use closure of the open files.", .stab = CFG_STABLE },
+    CfgSetting { .key = "eval.enabled", .ty = CFG_ENUM, .def = 1, .def_s = "", .lo = 0, .hi = 0, .choices = "off|trusted|always", .doc = "Run constant evaluation for hovers and lenses: never, in trusted workspaces only, or always.", .stab = CFG_EXPERIMENTAL },
+    CfgSetting { .key = "eval.budgetMs", .ty = CFG_INT, .def = 2000, .def_s = "", .lo = 100, .hi = 60000, .choices = "", .doc = "Time limit for one evaluation; it is stopped with a message at the limit.", .stab = CFG_EXPERIMENTAL },
+    CfgSetting { .key = "hw.estimates", .ty = CFG_BOOL, .def = 0, .def_s = "", .lo = 0, .hi = 1, .choices = "", .doc = "Show resource estimates, labelled as estimates, when no measurement exists.", .stab = CFG_EXPERIMENTAL },
+    CfgSetting { .key = "instances.maxNodes", .ty = CFG_INT, .def = 5000, .def_s = "", .lo = 100, .hi = 1000000, .choices = "", .doc = "Most nodes in a lazily built instance tree.", .stab = CFG_EXPERIMENTAL },
+    CfgSetting { .key = "agent.maxItems", .ty = CFG_INT, .def = 50, .def_s = "", .lo = 1, .hi = 1000, .choices = "", .doc = "Most items in one answer to an agent tool call.", .stab = CFG_EXPERIMENTAL },
+    CfgSetting { .key = "agent.maxBytes", .ty = CFG_INT, .def = 8192, .def_s = "", .lo = 256, .hi = 1048576, .choices = "", .doc = "Most bytes in one answer to an agent tool call; a longer answer says it was cut.", .stab = CFG_EXPERIMENTAL },
+    CfgSetting { .key = "inactive.errorsAsHint", .ty = CFG_BOOL, .def = 0, .def_s = "", .lo = 0, .hi = 1, .choices = "", .doc = "Report errors inside inactive code at hint severity.", .stab = CFG_EXPERIMENTAL },
+    CfgSetting { .key = "target.active", .ty = CFG_STR, .def = 0, .def_s = "", .lo = 0, .hi = 0, .choices = "", .doc = "Name of the active build target that decides which code is inactive; empty means all targets.", .stab = CFG_EXPERIMENTAL }
+];
+
+/// An example project file (t27.config.t27). The settings page shows it and a test loads it, so the example cannot go stale.
+pub const CFG_EXAMPLE : str = "// t27.config.t27: settings of the t27 language server for this workspace\x0amodule ProjectConfig;\x0a\x0ainlayHints.types = false;\x0adiagnostics.debounceMs = 250;\x0a\x0aif (path_match(\"specs/numeric/**\")) {\x0a    check.onSave = \"lint\";\x0a    lint.profile = \"strict\";\x0a}\x0a";
+
+// ---------------------------------------------------------------------------------------------
+// Strings and the table
+// ---------------------------------------------------------------------------------------------
+
+/// Byte equality of two slices.
+pub fn cfg_same(a: []const u8, b: []const u8) -> bool {
+    return str_eq(a, a.len, b, b.len);
+}
+
+/// Number of rows in the table (equal to CFG_COUNT; a test pins it).
+pub fn cfg_rows() -> usize {
+    return CFG_SETTINGS.len;
+}
+
+/// Index of the setting with this exact key (case sensitive), -1 when there is none.
+pub fn cfg_find(key: []const u8) -> i32 {
+    var i : usize = 0;
+    while (i < CFG_COUNT) {
+        if (cfg_same(key, CFG_SETTINGS[i].key)) { return i as i32; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn cfg_lc(c: u8) -> u8 {
+    if (c >= 65 and c <= 90) { return c + 32; }
+    return c;
+}
+
+/// Edit distance between two strings of at most 64 bytes, ignoring ASCII case; 999 when either is longer.
+pub fn cfg_distance(a: []const u8, b: []const u8) -> u32 {
+    if (a.len > 64 or b.len > 64) { return 999; }
+    var prev : [65]u32 = undefined;
+    var cur : [65]u32 = undefined;
+    var j : usize = 0;
+    while (j <= b.len) {
+        prev[j] = j as u32;
+        j += 1;
+    }
+    var i : usize = 1;
+    while (i <= a.len) {
+        cur[0] = i as u32;
+        j = 1;
+        while (j <= b.len) {
+            var best : u32 = prev[j - 1];
+            if (cfg_lc(a[i - 1]) != cfg_lc(b[j - 1])) { best += 1; }
+            if (prev[j] + 1 < best) { best = prev[j] + 1; }
+            if (cur[j - 1] + 1 < best) { best = cur[j - 1] + 1; }
+            cur[j] = best;
+            j += 1;
+        }
+        j = 0;
+        while (j <= b.len) {
+            prev[j] = cur[j];
+            j += 1;
+        }
+        i += 1;
+    }
+    return prev[b.len];
+}
+
+/// The known key nearest to `key` (first row wins a tie), -1 when none is close: within 2 edits, or 3 for a key of 20 bytes or more.
+pub fn cfg_nearest(key: []const u8) -> i32 {
+    var best : u32 = 999;
+    var at : i32 = -1;
+    var i : usize = 0;
+    while (i < CFG_COUNT) {
+        const d : u32 = cfg_distance(key, CFG_SETTINGS[i].key);
+        if (d < best) {
+            best = d;
+            at = i as i32;
+        }
+        i += 1;
+    }
+    if (best <= 2) { return at; }
+    if (best <= 3 and key.len >= 20) { return at; }
+    return -1;
+}
+
+/// How many choices an enum list "a|b|c" has (0 for the empty list).
+pub fn cfg_choice_count(ch: []const u8) -> u32 {
+    if (ch.len == 0) { return 0; }
+    var n : u32 = 1;
+    var i : usize = 0;
+    while (i < ch.len) {
+        if (ch[i] == 124) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+/// Start offset of choice k in the list, ch.len + 1 when there is no choice k.
+pub fn cfg_choice_lo(ch: []const u8, k: u32) -> usize {
+    if (k >= cfg_choice_count(ch)) { return ch.len + 1; }
+    var seen : u32 = 0;
+    var i : usize = 0;
+    while (i < ch.len and seen < k) {
+        if (ch[i] == 124) { seen += 1; }
+        i += 1;
+    }
+    return i;
+}
+
+/// End offset of the choice that starts at lo.
+pub fn cfg_choice_hi(ch: []const u8, lo: usize) -> usize {
+    var i : usize = lo;
+    while (i < ch.len and ch[i] != 124) { i += 1; }
+    return i;
+}
+
+/// The name of choice k, empty when there is no such choice.
+pub fn cfg_choice_name(ch: []const u8, k: u32) -> []const u8 {
+    const lo : usize = cfg_choice_lo(ch, k);
+    if (lo > ch.len) { return ch[0 .. 0]; }
+    return ch[lo .. cfg_choice_hi(ch, lo)];
+}
+
+/// Index of the choice equal to v, -1 when v is not in the list.
+pub fn cfg_choice_find(ch: []const u8, v: []const u8) -> i32 {
+    const n : u32 = cfg_choice_count(ch);
+    var k : u32 = 0;
+    while (k < n) {
+        if (cfg_same(cfg_choice_name(ch, k), v)) { return k as i32; }
+        k += 1;
+    }
+    return -1;
+}
+
+/// Validate one value against setting idx: 0 when accepted, CFG_D_TYPE for a value of the wrong kind,
+/// CFG_D_RANGE for an int outside [lo, hi], an enum member that is not listed, or a string over CFG_STR_MAX.
+pub fn cfg_validate(idx: usize, vkind: u32, ival: i64, sv: []const u8) -> u32 {
+    const ty : u32 = CFG_SETTINGS[idx].ty;
+    if (ty == CFG_BOOL) {
+        if (vkind != CFG_V_BOOL) { return CFG_D_TYPE; }
+        return 0;
+    }
+    if (ty == CFG_INT) {
+        if (vkind != CFG_V_INT) { return CFG_D_TYPE; }
+        if (ival < CFG_SETTINGS[idx].lo or ival > CFG_SETTINGS[idx].hi) { return CFG_D_RANGE; }
+        return 0;
+    }
+    if (vkind != CFG_V_STR) { return CFG_D_TYPE; }
+    if (ty == CFG_ENUM) {
+        if (cfg_choice_find(CFG_SETTINGS[idx].choices, sv) < 0) { return CFG_D_RANGE; }
+        return 0;
+    }
+    if (sv.len > CFG_STR_MAX) { return CFG_D_RANGE; }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The rule store: every value that is not a default
+// ---------------------------------------------------------------------------------------------
+
+/// Empty the rule store. `rules` needs CFG_HDR + CFG_STRIDE * capacity words.
+pub fn cfg_store_init(rules: []i64) -> void {
+    rules[0] = 0;
+    rules[1] = 0;
+    rules[2] = 0;
+    rules[3] = 0;
+}
+
+/// How many rules the store can hold.
+pub fn cfg_store_cap(rules: []i64) -> usize {
+    if (rules.len < CFG_HDR) { return 0; }
+    return (rules.len - CFG_HDR) / CFG_STRIDE;
+}
+
+/// How many rules the store holds.
+pub fn cfg_store_count(rules: []i64) -> usize {
+    return rules[0] as usize;
+}
+
+fn cfg_pool_copy(pool: []u8, at: usize, s: []const u8) -> void {
+    var i : usize = 0;
+    while (i < s.len) {
+        pool[at + i] = s[i];
+        i += 1;
+    }
+}
+
+/// Add one rule: setting idx gets this value in this layer, only where `glob` matches the scope (an empty glob matches
+/// everywhere). The value is validated first. Returns 0 when stored, CFG_D_TYPE or CFG_D_RANGE when refused, CFG_FULL when the
+/// store or the pool has no room (nothing is stored then). `ival` carries a bool (0 or 1) or an int; `sv` carries an
+/// enum member or a string.
+pub fn cfg_set(rules: []i64, pool: []u8, layer: u32, glob: []const u8, idx: usize, vkind: u32, ival: i64, sv: []const u8) -> u32 {
+    const code : u32 = cfg_validate(idx, vkind, ival, sv);
+    if (code != 0) { return code; }
+    const n : usize = rules[0] as usize;
+    if (n >= cfg_store_cap(rules)) { return CFG_FULL; }
+    var used : usize = rules[1] as usize;
+    var need : usize = glob.len;
+    const ty : u32 = CFG_SETTINGS[idx].ty;
+    if (ty == CFG_STR) { need += sv.len; }
+    if (used + need > pool.len) { return CFG_FULL; }
+    var vi : i64 = ival;
+    if (ty == CFG_ENUM) { vi = cfg_choice_find(CFG_SETTINGS[idx].choices, sv) as i64; }
+    const b : usize = CFG_HDR + n * CFG_STRIDE;
+    rules[b] = layer as i64;
+    rules[b + 1] = idx as i64;
+    rules[b + 2] = used as i64;
+    rules[b + 3] = glob.len as i64;
+    cfg_pool_copy(pool, used, glob);
+    used += glob.len;
+    rules[b + 4] = vi;
+    rules[b + 5] = used as i64;
+    rules[b + 6] = 0;
+    if (ty == CFG_STR) {
+        cfg_pool_copy(pool, used, sv);
+        rules[b + 6] = sv.len as i64;
+        used += sv.len;
+    }
+    rules[b + 7] = vkind as i64;
+    rules[0] = (n + 1) as i64;
+    rules[1] = used as i64;
+    return 0;
+}
+
+// ---------------------------------------------------------------------------------------------
+// path_match: the glob language of project-file conditions
+// ---------------------------------------------------------------------------------------------
+
+/// Does `pat` match `path`? See the header for the language. A path over 512 bytes never matches.
+pub fn cfg_glob_match(pat: []const u8, path: []const u8) -> bool {
+    if (path.len > 512) { return false; }
+    var cur : [513]u8 = undefined;
+    var nxt : [513]u8 = undefined;
+    var j : usize = 0;
+    while (j <= path.len) {
+        cur[j] = 0;
+        j += 1;
+    }
+    cur[0] = 1;
+    var i : usize = 0;
+    while (i < pat.len) {
+        const c : u8 = pat[i];
+        var step : usize = 1;
+        if (c == 42 and i + 1 < pat.len and pat[i + 1] == 42) {
+            step = 2;
+            var seen : bool = false;
+            const slash : bool = i + 2 < pat.len and pat[i + 2] == 47;
+            if (slash) { step = 3; }
+            j = 0;
+            while (j <= path.len) {
+                var v : u8 = cur[j];
+                if (slash and seen and j > 0 and path[j - 1] == 47) { v = 1; }
+                if (slash == false and (seen or cur[j] == 1)) { v = 1; }
+                if (cur[j] == 1) { seen = true; }
+                nxt[j] = v;
+                j += 1;
+            }
+        } else if (c == 42) {
+            nxt[0] = cur[0];
+            j = 1;
+            while (j <= path.len) {
+                var v : u8 = cur[j];
+                if (nxt[j - 1] == 1 and path[j - 1] != 47) { v = 1; }
+                nxt[j] = v;
+                j += 1;
+            }
+        } else if (c == 63) {
+            nxt[0] = 0;
+            j = 1;
+            while (j <= path.len) {
+                var v : u8 = 0;
+                if (cur[j - 1] == 1 and path[j - 1] != 47) { v = 1; }
+                nxt[j] = v;
+                j += 1;
+            }
+        } else {
+            nxt[0] = 0;
+            j = 1;
+            while (j <= path.len) {
+                var v : u8 = 0;
+                if (cur[j - 1] == 1 and path[j - 1] == c) { v = 1; }
+                nxt[j] = v;
+                j += 1;
+            }
+        }
+        j = 0;
+        while (j <= path.len) {
+            cur[j] = nxt[j];
+            j += 1;
+        }
+        i += step;
+    }
+    return cur[path.len] == 1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Resolution: get and merge
+// ---------------------------------------------------------------------------------------------
+
+/// The winning rule for setting idx at `scope`, -1 when only the default applies. The highest layer wins; inside a layer the later
+/// rule wins; a rule with a glob counts only where the glob matches `scope` (the path of the file served, relative to the root).
+pub fn cfg_resolve(rules: []i64, pool: []u8, idx: usize, scope: []const u8) -> i64 {
+    var best : i64 = -1;
+    var best_layer : i64 = -1;
+    const n : usize = rules[0] as usize;
+    var r : usize = 0;
+    while (r < n) {
+        const b : usize = CFG_HDR + r * CFG_STRIDE;
+        if (rules[b + 1] == (idx as i64) and rules[b] >= best_layer) {
+            var applies : bool = true;
+            const gl : usize = rules[b + 3] as usize;
+            if (gl > 0) {
+                const go : usize = rules[b + 2] as usize;
+                applies = cfg_glob_match(pool[go .. go + gl], scope);
+            }
+            if (applies) {
+                best = r as i64;
+                best_layer = rules[b];
+            }
+        }
+        r += 1;
+    }
+    return best;
+}
+
+/// The value of setting idx at scope: a bool (0 or 1), an int, or the index of the chosen enum member; 0 for a string setting.
+pub fn cfg_get_at(rules: []i64, pool: []u8, idx: usize, scope: []const u8) -> i64 {
+    const r : i64 = cfg_resolve(rules, pool, idx, scope);
+    if (r < 0) { return CFG_SETTINGS[idx].def; }
+    return rules[CFG_HDR + (r as usize) * CFG_STRIDE + 4];
+}
+
+/// get(key, scope) for a bool, an int or an enum (as its member index). -1 for an unknown key or a string setting
+/// (every int and enum in the table is at least 0, a test pins that, so -1 is unambiguous).
+pub fn cfg_get_int(rules: []i64, pool: []u8, key: []const u8, scope: []const u8) -> i64 {
+    const idx : i32 = cfg_find(key);
+    if (idx < 0) { return -1; }
+    if (CFG_SETTINGS[idx as usize].ty == CFG_STR) { return -1; }
+    return cfg_get_at(rules, pool, idx as usize, scope);
+}
+
+/// get(key, scope) for a bool; false for an unknown key or a setting that is not a bool.
+pub fn cfg_get_bool(rules: []i64, pool: []u8, key: []const u8, scope: []const u8) -> bool {
+    const idx : i32 = cfg_find(key);
+    if (idx < 0) { return false; }
+    if (CFG_SETTINGS[idx as usize].ty != CFG_BOOL) { return false; }
+    return cfg_get_at(rules, pool, idx as usize, scope) == 1;
+}
+
+/// get(key, scope) for a string or an enum (the member name); empty for an unknown key or a bool or int setting.
+pub fn cfg_get_str(rules: []i64, pool: []u8, key: []const u8, scope: []const u8) -> []const u8 {
+    const idx : i32 = cfg_find(key);
+    if (idx < 0) { return ch0(); }
+    const ty : u32 = CFG_SETTINGS[idx as usize].ty;
+    if (ty == CFG_ENUM) {
+        return cfg_choice_name(CFG_SETTINGS[idx as usize].choices, cfg_get_at(rules, pool, idx as usize, scope) as u32);
+    }
+    if (ty != CFG_STR) { return ch0(); }
+    const r : i64 = cfg_resolve(rules, pool, idx as usize, scope);
+    if (r < 0) { return CFG_SETTINGS[idx as usize].def_s; }
+    const b : usize = CFG_HDR + (r as usize) * CFG_STRIDE;
+    const so : usize = rules[b + 5] as usize;
+    return pool[so .. so + (rules[b + 6] as usize)];
+}
+
+fn ch0() -> []const u8 {
+    return CFG_LEVELS[0 .. 0];
+}
+
+/// The layer that decided the value of key at scope: CFG_L_DEFAULT when no rule applies; 0 for an unknown key.
+pub fn cfg_get_layer(rules: []i64, pool: []u8, key: []const u8, scope: []const u8) -> u32 {
+    const idx : i32 = cfg_find(key);
+    if (idx < 0) { return 0; }
+    const r : i64 = cfg_resolve(rules, pool, idx as usize, scope);
+    if (r < 0) { return CFG_L_DEFAULT; }
+    return rules[CFG_HDR + (r as usize) * CFG_STRIDE] as u32;
+}
+
+/// merge(layers): resolve every setting at `scope` into `snap` (CFG_COUNT * CFG_SNAP_STRIDE words) so a request reads
+/// plain array cells afterwards. Returns how many settings are decided by a layer above the default, CFG_BAD when snap is too small.
+pub fn cfg_merge(rules: []i64, pool: []u8, scope: []const u8, snap: []i64) -> u32 {
+    if (snap.len < CFG_COUNT * CFG_SNAP_STRIDE) { return CFG_BAD; }
+    var changed : u32 = 0;
+    var i : usize = 0;
+    while (i < CFG_COUNT) {
+        const o : usize = i * CFG_SNAP_STRIDE;
+        const r : i64 = cfg_resolve(rules, pool, i, scope);
+        snap[o] = CFG_SETTINGS[i].def;
+        snap[o + 1] = 0;
+        snap[o + 2] = 0;
+        snap[o + 3] = 0;
+        if (r >= 0) {
+            const b : usize = CFG_HDR + (r as usize) * CFG_STRIDE;
+            snap[o] = rules[b + 4];
+            snap[o + 1] = rules[b + 5];
+            snap[o + 2] = rules[b + 6];
+            snap[o + 3] = rules[b];
+            changed += 1;
+        }
+        i += 1;
+    }
+    return changed;
+}
+
+/// A snapshot value (bool, int, enum index) of setting idx.
+pub fn cfg_snap_int(snap: []i64, idx: usize) -> i64 {
+    return snap[idx * CFG_SNAP_STRIDE];
+}
+
+/// The layer that decided setting idx in a snapshot.
+pub fn cfg_snap_layer(snap: []i64, idx: usize) -> u32 {
+    return snap[idx * CFG_SNAP_STRIDE + 3] as u32;
+}
+
+/// The string (or enum member name) of setting idx in a snapshot; `pool` is the pool the snapshot was merged from.
+pub fn cfg_snap_str(pool: []u8, snap: []i64, idx: usize) -> []const u8 {
+    const o : usize = idx * CFG_SNAP_STRIDE;
+    const ty : u32 = CFG_SETTINGS[idx].ty;
+    if (ty == CFG_ENUM) { return cfg_choice_name(CFG_SETTINGS[idx].choices, snap[o] as u32); }
+    if (ty != CFG_STR) { return ch0(); }
+    if (snap[o + 3] == 0) { return CFG_SETTINGS[idx].def_s; }
+    const so : usize = snap[o + 1] as usize;
+    return pool[so .. so + (snap[o + 2] as usize)];
+}
+
+// ---------------------------------------------------------------------------------------------
+// The diagnostics store
+// ---------------------------------------------------------------------------------------------
+
+/// Empty the diagnostics store. `diags` needs CFG_DHDR + CFG_DSTRIDE * capacity words.
+pub fn cfg_diag_init(diags: []i64) -> void {
+    diags[0] = 0;
+    diags[1] = 0;
+}
+
+/// How many records the store can hold.
+pub fn cfg_diag_cap(diags: []i64) -> usize {
+    if (diags.len < CFG_DHDR) { return 0; }
+    return (diags.len - CFG_DHDR) / CFG_DSTRIDE;
+}
+
+/// How many records the store holds.
+pub fn cfg_diag_count(diags: []i64) -> usize {
+    return diags[0] as usize;
+}
+
+/// How many records were dropped because the store was full.
+pub fn cfg_diag_dropped(diags: []i64) -> usize {
+    return diags[1] as usize;
+}
+
+/// Field f of record i: 0 code, 1 start byte, 2 end byte, 3 subject (setting index, or the nearest key for an unknown key, -1 for none),
+/// 4 value (the integer found, or the outer key end of a nested JSON key), 5 kind of the value found,
+/// 6 aux (syntax kind, or the outer key start + 1 of a nested JSON key).
+pub fn cfg_diag_field(diags: []i64, i: usize, f: usize) -> i64 {
+    return diags[CFG_DHDR + i * CFG_DSTRIDE + f];
+}
+
+/// The code of record i (CFG_D_*).
+pub fn cfg_diag_code(diags: []i64, i: usize) -> u32 {
+    return cfg_diag_field(diags, i, 0) as u32;
+}
+
+/// The code of record i as the string an LSP client sees.
+pub fn cfg_code_name(code: u32) -> str {
+    if (code == CFG_D_UNKNOWN) { return "unknown-key"; }
+    if (code == CFG_D_TYPE) { return "wrong-type"; }
+    if (code == CFG_D_RANGE) { return "out-of-range"; }
+    return "syntax";
+}
+
+/// Append one record, or count it as dropped when the store is full.
+pub fn cfg_diag_add(diags: []i64, code: u32, start: usize, end: usize, subject: i64, val: i64, found: u32, aux: i64) -> void {
+    const n : usize = diags[0] as usize;
+    if (n >= cfg_diag_cap(diags)) {
+        diags[1] = diags[1] + 1;
+    } else {
+        const b : usize = CFG_DHDR + n * CFG_DSTRIDE;
+        diags[b] = code as i64;
+        diags[b + 1] = start as i64;
+        diags[b + 2] = end as i64;
+        diags[b + 3] = subject;
+        diags[b + 4] = val;
+        diags[b + 5] = found as i64;
+        diags[b + 6] = aux;
+        diags[0] = (n + 1) as i64;
+    }
+}
+
+/// Item layout, one parsed `key = value` member: 0 value kind, 1 integer value, 2 value text start, 3 value text end (a string
+/// excludes its quotes), 4 key start, 5 key end, 6 outer key start + 1 (0 for none), 7 outer key end, 8 value token start, 9 value token end.
+/// Validate and store the item (key text `key`, string payload `sv`), or record why it was refused. Returns true when a rule was stored.
+fn cfg_apply(rules: []i64, pool: []u8, diags: []i64, layer: u32, glob: []const u8, key: []const u8, it: []i64, sv: []const u8) -> bool {
+    const vk : u32 = it[0] as u32;
+    const idx : i32 = cfg_find(key);
+    if (idx < 0) {
+        cfg_diag_add(diags, CFG_D_UNKNOWN, it[4] as usize, it[5] as usize, cfg_nearest(key) as i64, it[7], vk, it[6]);
+        return false;
+    }
+    const code : u32 = cfg_set(rules, pool, layer, glob, idx as usize, vk, it[1], sv);
+    if (code == 0) { return true; }
+    if (code == CFG_FULL) {
+        cfg_diag_add(diags, CFG_D_SYNTAX, it[4] as usize, it[5] as usize, idx as i64, 0, vk, CFG_S_FULL as i64);
+        return false;
+    }
+    cfg_diag_add(diags, code, it[8] as usize, it[9] as usize, idx as i64, it[1], vk, 0);
+    return false;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The project file: a t27 module read by a tolerant scanner
+// ---------------------------------------------------------------------------------------------
+
+fn cfg_is_digit(c: u8) -> bool {
+    return c >= 48 and c <= 57;
+}
+
+fn cfg_is_ident_start(c: u8) -> bool {
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95;
+}
+
+fn cfg_is_ident(c: u8) -> bool {
+    return cfg_is_ident_start(c) or cfg_is_digit(c) or c == 46;
+}
+
+fn cfg_ident_end(src: []const u8, p0: usize) -> usize {
+    var p : usize = p0;
+    while (p < src.len and cfg_is_ident(src[p])) { p += 1; }
+    return p;
+}
+
+fn cfg_eol(src: []const u8, p0: usize) -> usize {
+    var p : usize = p0;
+    while (p < src.len and src[p] != 10) { p += 1; }
+    return p;
+}
+
+fn cfg_block_end(src: []const u8, p0: usize) -> usize {
+    var depth : u32 = 1;
+    var p : usize = p0 + 2;
+    while (p < src.len and depth > 0) {
+        if (src[p] == 47 and p + 1 < src.len and src[p + 1] == 42) {
+            depth += 1;
+            p += 2;
+        } else if (src[p] == 42 and p + 1 < src.len and src[p + 1] == 47) {
+            depth -= 1;
+            p += 2;
+        } else {
+            p += 1;
+        }
+    }
+    return p;
+}
+
+/// Skip blanks and comments (// and # to the end of the line, nested block comments, and a ; in column 1 followed by a space or tab).
+pub fn cfg_skip_blank(src: []const u8, p0: usize) -> usize {
+    var p : usize = p0;
+    var going : bool = true;
+    while (going and p < src.len) {
+        const c : u8 = src[p];
+        if (c == 32 or c == 9 or c == 10 or c == 13) {
+            p += 1;
+        } else if (c == 35) {
+            p = cfg_eol(src, p);
+        } else if (c == 47 and p + 1 < src.len and src[p + 1] == 47) {
+            p = cfg_eol(src, p);
+        } else if (c == 47 and p + 1 < src.len and src[p + 1] == 42) {
+            p = cfg_block_end(src, p);
+        } else if (c == 59 and (p == 0 or src[p - 1] == 10) and p + 1 < src.len and (src[p + 1] == 32 or src[p + 1] == 9)) {
+            p = cfg_eol(src, p);
+        } else {
+            going = false;
+        }
+    }
+    return p;
+}
+
+/// Skip a statement that cannot be read: to the next ; or line end outside braces, or through a balanced { } block.
+/// Always advances by at least one byte.
+fn cfg_skip_stmt(src: []const u8, p0: usize) -> usize {
+    var p : usize = p0;
+    var depth : u32 = 0;
+    var done : bool = false;
+    while (p < src.len and done == false) {
+        const c : u8 = src[p];
+        if (c == 34) {
+            p += 1;
+            while (p < src.len and src[p] != 34 and src[p] != 10) { p += 1; }
+            if (p < src.len and src[p] == 34) { p += 1; }
+        } else if (c == 123) {
+            depth += 1;
+            p += 1;
+        } else if (c == 125) {
+            if (depth == 0) {
+                done = true;
+            } else {
+                depth -= 1;
+                p += 1;
+                if (depth == 0) { done = true; }
+            }
+        } else if ((c == 59 or c == 10) and depth == 0) {
+            p += 1;
+            done = true;
+        } else {
+            p += 1;
+        }
+    }
+    if (p <= p0) {
+        if (p0 + 1 > src.len) { return src.len; }
+        return p0 + 1;
+    }
+    return p;
+}
+
+fn cfg_expect(src: []const u8, q: usize, c: u8) -> bool {
+    return q < src.len and src[q] == c;
+}
+
+/// Read the value that starts at q (a non-blank byte that is not ; or }). Fills o with kind, integer value, token start, token end
+/// (a string token excludes its quotes) and returns the end of the token. A token that is not a string, true, false or an integer
+/// has kind CFG_V_OTHER.
+fn cfg_scan_value(src: []const u8, q: usize, o: []i64) -> usize {
+    o[0] = CFG_V_OTHER as i64;
+    o[1] = 0;
+    o[2] = q as i64;
+    o[3] = q as i64;
+    const c : u8 = src[q];
+    if (c == 34) {
+        var p : usize = q + 1;
+        var closed : bool = false;
+        while (p < src.len and closed == false and src[p] != 10) {
+            if (src[p] == 92 and p + 1 < src.len and src[p + 1] != 10) {
+                p += 2;
+            } else if (src[p] == 34) {
+                closed = true;
+            } else {
+                p += 1;
+            }
+        }
+        o[3] = p as i64;
+        if (closed) {
+            o[0] = CFG_V_STR as i64;
+            o[2] = (q + 1) as i64;
+            return p + 1;
+        }
+        o[2] = q as i64;
+        return p;
+    }
+    if (cfg_is_digit(c) or (c == 45 and q + 1 < src.len and cfg_is_digit(src[q + 1]))) {
+        var p : usize = q;
+        if (c == 45) { p += 1; }
+        var acc : i64 = 0;
+        while (p < src.len and cfg_is_digit(src[p])) {
+            if (acc > 400000000000000000) {
+                acc = 4000000000000000000;
+            } else {
+                acc = acc * 10 + ((src[p] - 48) as i64);
+            }
+            p += 1;
+        }
+        const pe : usize = cfg_ident_end(src, p);
+        if (pe > p) {
+            o[3] = pe as i64;
+            return pe;
+        }
+        if (c == 45) { acc = 0 - acc; }
+        o[0] = CFG_V_INT as i64;
+        o[1] = acc;
+        o[3] = p as i64;
+        return p;
+    }
+    if (cfg_is_ident_start(c)) {
+        const pe : usize = cfg_ident_end(src, q);
+        o[3] = pe as i64;
+        if (cfg_same(src[q .. pe], "true")) {
+            o[0] = CFG_V_BOOL as i64;
+            o[1] = 1;
+        } else if (cfg_same(src[q .. pe], "false")) {
+            o[0] = CFG_V_BOOL as i64;
+            o[1] = 0;
+        }
+        return pe;
+    }
+    var p : usize = q + 1;
+    while (p < src.len and src[p] != 32 and src[p] != 9 and src[p] != 10 and src[p] != 13 and src[p] != 59 and src[p] != 125) { p += 1; }
+    o[3] = p as i64;
+    return p;
+}
+
+/// Parse `key = value [;]` at p (an identifier start). `glob` is the glob of the enclosing condition (empty for none).
+/// `o` is an item array of 10 words. Returns the position after the statement; always advances.
+fn cfg_parse_assign(rules: []i64, pool: []u8, diags: []i64, layer: u32, src: []const u8, p: usize, glob: []const u8, o: []i64) -> usize {
+    const ks : usize = p;
+    const ke : usize = cfg_ident_end(src, p);
+    var q : usize = cfg_skip_blank(src, ke);
+    if (q >= src.len or src[q] != 61 or (q + 1 < src.len and src[q + 1] == 61)) {
+        cfg_diag_add(diags, CFG_D_SYNTAX, ks, ke, -1, 0, 0, CFG_S_NOEQ as i64);
+        return cfg_skip_stmt(src, ke);
+    }
+    q = cfg_skip_blank(src, q + 1);
+    if (q >= src.len or src[q] == 59 or src[q] == 125) {
+        cfg_diag_add(diags, CFG_D_SYNTAX, ks, ke, -1, 0, 0, CFG_S_STMT as i64);
+        if (q < src.len and src[q] == 59) { return q + 1; }
+        return q;
+    }
+    const vend : usize = cfg_scan_value(src, q, o);
+    o[4] = ks as i64;
+    o[5] = ke as i64;
+    o[6] = 0;
+    o[7] = 0;
+    o[8] = q as i64;
+    o[9] = vend as i64;
+    const vs : usize = o[2] as usize;
+    const ve : usize = o[3] as usize;
+    if (cfg_apply(rules, pool, diags, layer, glob, src[ks .. ke], o, src[vs .. ve])) { }
+    const r : usize = cfg_skip_blank(src, vend);
+    if (r < src.len and src[r] == 59) { return r + 1; }
+    return vend;
+}
+
+/// Read the assignments of a condition block that starts after its { (p0), up to the matching }. Sets o[0] to 1 when the closing
+/// brace was found. Returns the position after the block.
+fn cfg_parse_body(rules: []i64, pool: []u8, diags: []i64, layer: u32, src: []const u8, p0: usize, glob: []const u8, o: []i64) -> usize {
+    var p : usize = cfg_skip_blank(src, p0);
+    var closed : bool = false;
+    while (p < src.len and closed == false) {
+        const c : u8 = src[p];
+        if (c == 125) {
+            closed = true;
+            p += 1;
+        } else if (c == 59) {
+            p += 1;
+        } else if (cfg_is_ident_start(c)) {
+            const we : usize = cfg_ident_end(src, p);
+            if (cfg_same(src[p .. we], "if")) {
+                cfg_diag_add(diags, CFG_D_SYNTAX, p, we, -1, 0, 0, CFG_S_NESTED as i64);
+                p = cfg_skip_stmt(src, p);
+            } else {
+                p = cfg_parse_assign(rules, pool, diags, layer, src, p, glob, o);
+            }
+        } else {
+            cfg_diag_add(diags, CFG_D_SYNTAX, p, p + 1, -1, 0, 0, CFG_S_STMT as i64);
+            p = cfg_skip_stmt(src, p);
+        }
+        if (closed == false) { p = cfg_skip_blank(src, p); }
+    }
+    o[0] = 0;
+    if (closed) { o[0] = 1; }
+    return p;
+}
+
+/// Parse `if [(] path_match("glob") [)] { ... }` at p (the `if`). A condition that cannot be read drops the whole block.
+fn cfg_parse_cond(rules: []i64, pool: []u8, diags: []i64, layer: u32, src: []const u8, p: usize, o: []i64) -> usize {
+    var q : usize = cfg_skip_blank(src, p + 2);
+    var paren : bool = false;
+    if (cfg_expect(src, q, 40)) {
+        paren = true;
+        q = cfg_skip_blank(src, q + 1);
+    }
+    const we : usize = cfg_ident_end(src, q);
+    var ok : bool = we > q and cfg_same(src[q .. we], "path_match");
+    var glo : usize = 0;
+    var gl : usize = 0;
+    if (ok) {
+        q = cfg_skip_blank(src, we);
+        ok = cfg_expect(src, q, 40);
+    }
+    if (ok) {
+        q = cfg_skip_blank(src, q + 1);
+        ok = cfg_expect(src, q, 34);
+    }
+    if (ok) {
+        glo = q + 1;
+        var c : usize = glo;
+        while (c < src.len and src[c] != 34 and src[c] != 10) { c += 1; }
+        ok = cfg_expect(src, c, 34) and c > glo;
+        gl = c - glo;
+        q = c + 1;
+    }
+    if (ok) {
+        q = cfg_skip_blank(src, q);
+        ok = cfg_expect(src, q, 41);
+    }
+    if (ok and paren) {
+        q = cfg_skip_blank(src, q + 1);
+        ok = cfg_expect(src, q, 41);
+    }
+    if (ok) {
+        q = cfg_skip_blank(src, q + 1);
+        ok = cfg_expect(src, q, 123);
+    }
+    if (ok == false) {
+        cfg_diag_add(diags, CFG_D_SYNTAX, p, p + 2, -1, 0, 0, CFG_S_COND as i64);
+        return cfg_skip_stmt(src, p);
+    }
+    const end : usize = cfg_parse_body(rules, pool, diags, layer, src, q + 1, src[glo .. glo + gl], o);
+    if (o[0] == 0) {
+        cfg_diag_add(diags, CFG_D_SYNTAX, p, p + 2, -1, 0, 0, CFG_S_UNCLOSED as i64);
+    }
+    return end;
+}
+
+/// Read a project file (or any t27 source with the same top-level shape) into the rule store as `layer`. Never fails: whatever
+/// cannot be read becomes a record in `diags` and is skipped. Returns how many rules were stored.
+pub fn cfg_load_t27(rules: []i64, pool: []u8, diags: []i64, layer: u32, src: []const u8) -> u32 {
+    const before : usize = rules[0] as usize;
+    var o : [10]i64 = undefined;
+    var p : usize = cfg_skip_blank(src, 0);
+    while (p < src.len) {
+        const c : u8 = src[p];
+        if (c == 59) {
+            p += 1;
+        } else if (c == 125) {
+            cfg_diag_add(diags, CFG_D_SYNTAX, p, p + 1, -1, 0, 0, CFG_S_BRACE as i64);
+            p += 1;
+        } else if (cfg_is_ident_start(c)) {
+            const we : usize = cfg_ident_end(src, p);
+            if (cfg_same(src[p .. we], "module") or cfg_same(src[p .. we], "use")) {
+                p = cfg_skip_stmt(src, p);
+            } else if (cfg_same(src[p .. we], "if")) {
+                p = cfg_parse_cond(rules, pool, diags, layer, src, p, &o);
+            } else {
+                p = cfg_parse_assign(rules, pool, diags, layer, src, p, src[0 .. 0], &o);
+            }
+        } else {
+            cfg_diag_add(diags, CFG_D_SYNTAX, p, p + 1, -1, 0, 0, CFG_S_STMT as i64);
+            p = cfg_skip_stmt(src, p);
+        }
+        p = cfg_skip_blank(src, p);
+    }
+    return ((rules[0] as usize) - before) as u32;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Client settings: a JSON object, flat or nested, optionally wrapped in a "t27" member
+// ---------------------------------------------------------------------------------------------
+
+/// Read the member whose key starts at p (an opening quote) in an object that ends at hi. m gets key start, key end, value start and
+/// value end. Returns the position of the next member; m[0] is -1 and hi is returned when the member is malformed or cut short.
+fn cfg_json_member(json: []const u8, hi: usize, p: usize, m: []i64) -> usize {
+    m[0] = -1;
+    const ke : usize = string_end(json, p);
+    if (ke > hi) { return hi; }
+    const q : usize = skip_ws(json, ke);
+    if (q >= hi or json[q] != 58) { return hi; }
+    const v : usize = skip_ws(json, q + 1);
+    if (v >= hi) { return hi; }
+    const ve : usize = value_end(json, v);
+    if (ve > hi) { return hi; }
+    m[0] = p as i64;
+    m[1] = ke as i64;
+    m[2] = v as i64;
+    m[3] = ve as i64;
+    var n : usize = skip_ws(json, ve);
+    if (n < hi and json[n] == 44) { n = skip_ws(json, n + 1); }
+    return n;
+}
+
+/// Append the decoded string token [lo, hi) to kb at n0, up to 96 bytes in all. Returns the new length.
+fn cfg_json_decode(json: []const u8, lo: usize, hi: usize, kb: []u8, n0: usize) -> usize {
+    const sp : i64 = jspan(lo, hi);
+    const len : u32 = str_len(json, sp);
+    var k : u32 = 0;
+    var n : usize = n0;
+    while (k < len and n < 96) {
+        kb[n] = str_byte(json, sp, k);
+        n += 1;
+        k += 1;
+    }
+    return n;
+}
+
+/// One member of a settings object. `outer` is the span of the outer key token of a nested member, or -1.
+fn cfg_json_leaf(rules: []i64, pool: []u8, diags: []i64, layer: u32, json: []const u8, m: []i64, outer: i64) -> void {
+    const vlo : usize = m[2] as usize;
+    const vhi : usize = m[3] as usize;
+    const vsp : i64 = jspan(vlo, vhi);
+    const vk : u8 = kind(json, vsp);
+    if (vk == J_NULL and cfg_same(json[vlo .. vhi], "null")) { return; }
+    var kb : [96]u8 = undefined;
+    var n : usize = 0;
+    if (outer >= 0) {
+        n = cfg_json_decode(json, span_lo(outer), span_hi(outer), &kb, 0);
+        if (n < 96) {
+            kb[n] = 46;
+            n += 1;
+        }
+    }
+    n = cfg_json_decode(json, m[0] as usize, m[1] as usize, &kb, n);
+    var off : usize = 0;
+    if (n >= 4 and kb[0] == 116 and kb[1] == 50 and kb[2] == 55 and kb[3] == 46) { off = 4; }
+    var it : [10]i64 = undefined;
+    var sb : [260]u8 = undefined;
+    var sn : usize = 0;
+    it[0] = CFG_V_OTHER as i64;
+    it[1] = 0;
+    if (vk == J_STRING) {
+        it[0] = CFG_V_STR as i64;
+        const len : u32 = str_len(json, vsp);
+        var k : u32 = 0;
+        while (k < len and sn < 260) {
+            sb[sn] = str_byte(json, vsp, k);
+            sn += 1;
+            k += 1;
+        }
+    } else if (vk != J_ARRAY and vk != J_OBJECT) {
+        const unused : usize = cfg_scan_value(json, vlo, &it);
+    }
+    it[4] = m[0];
+    it[5] = m[1];
+    it[6] = 0;
+    it[7] = 0;
+    if (outer >= 0) {
+        it[6] = (span_lo(outer) as i64) + 1;
+        it[7] = span_hi(outer) as i64;
+    }
+    it[8] = m[2];
+    it[9] = m[3];
+    if (cfg_apply(rules, pool, diags, layer, json[0 .. 0], kb[off .. n], &it, sb[0 .. sn])) { }
+}
+
+/// The members of the object at sp, each as a nested member of `outer` (the outer key token span).
+fn cfg_json_nested(rules: []i64, pool: []u8, diags: []i64, layer: u32, json: []const u8, sp: i64, outer: i64) -> void {
+    const hi : usize = span_hi(sp);
+    var p : usize = skip_ws(json, span_lo(sp) + 1);
+    var m : [4]i64 = undefined;
+    while (p < hi and json[p] == 34) {
+        const np : usize = cfg_json_member(json, hi, p, &m);
+        if (m[0] < 0) {
+            cfg_diag_add(diags, CFG_D_SYNTAX, p, p + 1, -1, 0, 0, CFG_S_JSON as i64);
+            p = hi;
+        } else {
+            cfg_json_leaf(rules, pool, diags, layer, json, &m, outer);
+            p = np;
+        }
+    }
+}
+
+/// The members of the settings object at sp: a member whose value is an object is a group (one level), any other is a setting.
+fn cfg_json_flat(rules: []i64, pool: []u8, diags: []i64, layer: u32, json: []const u8, sp: i64) -> void {
+    const hi : usize = span_hi(sp);
+    var p : usize = skip_ws(json, span_lo(sp) + 1);
+    var m : [4]i64 = undefined;
+    while (p < hi and json[p] == 34) {
+        const np : usize = cfg_json_member(json, hi, p, &m);
+        if (m[0] < 0) {
+            cfg_diag_add(diags, CFG_D_SYNTAX, p, p + 1, -1, 0, 0, CFG_S_JSON as i64);
+            p = hi;
+        } else {
+            const vsp : i64 = jspan(m[2] as usize, m[3] as usize);
+            if (kind(json, vsp) == J_OBJECT) {
+                cfg_json_nested(rules, pool, diags, layer, json, vsp, jspan(m[0] as usize, m[1] as usize));
+            } else {
+                cfg_json_leaf(rules, pool, diags, layer, json, &m, -1);
+            }
+            p = np;
+        }
+    }
+}
+
+/// Read client (or user) settings from JSON text into the rule store as `layer`. Accepts flat dotted keys, one level of nesting, a
+/// leading "t27." on a key, and an envelope with a "t27" member (the other members of an envelope belong to other extensions and are
+/// not read). null means "not set". Never fails: problems become records in `diags`. Returns how many rules were stored.
+pub fn cfg_load_json(rules: []i64, pool: []u8, diags: []i64, layer: u32, json: []const u8) -> u32 {
+    const before : usize = rules[0] as usize;
+    const rt : i64 = root(json);
+    if (rt < 0) {
+        const a : usize = skip_ws(json, 0);
+        if (a < json.len) { cfg_diag_add(diags, CFG_D_SYNTAX, a, a + 1, -1, 0, 0, CFG_S_JSON as i64); }
+        return 0;
+    }
+    const rk : u8 = kind(json, rt);
+    if (rk == J_NULL) { return 0; }
+    if (rk != J_OBJECT) {
+        cfg_diag_add(diags, CFG_D_SYNTAX, span_lo(rt), span_hi(rt), -1, 0, 0, CFG_S_JSON as i64);
+        return 0;
+    }
+    const t : i64 = obj_get(json, rt, "t27");
+    if (kind(json, t) == J_OBJECT) {
+        cfg_json_flat(rules, pool, diags, layer, json, t);
+    } else {
+        cfg_json_flat(rules, pool, diags, layer, json, rt);
+    }
+    return ((rules[0] as usize) - before) as u32;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Diagnostic texts and LSP Diagnostic objects
+// ---------------------------------------------------------------------------------------------
+
+/// The text of a key or value token without its quotes (the token [lo, hi) of src).
+fn cfg_unquoted(src: []const u8, lo: usize, hi: usize) -> []const u8 {
+    if (hi > src.len or lo >= hi) { return src[0 .. 0]; }
+    if (src[lo] == 34) {
+        if (hi - lo >= 2 and src[hi - 1] == 34) { return src[lo + 1 .. hi - 1]; }
+        return src[lo + 1 .. hi];
+    }
+    return src[lo .. hi];
+}
+
+/// Append at most maxn bytes of s (never half of a UTF-8 character), then "..." when something was cut.
+fn cfg_put_clip(dst: []u8, w: usize, s: []const u8, maxn: usize) -> usize {
+    var n : usize = s.len;
+    if (n <= maxn) { return jw_str(dst, w, s); }
+    n = maxn;
+    while (n > 0 and (s[n] & 192) == 128) { n -= 1; }
+    return jw_str(dst, jw_str(dst, w, s[0 .. n]), "...");
+}
+
+fn cfg_kind_word(vk: u32) -> str {
+    if (vk == CFG_V_NULL) { return "null"; }
+    if (vk == CFG_V_BOOL) { return "a boolean"; }
+    if (vk == CFG_V_INT) { return "an integer"; }
+    if (vk == CFG_V_STR) { return "a string"; }
+    return "something that is not a boolean, an integer or a string";
+}
+
+fn cfg_type_word(ty: u32) -> str {
+    if (ty == CFG_BOOL) { return "a boolean"; }
+    if (ty == CFG_INT) { return "an integer"; }
+    return "a string";
+}
+
+/// The default of setting idx as plain text: true, 150, check, or a quoted string.
+fn cfg_put_default(dst: []u8, w: usize, idx: usize) -> usize {
+    const ty : u32 = CFG_SETTINGS[idx].ty;
+    if (ty == CFG_BOOL) { return jw_bool(dst, w, CFG_SETTINGS[idx].def == 1); }
+    if (ty == CFG_INT) { return jw_int(dst, w, CFG_SETTINGS[idx].def); }
+    if (ty == CFG_ENUM) { return jw_str(dst, w, cfg_choice_name(CFG_SETTINGS[idx].choices, CFG_SETTINGS[idx].def as u32)); }
+    return jw_string(dst, w, CFG_SETTINGS[idx].def_s);
+}
+
+/// The enum list "a|b|c" as "a, b, c".
+fn cfg_put_choices(dst: []u8, w0: usize, ch: []const u8) -> usize {
+    var w : usize = w0;
+    var i : usize = 0;
+    while (i < ch.len) {
+        if (ch[i] == 124) {
+            w = jw_str(dst, w, ", ");
+        } else {
+            w = jw_byte(dst, w, ch[i]);
+        }
+        i += 1;
+    }
+    return w;
+}
+
+fn cfg_syntax_text(aux: i64) -> str {
+    if (aux == (CFG_S_STMT as i64)) { return "not a setting assignment"; }
+    if (aux == (CFG_S_NOEQ as i64)) { return "expected key = value"; }
+    if (aux == (CFG_S_COND as i64)) { return "unreadable condition, expected if (path_match(\"glob\")) { ... }; the block was skipped"; }
+    if (aux == (CFG_S_BRACE as i64)) { return "unmatched }"; }
+    if (aux == (CFG_S_UNCLOSED as i64)) { return "condition block is not closed"; }
+    if (aux == (CFG_S_NESTED as i64)) { return "conditions do not nest; the inner block was skipped"; }
+    if (aux == (CFG_S_FULL as i64)) { return "too many settings; this one was dropped"; }
+    if (aux == (CFG_S_JSON as i64)) { return "client settings are not a well formed JSON object"; }
+    return "syntax error";
+}
+
+/// Append the message of record i (plain text, not escaped) at w0 and return the cursor. `src` is the text the record was read from.
+pub fn cfg_put_message(dst: []u8, w0: usize, src: []const u8, diags: []i64, i: usize) -> usize {
+    if (i >= cfg_diag_count(diags)) { return w0; }
+    const code : u32 = cfg_diag_code(diags, i);
+    const lo : usize = cfg_diag_field(diags, i, 1) as usize;
+    const hi : usize = cfg_diag_field(diags, i, 2) as usize;
+    const subj : i64 = cfg_diag_field(diags, i, 3);
+    const val : i64 = cfg_diag_field(diags, i, 4);
+    const found : u32 = cfg_diag_field(diags, i, 5) as u32;
+    const aux : i64 = cfg_diag_field(diags, i, 6);
+    var w : usize = w0;
+    if (code == CFG_D_SYNTAX) { return jw_str(dst, w, cfg_syntax_text(aux)); }
+    if (code == CFG_D_UNKNOWN) {
+        w = jw_str(dst, w, "unknown setting \"");
+        if (aux > 0) {
+            w = cfg_put_clip(dst, w, cfg_unquoted(src, (aux - 1) as usize, val as usize), 60);
+            w = jw_byte(dst, w, 46);
+        }
+        w = cfg_put_clip(dst, w, cfg_unquoted(src, lo, hi), 60);
+        w = jw_byte(dst, w, 34);
+        if (subj >= 0) {
+            w = jw_str(dst, w, "; did you mean \"");
+            w = jw_str(dst, w, CFG_SETTINGS[subj as usize].key);
+            w = jw_str(dst, w, "\"?");
+        }
+        return w;
+    }
+    if (subj < 0) { return jw_str(dst, w, "invalid value"); }
+    const idx : usize = subj as usize;
+    const ty : u32 = CFG_SETTINGS[idx].ty;
+    w = jw_str(dst, w, CFG_SETTINGS[idx].key);
+    if (code == CFG_D_TYPE) {
+        w = jw_str(dst, w, " expects ");
+        w = jw_str(dst, w, cfg_type_word(ty));
+        w = jw_str(dst, w, ", found ");
+        w = jw_str(dst, w, cfg_kind_word(found));
+        w = jw_str(dst, w, "; ignored, the lower layers stay in force (default: ");
+        w = cfg_put_default(dst, w, idx);
+        return jw_byte(dst, w, 41);
+    }
+    if (ty == CFG_INT) {
+        w = jw_str(dst, w, " must be between ");
+        w = jw_int(dst, w, CFG_SETTINGS[idx].lo);
+        w = jw_str(dst, w, " and ");
+        w = jw_int(dst, w, CFG_SETTINGS[idx].hi);
+        w = jw_str(dst, w, ", got ");
+        return jw_int(dst, w, val);
+    }
+    if (ty == CFG_ENUM) {
+        w = jw_str(dst, w, " must be one of ");
+        w = cfg_put_choices(dst, w, CFG_SETTINGS[idx].choices);
+        w = jw_str(dst, w, ", got ");
+        return cfg_put_clip(dst, w, src[lo .. hi], 40);
+    }
+    w = jw_str(dst, w, " must be at most ");
+    w = jw_uint(dst, w, CFG_STR_MAX as u64);
+    return jw_str(dst, w, " bytes long");
+}
+
+/// Zero-based line of byte offset off (the number of line feeds before it).
+pub fn cfg_line_of(src: []const u8, off: usize) -> u32 {
+    var n : u32 = 0;
+    var i : usize = 0;
+    while (i < off and i < src.len) {
+        if (src[i] == 10) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+/// Column of byte offset off in UTF-16 code units (the LSP default encoding): a 4-byte character counts 2, the others 1.
+pub fn cfg_col16_of(src: []const u8, off: usize) -> u32 {
+    var stop : usize = off;
+    if (stop > src.len) { stop = src.len; }
+    var start : usize = stop;
+    while (start > 0 and src[start - 1] != 10) { start -= 1; }
+    var col : u32 = 0;
+    var k : usize = start;
+    while (k < stop) {
+        const c : u8 = src[k];
+        if (c < 128) {
+            col += 1;
+        } else if (c >= 240) {
+            col += 2;
+        } else if (c >= 192) {
+            col += 1;
+        }
+        k += 1;
+    }
+    return col;
+}
+
+fn cfg_put_pos(dst: []u8, w0: usize, src: []const u8, off: usize) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"line\":");
+    w = jw_uint(dst, w, cfg_line_of(src, off) as u64);
+    w = jw_str(dst, w, ",\"character\":");
+    w = jw_uint(dst, w, cfg_col16_of(src, off) as u64);
+    return jw_byte(dst, w, 125);
+}
+
+/// Record i as an LSP Diagnostic object: range, severity (unknown key 2 = warning, the others 1 = error), code, source "t27-config", message.
+pub fn cfg_put_diag_json(dst: []u8, w0: usize, src: []const u8, diags: []i64, i: usize) -> usize {
+    if (i >= cfg_diag_count(diags)) { return jw_null(dst, w0); }
+    const code : u32 = cfg_diag_code(diags, i);
+    var sev : u64 = 1;
+    if (code == CFG_D_UNKNOWN) { sev = 2; }
+    var msg : [320]u8 = undefined;
+    const mn : usize = cfg_put_message(&msg, 0, src, diags, i);
+    var w : usize = jw_str(dst, w0, "{\"range\":{\"start\":");
+    w = cfg_put_pos(dst, w, src, cfg_diag_field(diags, i, 1) as usize);
+    w = jw_str(dst, w, ",\"end\":");
+    w = cfg_put_pos(dst, w, src, cfg_diag_field(diags, i, 2) as usize);
+    w = jw_str(dst, w, "},\"severity\":");
+    w = jw_uint(dst, w, sev);
+    w = jw_str(dst, w, ",\"code\":");
+    w = jw_string(dst, w, cfg_code_name(code));
+    w = jw_str(dst, w, ",\"source\":\"t27-config\",\"message\":");
+    w = jw_string(dst, w, jw_slice(&msg, mn));
+    return jw_byte(dst, w, 125);
+}
+
+/// All records as a JSON array of Diagnostic objects (the diagnostics of one config document).
+pub fn cfg_put_diags_json(dst: []u8, w0: usize, src: []const u8, diags: []i64) -> usize {
+    var w : usize = jw_byte(dst, w0, 91);
+    const n : usize = cfg_diag_count(diags);
+    var k : usize = 0;
+    while (k < n) {
+        if (k > 0) { w = jw_byte(dst, w, 44); }
+        w = cfg_put_diag_json(dst, w, src, diags, k);
+        k += 1;
+    }
+    return jw_byte(dst, w, 93);
+}
+
+// ---------------------------------------------------------------------------------------------
+// lint.overrides: "rule=level, rule=level"
+// ---------------------------------------------------------------------------------------------
+
+fn cfg_trim(s: []const u8) -> []const u8 {
+    var lo : usize = 0;
+    var hi : usize = s.len;
+    while (lo < hi and (s[lo] == 32 or s[lo] == 9)) { lo += 1; }
+    while (hi > lo and (s[hi - 1] == 32 or s[hi - 1] == 9)) { hi -= 1; }
+    return s[lo .. hi];
+}
+
+/// The level that a lint.overrides list gives `rule`: an index into CFG_LEVELS (0 off, 1 hint, 2 info, 3 warning, 4 error), or -1 when
+/// the rule is not named. Pairs are separated by commas, blanks around names and levels are ignored, a pair with an unknown level
+/// is ignored, and the last valid pair for a rule wins.
+pub fn cfg_override_level(list: []const u8, rule: []const u8) -> i32 {
+    var found : i32 = -1;
+    var p : usize = 0;
+    while (p <= list.len) {
+        var e : usize = p;
+        while (e < list.len and list[e] != 44) { e += 1; }
+        const pair : []const u8 = list[p .. e];
+        var eq : usize = 0;
+        while (eq < pair.len and pair[eq] != 61) { eq += 1; }
+        if (eq < pair.len) {
+            const name : []const u8 = cfg_trim(pair[0 .. eq]);
+            const lv : i32 = cfg_choice_find(CFG_LEVELS, cfg_trim(pair[eq + 1 .. pair.len]));
+            if (name.len > 0 and lv >= 0 and cfg_same(name, rule)) { found = lv; }
+        }
+        p = e + 1;
+    }
+    return found;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Generated artifacts (FR-005): the VS Code configuration block and the settings page
+// ---------------------------------------------------------------------------------------------
+
+fn cfg_vscode_type(ty: u32) -> str {
+    if (ty == CFG_BOOL) { return "boolean"; }
+    if (ty == CFG_INT) { return "integer"; }
+    return "string";
+}
+
+fn cfg_docs_type(ty: u32) -> str {
+    if (ty == CFG_BOOL) { return "boolean"; }
+    if (ty == CFG_INT) { return "integer"; }
+    if (ty == CFG_ENUM) { return "enum"; }
+    return "string";
+}
+
+fn cfg_stab_word(stab: u32) -> str {
+    if (stab == CFG_EXPERIMENTAL) { return "experimental"; }
+    return "stable";
+}
+
+/// The default of setting idx as a JSON value: true, 150, "check" or "".
+fn cfg_put_json_default(dst: []u8, w: usize, idx: usize) -> usize {
+    const ty : u32 = CFG_SETTINGS[idx].ty;
+    if (ty == CFG_BOOL) { return jw_bool(dst, w, CFG_SETTINGS[idx].def == 1); }
+    if (ty == CFG_INT) { return jw_int(dst, w, CFG_SETTINGS[idx].def); }
+    if (ty == CFG_ENUM) { return jw_string(dst, w, cfg_choice_name(CFG_SETTINGS[idx].choices, CFG_SETTINGS[idx].def as u32)); }
+    return jw_string(dst, w, CFG_SETTINGS[idx].def_s);
+}
+
+/// The enum list "a|b|c" as the JSON array body "a","b","c".
+fn cfg_put_enum_list(dst: []u8, w0: usize, ch: []const u8) -> usize {
+    var w : usize = w0;
+    const n : u32 = cfg_choice_count(ch);
+    var k : u32 = 0;
+    while (k < n) {
+        if (k > 0) { w = jw_byte(dst, w, 44); }
+        w = jw_string(dst, w, cfg_choice_name(ch, k));
+        k += 1;
+    }
+    return w;
+}
+
+/// One property of the VS Code block: "t27.<key>":{type, default, minimum/maximum | enum | maxLength, description, tags}.
+fn cfg_put_vscode_row(dst: []u8, w0: usize, idx: usize) -> usize {
+    const ty : u32 = CFG_SETTINGS[idx].ty;
+    var w : usize = jw_str(dst, w0, "\"t27.");
+    w = jw_escaped(dst, w, CFG_SETTINGS[idx].key);
+    w = jw_str(dst, w, "\":{\"type\":");
+    w = jw_string(dst, w, cfg_vscode_type(ty));
+    w = jw_str(dst, w, ",\"default\":");
+    w = cfg_put_json_default(dst, w, idx);
+    if (ty == CFG_INT) {
+        w = jw_str(dst, w, ",\"minimum\":");
+        w = jw_int(dst, w, CFG_SETTINGS[idx].lo);
+        w = jw_str(dst, w, ",\"maximum\":");
+        w = jw_int(dst, w, CFG_SETTINGS[idx].hi);
+    }
+    if (ty == CFG_ENUM) {
+        w = jw_str(dst, w, ",\"enum\":[");
+        w = cfg_put_enum_list(dst, w, CFG_SETTINGS[idx].choices);
+        w = jw_byte(dst, w, 93);
+    }
+    if (ty == CFG_STR) {
+        w = jw_str(dst, w, ",\"maxLength\":");
+        w = jw_uint(dst, w, CFG_STR_MAX as u64);
+    }
+    w = jw_str(dst, w, ",\"description\":");
+    w = jw_string(dst, w, CFG_SETTINGS[idx].doc);
+    if (CFG_SETTINGS[idx].stab == CFG_EXPERIMENTAL) {
+        w = jw_str(dst, w, ",\"tags\":[\"experimental\"]");
+    }
+    return jw_byte(dst, w, 125);
+}
+
+/// The VS Code `contributes.configuration` object for the whole table, one property per line, in table order, ending with a line feed.
+/// Returns the cursor; check it with jw_ok (a clipped render still advances the cursor).
+pub fn cfg_put_vscode(dst: []u8, w0: usize) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"title\":\"t27\",\"properties\":{");
+    var i : usize = 0;
+    while (i < CFG_COUNT) {
+        if (i > 0) { w = jw_byte(dst, w, 44); }
+        w = jw_byte(dst, w, 10);
+        w = cfg_put_vscode_row(dst, w, i);
+        i += 1;
+    }
+    w = jw_byte(dst, w, 10);
+    w = jw_str(dst, w, "}}");
+    return jw_byte(dst, w, 10);
+}
+
+/// The description cell of the settings page: the doc line, then the range, the choices or the length limit.
+fn cfg_put_doc_cell(dst: []u8, w0: usize, idx: usize) -> usize {
+    const ty : u32 = CFG_SETTINGS[idx].ty;
+    var w : usize = jw_str(dst, w0, CFG_SETTINGS[idx].doc);
+    if (ty == CFG_INT) {
+        w = jw_str(dst, w, " Range: ");
+        w = jw_int(dst, w, CFG_SETTINGS[idx].lo);
+        w = jw_str(dst, w, " to ");
+        w = jw_int(dst, w, CFG_SETTINGS[idx].hi);
+        w = jw_byte(dst, w, 46);
+    }
+    if (ty == CFG_ENUM) {
+        w = jw_str(dst, w, " One of: ");
+        w = cfg_put_choices(dst, w, CFG_SETTINGS[idx].choices);
+        w = jw_byte(dst, w, 46);
+    }
+    if (ty == CFG_STR) {
+        w = jw_str(dst, w, " At most ");
+        w = jw_uint(dst, w, CFG_STR_MAX as u64);
+        w = jw_str(dst, w, " bytes.");
+    }
+    return w;
+}
+
+/// One table row of the settings page.
+fn cfg_put_docs_row(dst: []u8, w0: usize, idx: usize) -> usize {
+    var w : usize = jw_str(dst, w0, "| `");
+    w = jw_str(dst, w, CFG_SETTINGS[idx].key);
+    w = jw_str(dst, w, "` | ");
+    w = jw_str(dst, w, cfg_docs_type(CFG_SETTINGS[idx].ty));
+    w = jw_str(dst, w, " | `");
+    w = cfg_put_default(dst, w, idx);
+    w = jw_str(dst, w, "` | ");
+    w = jw_str(dst, w, cfg_stab_word(CFG_SETTINGS[idx].stab));
+    w = jw_str(dst, w, " | ");
+    w = cfg_put_doc_cell(dst, w, idx);
+    w = jw_str(dst, w, " |");
+    return jw_byte(dst, w, 10);
+}
+
+/// The settings page (Markdown, ASCII): layers, the project file with its example and glob language, then one table row per setting.
+pub fn cfg_put_docs(dst: []u8, w0: usize) -> usize {
+    var w : usize = jw_str(dst, w0, "# t27 language server settings\x0a\x0a");
+    w = jw_str(dst, w, "Generated from the CFG_SETTINGS table in specs/lsp/config.t27 by cfg_put_docs; do not edit by hand. The gate cfg_gate_docs compares this page with a fresh render.\x0a\x0a");
+    w = jw_str(dst, w, "## Layers\x0a\x0a");
+    w = jw_str(dst, w, "A setting is decided by the highest layer that sets it: built-in defaults < user settings < project file < client settings. Inside one layer the later entry wins. An unknown key, a value of the wrong type or a value out of range is reported as a diagnostic and ignored, so the lower layers stay in force.\x0a\x0a");
+    w = jw_str(dst, w, "## Project file\x0a\x0a");
+    w = jw_str(dst, w, "The project file is `t27.config.t27` at the workspace root, a t27 module the compiler accepts. A block applies only where its glob matches the path of the file being served, relative to the workspace root with `/` as the separator. Conditions do not nest.\x0a\x0a");
+    w = jw_str(dst, w, "```\x0a");
+    w = jw_str(dst, w, CFG_EXAMPLE);
+    w = jw_str(dst, w, "```\x0a\x0a");
+    w = jw_str(dst, w, "Glob language of `path_match`: `*` is any run of characters except `/`, `**` is any run including `/`, `**/` also matches zero directories, `?` is one character except `/`, and every other byte is literal.\x0a\x0a");
+    w = jw_str(dst, w, "## Settings\x0a\x0a");
+    w = jw_str(dst, w, "Settings marked experimental can change or disappear between releases.\x0a\x0a");
+    w = jw_str(dst, w, "| Key | Type | Default | Stability | Description |\x0a");
+    w = jw_str(dst, w, "| --- | --- | --- | --- | --- |\x0a");
+    var i : usize = 0;
+    while (i < CFG_COUNT) {
+        w = cfg_put_docs_row(dst, w, i);
+        i += 1;
+    }
+    return w;
+}
+
+/// Where two byte strings first differ: 0 when they are equal, otherwise the 1-based index of the first differing byte; when one is
+/// a prefix of the other, the length of the shorter one plus 1.
+pub fn cfg_first_diff(a: []const u8, b: []const u8) -> u32 {
+    var n : usize = a.len;
+    if (b.len < n) { n = b.len; }
+    var i : usize = 0;
+    while (i < n) {
+        if (a[i] != b[i]) { return (i + 1) as u32; }
+        i += 1;
+    }
+    if (a.len != b.len) { return (n + 1) as u32; }
+    return 0;
+}
+
+/// The gate for the VS Code block: render the table into `scratch` and compare it with the committed text. 0 when they are equal,
+/// the 1-based index of the first difference otherwise, CFG_BAD when `scratch` is too small to hold a render.
+pub fn cfg_gate_vscode(committed: []const u8, scratch: []u8) -> u32 {
+    const w : usize = cfg_put_vscode(scratch, 0);
+    if (jw_ok(scratch, w) == false) { return CFG_BAD; }
+    return cfg_first_diff(committed, jw_slice(scratch, w));
+}
+
+/// The gate for the settings page; same results as cfg_gate_vscode.
+pub fn cfg_gate_docs(committed: []const u8, scratch: []u8) -> u32 {
+    const w : usize = cfg_put_docs(scratch, 0);
+    if (jw_ok(scratch, w) == false) { return CFG_BAD; }
+    return cfg_first_diff(committed, jw_slice(scratch, w));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests: helpers. Every helper declares its own storage; values reach the asserts through calls, so nothing folds.
+// ---------------------------------------------------------------------------------------------
+
+fn cfg_t_count_type(ty: u32) -> u32 {
+    var n : u32 = 0;
+    var i : usize = 0;
+    while (i < cfg_rows()) {
+        if (CFG_SETTINGS[i].ty == ty) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+fn cfg_t_count_stab(stab: u32) -> u32 {
+    var n : u32 = 0;
+    var i : usize = 0;
+    while (i < cfg_rows()) {
+        if (CFG_SETTINGS[i].stab == stab) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+/// How many rows are found again at their own index by cfg_find (all of them when the keys are unique and the lookup is exact).
+fn cfg_t_roundtrip() -> u32 {
+    var n : u32 = 0;
+    var i : usize = 0;
+    while (i < cfg_rows()) {
+        if (cfg_find(CFG_SETTINGS[i].key) == (i as i32)) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+/// Violations of the row shape rules: a known type and stability, a bool default of 0 or 1, an int default inside a non-negative
+/// range, an enum default that is a member of a list of at least two, no choices on a row that is not an enum.
+fn cfg_t_shape_bad(ty: u32, def: i64, lo: i64, hi: i64, ch: []const u8, stab: u32) -> u32 {
+    var bad : u32 = 0;
+    if (ty < CFG_BOOL or ty > CFG_STR) { bad += 1; }
+    if (stab != CFG_STABLE and stab != CFG_EXPERIMENTAL) { bad += 1; }
+    if (ty == CFG_BOOL and def != 0 and def != 1) { bad += 1; }
+    if (ty == CFG_INT and (lo < 0 or def < lo or def > hi)) { bad += 1; }
+    if (ty == CFG_ENUM and (cfg_choice_count(ch) < 2 or def < 0 or def >= (cfg_choice_count(ch) as i64))) { bad += 1; }
+    if (ty != CFG_ENUM and ch.len != 0) { bad += 1; }
+    return bad;
+}
+
+/// Bytes that must not appear in a key or a doc line: controls, non-ASCII, the table separator, quote and backslash.
+fn cfg_t_text_bad(s: []const u8) -> u32 {
+    var bad : u32 = 0;
+    var i : usize = 0;
+    while (i < s.len) {
+        const c : u8 = s[i];
+        if (c < 32 or c > 126 or c == 124 or c == 34 or c == 92) { bad += 1; }
+        i += 1;
+    }
+    return bad;
+}
+
+fn cfg_t_table_bad() -> u32 {
+    var bad : u32 = 0;
+    var i : usize = 0;
+    while (i < cfg_rows()) {
+        bad += cfg_t_shape_bad(CFG_SETTINGS[i].ty, CFG_SETTINGS[i].def, CFG_SETTINGS[i].lo, CFG_SETTINGS[i].hi, CFG_SETTINGS[i].choices, CFG_SETTINGS[i].stab);
+        bad += cfg_t_text_bad(CFG_SETTINGS[i].key);
+        bad += cfg_t_text_bad(CFG_SETTINGS[i].doc);
+        if (CFG_SETTINGS[i].key.len == 0) { bad += 1; }
+        if (CFG_SETTINGS[i].doc.len < 10) { bad += 1; }
+        i += 1;
+    }
+    return bad;
+}
+
+/// How many rows have a default that cfg_validate refuses (none may).
+fn cfg_t_defaults_bad() -> u32 {
+    var bad : u32 = 0;
+    var i : usize = 0;
+    while (i < cfg_rows()) {
+        const ty : u32 = CFG_SETTINGS[i].ty;
+        var code : u32 = 0;
+        if (ty == CFG_BOOL) { code = cfg_validate(i, CFG_V_BOOL, CFG_SETTINGS[i].def, CFG_SETTINGS[i].def_s); }
+        if (ty == CFG_INT) { code = cfg_validate(i, CFG_V_INT, CFG_SETTINGS[i].def, CFG_SETTINGS[i].def_s); }
+        if (ty == CFG_ENUM) { code = cfg_validate(i, CFG_V_STR, 0, cfg_choice_name(CFG_SETTINGS[i].choices, CFG_SETTINGS[i].def as u32)); }
+        if (ty == CFG_STR) { code = cfg_validate(i, CFG_V_STR, 0, CFG_SETTINGS[i].def_s); }
+        if (code != 0) { bad += 1; }
+        i += 1;
+    }
+    return bad;
+}
+
+/// cfg_validate by key; 99 for an unknown key.
+fn cfg_t_v(key: []const u8, vk: u32, iv: i64, sv: []const u8) -> u32 {
+    const idx : i32 = cfg_find(key);
+    if (idx < 0) { return 99; }
+    return cfg_validate(idx as usize, vk, iv, sv);
+}
+
+/// cfg_validate of server.path with a string of n bytes.
+fn cfg_t_str_code(n: usize) -> u32 {
+    var b : [300]u8 = undefined;
+    var i : usize = 0;
+    while (i < 300) {
+        b[i] = 120;
+        i += 1;
+    }
+    return cfg_t_v("server.path", CFG_V_STR, 0, jw_slice(&b, n));
+}
+
+/// cfg_distance of n bytes of 'a' against "a".
+fn cfg_t_dist_len(n: usize) -> u32 {
+    var b : [80]u8 = undefined;
+    var i : usize = 0;
+    while (i < 80) {
+        b[i] = 97;
+        i += 1;
+    }
+    return cfg_distance(jw_slice(&b, n), "a");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests: the table (FR-001)
+// ---------------------------------------------------------------------------------------------
+
+test table_has_34_rows_with_unique_exact_keys {
+    assert cfg_rows() == 34;
+    assert cfg_rows() == CFG_COUNT;
+    assert cfg_t_roundtrip() == 34;
+}
+
+test table_type_and_stability_counts {
+    assert cfg_t_count_type(CFG_BOOL) == 13;
+    assert cfg_t_count_type(CFG_INT) == 9;
+    assert cfg_t_count_type(CFG_ENUM) == 8;
+    assert cfg_t_count_type(CFG_STR) == 4;
+    assert cfg_t_count_stab(CFG_STABLE) == 18;
+    assert cfg_t_count_stab(CFG_EXPERIMENTAL) == 16;
+}
+
+test table_rows_have_a_valid_shape {
+    assert cfg_t_table_bad() == 0;
+    assert cfg_t_defaults_bad() == 0;
+}
+
+test row_shape_check_catches_each_defect {
+    assert cfg_t_shape_bad(CFG_ENUM, 1, 0, 0, "a|b", CFG_EXPERIMENTAL) == 0;
+    assert cfg_t_shape_bad(CFG_BOOL, 2, 0, 1, "", CFG_STABLE) == 1;
+    assert cfg_t_shape_bad(CFG_INT, 200, 1, 100, "", CFG_STABLE) == 1;
+    assert cfg_t_shape_bad(CFG_INT, 5, 10, 100, "", CFG_STABLE) == 1;
+    assert cfg_t_shape_bad(CFG_INT, 5, -1, 100, "", CFG_STABLE) == 1;
+    assert cfg_t_shape_bad(CFG_ENUM, 3, 0, 0, "a|b|c", CFG_STABLE) == 1;
+    assert cfg_t_shape_bad(CFG_ENUM, 0, 0, 0, "a", CFG_STABLE) == 1;
+    assert cfg_t_shape_bad(CFG_BOOL, 1, 0, 1, "a|b", CFG_STABLE) == 1;
+    assert cfg_t_shape_bad(CFG_STR, 0, 0, 0, "", 3) == 1;
+    assert cfg_t_shape_bad(5, 0, 0, 0, "", CFG_STABLE) == 1;
+    assert cfg_t_text_bad("ok.key") == 0;
+    assert cfg_t_text_bad("a|b") == 1;
+    assert cfg_t_text_bad("a\"b") == 1;
+    assert cfg_t_text_bad("caf\xc3\xa9") == 2;
+}
+
+test find_is_exact_and_case_sensitive {
+    assert cfg_find("lint.profile") >= 0;
+    assert cfg_find("lint.profile") != cfg_find("lint.overrides");
+    assert cfg_find("Lint.Profile") == -1;
+    assert cfg_find("lint.profil") == -1;
+    assert cfg_find("lint.profile ") == -1;
+    assert cfg_find("") == -1;
+    assert cfg_find("server.path") == 0;
+    assert cfg_find("target.active") == 33;
+}
+
+test validate_checks_the_kind_of_every_type {
+    assert cfg_t_v("inlayHints.types", CFG_V_BOOL, 1, "") == 0;
+    assert cfg_t_v("inlayHints.types", CFG_V_INT, 1, "") == CFG_D_TYPE;
+    assert cfg_t_v("inlayHints.types", CFG_V_STR, 0, "true") == CFG_D_TYPE;
+    assert cfg_t_v("inlayHints.types", CFG_V_OTHER, 0, "yes") == CFG_D_TYPE;
+    assert cfg_t_v("inlayHints.types", CFG_V_NULL, 0, "") == CFG_D_TYPE;
+    assert cfg_t_v("diagnostics.debounceMs", CFG_V_INT, 150, "") == 0;
+    assert cfg_t_v("diagnostics.debounceMs", CFG_V_BOOL, 1, "") == CFG_D_TYPE;
+    assert cfg_t_v("diagnostics.debounceMs", CFG_V_STR, 0, "150") == CFG_D_TYPE;
+    assert cfg_t_v("server.logLevel", CFG_V_STR, 0, "info") == 0;
+    assert cfg_t_v("server.logLevel", CFG_V_INT, 2, "") == CFG_D_TYPE;
+    assert cfg_t_v("server.logLevel", CFG_V_BOOL, 1, "") == CFG_D_TYPE;
+    assert cfg_t_v("server.path", CFG_V_STR, 0, "t27c") == 0;
+    assert cfg_t_v("server.path", CFG_V_INT, 1, "") == CFG_D_TYPE;
+    assert cfg_t_v("no.such.key", CFG_V_BOOL, 1, "") == 99;
+}
+
+test validate_int_boundaries {
+    assert cfg_t_v("diagnostics.debounceMs", CFG_V_INT, 0, "") == 0;
+    assert cfg_t_v("diagnostics.debounceMs", CFG_V_INT, 5000, "") == 0;
+    assert cfg_t_v("diagnostics.debounceMs", CFG_V_INT, 5001, "") == CFG_D_RANGE;
+    assert cfg_t_v("diagnostics.debounceMs", CFG_V_INT, -1, "") == CFG_D_RANGE;
+    assert cfg_t_v("completion.budgetMs", CFG_V_INT, 9, "") == CFG_D_RANGE;
+    assert cfg_t_v("completion.budgetMs", CFG_V_INT, 10, "") == 0;
+    assert cfg_t_v("agent.maxBytes", CFG_V_INT, 255, "") == CFG_D_RANGE;
+    assert cfg_t_v("agent.maxBytes", CFG_V_INT, 256, "") == 0;
+    assert cfg_t_v("agent.maxBytes", CFG_V_INT, 1048576, "") == 0;
+    assert cfg_t_v("agent.maxBytes", CFG_V_INT, 1048577, "") == CFG_D_RANGE;
+}
+
+test validate_enum_members_and_string_length {
+    assert cfg_t_v("server.logLevel", CFG_V_STR, 0, "error") == 0;
+    assert cfg_t_v("server.logLevel", CFG_V_STR, 0, "log") == 0;
+    assert cfg_t_v("server.logLevel", CFG_V_STR, 0, "debug") == CFG_D_RANGE;
+    assert cfg_t_v("server.logLevel", CFG_V_STR, 0, "") == CFG_D_RANGE;
+    assert cfg_t_v("server.logLevel", CFG_V_STR, 0, "Info") == CFG_D_RANGE;
+    assert cfg_t_v("server.logLevel", CFG_V_STR, 0, "inf") == CFG_D_RANGE;
+    assert cfg_t_str_code(0) == 0;
+    assert cfg_t_str_code(256) == 0;
+    assert cfg_t_str_code(257) == CFG_D_RANGE;
+}
+
+test nearest_key_thresholds {
+    assert cfg_nearest("lint.profile") == cfg_find("lint.profile");
+    assert cfg_nearest("check.onSaveXY") == cfg_find("check.onSave");
+    assert cfg_nearest("check.onSaveXYZ") == -1;
+    assert cfg_nearest("diagnostics.debounceMsxyz") == cfg_find("diagnostics.debounceMs");
+    assert cfg_nearest("diagnostics.debounceMsxyzw") == -1;
+    assert cfg_nearest("Lint.Profile") == cfg_find("lint.profile");
+    assert cfg_nearest("zzzz") == -1;
+    assert cfg_nearest("") == -1;
+}
+
+test edit_distance_cases {
+    assert cfg_distance("kitten", "sitting") == 3;
+    assert cfg_distance("", "abc") == 3;
+    assert cfg_distance("abc", "") == 3;
+    assert cfg_distance("abc", "abc") == 0;
+    assert cfg_distance("ABC", "abc") == 0;
+    assert cfg_distance("flaw", "lawn") == 2;
+    assert cfg_t_dist_len(64) == 63;
+    assert cfg_t_dist_len(65) == 999;
+}
+
+test choice_list_helpers {
+    assert cfg_choice_count("a|b|c") == 3;
+    assert cfg_choice_count("a") == 1;
+    assert cfg_choice_count("") == 0;
+    assert cfg_choice_count("a||b") == 3;
+    assert cfg_same(cfg_choice_name("a|b|c", 0), "a");
+    assert cfg_same(cfg_choice_name("a|b|c", 1), "b");
+    assert cfg_same(cfg_choice_name("a|b|c", 2), "c");
+    assert cfg_choice_name("a|b|c", 3).len == 0;
+    assert cfg_choice_name("a||b", 1).len == 0;
+    assert cfg_choice_lo("ab|c", 1) == 3;
+    assert cfg_choice_lo("ab|c", 2) == 5;
+    assert cfg_choice_find("full|partial", "partial") == 1;
+    assert cfg_choice_find("full|partial", "par") == -1;
+    assert cfg_choice_find("", "x") == -1;
+    assert cfg_choice_find("a||b", "") == 1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests: layers and resolution (FR-002)
+// ---------------------------------------------------------------------------------------------
+
+/// Read one document into a layer: client settings are JSON, the other layers are t27 modules.
+fn cfg_t_load(rules: []i64, pool: []u8, diags: []i64, layer: u32, src: []const u8) -> u32 {
+    if (layer == CFG_L_CLIENT) { return cfg_load_json(rules, pool, diags, layer, src); }
+    return cfg_load_t27(rules, pool, diags, layer, src);
+}
+
+/// Load the three documents in the given order (0 user, project, client; 1 client, project, user; 2 project, client, user), then ask
+/// for key at scope: what 0 is the value (cfg_get_int), what 1 the layer that decided it.
+fn cfg_t_dec(user: []const u8, proj: []const u8, client: []const u8, key: []const u8, scope: []const u8, order: u32, what: u32) -> i64 {
+    var rules : [516]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    var diags : [226]i64 = undefined;
+    cfg_store_init(&rules);
+    cfg_diag_init(&diags);
+    if (order == 0) {
+        cfg_t_load(&rules, &pool, &diags, CFG_L_USER, user);
+        cfg_t_load(&rules, &pool, &diags, CFG_L_PROJECT, proj);
+        cfg_t_load(&rules, &pool, &diags, CFG_L_CLIENT, client);
+    } else if (order == 1) {
+        cfg_t_load(&rules, &pool, &diags, CFG_L_CLIENT, client);
+        cfg_t_load(&rules, &pool, &diags, CFG_L_PROJECT, proj);
+        cfg_t_load(&rules, &pool, &diags, CFG_L_USER, user);
+    } else {
+        cfg_t_load(&rules, &pool, &diags, CFG_L_PROJECT, proj);
+        cfg_t_load(&rules, &pool, &diags, CFG_L_CLIENT, client);
+        cfg_t_load(&rules, &pool, &diags, CFG_L_USER, user);
+    }
+    if (what == 1) { return cfg_get_layer(&rules, &pool, key, scope) as i64; }
+    return cfg_get_int(&rules, &pool, key, scope);
+}
+
+fn cfg_t_val(user: []const u8, proj: []const u8, client: []const u8, key: []const u8, scope: []const u8) -> i64 {
+    return cfg_t_dec(user, proj, client, key, scope, 0, 0);
+}
+
+fn cfg_t_lay(user: []const u8, proj: []const u8, client: []const u8, key: []const u8, scope: []const u8) -> i64 {
+    return cfg_t_dec(user, proj, client, key, scope, 0, 1);
+}
+
+/// Load a user, a project and a client document that set different things, into the given storage.
+fn cfg_t_fill(rules: []i64, pool: []u8, diags: []i64) -> void {
+    cfg_store_init(rules);
+    cfg_diag_init(diags);
+    cfg_load_t27(rules, pool, diags, CFG_L_USER, "completion.snippets = false;");
+    cfg_load_t27(rules, pool, diags, CFG_L_PROJECT, CFG_EXAMPLE);
+    cfg_load_json(rules, pool, diags, CFG_L_CLIENT, "{\"server.logLevel\": \"log\"}");
+}
+
+/// cfg_merge of the fixed documents at scope: how many settings a layer above the default decided.
+fn cfg_t_merge_changed(scope: []const u8) -> u32 {
+    var rules : [516]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    var diags : [226]i64 = undefined;
+    var snap : [136]i64 = undefined;
+    cfg_t_fill(&rules, &pool, &diags);
+    return cfg_merge(&rules, &pool, scope, &snap);
+}
+
+/// Settings for which the snapshot disagrees with get(key, scope): the value, the deciding layer, and the string.
+fn cfg_t_merge_bad(scope: []const u8) -> u32 {
+    var rules : [516]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    var diags : [226]i64 = undefined;
+    var snap : [136]i64 = undefined;
+    cfg_t_fill(&rules, &pool, &diags);
+    cfg_merge(&rules, &pool, scope, &snap);
+    var bad : u32 = 0;
+    var i : usize = 0;
+    while (i < cfg_rows()) {
+        const key : []const u8 = CFG_SETTINGS[i].key;
+        if (CFG_SETTINGS[i].ty != CFG_STR) {
+            if (cfg_snap_int(&snap, i) != cfg_get_int(&rules, &pool, key, scope)) { bad += 1; }
+        }
+        if (cfg_snap_layer(&snap, i) != cfg_get_layer(&rules, &pool, key, scope)) { bad += 1; }
+        if (cfg_same(cfg_snap_str(&pool, &snap, i), cfg_get_str(&rules, &pool, key, scope)) == false) { bad += 1; }
+        i += 1;
+    }
+    return bad;
+}
+
+/// cfg_merge into a snapshot array that is one word too small.
+fn cfg_t_merge_small() -> u32 {
+    var rules : [516]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    var snap : [135]i64 = undefined;
+    cfg_store_init(&rules);
+    return cfg_merge(&rules, &pool, "a", &snap);
+}
+
+/// Store a project rule and a client rule that carries a glob (client documents have none, so this goes through cfg_set), then ask
+/// for debounceMs at scope.
+fn cfg_t_client_glob(scope: []const u8, what: u32) -> i64 {
+    var rules : [516]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    const idx : usize = cfg_find("diagnostics.debounceMs") as usize;
+    cfg_store_init(&rules);
+    cfg_set(&rules, &pool, CFG_L_PROJECT, "", idx, CFG_V_INT, 300, "");
+    cfg_set(&rules, &pool, CFG_L_CLIENT, "zzz/**", idx, CFG_V_INT, 400, "");
+    if (what == 1) { return cfg_get_layer(&rules, &pool, "diagnostics.debounceMs", scope) as i64; }
+    return cfg_get_int(&rules, &pool, "diagnostics.debounceMs", scope);
+}
+
+test merge_order_defaults_user_project_client {
+    assert cfg_t_val("", "", "", "diagnostics.debounceMs", "a.t27") == 150;
+    assert cfg_t_val("diagnostics.debounceMs = 200;", "", "", "diagnostics.debounceMs", "a.t27") == 200;
+    assert cfg_t_val("diagnostics.debounceMs = 200;", "diagnostics.debounceMs = 300;", "", "diagnostics.debounceMs", "a.t27") == 300;
+    assert cfg_t_val("diagnostics.debounceMs = 200;", "diagnostics.debounceMs = 300;", "{\"diagnostics.debounceMs\": 400}", "diagnostics.debounceMs", "a.t27") == 400;
+    assert cfg_t_val("", "diagnostics.debounceMs = 300;", "{\"diagnostics.debounceMs\": 400}", "diagnostics.debounceMs", "a.t27") == 400;
+    assert cfg_t_val("diagnostics.debounceMs = 200;", "", "{\"diagnostics.debounceMs\": 400}", "diagnostics.debounceMs", "a.t27") == 400;
+}
+
+test merge_reports_the_layer_that_decided {
+    assert cfg_t_lay("", "", "", "diagnostics.debounceMs", "a.t27") == 0;
+    assert cfg_t_lay("diagnostics.debounceMs = 200;", "", "", "diagnostics.debounceMs", "a.t27") == 1;
+    assert cfg_t_lay("diagnostics.debounceMs = 200;", "diagnostics.debounceMs = 300;", "", "diagnostics.debounceMs", "a.t27") == 2;
+    assert cfg_t_lay("diagnostics.debounceMs = 200;", "diagnostics.debounceMs = 300;", "{\"diagnostics.debounceMs\": 400}", "diagnostics.debounceMs", "a.t27") == 3;
+    assert cfg_t_lay("", "", "", "no.such.key", "a.t27") == 0;
+}
+
+test merge_order_does_not_depend_on_load_order {
+    assert cfg_t_dec("diagnostics.debounceMs = 200;", "diagnostics.debounceMs = 300;", "{\"diagnostics.debounceMs\": 400}", "diagnostics.debounceMs", "a.t27", 0, 0) == 400;
+    assert cfg_t_dec("diagnostics.debounceMs = 200;", "diagnostics.debounceMs = 300;", "{\"diagnostics.debounceMs\": 400}", "diagnostics.debounceMs", "a.t27", 1, 0) == 400;
+    assert cfg_t_dec("diagnostics.debounceMs = 200;", "diagnostics.debounceMs = 300;", "{\"diagnostics.debounceMs\": 400}", "diagnostics.debounceMs", "a.t27", 2, 0) == 400;
+    assert cfg_t_dec("diagnostics.debounceMs = 200;", "diagnostics.debounceMs = 300;", "", "diagnostics.debounceMs", "a.t27", 0, 0) == 300;
+    assert cfg_t_dec("diagnostics.debounceMs = 200;", "diagnostics.debounceMs = 300;", "", "diagnostics.debounceMs", "a.t27", 1, 0) == 300;
+    assert cfg_t_dec("diagnostics.debounceMs = 200;", "diagnostics.debounceMs = 300;", "", "diagnostics.debounceMs", "a.t27", 2, 0) == 300;
+    assert cfg_t_dec("diagnostics.debounceMs = 200;", "diagnostics.debounceMs = 300;", "{\"diagnostics.debounceMs\": 400}", "diagnostics.debounceMs", "a.t27", 2, 1) == 3;
+}
+
+test each_key_is_decided_by_its_own_highest_layer {
+    assert cfg_t_lay("inlayHints.types = false;", "lint.profile = \"strict\";", "{\"diagnostics.debounceMs\": 10}", "inlayHints.types", "a.t27") == 1;
+    assert cfg_t_lay("inlayHints.types = false;", "lint.profile = \"strict\";", "{\"diagnostics.debounceMs\": 10}", "lint.profile", "a.t27") == 2;
+    assert cfg_t_lay("inlayHints.types = false;", "lint.profile = \"strict\";", "{\"diagnostics.debounceMs\": 10}", "diagnostics.debounceMs", "a.t27") == 3;
+    assert cfg_t_lay("inlayHints.types = false;", "lint.profile = \"strict\";", "{\"diagnostics.debounceMs\": 10}", "completion.snippets", "a.t27") == 0;
+    assert cfg_t_val("inlayHints.types = false;", "lint.profile = \"strict\";", "{\"diagnostics.debounceMs\": 10}", "inlayHints.types", "a.t27") == 0;
+    assert cfg_t_val("inlayHints.types = false;", "lint.profile = \"strict\";", "{\"diagnostics.debounceMs\": 10}", "completion.snippets", "a.t27") == 1;
+    assert cfg_t_val("inlayHints.types = false;", "lint.profile = \"strict\";", "{\"diagnostics.debounceMs\": 10}", "lint.profile", "a.t27") == 2;
+}
+
+test later_rule_wins_inside_one_layer {
+    assert cfg_t_val("", "diagnostics.debounceMs = 200;\x0adiagnostics.debounceMs = 250;", "", "diagnostics.debounceMs", "a.t27") == 250;
+    assert cfg_t_val("", "diagnostics.debounceMs = 250;\x0adiagnostics.debounceMs = 200;", "", "diagnostics.debounceMs", "a.t27") == 200;
+    assert cfg_t_val("diagnostics.debounceMs = 200;\x0adiagnostics.debounceMs = 250;", "", "", "diagnostics.debounceMs", "a.t27") == 250;
+}
+
+test project_block_applies_only_where_its_glob_matches {
+    assert cfg_t_val("", CFG_EXAMPLE, "", "check.onSave", "specs/numeric/gf16.t27") == 3;
+    assert cfg_t_val("", CFG_EXAMPLE, "", "check.onSave", "specs/a.t27") == 1;
+    assert cfg_t_val("", CFG_EXAMPLE, "", "check.onSave", "docs/a.md") == 1;
+    assert cfg_t_val("", CFG_EXAMPLE, "", "lint.profile", "specs/numeric/a/b/c.t27") == 2;
+    assert cfg_t_val("", CFG_EXAMPLE, "", "lint.profile", "specs/numeric") == 1;
+    assert cfg_t_val("", CFG_EXAMPLE, "", "diagnostics.debounceMs", "docs/a.md") == 250;
+    assert cfg_t_val("", CFG_EXAMPLE, "", "inlayHints.types", "docs/a.md") == 0;
+    assert cfg_t_lay("", CFG_EXAMPLE, "", "check.onSave", "specs/numeric/gf16.t27") == 2;
+    assert cfg_t_lay("", CFG_EXAMPLE, "", "check.onSave", "docs/a.md") == 0;
+}
+
+test block_and_unconditional_rules_obey_file_order {
+    assert cfg_t_val("", "diagnostics.debounceMs = 250;\x0aif (path_match(\"a/**\")) { diagnostics.debounceMs = 350; }", "", "diagnostics.debounceMs", "a/x.t27") == 350;
+    assert cfg_t_val("", "diagnostics.debounceMs = 250;\x0aif (path_match(\"a/**\")) { diagnostics.debounceMs = 350; }", "", "diagnostics.debounceMs", "b/x.t27") == 250;
+    assert cfg_t_val("", "if (path_match(\"a/**\")) { diagnostics.debounceMs = 350; }\x0adiagnostics.debounceMs = 250;", "", "diagnostics.debounceMs", "a/x.t27") == 250;
+    assert cfg_t_val("", "if (path_match(\"a/**\")) { diagnostics.debounceMs = 350; }\x0adiagnostics.debounceMs = 250;", "", "diagnostics.debounceMs", "b/x.t27") == 250;
+}
+
+test client_settings_beat_a_matching_project_block {
+    assert cfg_t_val("", "if (path_match(\"a/**\")) { diagnostics.debounceMs = 350; }", "{\"diagnostics.debounceMs\": 400}", "diagnostics.debounceMs", "a/x.t27") == 400;
+    assert cfg_t_lay("", "if (path_match(\"a/**\")) { diagnostics.debounceMs = 350; }", "{\"diagnostics.debounceMs\": 400}", "diagnostics.debounceMs", "a/x.t27") == 3;
+    assert cfg_t_val("", "if (path_match(\"a/**\")) { diagnostics.debounceMs = 350; }", "{\"diagnostics.debounceMs\": 400}", "diagnostics.debounceMs", "b/x.t27") == 400;
+}
+
+test a_higher_rule_whose_glob_does_not_match_loses {
+    assert cfg_t_client_glob("a/x.t27", 0) == 300;
+    assert cfg_t_client_glob("a/x.t27", 1) == 2;
+    assert cfg_t_client_glob("zzz/q.t27", 0) == 400;
+    assert cfg_t_client_glob("zzz/q.t27", 1) == 3;
+}
+
+test snapshot_equals_get_for_every_setting {
+    assert cfg_t_merge_bad("specs/numeric/gf16.t27") == 0;
+    assert cfg_t_merge_bad("docs/a.md") == 0;
+    assert cfg_t_merge_changed("specs/numeric/gf16.t27") == 6;
+    assert cfg_t_merge_changed("docs/a.md") == 4;
+    assert cfg_t_merge_small() == CFG_BAD;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests: path_match, blanks and the diagnostics of the project file (FR-003, FR-004)
+// ---------------------------------------------------------------------------------------------
+
+/// A path of n letters (up to 513) against a glob.
+fn cfg_t_long_path(n: usize, pat: []const u8) -> bool {
+    var pb : [513]u8 = undefined;
+    var i : usize = 0;
+    while (i < 513) {
+        pb[i] = 97;
+        i += 1;
+    }
+    return cfg_glob_match(pat, jw_slice(&pb, n));
+}
+
+/// Load src as `layer` and return field f of diagnostic record i.
+fn cfg_t_df(layer: u32, src: []const u8, i: usize, f: usize) -> i64 {
+    var rules : [516]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    var diags : [226]i64 = undefined;
+    cfg_store_init(&rules);
+    cfg_diag_init(&diags);
+    cfg_t_load(&rules, &pool, &diags, layer, src);
+    return cfg_diag_field(&diags, i, f);
+}
+
+/// Load src as `layer`: rules stored * 1000 + diagnostics recorded.
+fn cfg_t_pf(layer: u32, src: []const u8) -> i64 {
+    var rules : [516]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    var diags : [226]i64 = undefined;
+    cfg_store_init(&rules);
+    cfg_diag_init(&diags);
+    cfg_t_load(&rules, &pool, &diags, layer, src);
+    return ((cfg_store_count(&rules) as i64) * 1000) + (cfg_diag_count(&diags) as i64);
+}
+
+/// Load src as `layer`: does the message of diagnostic record i read exactly `want`?
+fn cfg_t_msg(layer: u32, src: []const u8, i: usize, want: []const u8) -> bool {
+    var rules : [516]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    var diags : [226]i64 = undefined;
+    var dst : [512]u8 = undefined;
+    cfg_store_init(&rules);
+    cfg_diag_init(&diags);
+    cfg_t_load(&rules, &pool, &diags, layer, src);
+    const n : usize = cfg_put_message(&dst, 0, src, &diags, i);
+    return cfg_same(jw_slice(&dst, n), want);
+}
+
+/// Load the three documents (user, project, client) and compare the winning string of key at "a.t27" with `want`.
+fn cfg_t_str_is(user: []const u8, proj: []const u8, client: []const u8, key: []const u8, want: []const u8) -> bool {
+    var rules : [516]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    var diags : [226]i64 = undefined;
+    cfg_store_init(&rules);
+    cfg_diag_init(&diags);
+    cfg_t_load(&rules, &pool, &diags, CFG_L_USER, user);
+    cfg_t_load(&rules, &pool, &diags, CFG_L_PROJECT, proj);
+    cfg_t_load(&rules, &pool, &diags, CFG_L_CLIENT, client);
+    return cfg_same(cfg_get_str(&rules, &pool, key, "a.t27"), want);
+}
+
+/// server.path = "<n letters>"; as a project file. what 0: rules stored * 1000 + diagnostics * 100 + the first code; what 1: does the
+/// message read "server.path must be at most 256 bytes long"?
+fn cfg_t_longstr(n: usize, what: u32) -> i64 {
+    var buf : [320]u8 = undefined;
+    var rules : [516]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    var diags : [226]i64 = undefined;
+    var dst : [128]u8 = undefined;
+    var w : usize = jw_str(&buf, 0, "server.path = \"");
+    var k : usize = 0;
+    while (k < n) {
+        w = jw_byte(&buf, w, 97);
+        k += 1;
+    }
+    w = jw_str(&buf, w, "\";");
+    const src : []const u8 = jw_slice(&buf, w);
+    cfg_store_init(&rules);
+    cfg_diag_init(&diags);
+    cfg_load_t27(&rules, &pool, &diags, CFG_L_PROJECT, src);
+    if (what == 1) {
+        const m : usize = cfg_put_message(&dst, 0, src, &diags, 0);
+        if (cfg_same(jw_slice(&dst, m), "server.path must be at most 256 bytes long")) { return 1; }
+        return 0;
+    }
+    var first : i64 = 0;
+    if (cfg_diag_count(&diags) > 0) { first = cfg_diag_field(&diags, 0, 0); }
+    return ((cfg_store_count(&rules) as i64) * 1000) + ((cfg_diag_count(&diags) as i64) * 100) + first;
+}
+
+/// Five unknown keys into a diagnostics store with room for two records: what 0 capacity, 1 count, 2 dropped.
+fn cfg_t_small_diags(what: u32) -> i64 {
+    var rules : [516]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    var diags : [16]i64 = undefined;
+    cfg_store_init(&rules);
+    cfg_diag_init(&diags);
+    cfg_load_t27(&rules, &pool, &diags, CFG_L_PROJECT, "a1 = 1;\x0aa2 = 1;\x0aa3 = 1;\x0aa4 = 1;\x0aa5 = 1;\x0a");
+    if (what == 0) { return cfg_diag_cap(&diags) as i64; }
+    if (what == 1) { return cfg_diag_count(&diags) as i64; }
+    return cfg_diag_dropped(&diags) as i64;
+}
+
+/// Three valid assignments into a rule store with room for two rules. what: 0 capacity, 1 rules stored, 2 diagnostics, 3 code of the first
+/// diagnostic, 4 its syntax kind, 5 debounceMs, 6 inlayHints.types, 7 layer of lint.profile, 8 message is the "too many" text.
+fn cfg_t_small_rules(what: u32) -> i64 {
+    var rules : [20]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    var diags : [226]i64 = undefined;
+    var dst : [128]u8 = undefined;
+    cfg_store_init(&rules);
+    cfg_diag_init(&diags);
+    const n : u32 = cfg_load_t27(&rules, &pool, &diags, CFG_L_PROJECT, "diagnostics.debounceMs = 1;\x0ainlayHints.types = false;\x0alint.profile = \"strict\";\x0a");
+    if (what == 0) { return cfg_store_cap(&rules) as i64; }
+    if (what == 1) { return n as i64; }
+    if (what == 2) { return cfg_diag_count(&diags) as i64; }
+    if (what == 3) { return cfg_diag_field(&diags, 0, 0); }
+    if (what == 4) { return cfg_diag_field(&diags, 0, 6); }
+    if (what == 5) { return cfg_get_int(&rules, &pool, "diagnostics.debounceMs", "a"); }
+    if (what == 6) { return cfg_get_int(&rules, &pool, "inlayHints.types", "a"); }
+    if (what == 7) { return cfg_get_layer(&rules, &pool, "lint.profile", "a") as i64; }
+    const m : usize = cfg_put_message(&dst, 0, "", &diags, 0);
+    if (cfg_same(jw_slice(&dst, m), "too many settings; this one was dropped")) { return 1; }
+    return 0;
+}
+
+/// Add rules to a pool of 8 bytes. what 0, 1, 2: the result of the first (glob of 8 bytes), second (glob of 1 byte) and third (no glob)
+/// cfg_set; 3 the number of rules stored.
+fn cfg_t_small_pool(what: u32) -> i64 {
+    var rules : [36]i64 = undefined;
+    var pool : [8]u8 = undefined;
+    const idx : usize = cfg_find("diagnostics.debounceMs") as usize;
+    cfg_store_init(&rules);
+    const a : u32 = cfg_set(&rules, &pool, CFG_L_PROJECT, "12345678", idx, CFG_V_INT, 300, "");
+    const b : u32 = cfg_set(&rules, &pool, CFG_L_PROJECT, "x", idx, CFG_V_INT, 301, "");
+    const c : u32 = cfg_set(&rules, &pool, CFG_L_PROJECT, "", idx, CFG_V_INT, 302, "");
+    if (what == 0) { return a as i64; }
+    if (what == 1) { return b as i64; }
+    if (what == 2) { return c as i64; }
+    return cfg_store_count(&rules) as i64;
+}
+
+/// One cfg_set on an empty store: result * 100 + rules stored.
+fn cfg_t_refuse(key: []const u8, vk: u32, iv: i64, sv: []const u8) -> i64 {
+    var rules : [516]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    const idx : usize = cfg_find(key) as usize;
+    cfg_store_init(&rules);
+    const code : u32 = cfg_set(&rules, &pool, CFG_L_USER, "", idx, vk, iv, sv);
+    return ((code as i64) * 100) + (cfg_store_count(&rules) as i64);
+}
+
+test glob_star_stays_inside_one_directory {
+    assert cfg_glob_match("*.t27", "a.t27");
+    assert cfg_glob_match("*.t27", ".t27");
+    assert cfg_glob_match("*", "");
+    assert cfg_glob_match("src/*/mod.t27", "src/a/mod.t27");
+    assert cfg_glob_match("src/*/mod.t27", "src//mod.t27");
+    assert cfg_glob_match("*.t27", "dir/a.t27") == false;
+    assert cfg_glob_match("*", "a/b") == false;
+    assert cfg_glob_match("src/*/mod.t27", "src/a/b/mod.t27") == false;
+    assert cfg_glob_match("*.t27", "a.md") == false;
+}
+
+test glob_double_star_crosses_directories {
+    assert cfg_glob_match("specs/numeric/**", "specs/numeric/gf16.t27");
+    assert cfg_glob_match("specs/numeric/**", "specs/numeric/a/b/c.t27");
+    assert cfg_glob_match("specs/numeric/**", "specs/numeric/");
+    assert cfg_glob_match("**", "");
+    assert cfg_glob_match("**", "a/b/c");
+    assert cfg_glob_match("**.md", "a/b.md");
+    assert cfg_glob_match("**.md", "b.md");
+    assert cfg_glob_match("a**c", "a/b/c");
+    assert cfg_glob_match("a**", "a");
+    assert cfg_glob_match("specs/numeric/**", "specs/numeric") == false;
+    assert cfg_glob_match("specs/numeric/**", "specs/other/gf16.t27") == false;
+    assert cfg_glob_match("**.md", "a/b.txt") == false;
+    assert cfg_glob_match("a**c", "ab") == false;
+}
+
+test glob_double_star_slash_also_matches_zero_directories {
+    assert cfg_glob_match("**/*.t27", "a.t27");
+    assert cfg_glob_match("**/*.t27", "x/a.t27");
+    assert cfg_glob_match("**/*.t27", "x/y/a.t27");
+    assert cfg_glob_match("a/**/b", "a/b");
+    assert cfg_glob_match("a/**/b", "a/x/b");
+    assert cfg_glob_match("a/**/b", "a/x/y/b");
+    assert cfg_glob_match("**/x", "x");
+    assert cfg_glob_match("**/*.t27", "x/a.md") == false;
+    assert cfg_glob_match("a/**/b", "a/xb") == false;
+    assert cfg_glob_match("**/x", "ax") == false;
+    assert cfg_glob_match("a/**", "a") == false;
+}
+
+test glob_question_mark_is_one_character_but_not_a_slash {
+    assert cfg_glob_match("a?c", "abc");
+    assert cfg_glob_match("?", "x");
+    assert cfg_glob_match("??.t27", "ab.t27");
+    assert cfg_glob_match("a?c", "a/c") == false;
+    assert cfg_glob_match("a?c", "ac") == false;
+    assert cfg_glob_match("a?c", "abbc") == false;
+    assert cfg_glob_match("?", "") == false;
+    assert cfg_glob_match("?", "/") == false;
+}
+
+test glob_literals_are_exact_and_case_sensitive {
+    assert cfg_glob_match("a.t27", "a.t27");
+    assert cfg_glob_match("", "");
+    assert cfg_glob_match("a+b", "a+b");
+    assert cfg_glob_match("a.t27", "a.t28") == false;
+    assert cfg_glob_match("a.t27", "A.t27") == false;
+    assert cfg_glob_match("a.t27", "a.t27x") == false;
+    assert cfg_glob_match("a.t27", "xa.t27") == false;
+    assert cfg_glob_match("a.b", "axb") == false;
+    assert cfg_glob_match("[a]", "a") == false;
+    assert cfg_glob_match("", "a") == false;
+}
+
+test glob_path_longer_than_512_bytes_never_matches {
+    assert cfg_t_long_path(512, "**");
+    assert cfg_t_long_path(512, "*");
+    assert cfg_t_long_path(512, "a**");
+    assert cfg_t_long_path(513, "**") == false;
+    assert cfg_t_long_path(513, "*") == false;
+    assert cfg_t_long_path(513, "a**") == false;
+    assert cfg_t_long_path(511, "**");
+}
+
+test skip_blank_handles_every_comment_form {
+    assert cfg_skip_blank("  \x0a\x09 x", 0) == 5;
+    assert cfg_skip_blank("// c\x0ax", 0) == 5;
+    assert cfg_skip_blank("# c\x0ax", 0) == 4;
+    assert cfg_skip_blank("/* a /* b */ c */x", 0) == 17;
+    assert cfg_skip_blank("/* a", 0) == 4;
+    assert cfg_skip_blank("; note\x0ax", 0) == 7;
+    assert cfg_skip_blank("a\x0a;\x09c\x0az", 1) == 6;
+    assert cfg_skip_blank("x ; y", 1) == 2;
+    assert cfg_skip_blank(";x\x0ay", 0) == 0;
+    assert cfg_skip_blank("/x", 0) == 0;
+    assert cfg_skip_blank("x", 0) == 0;
+}
+
+test the_example_project_file_loads_clean {
+    assert cfg_t_pf(CFG_L_PROJECT, CFG_EXAMPLE) == 4000;
+    assert cfg_t_pf(CFG_L_PROJECT, "") == 0;
+    assert cfg_t_pf(CFG_L_PROJECT, "// a\x0a# b\x0a/* c */\x0a; d\x0a") == 0;
+    assert cfg_t_pf(CFG_L_PROJECT, "module M;\x0ause a::b;\x0a") == 0;
+    assert cfg_t_pf(CFG_L_PROJECT, "inlayHints.types = false;\x0d\x0adiagnostics.debounceMs = 250;\x0d\x0a") == 2000;
+    assert cfg_t_pf(CFG_L_PROJECT, "inlayHints.types = false\x0adiagnostics.debounceMs = 250\x0a") == 2000;
+    assert cfg_t_pf(CFG_L_PROJECT, "inlayHints.types = false; // note\x0a") == 1000;
+    assert cfg_t_pf(CFG_L_PROJECT, "if path_match(\"a/**\") { check.onSave = \"lint\"; }") == 1000;
+}
+
+test unknown_key_names_the_nearest_key_and_stores_nothing {
+    assert cfg_t_pf(CFG_L_PROJECT, "inlayHint.types = true;") == 1;
+    assert cfg_t_df(CFG_L_PROJECT, "inlayHint.types = true;", 0, 0) == (CFG_D_UNKNOWN as i64);
+    assert cfg_t_df(CFG_L_PROJECT, "inlayHint.types = true;", 0, 1) == 0;
+    assert cfg_t_df(CFG_L_PROJECT, "inlayHint.types = true;", 0, 2) == 15;
+    assert cfg_t_df(CFG_L_PROJECT, "inlayHint.types = true;", 0, 3) == (cfg_find("inlayHints.types") as i64);
+    assert cfg_t_df(CFG_L_PROJECT, "inlayHint.types = true;", 0, 5) == (CFG_V_BOOL as i64);
+    assert cfg_t_msg(CFG_L_PROJECT, "inlayHint.types = true;", 0, "unknown setting \"inlayHint.types\"; did you mean \"inlayHints.types\"?");
+    assert cfg_t_msg(CFG_L_PROJECT, "Lint.Profile = \"strict\";", 0, "unknown setting \"Lint.Profile\"; did you mean \"lint.profile\"?");
+    assert cfg_t_msg(CFG_L_PROJECT, "diagnostics.debounce = 5;", 0, "unknown setting \"diagnostics.debounce\"; did you mean \"diagnostics.debounceMs\"?");
+    assert cfg_t_msg(CFG_L_PROJECT, "zzzzzzzz = 1;", 0, "unknown setting \"zzzzzzzz\"");
+    assert cfg_t_df(CFG_L_PROJECT, "zzzzzzzz = 1;", 0, 3) == -1;
+    assert cfg_t_df(CFG_L_PROJECT, "zzzzzzzz = 1;", 0, 5) == (CFG_V_INT as i64);
+    assert cfg_t_df(CFG_L_PROJECT, "Lint.Profile = \"strict\";", 0, 5) == (CFG_V_STR as i64);
+    assert cfg_t_val("", "inlayHint.types = false;", "", "inlayHints.types", "a.t27") == 1;
+}
+
+test wrong_type_is_reported_and_the_lower_layer_stands {
+    assert cfg_t_pf(CFG_L_PROJECT, "diagnostics.debounceMs = true;") == 1;
+    assert cfg_t_df(CFG_L_PROJECT, "diagnostics.debounceMs = true;", 0, 0) == (CFG_D_TYPE as i64);
+    assert cfg_t_df(CFG_L_PROJECT, "diagnostics.debounceMs = true;", 0, 1) == 25;
+    assert cfg_t_df(CFG_L_PROJECT, "diagnostics.debounceMs = true;", 0, 2) == 29;
+    assert cfg_t_df(CFG_L_PROJECT, "diagnostics.debounceMs = true;", 0, 3) == (cfg_find("diagnostics.debounceMs") as i64);
+    assert cfg_t_df(CFG_L_PROJECT, "diagnostics.debounceMs = true;", 0, 5) == (CFG_V_BOOL as i64);
+    assert cfg_t_msg(CFG_L_PROJECT, "diagnostics.debounceMs = true;", 0, "diagnostics.debounceMs expects an integer, found a boolean; ignored, the lower layers stay in force (default: 150)");
+    assert cfg_t_val("diagnostics.debounceMs = 200;", "diagnostics.debounceMs = true;", "", "diagnostics.debounceMs", "a.t27") == 200;
+    assert cfg_t_lay("diagnostics.debounceMs = 200;", "diagnostics.debounceMs = true;", "", "diagnostics.debounceMs", "a.t27") == 1;
+    assert cfg_t_val("", "diagnostics.debounceMs = true;", "", "diagnostics.debounceMs", "a.t27") == 150;
+    assert cfg_t_lay("", "diagnostics.debounceMs = true;", "", "diagnostics.debounceMs", "a.t27") == 0;
+}
+
+test wrong_type_messages_name_the_kind_that_was_found {
+    assert cfg_t_msg(CFG_L_PROJECT, "inlayHints.types = \"yes\";", 0, "inlayHints.types expects a boolean, found a string; ignored, the lower layers stay in force (default: true)");
+    assert cfg_t_msg(CFG_L_PROJECT, "diagnostics.debounceMs = \"fast\";", 0, "diagnostics.debounceMs expects an integer, found a string; ignored, the lower layers stay in force (default: 150)");
+    assert cfg_t_msg(CFG_L_PROJECT, "diagnostics.debounceMs = fast;", 0, "diagnostics.debounceMs expects an integer, found something that is not a boolean, an integer or a string; ignored, the lower layers stay in force (default: 150)");
+    assert cfg_t_msg(CFG_L_PROJECT, "server.path = 5;", 0, "server.path expects a string, found an integer; ignored, the lower layers stay in force (default: \"\")");
+    assert cfg_t_msg(CFG_L_PROJECT, "lint.profile = 3;", 0, "lint.profile expects a string, found an integer; ignored, the lower layers stay in force (default: standard)");
+    assert cfg_t_msg(CFG_L_PROJECT, "lint.profile = true;", 0, "lint.profile expects a string, found a boolean; ignored, the lower layers stay in force (default: standard)");
+    assert cfg_t_pf(CFG_L_PROJECT, "diagnostics.debounceMs = 1.5;") == 1;
+    assert cfg_t_pf(CFG_L_PROJECT, "diagnostics.debounceMs = 12abc;") == 1;
+    assert cfg_t_df(CFG_L_PROJECT, "diagnostics.debounceMs = 1.5;", 0, 5) == (CFG_V_OTHER as i64);
+    assert cfg_t_df(CFG_L_PROJECT, "diagnostics.debounceMs = 12abc;", 0, 0) == (CFG_D_TYPE as i64);
+    assert cfg_t_df(CFG_L_PROJECT, "inlayHints.types = 1;", 0, 0) == (CFG_D_TYPE as i64);
+}
+
+test null_value_message_for_a_record_added_by_hand {
+    var diags : [226]i64 = undefined;
+    var dst : [256]u8 = undefined;
+    cfg_diag_init(&diags);
+    cfg_diag_add(&diags, CFG_D_TYPE, 0, 4, cfg_find("diagnostics.debounceMs") as i64, 0, CFG_V_NULL, 0);
+    const n : usize = cfg_put_message(&dst, 0, "null", &diags, 0);
+    assert cfg_same(jw_slice(&dst, n), "diagnostics.debounceMs expects an integer, found null; ignored, the lower layers stay in force (default: 150)");
+    assert cfg_put_message(&dst, 5, "null", &diags, 1) == 5;
+}
+
+test out_of_range_integers_and_enum_members_are_reported {
+    assert cfg_t_pf(CFG_L_PROJECT, "diagnostics.debounceMs = 5001;") == 1;
+    assert cfg_t_df(CFG_L_PROJECT, "diagnostics.debounceMs = 5001;", 0, 0) == (CFG_D_RANGE as i64);
+    assert cfg_t_df(CFG_L_PROJECT, "diagnostics.debounceMs = 5001;", 0, 4) == 5001;
+    assert cfg_t_msg(CFG_L_PROJECT, "diagnostics.debounceMs = 5001;", 0, "diagnostics.debounceMs must be between 0 and 5000, got 5001");
+    assert cfg_t_msg(CFG_L_PROJECT, "diagnostics.debounceMs = -1;", 0, "diagnostics.debounceMs must be between 0 and 5000, got -1");
+    assert cfg_t_msg(CFG_L_PROJECT, "completion.budgetMs = 9;", 0, "completion.budgetMs must be between 10 and 5000, got 9");
+    assert cfg_t_pf(CFG_L_PROJECT, "diagnostics.debounceMs = 5000;") == 1000;
+    assert cfg_t_pf(CFG_L_PROJECT, "diagnostics.debounceMs = 0;") == 1000;
+    assert cfg_t_pf(CFG_L_PROJECT, "completion.budgetMs = 10;") == 1000;
+    assert cfg_t_pf(CFG_L_PROJECT, "completion.budgetMs = 9;") == 1;
+    assert cfg_t_msg(CFG_L_PROJECT, "lint.profile = \"paranoid\";", 0, "lint.profile must be one of relaxed, standard, strict, got \"paranoid\"");
+    assert cfg_t_df(CFG_L_PROJECT, "lint.profile = \"paranoid\";", 0, 0) == (CFG_D_RANGE as i64);
+    assert cfg_t_df(CFG_L_PROJECT, "lint.profile = \"paranoid\";", 0, 1) == 15;
+    assert cfg_t_df(CFG_L_PROJECT, "lint.profile = \"paranoid\";", 0, 2) == 25;
+    assert cfg_t_pf(CFG_L_PROJECT, "lint.profile = \"Strict\";") == 1;
+    assert cfg_t_pf(CFG_L_PROJECT, "lint.profile = \"strict\";") == 1000;
+    assert cfg_t_val("", "diagnostics.debounceMs = 99999;", "", "diagnostics.debounceMs", "a.t27") == 150;
+    assert cfg_t_str_is("", "lint.profile = \"paranoid\";", "", "lint.profile", "standard");
+}
+
+test string_length_limit_is_256_bytes {
+    assert cfg_t_longstr(256, 0) == 1000;
+    assert cfg_t_longstr(0, 0) == 1000;
+    assert cfg_t_longstr(257, 0) == 103;
+    assert cfg_t_longstr(257, 1) == 1;
+    assert cfg_t_longstr(256, 1) == 0;
+}
+
+test strings_are_read_raw {
+    assert cfg_t_str_is("", "server.path = \"/opt/t27/bin/t27c\";", "", "server.path", "/opt/t27/bin/t27c");
+    assert cfg_t_str_is("", "server.path = \"/opt/t27/bin/t27c\";", "", "server.path", "/opt/t27/bin/t27d") == false;
+    assert cfg_t_str_is("", "", "", "server.path", "");
+    assert cfg_t_str_is("server.path = \"/u\";", "", "", "server.path", "/u");
+    assert cfg_t_str_is("server.path = \"/u\";", "server.path = \"/p\";", "", "server.path", "/p");
+    assert cfg_t_str_is("server.path = \"/u\";", "server.path = \"/p\";", "{\"server.path\": \"/c\"}", "server.path", "/c");
+    assert cfg_t_str_is("", "lint.profile = \"strict\";", "", "lint.profile", "strict");
+    assert cfg_t_str_is("", "", "", "lint.profile", "standard");
+}
+
+test statement_without_equals_or_value_is_a_syntax_error {
+    assert cfg_t_pf(CFG_L_PROJECT, "inlayHints.types true;") == 1;
+    assert cfg_t_df(CFG_L_PROJECT, "inlayHints.types true;", 0, 0) == (CFG_D_SYNTAX as i64);
+    assert cfg_t_df(CFG_L_PROJECT, "inlayHints.types true;", 0, 6) == (CFG_S_NOEQ as i64);
+    assert cfg_t_df(CFG_L_PROJECT, "inlayHints.types true;", 0, 1) == 0;
+    assert cfg_t_df(CFG_L_PROJECT, "inlayHints.types true;", 0, 2) == 16;
+    assert cfg_t_msg(CFG_L_PROJECT, "inlayHints.types true;", 0, "expected key = value");
+    assert cfg_t_pf(CFG_L_PROJECT, "diagnostics.debounceMs == 5;") == 1;
+    assert cfg_t_pf(CFG_L_PROJECT, "inlayHints.types = ;") == 1;
+    assert cfg_t_df(CFG_L_PROJECT, "inlayHints.types = ;", 0, 6) == (CFG_S_STMT as i64);
+    assert cfg_t_df(CFG_L_PROJECT, "inlayHints.types = ;", 0, 2) == 16;
+    assert cfg_t_msg(CFG_L_PROJECT, "inlayHints.types = ;", 0, "not a setting assignment");
+    assert cfg_t_pf(CFG_L_PROJECT, "= 5;") == 1;
+    assert cfg_t_df(CFG_L_PROJECT, "= 5;", 0, 2) == 1;
+    assert cfg_t_pf(CFG_L_PROJECT, "5 = 5;") == 1;
+    assert cfg_t_pf(CFG_L_PROJECT, "@@@ $$$ %%%;") == 1;
+    assert cfg_t_pf(CFG_L_PROJECT, "\xc3\xa9 = 1;") == 1;
+}
+
+test an_unreadable_condition_drops_the_whole_block {
+    assert cfg_t_pf(CFG_L_PROJECT, "if (foo(\"a\")) { inlayHints.types = false; }") == 1;
+    assert cfg_t_df(CFG_L_PROJECT, "if (foo(\"a\")) { inlayHints.types = false; }", 0, 6) == (CFG_S_COND as i64);
+    assert cfg_t_df(CFG_L_PROJECT, "if (foo(\"a\")) { inlayHints.types = false; }", 0, 1) == 0;
+    assert cfg_t_df(CFG_L_PROJECT, "if (foo(\"a\")) { inlayHints.types = false; }", 0, 2) == 2;
+    assert cfg_t_pf(CFG_L_PROJECT, "if (path_match(\"\")) { check.onSave = \"lint\"; }") == 1;
+    assert cfg_t_pf(CFG_L_PROJECT, "if (path_match(\"a/**\") { check.onSave = \"lint\"; }") == 1;
+    assert cfg_t_pf(CFG_L_PROJECT, "if (path_match(\"a/**\")) check.onSave = \"lint\";") == 1;
+    assert cfg_t_df(CFG_L_PROJECT, "if (path_match(\"a/**\")) check.onSave = \"lint\";", 0, 6) == (CFG_S_COND as i64);
+    assert cfg_t_msg(CFG_L_PROJECT, "if (foo(\"a\")) { inlayHints.types = false; }", 0, "unreadable condition, expected if (path_match(\"glob\")) { ... }; the block was skipped");
+    assert cfg_t_val("", "if (foo(\"a\")) { check.onSave = \"lint\"; }", "", "check.onSave", "a/x.t27") == 1;
+    assert cfg_t_val("", "if (path_match(\"\")) { check.onSave = \"lint\"; }", "", "check.onSave", "a/x.t27") == 1;
+    assert cfg_t_val("", "if (path_match(\"\")) { check.onSave = \"lint\"; }", "", "check.onSave", "") == 1;
+}
+
+test an_unclosed_block_keeps_its_rules_with_the_glob {
+    assert cfg_t_pf(CFG_L_PROJECT, "if (path_match(\"a/**\")) { check.onSave = \"lint\";") == 1001;
+    assert cfg_t_df(CFG_L_PROJECT, "if (path_match(\"a/**\")) { check.onSave = \"lint\";", 0, 6) == (CFG_S_UNCLOSED as i64);
+    assert cfg_t_msg(CFG_L_PROJECT, "if (path_match(\"a/**\")) { check.onSave = \"lint\";", 0, "condition block is not closed");
+    assert cfg_t_val("", "if (path_match(\"a/**\")) { check.onSave = \"lint\";", "", "check.onSave", "a/x.t27") == 3;
+    assert cfg_t_val("", "if (path_match(\"a/**\")) { check.onSave = \"lint\";", "", "check.onSave", "b/x.t27") == 1;
+}
+
+test a_stray_closing_brace_is_reported_and_reading_goes_on {
+    assert cfg_t_pf(CFG_L_PROJECT, "}\x0ainlayHints.types = false;") == 1001;
+    assert cfg_t_df(CFG_L_PROJECT, "}\x0ainlayHints.types = false;", 0, 6) == (CFG_S_BRACE as i64);
+    assert cfg_t_df(CFG_L_PROJECT, "}\x0ainlayHints.types = false;", 0, 1) == 0;
+    assert cfg_t_df(CFG_L_PROJECT, "}\x0ainlayHints.types = false;", 0, 2) == 1;
+    assert cfg_t_msg(CFG_L_PROJECT, "}\x0ainlayHints.types = false;", 0, "unmatched }");
+    assert cfg_t_val("", "}\x0ainlayHints.types = false;", "", "inlayHints.types", "a.t27") == 0;
+}
+
+test conditions_do_not_nest {
+    assert cfg_t_pf(CFG_L_PROJECT, "if (path_match(\"a/**\")) { if (path_match(\"b/**\")) { lint.missingDocs = true; } check.onSave = \"lint\"; }") == 1001;
+    assert cfg_t_df(CFG_L_PROJECT, "if (path_match(\"a/**\")) { if (path_match(\"b/**\")) { lint.missingDocs = true; } check.onSave = \"lint\"; }", 0, 6) == (CFG_S_NESTED as i64);
+    assert cfg_t_msg(CFG_L_PROJECT, "if (path_match(\"a/**\")) { if (path_match(\"b/**\")) { lint.missingDocs = true; } check.onSave = \"lint\"; }", 0, "conditions do not nest; the inner block was skipped");
+    assert cfg_t_val("", "if (path_match(\"a/**\")) { if (path_match(\"b/**\")) { lint.missingDocs = true; } check.onSave = \"lint\"; }", "", "lint.missingDocs", "a/x.t27") == 0;
+    assert cfg_t_val("", "if (path_match(\"a/**\")) { if (path_match(\"b/**\")) { lint.missingDocs = true; } check.onSave = \"lint\"; }", "", "lint.missingDocs", "b/x.t27") == 0;
+    assert cfg_t_val("", "if (path_match(\"a/**\")) { if (path_match(\"b/**\")) { lint.missingDocs = true; } check.onSave = \"lint\"; }", "", "check.onSave", "a/x.t27") == 3;
+    assert cfg_t_val("", "if (path_match(\"a/**\")) { if (path_match(\"b/**\")) { lint.missingDocs = true; } check.onSave = \"lint\"; }", "", "check.onSave", "b/x.t27") == 1;
+}
+
+test one_bad_statement_does_not_stop_the_good_ones {
+    assert cfg_t_pf(CFG_L_PROJECT, "bogus.key = 1;\x0ainlayHints.types = 7;\x0alint.profile = \"x\";") == 3;
+    assert cfg_t_df(CFG_L_PROJECT, "bogus.key = 1;\x0ainlayHints.types = 7;\x0alint.profile = \"x\";", 0, 0) == (CFG_D_UNKNOWN as i64);
+    assert cfg_t_df(CFG_L_PROJECT, "bogus.key = 1;\x0ainlayHints.types = 7;\x0alint.profile = \"x\";", 1, 0) == (CFG_D_TYPE as i64);
+    assert cfg_t_df(CFG_L_PROJECT, "bogus.key = 1;\x0ainlayHints.types = 7;\x0alint.profile = \"x\";", 2, 0) == (CFG_D_RANGE as i64);
+    assert cfg_t_pf(CFG_L_PROJECT, "inlayHints.types = 7;\x0adiagnostics.debounceMs = 99;") == 1001;
+    assert cfg_t_val("", "inlayHints.types = 7;\x0adiagnostics.debounceMs = 99;", "", "diagnostics.debounceMs", "a.t27") == 99;
+    assert cfg_t_pf(CFG_L_PROJECT, "diagnostics.debounceMs = 99;\x0a= ;\x0ainlayHints.types = false;") == 2001;
+    assert cfg_t_val("", "diagnostics.debounceMs = 99;\x0a= ;\x0ainlayHints.types = false;", "", "inlayHints.types", "a.t27") == 0;
+}
+
+test truncated_project_files_never_stop_the_loader {
+    assert cfg_t_pf(CFG_L_PROJECT, "inlayHints.types =") == 1;
+    assert cfg_t_pf(CFG_L_PROJECT, "inlayHints.types") == 1;
+    assert cfg_t_pf(CFG_L_PROJECT, "inlayHints.types = tr") == 1;
+    assert cfg_t_pf(CFG_L_PROJECT, "diagnostics.debounceMs = \"abc") == 1;
+    assert cfg_t_pf(CFG_L_PROJECT, "if") == 1;
+    assert cfg_t_pf(CFG_L_PROJECT, "if (path_match(\"a") == 1;
+    assert cfg_t_pf(CFG_L_PROJECT, "{") == 1;
+    assert cfg_t_pf(CFG_L_PROJECT, "\"") == 1;
+    assert cfg_t_pf(CFG_L_PROJECT, "diagnostics.debounceMs = 12") == 1000;
+    assert cfg_t_pf(CFG_L_PROJECT, "/* open comment") == 0;
+}
+
+test diagnostics_store_counts_what_it_cannot_hold {
+    assert cfg_t_small_diags(0) == 2;
+    assert cfg_t_small_diags(1) == 2;
+    assert cfg_t_small_diags(2) == 3;
+}
+
+test full_rule_store_keeps_the_earlier_rules_and_says_so {
+    assert cfg_t_small_rules(0) == 2;
+    assert cfg_t_small_rules(1) == 2;
+    assert cfg_t_small_rules(2) == 1;
+    assert cfg_t_small_rules(3) == (CFG_D_SYNTAX as i64);
+    assert cfg_t_small_rules(4) == (CFG_S_FULL as i64);
+    assert cfg_t_small_rules(5) == 1;
+    assert cfg_t_small_rules(6) == 0;
+    assert cfg_t_small_rules(7) == 0;
+    assert cfg_t_small_rules(8) == 1;
+}
+
+test full_pool_refuses_a_rule_and_stores_nothing {
+    assert cfg_t_small_pool(0) == 0;
+    assert cfg_t_small_pool(1) == (CFG_FULL as i64);
+    assert cfg_t_small_pool(2) == 0;
+    assert cfg_t_small_pool(3) == 2;
+}
+
+test refused_values_leave_the_store_untouched {
+    assert cfg_t_refuse("diagnostics.debounceMs", CFG_V_BOOL, 1, "") == 200;
+    assert cfg_t_refuse("diagnostics.debounceMs", CFG_V_INT, 5001, "") == 300;
+    assert cfg_t_refuse("diagnostics.debounceMs", CFG_V_INT, 5000, "") == 1;
+    assert cfg_t_refuse("lint.profile", CFG_V_STR, 0, "paranoid") == 300;
+    assert cfg_t_refuse("lint.profile", CFG_V_STR, 0, "strict") == 1;
+    assert cfg_t_refuse("server.logLevel", CFG_V_STR, 0, "log") == 1;
+    assert cfg_t_refuse("inlayHints.types", CFG_V_INT, 1, "") == 200;
+    assert cfg_t_refuse("inlayHints.types", CFG_V_BOOL, 1, "") == 1;
+    assert cfg_t_refuse("server.path", CFG_V_NULL, 0, "") == 200;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests: client settings in JSON, diagnostic objects, accessors and lint.overrides
+// ---------------------------------------------------------------------------------------------
+
+/// Load json as the USER layer (the JSON loader accepts any layer). what 0: rules stored, 1: layer that decided key, 2: value of key.
+fn cfg_t_juser(json: []const u8, key: []const u8, what: u32) -> i64 {
+    var rules : [516]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    var diags : [226]i64 = undefined;
+    cfg_store_init(&rules);
+    cfg_diag_init(&diags);
+    const n : u32 = cfg_load_json(&rules, &pool, &diags, CFG_L_USER, json);
+    if (what == 0) { return n as i64; }
+    if (what == 1) { return cfg_get_layer(&rules, &pool, key, "a.t27") as i64; }
+    return cfg_get_int(&rules, &pool, key, "a.t27");
+}
+
+/// The bool that wins for key at "a.t27" after loading the three documents.
+fn cfg_t_bool_is(user: []const u8, proj: []const u8, client: []const u8, key: []const u8) -> bool {
+    var rules : [516]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    var diags : [226]i64 = undefined;
+    cfg_store_init(&rules);
+    cfg_diag_init(&diags);
+    cfg_t_load(&rules, &pool, &diags, CFG_L_USER, user);
+    cfg_t_load(&rules, &pool, &diags, CFG_L_PROJECT, proj);
+    cfg_t_load(&rules, &pool, &diags, CFG_L_CLIENT, client);
+    return cfg_get_bool(&rules, &pool, key, "a.t27");
+}
+
+/// Length of the message of an unknown key of n letters read from a project file.
+fn cfg_t_longkey(n: usize) -> usize {
+    var buf : [256]u8 = undefined;
+    var rules : [516]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    var diags : [226]i64 = undefined;
+    var dst : [400]u8 = undefined;
+    var w : usize = 0;
+    var k : usize = 0;
+    while (k < n) {
+        w = jw_byte(&buf, w, 122);
+        k += 1;
+    }
+    w = jw_str(&buf, w, " = 1;");
+    const src : []const u8 = jw_slice(&buf, w);
+    cfg_store_init(&rules);
+    cfg_diag_init(&diags);
+    cfg_load_t27(&rules, &pool, &diags, CFG_L_PROJECT, src);
+    return cfg_put_message(&dst, 0, src, &diags, 0);
+}
+
+/// Does the decoded string at span sp of json read exactly `want`?
+fn cfg_t_jstr_is(json: []const u8, sp: i64, want: []const u8) -> bool {
+    if (kind(json, sp) != J_STRING) { return false; }
+    if (str_len(json, sp) != (want.len as u32)) { return false; }
+    var k : u32 = 0;
+    while (k < str_len(json, sp)) {
+        if (str_byte(json, sp, k) != want[k as usize]) { return false; }
+        k += 1;
+    }
+    return true;
+}
+
+/// Load src as `layer`, then does diagnostic record i render as exactly the JSON text `want`?
+fn cfg_t_dj(layer: u32, src: []const u8, i: usize, want: []const u8) -> bool {
+    var rules : [516]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    var diags : [226]i64 = undefined;
+    var dst : [640]u8 = undefined;
+    cfg_store_init(&rules);
+    cfg_diag_init(&diags);
+    cfg_t_load(&rules, &pool, &diags, layer, src);
+    const n : usize = cfg_put_diag_json(&dst, 0, src, &diags, i);
+    return cfg_same(jw_slice(&dst, n), want);
+}
+
+/// Load src as `layer` and render all diagnostics as a JSON array. what 0: element count read back with json_scan, 1: bytes written,
+/// 2: 1 when a 40 byte buffer is too small for it, 3: 1 when the 1024 byte buffer is not.
+fn cfg_t_dja(layer: u32, src: []const u8, what: u32) -> i64 {
+    var rules : [516]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    var diags : [226]i64 = undefined;
+    var dst : [1024]u8 = undefined;
+    var tiny : [40]u8 = undefined;
+    cfg_store_init(&rules);
+    cfg_diag_init(&diags);
+    cfg_t_load(&rules, &pool, &diags, layer, src);
+    const n : usize = cfg_put_diags_json(&dst, 0, src, &diags);
+    if (what == 0) { return arr_len(jw_slice(&dst, n), root(jw_slice(&dst, n))) as i64; }
+    if (what == 1) { return n as i64; }
+    if (what == 2) {
+        const t : usize = cfg_put_diags_json(&tiny, 0, src, &diags);
+        if (jw_ok(&tiny, t) == false) { return 1; }
+        return 0;
+    }
+    if (jw_ok(&dst, n)) { return 1; }
+    return 0;
+}
+
+/// Element k of the rendered array: does its string member `field` read `want`?
+fn cfg_t_dja_str(layer: u32, src: []const u8, k: u32, field: []const u8, want: []const u8) -> bool {
+    var rules : [516]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    var diags : [226]i64 = undefined;
+    var dst : [1024]u8 = undefined;
+    cfg_store_init(&rules);
+    cfg_diag_init(&diags);
+    cfg_t_load(&rules, &pool, &diags, layer, src);
+    const n : usize = cfg_put_diags_json(&dst, 0, src, &diags);
+    const js : []const u8 = jw_slice(&dst, n);
+    const el : i64 = arr_at(js, root(js), k);
+    return cfg_t_jstr_is(js, obj_get(js, el, field), want);
+}
+
+/// Element k of the rendered array: which 0 severity, 1 start line, 2 start character, 3 end character.
+fn cfg_t_dja_num(layer: u32, src: []const u8, k: u32, which: u32) -> i64 {
+    var rules : [516]i64 = undefined;
+    var pool : [1024]u8 = undefined;
+    var diags : [226]i64 = undefined;
+    var dst : [1024]u8 = undefined;
+    cfg_store_init(&rules);
+    cfg_diag_init(&diags);
+    cfg_t_load(&rules, &pool, &diags, layer, src);
+    const n : usize = cfg_put_diags_json(&dst, 0, src, &diags);
+    const js : []const u8 = jw_slice(&dst, n);
+    const el : i64 = arr_at(js, root(js), k);
+    if (which == 0) { return num_i64(js, obj_get(js, el, "severity")); }
+    const rg : i64 = obj_get(js, el, "range");
+    if (which == 3) { return num_i64(js, obj_get(js, obj_get(js, rg, "end"), "character")); }
+    const st : i64 = obj_get(js, rg, "start");
+    if (which == 1) { return num_i64(js, obj_get(js, st, "line")); }
+    return num_i64(js, obj_get(js, st, "character"));
+}
+
+test client_json_flat_object_sets_settings {
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": 400, \"inlayHints.types\": false, \"lint.profile\": \"strict\", \"server.path\": \"/bin/x\"}") == 4000;
+    assert cfg_t_val("", "", "{\"diagnostics.debounceMs\": 400, \"inlayHints.types\": false}", "diagnostics.debounceMs", "a.t27") == 400;
+    assert cfg_t_val("", "", "{\"diagnostics.debounceMs\": 400, \"inlayHints.types\": false}", "inlayHints.types", "a.t27") == 0;
+    assert cfg_t_str_is("", "", "{\"lint.profile\": \"strict\", \"server.path\": \"/bin/x\"}", "lint.profile", "strict");
+    assert cfg_t_str_is("", "", "{\"lint.profile\": \"strict\", \"server.path\": \"/bin/x\"}", "server.path", "/bin/x");
+    assert cfg_t_str_is("", "", "{\"lint.profile\": \"strict\", \"server.path\": \"/bin/x\"}", "lint.profile", "relaxed") == false;
+    assert cfg_t_pf(CFG_L_CLIENT, "{}") == 0;
+    assert cfg_t_pf(CFG_L_CLIENT, "  {  \"diagnostics.debounceMs\"  :  400  ,  \"inlayHints.types\" : false  }  ") == 2000;
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": 100, \"diagnostics.debounceMs\": 200}") == 2000;
+    assert cfg_t_val("", "", "{\"diagnostics.debounceMs\": 100, \"diagnostics.debounceMs\": 200}", "diagnostics.debounceMs", "a.t27") == 200;
+}
+
+test client_json_nested_groups_set_the_same_settings {
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"diagnostics\":{\"debounceMs\":400},\"inlayHints\":{\"types\":false}}") == 2000;
+    assert cfg_t_val("", "", "{\"diagnostics\":{\"debounceMs\":400},\"inlayHints\":{\"types\":false}}", "diagnostics.debounceMs", "a.t27") == 400;
+    assert cfg_t_val("", "", "{\"diagnostics\":{\"debounceMs\":400},\"inlayHints\":{\"types\":false}}", "inlayHints.types", "a.t27") == 0;
+    assert cfg_t_str_is("", "", "{\"diagnostics\":{\"debounceMs\":400},\"lint.profile\":\"relaxed\"}", "lint.profile", "relaxed");
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"diagnostics\":{\"debounceMs\":400},\"lint.profile\":\"relaxed\"}") == 2000;
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"diagnostics\":{}}") == 0;
+    assert cfg_t_lay("", "", "{\"diagnostics\":{\"debounceMs\":400}}", "diagnostics.debounceMs", "a.t27") == 3;
+}
+
+test client_json_envelope_reads_only_the_t27_member {
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"editor.fontSize\": 12, \"t27\": {\"diagnostics.debounceMs\": 400}}") == 1000;
+    assert cfg_t_val("", "", "{\"editor.fontSize\": 12, \"t27\": {\"diagnostics.debounceMs\": 400}}", "diagnostics.debounceMs", "a.t27") == 400;
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"t27\": {\"inlayHints\": {\"types\": false}}}") == 1000;
+    assert cfg_t_val("", "", "{\"t27\": {\"inlayHints\": {\"types\": false}}}", "inlayHints.types", "a.t27") == 0;
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"t27\": {\"lint.profile\": \"strict\"}, \"diagnostics.debounceMs\": 400}") == 1000;
+    assert cfg_t_val("", "", "{\"t27\": {\"lint.profile\": \"strict\"}, \"diagnostics.debounceMs\": 400}", "diagnostics.debounceMs", "a.t27") == 150;
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"t27\": 5}") == 1;
+    assert cfg_t_df(CFG_L_CLIENT, "{\"t27\": 5}", 0, 0) == (CFG_D_UNKNOWN as i64);
+}
+
+test client_json_t27_prefix_is_stripped {
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"t27.inlayHints.types\": false}") == 1000;
+    assert cfg_t_val("", "", "{\"t27.inlayHints.types\": false}", "inlayHints.types", "a.t27") == 0;
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"t27.diagnostics\": {\"debounceMs\": 400}}") == 1000;
+    assert cfg_t_val("", "", "{\"t27.diagnostics\": {\"debounceMs\": 400}}", "diagnostics.debounceMs", "a.t27") == 400;
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"t28.inlayHints.types\": false}") == 1;
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"t27x.inlayHints.types\": false}") == 1;
+}
+
+test client_json_null_means_not_set {
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": null, \"inlayHints.types\": false}") == 1000;
+    assert cfg_t_val("diagnostics.debounceMs = 200;", "", "{\"diagnostics.debounceMs\": null}", "diagnostics.debounceMs", "a.t27") == 200;
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"bogus\": null}") == 0;
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"diagnostics\": {\"debounceMs\": null}}") == 0;
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"diagnostics\": null}") == 0;
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": \"null\"}") == 1;
+}
+
+test client_json_unknown_key_names_the_nearest_key {
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"inlayHint.types\": true}") == 1;
+    assert cfg_t_df(CFG_L_CLIENT, "{\"inlayHint.types\": true}", 0, 0) == (CFG_D_UNKNOWN as i64);
+    assert cfg_t_df(CFG_L_CLIENT, "{\"inlayHint.types\": true}", 0, 1) == 1;
+    assert cfg_t_df(CFG_L_CLIENT, "{\"inlayHint.types\": true}", 0, 2) == 18;
+    assert cfg_t_df(CFG_L_CLIENT, "{\"inlayHint.types\": true}", 0, 3) == (cfg_find("inlayHints.types") as i64);
+    assert cfg_t_df(CFG_L_CLIENT, "{\"inlayHint.types\": true}", 0, 5) == (CFG_V_BOOL as i64);
+    assert cfg_t_msg(CFG_L_CLIENT, "{\"inlayHint.types\": true}", 0, "unknown setting \"inlayHint.types\"; did you mean \"inlayHints.types\"?");
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"inlayHints\": {\"typez\": true}}") == 1;
+    assert cfg_t_df(CFG_L_CLIENT, "{\"inlayHints\": {\"typez\": true}}", 0, 1) == 16;
+    assert cfg_t_df(CFG_L_CLIENT, "{\"inlayHints\": {\"typez\": true}}", 0, 2) == 23;
+    assert cfg_t_msg(CFG_L_CLIENT, "{\"inlayHints\": {\"typez\": true}}", 0, "unknown setting \"inlayHints.typez\"; did you mean \"inlayHints.types\"?");
+    assert cfg_t_msg(CFG_L_CLIENT, "{\"zzzzzzzz\": 1}", 0, "unknown setting \"zzzzzzzz\"");
+    assert cfg_t_df(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": {\"a\": 1}}", 0, 0) == (CFG_D_UNKNOWN as i64);
+}
+
+test client_json_wrong_type_and_range {
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": \"fast\"}") == 1;
+    assert cfg_t_df(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": \"fast\"}", 0, 0) == (CFG_D_TYPE as i64);
+    assert cfg_t_df(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": \"fast\"}", 0, 1) == 27;
+    assert cfg_t_df(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": \"fast\"}", 0, 2) == 33;
+    assert cfg_t_df(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": \"fast\"}", 0, 5) == (CFG_V_STR as i64);
+    assert cfg_t_msg(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": \"fast\"}", 0, "diagnostics.debounceMs expects an integer, found a string; ignored, the lower layers stay in force (default: 150)");
+    assert cfg_t_df(CFG_L_CLIENT, "{\"inlayHints.types\": 1}", 0, 0) == (CFG_D_TYPE as i64);
+    assert cfg_t_df(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": true}", 0, 5) == (CFG_V_BOOL as i64);
+    assert cfg_t_df(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": 1.5}", 0, 5) == (CFG_V_OTHER as i64);
+    assert cfg_t_df(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": [1]}", 0, 5) == (CFG_V_OTHER as i64);
+    assert cfg_t_df(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": 5001}", 0, 0) == (CFG_D_RANGE as i64);
+    assert cfg_t_df(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": 5001}", 0, 1) == 27;
+    assert cfg_t_df(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": 5001}", 0, 2) == 31;
+    assert cfg_t_msg(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": 5001}", 0, "diagnostics.debounceMs must be between 0 and 5000, got 5001");
+    assert cfg_t_msg(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": -5}", 0, "diagnostics.debounceMs must be between 0 and 5000, got -5");
+    assert cfg_t_msg(CFG_L_CLIENT, "{\"lint.profile\": \"paranoid\"}", 0, "lint.profile must be one of relaxed, standard, strict, got \"paranoid\"");
+    assert cfg_t_val("diagnostics.debounceMs = 200;", "", "{\"diagnostics.debounceMs\": 5001}", "diagnostics.debounceMs", "a.t27") == 200;
+}
+
+test client_json_that_is_not_a_settings_object {
+    assert cfg_t_pf(CFG_L_CLIENT, "") == 0;
+    assert cfg_t_pf(CFG_L_CLIENT, "  \x0a\x09 ") == 0;
+    assert cfg_t_pf(CFG_L_CLIENT, "null") == 0;
+    assert cfg_t_pf(CFG_L_CLIENT, "  null  ") == 0;
+    assert cfg_t_pf(CFG_L_CLIENT, "[1,2]") == 1;
+    assert cfg_t_df(CFG_L_CLIENT, "[1,2]", 0, 0) == (CFG_D_SYNTAX as i64);
+    assert cfg_t_df(CFG_L_CLIENT, "[1,2]", 0, 6) == (CFG_S_JSON as i64);
+    assert cfg_t_df(CFG_L_CLIENT, "[1,2]", 0, 1) == 0;
+    assert cfg_t_df(CFG_L_CLIENT, "[1,2]", 0, 2) == 5;
+    assert cfg_t_msg(CFG_L_CLIENT, "[1,2]", 0, "client settings are not a well formed JSON object");
+    assert cfg_t_pf(CFG_L_CLIENT, "42") == 1;
+    assert cfg_t_pf(CFG_L_CLIENT, "\"text\"") == 1;
+    assert cfg_t_pf(CFG_L_CLIENT, "true") == 1;
+}
+
+test client_json_that_is_cut_short_stores_nothing {
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"a\": ") == 1;
+    assert cfg_t_df(CFG_L_CLIENT, "{\"a\": ", 0, 6) == (CFG_S_JSON as i64);
+    assert cfg_t_pf(CFG_L_CLIENT, "{") == 1;
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": 400") == 1;
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"diagnostics.debounceMs\": 400, \"inlayHints.types\": fal") == 1;
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"diagnostics.debounceMs\" 400}") == 1;
+    assert cfg_t_df(CFG_L_CLIENT, "{\"diagnostics.debounceMs\" 400}", 0, 6) == (CFG_S_JSON as i64);
+    assert cfg_t_val("", "", "{\"diagnostics.debounceMs\": 400", "diagnostics.debounceMs", "a.t27") == 150;
+}
+
+test client_json_one_bad_member_does_not_stop_the_others {
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"inlayHints.types\": 7, \"diagnostics.debounceMs\": 99}") == 1001;
+    assert cfg_t_val("", "", "{\"inlayHints.types\": 7, \"diagnostics.debounceMs\": 99}", "diagnostics.debounceMs", "a.t27") == 99;
+    assert cfg_t_lay("", "", "{\"inlayHints.types\": 7, \"diagnostics.debounceMs\": 99}", "diagnostics.debounceMs", "a.t27") == 3;
+    assert cfg_t_pf(CFG_L_CLIENT, "{\"bogus\": 1, \"diagnostics.debounceMs\": 99, \"inlayHints.types\": \"x\"}") == 1002;
+    assert cfg_t_df(CFG_L_CLIENT, "{\"bogus\": 1, \"diagnostics.debounceMs\": 99, \"inlayHints.types\": \"x\"}", 1, 0) == (CFG_D_TYPE as i64);
+}
+
+test client_json_string_escapes_are_decoded {
+    assert cfg_t_str_is("", "", "{\"server.path\": \"a\\\"b\"}", "server.path", "a\"b");
+    assert cfg_t_str_is("", "", "{\"server.path\": \"a\\nb\"}", "server.path", "a\x0ab");
+    assert cfg_t_str_is("", "", "{\"server.path\": \"C:\\\\x\"}", "server.path", "C:\\x");
+    assert cfg_t_str_is("", "", "{\"server.path\": \"\\u0041\\u00e9\"}", "server.path", "A\xc3\xa9");
+    assert cfg_t_str_is("", "", "{\"server.path\": \"a\\\"b\"}", "server.path", "a\\\"b") == false;
+}
+
+test client_json_can_also_be_read_as_the_user_layer {
+    assert cfg_t_juser("{\"diagnostics.debounceMs\": 200}", "diagnostics.debounceMs", 0) == 1;
+    assert cfg_t_juser("{\"diagnostics.debounceMs\": 200}", "diagnostics.debounceMs", 1) == 1;
+    assert cfg_t_juser("{\"diagnostics.debounceMs\": 200}", "diagnostics.debounceMs", 2) == 200;
+    assert cfg_t_juser("{}", "diagnostics.debounceMs", 1) == 0;
+    assert cfg_t_juser("{}", "diagnostics.debounceMs", 2) == 150;
+}
+
+test long_keys_are_clipped_in_messages {
+    assert cfg_t_longkey(60) == 78;
+    assert cfg_t_longkey(61) == 81;
+    assert cfg_t_longkey(150) == 81;
+    assert cfg_t_longkey(1) == 19;
+}
+
+test diagnostic_objects_are_exact_lsp_json {
+    assert cfg_t_dj(CFG_L_PROJECT, "inlayHint.types = true;", 0, "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":15}},\"severity\":2,\"code\":\"unknown-key\",\"source\":\"t27-config\",\"message\":\"unknown setting \\\"inlayHint.types\\\"; did you mean \\\"inlayHints.types\\\"?\"}");
+    assert cfg_t_dj(CFG_L_PROJECT, "inlayHints.types = true;\x0adiagnostics.debounceMs = 5001;", 0, "{\"range\":{\"start\":{\"line\":1,\"character\":25},\"end\":{\"line\":1,\"character\":29}},\"severity\":1,\"code\":\"out-of-range\",\"source\":\"t27-config\",\"message\":\"diagnostics.debounceMs must be between 0 and 5000, got 5001\"}");
+    assert cfg_t_dj(CFG_L_PROJECT, "inlayHints.types true;", 0, "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":16}},\"severity\":1,\"code\":\"syntax\",\"source\":\"t27-config\",\"message\":\"expected key = value\"}");
+    assert cfg_t_dj(CFG_L_PROJECT, "inlayHints.types = 7;", 0, "{\"range\":{\"start\":{\"line\":0,\"character\":19},\"end\":{\"line\":0,\"character\":20}},\"severity\":1,\"code\":\"wrong-type\",\"source\":\"t27-config\",\"message\":\"inlayHints.types expects a boolean, found an integer; ignored, the lower layers stay in force (default: true)\"}");
+    assert cfg_t_dj(CFG_L_PROJECT, "inlayHints.types true;", 0, "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":16}},\"severity\":2,\"code\":\"syntax\",\"source\":\"t27-config\",\"message\":\"expected key = value\"}") == false;
+}
+
+test diagnostic_columns_count_utf16_units {
+    assert cfg_t_dj(CFG_L_PROJECT, "server.path = \"\xc3\xa9\"; bogus = 1;", 0, "{\"range\":{\"start\":{\"line\":0,\"character\":19},\"end\":{\"line\":0,\"character\":24}},\"severity\":2,\"code\":\"unknown-key\",\"source\":\"t27-config\",\"message\":\"unknown setting \\\"bogus\\\"\"}");
+    assert cfg_col16_of("a\xc3\xa9b", 3) == 2;
+    assert cfg_col16_of("a\xc3\xa9b", 4) == 3;
+    assert cfg_col16_of("x\xf0\x9f\x98\x80y", 5) == 3;
+    assert cfg_col16_of("x\xf0\x9f\x98\x80y", 6) == 4;
+    assert cfg_col16_of("ab", 100) == 2;
+    assert cfg_col16_of("ab\x0acd", 4) == 1;
+    assert cfg_col16_of("ab\x0acd", 3) == 0;
+    assert cfg_col16_of("", 0) == 0;
+}
+
+test line_numbers_count_line_feeds {
+    assert cfg_line_of("a\x0ab\x0ac", 0) == 0;
+    assert cfg_line_of("a\x0ab\x0ac", 1) == 0;
+    assert cfg_line_of("a\x0ab\x0ac", 2) == 1;
+    assert cfg_line_of("a\x0ab\x0ac", 4) == 2;
+    assert cfg_line_of("a\x0ab\x0ac", 100) == 2;
+    assert cfg_line_of("a\x0d\x0ab", 3) == 1;
+    assert cfg_line_of("", 5) == 0;
+}
+
+test diagnostics_array_reads_back_with_json_scan {
+    assert cfg_t_dja(CFG_L_PROJECT, "bogus.key = 1;\x0ainlayHints.types = 7;\x0alint.profile = \"x\";", 0) == 3;
+    assert cfg_t_dja_num(CFG_L_PROJECT, "bogus.key = 1;\x0ainlayHints.types = 7;\x0alint.profile = \"x\";", 0, 0) == 2;
+    assert cfg_t_dja_num(CFG_L_PROJECT, "bogus.key = 1;\x0ainlayHints.types = 7;\x0alint.profile = \"x\";", 1, 0) == 1;
+    assert cfg_t_dja_num(CFG_L_PROJECT, "bogus.key = 1;\x0ainlayHints.types = 7;\x0alint.profile = \"x\";", 2, 0) == 1;
+    assert cfg_t_dja_num(CFG_L_PROJECT, "bogus.key = 1;\x0ainlayHints.types = 7;\x0alint.profile = \"x\";", 1, 1) == 1;
+    assert cfg_t_dja_num(CFG_L_PROJECT, "bogus.key = 1;\x0ainlayHints.types = 7;\x0alint.profile = \"x\";", 1, 2) == 19;
+    assert cfg_t_dja_num(CFG_L_PROJECT, "bogus.key = 1;\x0ainlayHints.types = 7;\x0alint.profile = \"x\";", 2, 3) == 15 + 3;
+    assert cfg_t_dja_str(CFG_L_PROJECT, "bogus.key = 1;\x0ainlayHints.types = 7;\x0alint.profile = \"x\";", 0, "code", "unknown-key");
+    assert cfg_t_dja_str(CFG_L_PROJECT, "bogus.key = 1;\x0ainlayHints.types = 7;\x0alint.profile = \"x\";", 1, "code", "wrong-type");
+    assert cfg_t_dja_str(CFG_L_PROJECT, "bogus.key = 1;\x0ainlayHints.types = 7;\x0alint.profile = \"x\";", 2, "code", "out-of-range");
+    assert cfg_t_dja_str(CFG_L_PROJECT, "bogus.key = 1;\x0ainlayHints.types = 7;\x0alint.profile = \"x\";", 0, "source", "t27-config");
+    assert cfg_t_dja_str(CFG_L_PROJECT, "bogus.key = 1;\x0ainlayHints.types = 7;\x0alint.profile = \"x\";", 0, "message", "unknown setting \"bogus.key\"");
+    assert cfg_t_dja_str(CFG_L_PROJECT, "bogus.key = 1;\x0ainlayHints.types = 7;\x0alint.profile = \"x\";", 2, "message", "lint.profile must be one of relaxed, standard, strict, got \"x\"");
+    assert cfg_t_dja_str(CFG_L_PROJECT, "bogus.key = 1;\x0ainlayHints.types = 7;\x0alint.profile = \"x\";", 0, "code", "wrong-type") == false;
+}
+
+test diagnostics_array_edge_cases {
+    assert cfg_t_dja(CFG_L_PROJECT, "", 0) == 0;
+    assert cfg_t_dja(CFG_L_PROJECT, "", 1) == 2;
+    assert cfg_t_dja(CFG_L_PROJECT, CFG_EXAMPLE, 1) == 2;
+    assert cfg_t_dja(CFG_L_PROJECT, "bogus.key = 1;", 2) == 1;
+    assert cfg_t_dja(CFG_L_PROJECT, "bogus.key = 1;", 3) == 1;
+    assert cfg_t_dja(CFG_L_PROJECT, "", 2) == 0;
+}
+
+test diagnostic_object_past_the_end_is_null {
+    var diags : [226]i64 = undefined;
+    var dst : [16]u8 = undefined;
+    cfg_diag_init(&diags);
+    const n : usize = cfg_put_diag_json(&dst, 0, "", &diags, 0);
+    assert cfg_same(jw_slice(&dst, n), "null");
+    const m : usize = cfg_put_diag_json(&dst, 3, "", &diags, 7);
+    assert m == 7;
+}
+
+test accessors_have_safe_fallbacks {
+    assert cfg_t_val("", "", "", "server.path", "a.t27") == -1;
+    assert cfg_t_val("", "", "", "no.such.key", "a.t27") == -1;
+    assert cfg_t_val("", "", "", "server.logLevel", "a.t27") == 2;
+    assert cfg_t_val("", "", "{\"server.logLevel\": \"log\"}", "server.logLevel", "a.t27") == 3;
+    assert cfg_t_bool_is("", "", "", "inlayHints.types");
+    assert cfg_t_bool_is("", "", "", "inlayHints.constantValues") == false;
+    assert cfg_t_bool_is("inlayHints.types = false;", "", "", "inlayHints.types") == false;
+    assert cfg_t_bool_is("inlayHints.types = false;", "inlayHints.types = true;", "", "inlayHints.types");
+    assert cfg_t_bool_is("", "", "", "diagnostics.debounceMs") == false;
+    assert cfg_t_bool_is("", "", "", "no.such.key") == false;
+    assert cfg_t_bool_is("", "", "", "lint.profile") == false;
+    assert cfg_t_str_is("", "", "", "server.logLevel", "info");
+    assert cfg_t_str_is("", "", "{\"server.logLevel\": \"log\"}", "server.logLevel", "log");
+    assert cfg_t_str_is("", "", "", "lint.profile", "standard");
+    assert cfg_t_str_is("", "", "", "server.path", "");
+    assert cfg_t_str_is("", "", "", "diagnostics.debounceMs", "");
+    assert cfg_t_str_is("", "", "", "no.such.key", "");
+    assert cfg_t_str_is("", "", "", "server.logLevel", "") == false;
+    assert cfg_t_lay("", "", "", "no.such.key", "a.t27") == 0;
+}
+
+test lint_override_list_is_read_pair_by_pair {
+    assert cfg_override_level("a=off, b=error,c = warning", "a") == 0;
+    assert cfg_override_level("a=off, b=error,c = warning", "b") == 4;
+    assert cfg_override_level("a=off, b=error,c = warning", "c") == 3;
+    assert cfg_override_level("a=off, b=error,c = warning", "d") == -1;
+    assert cfg_override_level("a=hint", "a") == 1;
+    assert cfg_override_level("a=info", "a") == 2;
+    assert cfg_override_level("a=off,a=info", "a") == 2;
+    assert cfg_override_level("a=info,a=off", "a") == 0;
+    assert cfg_override_level("a=error,a=loud", "a") == 4;
+    assert cfg_override_level("a=loud", "a") == -1;
+    assert cfg_override_level("a", "a") == -1;
+    assert cfg_override_level("", "a") == -1;
+    assert cfg_override_level("=off", "") == -1;
+    assert cfg_override_level(" missing-docs = hint ", "missing-docs") == 1;
+    assert cfg_override_level("A=off", "a") == -1;
+    assert cfg_override_level("ab=off", "a") == -1;
+    assert cfg_override_level("a=Off", "a") == -1;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests: generated artifacts and their gates (FR-005)
+// ---------------------------------------------------------------------------------------------
+
+/// Render artifact `which` (0: the VS Code block, 1: the settings page) into dst. The length, or -1 when dst is too small.
+fn cfg_t_render(dst: []u8, which: u32) -> i64 {
+    var w : usize = 0;
+    if (which == 0) {
+        w = cfg_put_vscode(dst, 0);
+    } else {
+        w = cfg_put_docs(dst, 0);
+    }
+    if (jw_ok(dst, w) == false) { return -1; }
+    return w as i64;
+}
+
+/// Length of artifact `which` rendered into a 16384 byte buffer; -1 when that is too small.
+fn cfg_t_len(which: u32) -> i64 {
+    var buf : [16384]u8 = undefined;
+    return cfg_t_render(&buf, which);
+}
+
+fn cfg_t_len32(which: u32) -> u32 {
+    return cfg_t_len(which) as u32;
+}
+
+fn cfg_t_starts_at(hay: []const u8, p: usize, want: []const u8) -> bool {
+    if (p + want.len > hay.len) { return false; }
+    var k : usize = 0;
+    while (k < want.len) {
+        if (hay[p + k] != want[k]) { return false; }
+        k += 1;
+    }
+    return true;
+}
+
+/// First index of needle in hay, or -1.
+fn cfg_t_index(hay: []const u8, needle: []const u8) -> i64 {
+    var i : usize = 0;
+    while (i + needle.len <= hay.len) {
+        if (cfg_t_starts_at(hay, i, needle)) { return i as i64; }
+        i += 1;
+    }
+    return -1;
+}
+
+/// Non-overlapping occurrences of needle in hay.
+fn cfg_t_count(hay: []const u8, needle: []const u8) -> u32 {
+    var c : u32 = 0;
+    if (needle.len == 0) { return 0; }
+    var i : usize = 0;
+    while (i + needle.len <= hay.len) {
+        if (cfg_t_starts_at(hay, i, needle)) {
+            c += 1;
+            i += needle.len;
+        } else {
+            i += 1;
+        }
+    }
+    return c;
+}
+
+/// Where needle first occurs in artifact `which`: -1 when absent, -2 when the render did not fit.
+fn cfg_t_where(which: u32, needle: []const u8) -> i64 {
+    var buf : [16384]u8 = undefined;
+    const n : i64 = cfg_t_render(&buf, which);
+    if (n < 0) { return -2; }
+    return cfg_t_index(jw_slice(&buf, n as usize), needle);
+}
+
+/// How often needle occurs in artifact `which`; -1 when the render did not fit.
+fn cfg_t_n(which: u32, needle: []const u8) -> i64 {
+    var buf : [16384]u8 = undefined;
+    const n : i64 = cfg_t_render(&buf, which);
+    if (n < 0) { return -1; }
+    return cfg_t_count(jw_slice(&buf, n as usize), needle) as i64;
+}
+
+/// Does artifact `which` end with `want`?
+fn cfg_t_tail(which: u32, want: []const u8) -> bool {
+    var buf : [16384]u8 = undefined;
+    const n : i64 = cfg_t_render(&buf, which);
+    if (n < 0) { return false; }
+    const page : []const u8 = jw_slice(&buf, n as usize);
+    if (page.len < want.len) { return false; }
+    return cfg_t_starts_at(page, page.len - want.len, want);
+}
+
+/// Problems with one property of the VS Code block, judged against the table row `idx`. 0 when the property is right.
+fn cfg_t_vscode_row_bad(js: []const u8, row: i64, idx: usize) -> u32 {
+    if (kind(js, row) != J_OBJECT) { return 1; }
+    var bad : u32 = 0;
+    const ty : u32 = CFG_SETTINGS[idx].ty;
+    const df : i64 = obj_get(js, row, "default");
+    if (cfg_t_jstr_is(js, obj_get(js, row, "type"), cfg_vscode_type(ty)) == false) { bad += 1; }
+    if (ty == CFG_BOOL) {
+        if (CFG_SETTINGS[idx].def == 1) {
+            if (kind(js, df) != J_TRUE) { bad += 1; }
+        } else {
+            if (kind(js, df) != J_FALSE) { bad += 1; }
+        }
+    }
+    if (ty == CFG_INT) {
+        if (kind(js, df) != J_NUMBER) { bad += 1; }
+        if (num_i64(js, df) != CFG_SETTINGS[idx].def) { bad += 1; }
+        if (num_i64(js, obj_get(js, row, "minimum")) != CFG_SETTINGS[idx].lo) { bad += 1; }
+        if (num_i64(js, obj_get(js, row, "maximum")) != CFG_SETTINGS[idx].hi) { bad += 1; }
+    }
+    if (ty == CFG_ENUM) {
+        const ch : []const u8 = CFG_SETTINGS[idx].choices;
+        if (cfg_t_jstr_is(js, df, cfg_choice_name(ch, CFG_SETTINGS[idx].def as u32)) == false) { bad += 1; }
+        const en : i64 = obj_get(js, row, "enum");
+        if (arr_len(js, en) != cfg_choice_count(ch)) { bad += 1; }
+        var k : u32 = 0;
+        while (k < cfg_choice_count(ch)) {
+            if (cfg_t_jstr_is(js, arr_at(js, en, k), cfg_choice_name(ch, k)) == false) { bad += 1; }
+            k += 1;
+        }
+    }
+    if (ty == CFG_STR) {
+        if (cfg_t_jstr_is(js, df, "") == false) { bad += 1; }
+        if (num_i64(js, obj_get(js, row, "maxLength")) != (CFG_STR_MAX as i64)) { bad += 1; }
+    }
+    if (cfg_t_jstr_is(js, obj_get(js, row, "description"), CFG_SETTINGS[idx].doc) == false) { bad += 1; }
+    const tg : i64 = obj_get(js, row, "tags");
+    if (CFG_SETTINGS[idx].stab == CFG_EXPERIMENTAL) {
+        if (arr_len(js, tg) != 1) { bad += 1; }
+        if (cfg_t_jstr_is(js, arr_at(js, tg, 0), "experimental") == false) { bad += 1; }
+    } else {
+        if (tg != NO_SPAN) { bad += 1; }
+    }
+    return bad;
+}
+
+/// Problems with a rendered VS Code block, read back with json_scan and compared with the table, row by row. 0 when it is right.
+fn cfg_t_vscode_bad(js: []const u8) -> u32 {
+    var bad : u32 = 0;
+    var name : [96]u8 = undefined;
+    const r : i64 = root(js);
+    if (kind(js, r) != J_OBJECT) { return 1; }
+    if (cfg_t_jstr_is(js, obj_get(js, r, "title"), "t27") == false) { bad += 1; }
+    const props : i64 = obj_get(js, r, "properties");
+    if (kind(js, props) != J_OBJECT) { return bad + 1; }
+    var i : usize = 0;
+    while (i < CFG_COUNT) {
+        var w : usize = jw_str(&name, 0, "t27.");
+        w = jw_str(&name, w, CFG_SETTINGS[i].key);
+        bad += cfg_t_vscode_row_bad(js, obj_get(js, props, jw_slice(&name, w)), i);
+        i += 1;
+    }
+    return bad;
+}
+
+/// The structural check on a fresh render of the VS Code block; 9999 when the render did not fit.
+fn cfg_t_vs_bad() -> u32 {
+    var buf : [16384]u8 = undefined;
+    const n : i64 = cfg_t_render(&buf, 0);
+    if (n < 0) { return 9999; }
+    return cfg_t_vscode_bad(jw_slice(&buf, n as usize));
+}
+
+/// Render the VS Code block, overwrite the byte `delta` places after the first occurrence of needle, then run the structural check.
+/// 0 when needle is absent or the render did not fit, so a broken control cannot pass as a catch.
+fn cfg_t_vscode_tampered(needle: []const u8, delta: usize, newb: u8) -> u32 {
+    var buf : [16384]u8 = undefined;
+    const n : i64 = cfg_t_render(&buf, 0);
+    if (n < 0) { return 0; }
+    const at : i64 = cfg_t_index(jw_slice(&buf, n as usize), needle);
+    if (at < 0) { return 0; }
+    buf[(at as usize) + delta] = newb;
+    return cfg_t_vscode_bad(jw_slice(&buf, n as usize));
+}
+
+/// How many of the 34 properties of the VS Code block appear in table order.
+fn cfg_t_vs_in_order() -> u32 {
+    var buf : [16384]u8 = undefined;
+    var name : [96]u8 = undefined;
+    const n : i64 = cfg_t_render(&buf, 0);
+    if (n < 0) { return 0; }
+    const page : []const u8 = jw_slice(&buf, n as usize);
+    var p : usize = 0;
+    var ok : u32 = 0;
+    var i : usize = 0;
+    while (i < CFG_COUNT) {
+        var w : usize = jw_str(&name, 0, "\x0a\"t27.");
+        w = jw_str(&name, w, CFG_SETTINGS[i].key);
+        w = jw_str(&name, w, "\":{");
+        const at : i64 = cfg_t_index(page[p .. page.len], jw_slice(&name, w));
+        if (at >= 0) {
+            ok += 1;
+            p = p + (at as usize) + 1;
+        }
+        i += 1;
+    }
+    return ok;
+}
+
+/// How many rows under the header of the settings page start with "| `<key>` | " in table order.
+fn cfg_t_docs_in_order() -> u32 {
+    var buf : [16384]u8 = undefined;
+    var pre : [96]u8 = undefined;
+    const n : i64 = cfg_t_render(&buf, 1);
+    if (n < 0) { return 0; }
+    const page : []const u8 = jw_slice(&buf, n as usize);
+    const hdr : []const u8 = "| --- | --- | --- | --- | --- |\x0a";
+    const at : i64 = cfg_t_index(page, hdr);
+    if (at < 0) { return 0; }
+    var p : usize = (at as usize) + hdr.len;
+    var ok : u32 = 0;
+    var i : usize = 0;
+    while (i < CFG_COUNT) {
+        var w : usize = jw_str(&pre, 0, "| `");
+        w = jw_str(&pre, w, CFG_SETTINGS[i].key);
+        w = jw_str(&pre, w, "` | ");
+        if (cfg_t_starts_at(page, p, jw_slice(&pre, w))) { ok += 1; }
+        while (p < page.len and page[p] != 10) { p += 1; }
+        p += 1;
+        i += 1;
+    }
+    if (p != page.len) { return 0; }
+    return ok;
+}
+
+/// Bytes of artifact `which` that are neither a line feed nor printable ASCII; 9999 when the render did not fit.
+fn cfg_t_ascii_bad(which: u32) -> u32 {
+    var buf : [16384]u8 = undefined;
+    const n : i64 = cfg_t_render(&buf, which);
+    if (n < 0) { return 9999; }
+    var bad : u32 = 0;
+    var i : usize = 0;
+    while (i < (n as usize)) {
+        const b : u8 = buf[i];
+        if (b != 10 and (b < 32 or b > 126)) { bad += 1; }
+        i += 1;
+    }
+    return bad;
+}
+
+/// Does artifact `which` fit in exactly (its length - trim) bytes?
+fn cfg_t_fits(buf: []u8, which: u32, n: usize) -> bool {
+    return cfg_t_render(buf[0 .. n], which) >= 0;
+}
+
+fn cfg_t_fit(which: u32, trim: usize) -> bool {
+    var buf : [16384]u8 = undefined;
+    const n : i64 = cfg_t_render(&buf, which);
+    if (n < 0) { return false; }
+    return cfg_t_fits(&buf, which, (n as usize) - trim);
+}
+
+/// cfg_first_diff of two renders of artifact `which`: 0 when they are the same.
+fn cfg_t_same_render(which: u32) -> u32 {
+    var a : [16384]u8 = undefined;
+    var b : [16384]u8 = undefined;
+    const na : i64 = cfg_t_render(&a, which);
+    const nb : i64 = cfg_t_render(&b, which);
+    if (na < 0 or nb < 0) { return 9999; }
+    return cfg_first_diff(jw_slice(&a, na as usize), jw_slice(&b, nb as usize));
+}
+
+/// Bytes written by a render that starts at offset 7 of the buffer.
+fn cfg_t_at_offset(which: u32) -> i64 {
+    var buf : [16384]u8 = undefined;
+    var w : usize = 0;
+    if (which == 0) {
+        w = cfg_put_vscode(&buf, 7);
+    } else {
+        w = cfg_put_docs(&buf, 7);
+    }
+    return (w as i64) - 7;
+}
+
+fn cfg_t_gate_x(which: u32, committed: []const u8, scratch: []u8) -> u32 {
+    if (which == 0) { return cfg_gate_vscode(committed, scratch); }
+    return cfg_gate_docs(committed, scratch);
+}
+
+fn cfg_t_gate_n(which: u32, committed: []const u8, scratch: []u8, n: usize) -> u32 {
+    return cfg_t_gate_x(which, committed, scratch[0 .. n]);
+}
+
+/// Render artifact `which` as the committed copy, damage it according to mode, then run the gate with a scratch buffer.
+/// mode 0: untouched; 1: byte k raised by one; 2: the last k bytes cut off; 3: a line feed added at the end;
+/// 4: untouched, scratch of 32 bytes; 5: untouched, scratch exactly as long as the render; 6: untouched, scratch one byte short.
+fn cfg_t_gate(which: u32, mode: u32, k: usize) -> u32 {
+    var com : [16384]u8 = undefined;
+    var scr : [16384]u8 = undefined;
+    const n : i64 = cfg_t_render(&com, which);
+    if (n < 0) { return 7777; }
+    var len : usize = n as usize;
+    if (mode == 1) { com[k] = com[k] + 1; }
+    if (mode == 2) { len = len - k; }
+    if (mode == 3) {
+        com[len] = 10;
+        len = len + 1;
+    }
+    if (mode == 4) { return cfg_t_gate_n(which, jw_slice(&com, len), &scr, 32); }
+    if (mode == 5) { return cfg_t_gate_n(which, jw_slice(&com, len), &scr, len); }
+    if (mode == 6) { return cfg_t_gate_n(which, jw_slice(&com, len), &scr, len - 1); }
+    return cfg_t_gate_x(which, jw_slice(&com, len), &scr);
+}
+
+/// The gate for artifact `which` against a committed text given by the caller.
+fn cfg_t_gate_text(which: u32, committed: []const u8) -> u32 {
+    var scr : [16384]u8 = undefined;
+    return cfg_t_gate_x(which, committed, &scr);
+}
+
+/// The gate for artifact `which` against the render of the other artifact.
+fn cfg_t_gate_cross(which: u32) -> u32 {
+    var com : [16384]u8 = undefined;
+    var other : u32 = 0;
+    if (which == 0) { other = 1; }
+    const n : i64 = cfg_t_render(&com, other);
+    if (n < 0) { return 7777; }
+    return cfg_t_gate_text(which, jw_slice(&com, n as usize));
+}
+
+/// A stale committed copy: the byte `delta` places after needle is raised by one. Returns the gate's answer, or 7777 when needle is absent.
+fn cfg_t_stale(which: u32, needle: []const u8, delta: usize) -> i64 {
+    const at : i64 = cfg_t_where(which, needle);
+    if (at < 0) { return 7777; }
+    return cfg_t_gate(which, 1, (at as usize) + delta) as i64;
+}
+
+test vscode_block_is_json_and_every_property_matches_the_table {
+    assert cfg_t_len(0) > 5000;
+    assert cfg_t_len(0) < 16384;
+    assert cfg_t_vs_bad() == 0;
+    assert cfg_t_n(0, "\x0a\"t27.") == 34;
+    assert cfg_t_n(0, "\"description\":") == 34;
+    assert cfg_t_vs_in_order() == 34;
+}
+
+test vscode_block_has_the_exact_head_and_tail {
+    assert cfg_t_where(0, "{\"title\":\"t27\",\"properties\":{\x0a\"t27.server.path\":{\"type\":\"string\",\"default\":\"\",\"maxLength\":256,\"description\":\"Path to the t27c binary the client starts; empty means the t27c found on the PATH.\"},\x0a\"t27.server.logLevel\":{") == 0;
+    assert cfg_t_tail(0, "\"t27.target.active\":{\"type\":\"string\",\"default\":\"\",\"maxLength\":256,\"description\":\"Name of the active build target that decides which code is inactive; empty means all targets.\",\"tags\":[\"experimental\"]}\x0a}}\x0a");
+    assert cfg_t_tail(0, "}}\x0a");
+    assert cfg_t_tail(0, "}}") == false;
+    assert cfg_t_tail(1, "}}\x0a") == false;
+}
+
+test vscode_properties_are_exact_for_each_type {
+    assert cfg_t_where(0, "\"t27.diagnostics.debounceMs\":{\"type\":\"integer\",\"default\":150,\"minimum\":0,\"maximum\":5000,\"description\":\"Milliseconds to wait after the last edit before diagnostics are published.\"}") > 0;
+    assert cfg_t_where(0, "\"t27.eval.enabled\":{\"type\":\"string\",\"default\":\"trusted\",\"enum\":[\"off\",\"trusted\",\"always\"],\"description\":\"Run constant evaluation for hovers and lenses: never, in trusted workspaces only, or always.\",\"tags\":[\"experimental\"]}") > 0;
+    assert cfg_t_where(0, "\"t27.inlayHints.types\":{\"type\":\"boolean\",\"default\":true,\"description\":\"Show the inferred type after a binding that has no annotation.\"}") > 0;
+    assert cfg_t_where(0, "\"t27.lint.profile\":{\"type\":\"string\",\"default\":\"standard\",\"enum\":[\"relaxed\",\"standard\",\"strict\"],\"description\":\"How strict the lint rules are: relaxed, standard or strict.\"}") > 0;
+    assert cfg_t_where(0, "\"t27.agent.maxBytes\":{\"type\":\"integer\",\"default\":8192,\"minimum\":256,\"maximum\":1048576,\"description\":\"Most bytes in one answer to an agent tool call; a longer answer says it was cut.\",\"tags\":[\"experimental\"]}") > 0;
+    assert cfg_t_where(0, "\"t27.completion.autoUse\":{\"type\":\"boolean\",\"default\":true,\"description\":\"Offer items from modules that are not imported yet and add the use line with the chosen item.\",\"tags\":[\"experimental\"]}") > 0;
+    assert cfg_t_where(0, "\"t27.inlayHints.types\":{\"type\":\"boolean\",\"default\":false") == -1;
+}
+
+test vscode_counts_agree_with_the_table {
+    assert cfg_t_n(0, "\"type\":\"boolean\"") == 13;
+    assert cfg_t_n(0, "\"type\":\"integer\"") == 9;
+    assert cfg_t_n(0, "\"type\":\"string\"") == 12;
+    assert cfg_t_n(0, "\"minimum\":") == 9;
+    assert cfg_t_n(0, "\"maximum\":") == 9;
+    assert cfg_t_n(0, "\"enum\":[") == 8;
+    assert cfg_t_n(0, "\"maxLength\":256") == 4;
+    assert cfg_t_n(0, "\"tags\":[\"experimental\"]") == 16;
+    assert cfg_t_n(0, "\"title\":") == 1;
+    assert cfg_t_n(0, "\"properties\":") == 1;
+}
+
+test the_structural_check_catches_a_tampered_block {
+    assert cfg_t_vs_bad() == 0;
+    assert cfg_t_vscode_tampered("\"minimum\":0,", 10, 57) > 0;
+    assert cfg_t_vscode_tampered("\"type\":\"integer\"", 14, 122) > 0;
+    assert cfg_t_vscode_tampered("\"default\":true", 10, 102) > 0;
+    assert cfg_t_vscode_tampered("\"experimental\"", 11, 120) > 0;
+    assert cfg_t_vscode_tampered("\"description\":\"Path to", 15, 112) > 0;
+    assert cfg_t_vscode_tampered("\"enum\":[\"error\"", 9, 69) > 0;
+    assert cfg_t_vscode_tampered("\"maxLength\":256", 12, 51) > 0;
+    assert cfg_t_vscode_tampered("\"properties\"", 1, 80) > 0;
+    assert cfg_t_vscode_tampered("\"title\":\"t27\"", 9, 120) > 0;
+    assert cfg_t_vscode_tampered("\"minimum\":0,", 10, 48) == 0;
+}
+
+test docs_page_has_head_layers_project_file_and_example {
+    assert cfg_t_len(1) > 5000;
+    assert cfg_t_len(1) < 16384;
+    assert cfg_t_where(1, "# t27 language server settings\x0a\x0aGenerated from the CFG_SETTINGS table in specs/lsp/config.t27 by cfg_put_docs; do not edit by hand.") == 0;
+    assert cfg_t_where(1, "A setting is decided by the highest layer that sets it: built-in defaults < user settings < project file < client settings.") > 0;
+    assert cfg_t_where(1, "user settings < project file") > 0;
+    assert cfg_t_where(1, "client settings < project file") == -1;
+    assert cfg_t_where(1, CFG_EXAMPLE) > 0;
+    assert cfg_t_n(1, "```") == 2;
+    assert cfg_t_where(1, "The project file is `t27.config.t27` at the workspace root") > 0;
+    assert cfg_t_where(1, "Glob language of `path_match`: `*` is any run of characters except `/`, `**` is any run including `/`, `**/` also matches zero directories, `?` is one character except `/`, and every other byte is literal.") > 0;
+    assert cfg_t_where(1, "## Layers") < cfg_t_where(1, "## Project file");
+    assert cfg_t_where(1, "## Project file") < cfg_t_where(1, "## Settings");
+    assert cfg_t_where(1, "## Layers") > 0;
+}
+
+test docs_rows_are_exact_for_each_type {
+    assert cfg_t_where(1, "| `diagnostics.debounceMs` | integer | `150` | stable | Milliseconds to wait after the last edit before diagnostics are published. Range: 0 to 5000. |\x0a") > 0;
+    assert cfg_t_where(1, "| `inlayHints.types` | boolean | `true` | stable | Show the inferred type after a binding that has no annotation. |\x0a") > 0;
+    assert cfg_t_where(1, "| `lint.profile` | enum | `standard` | stable | How strict the lint rules are: relaxed, standard or strict. One of: relaxed, standard, strict. |\x0a") > 0;
+    assert cfg_t_where(1, "| `server.path` | string | `\"\"` | stable | Path to the t27c binary the client starts; empty means the t27c found on the PATH. At most 256 bytes. |\x0a") > 0;
+    assert cfg_t_where(1, "| `eval.budgetMs` | integer | `2000` | experimental | Time limit for one evaluation; it is stopped with a message at the limit. Range: 100 to 60000. |\x0a") > 0;
+    assert cfg_t_where(1, "| `completion.autoUse` | boolean | `true` | experimental | Offer items from modules that are not imported yet and add the use line with the chosen item. |\x0a") > 0;
+    assert cfg_t_where(1, "| `workspaceSymbol.matcher` | enum | `fuzzy` | stable | How a query is matched against names: exact, prefix, fuzzy or case-sensitive. One of: exact, prefix, fuzzy, case-sensitive. |\x0a") > 0;
+    assert cfg_t_where(1, "| `lint.profile` | enum | `strict` |") == -1;
+}
+
+test docs_rows_cover_every_key_in_table_order {
+    assert cfg_t_docs_in_order() == 34;
+    assert cfg_t_n(1, "\x0a| `") == 34;
+    assert cfg_t_where(1, "| Key | Type | Default | Stability | Description |\x0a| --- | --- | --- | --- | --- |\x0a| `server.path` |") > 0;
+    assert cfg_t_tail(1, "| `target.active` | string | `\"\"` | experimental | Name of the active build target that decides which code is inactive; empty means all targets. At most 256 bytes. |\x0a");
+}
+
+test docs_counts_agree_with_the_table {
+    assert cfg_t_n(1, "` | stable | ") == 18;
+    assert cfg_t_n(1, "` | experimental | ") == 16;
+    assert cfg_t_n(1, " | boolean | `") == 13;
+    assert cfg_t_n(1, " | integer | `") == 9;
+    assert cfg_t_n(1, " | enum | `") == 8;
+    assert cfg_t_n(1, " | string | `\"\"` | ") == 4;
+    assert cfg_t_n(1, " Range: ") == 9;
+    assert cfg_t_n(1, " One of: ") == 8;
+    assert cfg_t_n(1, " At most 256 bytes.") == 4;
+}
+
+test generated_text_is_plain_ascii {
+    assert cfg_t_len(0) > 5000;
+    assert cfg_t_len(1) > 5000;
+    assert cfg_t_ascii_bad(0) == 0;
+    assert cfg_t_ascii_bad(1) == 0;
+    assert cfg_t_n(0, "\x0d") == 0;
+    assert cfg_t_n(1, "\x0d") == 0;
+    assert cfg_t_n(0, "\x09") == 0;
+}
+
+test renders_are_deterministic_and_start_anywhere {
+    assert cfg_t_same_render(0) == 0;
+    assert cfg_t_same_render(1) == 0;
+    assert cfg_t_at_offset(0) == cfg_t_len(0);
+    assert cfg_t_at_offset(1) == cfg_t_len(1);
+    assert cfg_t_len(0) != cfg_t_len(1);
+}
+
+test a_render_that_does_not_fit_is_reported {
+    assert cfg_t_fit(0, 0);
+    assert cfg_t_fit(0, 1) == false;
+    assert cfg_t_fit(1, 0);
+    assert cfg_t_fit(1, 1) == false;
+    assert cfg_t_fit(0, 3000) == false;
+    var tiny : [40]u8 = undefined;
+    assert cfg_t_render(&tiny, 0) == -1;
+    assert cfg_t_render(&tiny, 1) == -1;
+}
+
+test first_diff_reports_the_first_differing_byte {
+    assert cfg_first_diff("abc", "abc") == 0;
+    assert cfg_first_diff("", "") == 0;
+    assert cfg_first_diff("abc", "abd") == 3;
+    assert cfg_first_diff("abc", "xbc") == 1;
+    assert cfg_first_diff("abc", "abcd") == 4;
+    assert cfg_first_diff("abcd", "abc") == 4;
+    assert cfg_first_diff("", "x") == 1;
+    assert cfg_first_diff("x", "") == 1;
+    assert cfg_first_diff("ab", "ba") == 1;
+    assert cfg_first_diff("a\x0ab", "a\x0ac") == 3;
+}
+
+test gates_pass_on_a_fresh_render {
+    assert cfg_t_len(0) > 5000;
+    assert cfg_t_gate(0, 0, 0) == 0;
+    assert cfg_t_gate(1, 0, 0) == 0;
+    assert cfg_t_gate(0, 5, 0) == 0;
+    assert cfg_t_gate(1, 5, 0) == 0;
+}
+
+test gates_name_the_first_changed_byte {
+    assert cfg_t_gate(0, 1, 0) == 1;
+    assert cfg_t_gate(1, 1, 0) == 1;
+    assert cfg_t_gate(0, 1, 100) == 101;
+    assert cfg_t_gate(1, 1, 100) == 101;
+    assert cfg_t_gate(0, 1, 3000) == 3001;
+    assert cfg_t_gate(1, 1, 3000) == 3001;
+    assert cfg_t_gate(0, 1, (cfg_t_len(0) as usize) - 1) == cfg_t_len32(0);
+    assert cfg_t_gate(1, 1, (cfg_t_len(1) as usize) - 1) == cfg_t_len32(1);
+}
+
+test gates_catch_a_cut_or_extended_committed_copy {
+    assert cfg_t_gate(0, 2, 5) == cfg_t_len32(0) - 4;
+    assert cfg_t_gate(1, 2, 5) == cfg_t_len32(1) - 4;
+    assert cfg_t_gate(0, 2, cfg_t_len(0) as usize) == 1;
+    assert cfg_t_gate(1, 2, cfg_t_len(1) as usize) == 1;
+    assert cfg_t_gate(0, 3, 0) == cfg_t_len32(0) + 1;
+    assert cfg_t_gate(1, 3, 0) == cfg_t_len32(1) + 1;
+    assert cfg_t_gate_text(0, "") == 1;
+    assert cfg_t_gate_text(1, "") == 1;
+}
+
+test gates_refuse_a_scratch_buffer_that_is_too_small {
+    assert cfg_t_gate(0, 4, 0) == CFG_BAD;
+    assert cfg_t_gate(1, 4, 0) == CFG_BAD;
+    assert cfg_t_gate(0, 6, 0) == CFG_BAD;
+    assert cfg_t_gate(1, 6, 0) == CFG_BAD;
+    assert cfg_t_gate(0, 5, 0) != CFG_BAD;
+    assert cfg_t_gate(1, 5, 0) != CFG_BAD;
+}
+
+test the_gates_do_not_accept_each_others_artifact {
+    assert cfg_t_gate_cross(0) == 1;
+    assert cfg_t_gate_cross(1) == 1;
+}
+
+test a_stale_committed_default_is_caught_and_located {
+    assert cfg_t_where(0, "\"default\":150,") > 0;
+    assert cfg_t_stale(0, "\"default\":150,", 10) == cfg_t_where(0, "\"default\":150,") + 11;
+    assert cfg_t_where(1, "`150` | stable") > 0;
+    assert cfg_t_stale(1, "`150` | stable", 1) == cfg_t_where(1, "`150` | stable") + 2;
+    assert cfg_t_stale(0, "no such text anywhere", 0) == 7777;
+    assert cfg_t_stale(1, "Range: 0 to 5000", 7) == cfg_t_where(1, "Range: 0 to 5000") + 8;
+}
