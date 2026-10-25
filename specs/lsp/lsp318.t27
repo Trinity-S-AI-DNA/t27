@@ -1,0 +1,2174 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/lsp/lsp318.t27 -- the LSP 3.18 parts of the T27 language server: inline completion
+; (textDocument/inlineCompletion), server-provided virtual documents (workspace/textDocumentContent and its
+; refresh) and snippet text edits (SnippetTextEdit). Epic Trinity-S-AI-DNA/t27#12209, issue #12246 (L28).
+; Prior art: LSP 3.18 specification (inline completion, text document content, snippet edits, LLMGenerated
+; code action tag); VS Code InlineCompletionItemProvider; rust-analyzer snippetTextEdit.
+; Every function is pure over caller-owned storage: no module-level state (a module-level `var` is not
+; spliced through `use`, and a private helper that names one breaks the importer). The only record that lives
+; between calls is the Served318 set, which the caller owns and passes by pointer.
+; --
+; FEATURES (FR-005): three features, F318_INLINE, F318_CONTENT, F318_SNIPPET. A feature is ON only when the
+; module is WIRED (Wired318: the router has the handler; the content flag is derived from the renderers, so a
+; scheme nobody renders is never advertised) AND the CLIENT announced support (Client318, read from the
+; initialize capabilities by l318_client_from_msg). A 3.17 client announces none of them, so it gets none of the
+; three in the capability object, none of the three methods (-32601) and plain TextEdits (the negative control).
+; The server capability strings are raw JSON members for the ServerInfo.extra slot of lifecycle.t27:
+; "inlineCompletionProvider":true and "workspace":{"textDocumentContent":{"schemes":[...]}}. A router that also
+; writes a `workspace` member of its own merges l318_put_workspace_member by hand (one object, one key).
+; --
+; INLINE COMPLETION (FR-001, FR-004): l318_inline_response answers the request with {"items":[...]} (an
+; InlineCompletionList). context.triggerKind is required (Invoked 1, Automatic 2). Deterministic sources:
+; (1) the snippet table (test, fn, pub, invariant, struct, const, use) when the typed word sits at the start of
+; a line and is a prefix of the keyword; an Invoked request with an empty word lists them all, an Automatic
+; request with an empty word lists none; (2) the next-item template: after a line `use a::b::c;` the line start
+; `us` offers `use a::b::${1:Item};${0}`, derived from the document text only (the symbol index has not
+; landed, so only the `use` family exists). selectedCompletionInfo narrows the items to those whose plain text
+; extends the selected text and moves their range to the selected range. Positions follow the encoding the
+; DocStore negotiated. FR-004: the model source is a function value (ModelPlug318), default none and OFF; it
+; runs only when the caller asks for it (Sources318.model), the plug is enabled and not the default function.
+; LSP 3.18 defines no tag on InlineCompletionItem and defines CodeActionTag.LLMGenerated only on code actions,
+; so a model item is marked by a command (t27.modelGenerated, which the integrator lists in
+; executeCommandProvider) and l318_put_code_action_tags writes the real tag where the protocol has one.
+; --
+; VIRTUAL DOCUMENTS (FR-002): a scheme table (t27-generated, t27-ir) names the function that renders each
+; scheme (SCHEME318_RENDERER) and Renderers318 holds the function values. A renderer takes the path after
+; `scheme:` and a scratch buffer, writes the text at 0 and returns its length (more than the buffer means too
+; large) or L318_FAIL for "no such document". The real renderers need the compiler, so the integrator wires them;
+; until then the default is render318_none and the scheme is neither advertised nor served. Served318 keeps a
+; hash of every text served; l318_next_stale re-renders and finds the uris whose text changed, and
+; l318_put_refresh makes the server-to-client workspace/textDocumentContent/refresh request for one of them.
+; --
+; SNIPPET EDITS (FR-003): snippet_or_plain_edit decides once for every module that builds edits. The edit text
+; is snippet syntax ($1, ${1:placeholder}, ${1|a,b|}, $0, \$ \} \\ escapes). SnippetTextEdit goes only inside
+; TextDocumentEdit.edits, so the client needs workspaceEdit.documentChanges as well as snippetEditSupport. An edit
+; without a tabstop is plain either way; an invalid snippet is refused (SE318_INVALID). The plain form is the
+; rendering: placeholders become their text, choices their first item, variables and tabstops vanish.
+; --
+; HONEST SCOPE: no transport loop and no dispatch (the router wires this file); no symbol index (templates
+; come from the document text); the renderers and the model are plugs. ASCII only (L3), English only (LANG-EN).
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module LspLsp318;
+
+use lsp::transport::jw_byte;
+use lsp::transport::jw_str;
+use lsp::transport::jw_ok;
+use lsp::transport::jw_slice;
+use lsp::transport::jw_string;
+use lsp::transport::jw_uint;
+use lsp::transport::jw_int;
+use lsp::transport::jw_null;
+use lsp::transport::tr_id_raw;
+use lsp::transport::tr_param;
+use lsp::transport::tr_put_error;
+use lsp::transport::tr_put_error_for;
+use lsp::transport::tr_put_request;
+use lsp::transport::TR_INVALID_PARAMS;
+use lsp::transport::TR_METHOD_NOT_FOUND;
+use lsp::transport::TR_INTERNAL_ERROR;
+use lsp::transport::TR_REQUEST_FAILED;
+use lsp::documents::DocStore;
+use lsp::documents::docs_reset;
+use lsp::documents::docs_set_encoding;
+use lsp::documents::doc_open;
+use lsp::documents::doc_text;
+use lsp::documents::doc_is_open;
+use lsp::documents::doc_offset_at;
+use lsp::documents::doc_position_at;
+use lsp::documents::DOC_OK;
+use lsp::documents::ENC_UTF8;
+use lsp::schema::Position;
+use lsp::schema::Range;
+use widgets::json_scan::kind;
+use widgets::json_scan::obj_get;
+use widgets::json_scan::arr_len;
+use widgets::json_scan::arr_at;
+use widgets::json_scan::str_len;
+use widgets::json_scan::str_byte;
+use widgets::json_scan::is_true;
+use widgets::json_scan::num_i64;
+use widgets::json_scan::span_lo;
+use widgets::json_scan::span_hi;
+use widgets::json_scan::NO_SPAN;
+use widgets::json_scan::J_OBJECT;
+use widgets::json_scan::J_STRING;
+use widgets::json_scan::J_NUMBER;
+
+// ============================================================================
+// Constants
+// ============================================================================
+
+/// Returned by the put_* and render functions when nothing was produced (refused or no such document).
+pub const L318_FAIL : usize = 4294967295;
+
+pub const L318_TRIGGER_INVOKED : u32 = 1;
+pub const L318_TRIGGER_AUTOMATIC : u32 = 2;
+
+pub const F318_INLINE : u32 = 0;
+pub const F318_CONTENT : u32 = 1;
+pub const F318_SNIPPET : u32 = 2;
+pub const F318_NAME : [3]str = ["inlineCompletion", "textDocumentContent", "snippetEdits"];
+
+/// The most items one inline completion answer carries.
+pub const L318_MAX_ITEMS : u32 = 8;
+/// How much text before the cursor the model plug is shown.
+pub const L318_MODEL_PREFIX : usize = 2048;
+/// The model plug writes at most this many bytes.
+pub const L318_MODEL_OUT : usize = 1024;
+/// The largest edit text (plain rendering) the edit writers handle.
+pub const L318_EDIT_CAP : usize = 4096;
+
+/// CodeActionTag.LLMGenerated of LSP 3.18 (CodeAction.tags only).
+pub const CODE_ACTION318_LLM_GENERATED : u32 = 1;
+
+/// snippet_or_plain_edit answers.
+pub const SE318_PLAIN : u32 = 0;
+pub const SE318_SNIPPET : u32 = 1;
+pub const SE318_INVALID : u32 = 2;
+
+/// Snippet scanner statuses.
+pub const SNIP318_OK : u32 = 0;
+pub const SNIP318_UNTERMINATED : u32 = 1;
+pub const SNIP318_MULTI_FINAL : u32 = 2;
+pub const SNIP318_EMPTY : u32 = 3;
+pub const SNIP318_SYNTAX : u32 = 4;
+
+/// The snippet table: the keyword typed at line start and the body offered for it.
+pub const SNIPPET318_COUNT : u32 = 7;
+pub const SNIPPET318_KEY : [7]str = ["test", "fn", "pub", "invariant", "struct", "const", "use"];
+pub const SNIPPET318_BODY : [7]str = [
+    "test ${1:name} {\x0a    ${0}\x0a}",
+    "fn ${1:name}(${2}) -> ${3:void} {\x0a    ${0}\x0a}",
+    "pub fn ${1:name}(${2}) -> ${3:void} {\x0a    ${0}\x0a}",
+    "invariant ${1:name} {\x0a    ${0}\x0a}",
+    "struct ${1:Name} {\x0a    ${0}\x0a}",
+    "const ${1:NAME} : ${2:u32} = ${3:0};${0}",
+    "use ${1:module}::${2:item};${0}",
+];
+
+/// The scheme registry: each scheme names the function that renders it (Renderers318 holds the values).
+pub const SCHEME318_COUNT : u32 = 2;
+pub const SCHEME318_NAME : [2]str = ["t27-generated", "t27-ir"];
+pub const SCHEME318_RENDERER : [2]str = ["render_generated", "render_ir"];
+
+/// The served set.
+pub const SERVED318_MAX : u32 = 16;
+pub const SERVED318_URI_CAP : u32 = 256;
+pub const SERVED318_NONE : u32 = 4294967295;
+
+// ============================================================================
+// Client capabilities, wiring, gating (FR-005)
+// ============================================================================
+
+/// What the client announced of the 3.18 parts (all false for a 3.17 client).
+pub struct Client318 {
+    inline_completion : bool,
+    inline_dynamic : bool,
+    content : bool,
+    content_dynamic : bool,
+    snippet_edits : bool,
+    doc_changes : bool,
+    llm_tag : bool,
+}
+
+/// What the router has wired.
+pub struct Wired318 {
+    inline_ok : bool,
+    content_ok : bool,
+    snippet_ok : bool,
+}
+
+/// Which inline completion sources the caller asks for.
+pub struct Sources318 {
+    snippet : bool,
+    template : bool,
+    model : bool,
+}
+
+/// Deterministic sources on, the model off.
+pub fn l318_sources_default() -> Sources318 {
+    return Sources318{ .snippet = true, .template = true, .model = false };
+}
+
+/// Read the 3.18 parts of the client capabilities; caps is the span of the `capabilities` object in s.
+pub fn l318_client_from_caps(s: []const u8, caps: i64) -> Client318 {
+    const td : i64 = obj_get(s, caps, "textDocument");
+    const ws : i64 = obj_get(s, caps, "workspace");
+    const ic : i64 = obj_get(s, td, "inlineCompletion");
+    const tc : i64 = obj_get(s, ws, "textDocumentContent");
+    const we : i64 = obj_get(s, ws, "workspaceEdit");
+    const tags : i64 = obj_get(s, obj_get(s, obj_get(s, td, "codeAction"), "tagSupport"), "valueSet");
+    var c : Client318 = Client318{ .inline_completion = false, .inline_dynamic = false, .content = false, .content_dynamic = false, .snippet_edits = false, .doc_changes = false, .llm_tag = false };
+    c.inline_completion = kind(s, ic) == J_OBJECT;
+    c.inline_dynamic = c.inline_completion and is_true(s, obj_get(s, ic, "dynamicRegistration"));
+    c.content = kind(s, tc) == J_OBJECT;
+    c.content_dynamic = c.content and is_true(s, obj_get(s, tc, "dynamicRegistration"));
+    c.snippet_edits = is_true(s, obj_get(s, we, "snippetEditSupport"));
+    c.doc_changes = is_true(s, obj_get(s, we, "documentChanges"));
+    const n : u32 = arr_len(s, tags);
+    var i : u32 = 0;
+    while (i < n) {
+        const e : i64 = arr_at(s, tags, i);
+        if (kind(s, e) == J_NUMBER and num_i64(s, e) == (CODE_ACTION318_LLM_GENERATED as i64)) { c.llm_tag = true; }
+        i += 1;
+    }
+    return c;
+}
+
+/// Read the 3.18 parts from a whole initialize request (params.capabilities).
+pub fn l318_client_from_msg(msg: []const u8) -> Client318 {
+    return l318_client_from_caps(msg, tr_param(msg, "capabilities"));
+}
+
+/// The wiring record: the content flag is true only when at least one scheme has a renderer.
+pub fn l318_wired(inline_ready: bool, r: Renderers318, snippets_ready: bool) -> Wired318 {
+    return Wired318{ .inline_ok = inline_ready, .content_ok = l318_wired_scheme_count(r) > 0, .snippet_ok = snippets_ready };
+}
+
+/// A feature is on only when it is wired AND the client announced it. Snippet edits also need documentChanges
+/// to be useful, which snippet_or_plain_edit checks separately.
+pub fn l318_feature_on(c: Client318, wd: Wired318, feat: u32) -> bool {
+    if (feat == F318_INLINE) { return c.inline_completion and wd.inline_ok; }
+    if (feat == F318_CONTENT) { return c.content and wd.content_ok; }
+    if (feat == F318_SNIPPET) { return c.snippet_edits and wd.snippet_ok; }
+    return false;
+}
+
+/// Does the client allow dynamic registration of this (on) feature?
+pub fn l318_feature_dynamic(c: Client318, wd: Wired318, feat: u32) -> bool {
+    if (!l318_feature_on(c, wd, feat)) { return false; }
+    if (feat == F318_INLINE) { return c.inline_dynamic; }
+    if (feat == F318_CONTENT) { return c.content_dynamic; }
+    return false;
+}
+
+// ============================================================================
+// Scheme registry and the renderer plug (FR-002)
+// ============================================================================
+
+/// A renderer: path after `scheme:` and a scratch buffer in; text length out (written at 0), or L318_FAIL.
+pub struct Renderers318 {
+    generated : *const fn([]const u8, []u8) usize,
+    ir : *const fn([]const u8, []u8) usize,
+}
+
+/// The default renderer: no such document. A scheme that has it is not wired.
+pub fn render318_none(path: []const u8, dst: []u8) -> usize {
+    return L318_FAIL;
+}
+
+/// No scheme wired.
+pub fn l318_renderers_none() -> Renderers318 {
+    return Renderers318{ .generated = &render318_none, .ir = &render318_none };
+}
+
+pub fn l318_scheme_name(i: u32) -> []const u8 {
+    return SCHEME318_NAME[i as usize];
+}
+
+pub fn l318_scheme_renderer_name(i: u32) -> []const u8 {
+    return SCHEME318_RENDERER[i as usize];
+}
+
+pub fn l318_scheme_wired(r: Renderers318, i: u32) -> bool {
+    if (i == 0) { return r.generated != &render318_none; }
+    if (i == 1) { return r.ir != &render318_none; }
+    return false;
+}
+
+/// How many schemes have a real renderer.
+pub fn l318_wired_scheme_count(r: Renderers318) -> u32 {
+    var n : u32 = 0;
+    var i : u32 = 0;
+    while (i < SCHEME318_COUNT) {
+        if (l318_scheme_wired(r, i)) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+/// Index of the scheme called name in the table, -1 when unknown.
+pub fn l318_scheme_index(name: []const u8) -> i32 {
+    var i : u32 = 0;
+    while (i < SCHEME318_COUNT) {
+        if (std.mem.eql(u8, l318_scheme_name(i), name)) { return i as i32; }
+        i += 1;
+    }
+    return -1;
+}
+
+/// Run the renderer of scheme i.
+pub fn l318_render(r: Renderers318, i: u32, path: []const u8, dst: []u8) -> usize {
+    if (i == 0) { return r.generated(path, dst); }
+    if (i == 1) { return r.ir(path, dst); }
+    return L318_FAIL;
+}
+
+/// Position of the first ':' of a uri, -1 when none.
+pub fn l318_colon(uri: []const u8) -> i32 {
+    var k : usize = 0;
+    while (k < uri.len) {
+        if (uri[k] == 58) { return k as i32; }
+        k += 1;
+    }
+    return -1;
+}
+
+/// Scheme index of a uri (text before the first ':'), -1 when it has none or it is unknown.
+pub fn l318_uri_scheme(uri: []const u8) -> i32 {
+    const k : i32 = l318_colon(uri);
+    if (k <= 0) { return -1; }
+    return l318_scheme_index(uri[0 .. (k as usize)]);
+}
+
+// ============================================================================
+// Capability writers (FR-005)
+// ============================================================================
+
+/// ["t27-generated","t27-ir"] -- only the schemes that have a renderer.
+pub fn l318_put_schemes(dst: []u8, w0: usize, r: Renderers318) -> usize {
+    var w : usize = jw_byte(dst, w0, 91);
+    var first : bool = true;
+    var i : u32 = 0;
+    while (i < SCHEME318_COUNT) {
+        if (l318_scheme_wired(r, i)) {
+            if (!first) { w = jw_byte(dst, w, 44); }
+            w = jw_string(dst, w, l318_scheme_name(i));
+            first = false;
+        }
+        i += 1;
+    }
+    return jw_byte(dst, w, 93);
+}
+
+/// The member "textDocumentContent":{"schemes":[...]} (no braces round it, no comma) for the one `workspace`
+/// object of the server capabilities. Returns w0 when no scheme is wired.
+pub fn l318_put_workspace_member(dst: []u8, w0: usize, r: Renderers318) -> usize {
+    if (l318_wired_scheme_count(r) == 0) { return w0; }
+    var w : usize = jw_str(dst, w0, "\"textDocumentContent\":{\"schemes\":");
+    w = l318_put_schemes(dst, w, r);
+    return jw_byte(dst, w, 125);
+}
+
+/// The static server capability members for the features that are on: "inlineCompletionProvider":true and
+/// "workspace":{"textDocumentContent":{...}}, comma separated, no braces round the whole. With prefer_dynamic a
+/// feature whose client allows dynamic registration is left out (l318_put_register announces it instead).
+/// Returns w0 when nothing is advertised (a 3.17 client).
+pub fn l318_put_capabilities(dst: []u8, w0: usize, c: Client318, wd: Wired318, r: Renderers318, prefer_dynamic: bool) -> usize {
+    var cur : usize = w0;
+    var any : bool = false;
+    if (l318_feature_on(c, wd, F318_INLINE) and !(prefer_dynamic and c.inline_dynamic)) {
+        cur = jw_str(dst, cur, "\"inlineCompletionProvider\":true");
+        any = true;
+    }
+    if (l318_feature_on(c, wd, F318_CONTENT) and !(prefer_dynamic and c.content_dynamic)) {
+        if (any) { cur = jw_byte(dst, cur, 44); }
+        cur = jw_str(dst, cur, "\"workspace\":{");
+        cur = l318_put_workspace_member(dst, cur, r);
+        cur = jw_byte(dst, cur, 125);
+    }
+    return cur;
+}
+
+/// A client/registerCapability request (integer id) for the features whose client allows dynamic
+/// registration. L318_FAIL when none is dynamic.
+pub fn l318_put_register(dst: []u8, w0: usize, id: i64, c: Client318, wd: Wired318, r: Renderers318) -> usize {
+    var pb : [768]u8 = undefined;
+    var p : usize = jw_str(pb[0 .. 768], 0, "{\"registrations\":[");
+    var n : u32 = 0;
+    if (l318_feature_dynamic(c, wd, F318_INLINE)) {
+        p = jw_str(pb[0 .. 768], p, "{\"id\":\"t27-reg-318-inline\",\"method\":\"textDocument/inlineCompletion\",\"registerOptions\":{\"documentSelector\":null}}");
+        n += 1;
+    }
+    if (l318_feature_dynamic(c, wd, F318_CONTENT)) {
+        if (n > 0) { p = jw_byte(pb[0 .. 768], p, 44); }
+        p = jw_str(pb[0 .. 768], p, "{\"id\":\"t27-reg-318-content\",\"method\":\"workspace/textDocumentContent\",\"registerOptions\":{\"schemes\":");
+        p = l318_put_schemes(pb[0 .. 768], p, r);
+        p = jw_str(pb[0 .. 768], p, "}}");
+        n += 1;
+    }
+    if (n == 0) { return L318_FAIL; }
+    p = jw_str(pb[0 .. 768], p, "]}");
+    if (!jw_ok(pb[0 .. 768], p)) { return L318_FAIL; }
+    return tr_put_request(dst, w0, id, "client/registerCapability", jw_slice(pb[0 .. 768], p));
+}
+
+// ============================================================================
+// The snippet scanner (FR-003)
+// ============================================================================
+
+/// The result of one scan: status, counts, the end of the plain rendering and the plain offset of $0.
+pub struct Snip318 {
+    status : u32,
+    stops : u32,
+    finals : u32,
+    rich : u32,
+    plain_end : usize,
+    cursor : i64,
+}
+
+fn snip_is_digit(c: u8) -> bool {
+    return c >= 48 and c <= 57;
+}
+
+fn snip_is_name_start(c: u8) -> bool {
+    return (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95;
+}
+
+fn snip_is_name(c: u8) -> bool {
+    return snip_is_name_start(c) or snip_is_digit(c);
+}
+
+fn snip_escapable(c: u8) -> bool {
+    return c == 36 or c == 125 or c == 92;
+}
+
+fn snip_digits_end(s: []const u8, j: usize) -> usize {
+    var k : usize = j;
+    while (k < s.len and snip_is_digit(s[k])) { k += 1; }
+    return k;
+}
+
+fn snip_name_end(s: []const u8, j: usize) -> usize {
+    var k : usize = j;
+    while (k < s.len and snip_is_name(s[k])) { k += 1; }
+    return k;
+}
+
+fn snip_number(s: []const u8, a: usize, b: usize) -> u32 {
+    var v : u32 = 0;
+    var k : usize = a;
+    while (k < b) {
+        if (v < 100000) { v = v * 10 + ((s[k] - 48) as u32); }
+        k += 1;
+    }
+    return v;
+}
+
+/// Scan the snippet s and write its plain rendering into dst at w0 (placeholders become their text, choices
+/// their first item, variables and tabstops vanish, \$ \} \\ lose the backslash). With a zero-length dst it
+/// only measures. plain_end is the cursor after the last byte; cursor is the plain offset of the first $0
+/// (-1 when there is none).
+pub fn snip_scan(s: []const u8, dst: []u8, w0: usize) -> Snip318 {
+    var w : usize = w0;
+    var i : usize = 0;
+    var depth : u32 = 0;
+    var status : u32 = SNIP318_OK;
+    var stops : u32 = 0;
+    var finals : u32 = 0;
+    var rich : u32 = 0;
+    var cursor : i64 = -1;
+    if (s.len == 0) { status = SNIP318_EMPTY; }
+    while (i < s.len and status == SNIP318_OK) {
+        const c : u8 = s[i];
+        if (c == 92 and i + 1 < s.len and snip_escapable(s[i + 1])) {
+            w = jw_byte(dst, w, s[i + 1]);
+            i += 2;
+            continue;
+        }
+        if (c == 36 and i + 1 < s.len) {
+            const c1 : u8 = s[i + 1];
+            if (snip_is_digit(c1)) {
+                const e1 : usize = snip_digits_end(s, i + 1);
+                const n1 : u32 = snip_number(s, i + 1, e1);
+                stops += 1;
+                if (n1 == 0) {
+                    finals += 1;
+                    if (cursor < 0) { cursor = (w - w0) as i64; }
+                }
+                i = e1;
+                continue;
+            }
+            if (c1 == 123) {
+                if (i + 2 >= s.len) {
+                    status = SNIP318_UNTERMINATED;
+                    continue;
+                }
+                const c2 : u8 = s[i + 2];
+                if (snip_is_digit(c2)) {
+                    const e2 : usize = snip_digits_end(s, i + 2);
+                    const n2 : u32 = snip_number(s, i + 2, e2);
+                    if (e2 >= s.len) {
+                        status = SNIP318_UNTERMINATED;
+                        continue;
+                    }
+                    stops += 1;
+                    if (n2 == 0) {
+                        finals += 1;
+                        if (cursor < 0) { cursor = (w - w0) as i64; }
+                    }
+                    const d2 : u8 = s[e2];
+                    if (d2 == 125) {
+                        i = e2 + 1;
+                        continue;
+                    }
+                    if (d2 == 58) {
+                        rich += 1;
+                        depth += 1;
+                        i = e2 + 1;
+                        continue;
+                    }
+                    if (d2 == 124) {
+                        rich += 1;
+                        var j : usize = e2 + 1;
+                        var first : bool = true;
+                        var closed : bool = false;
+                        while (j < s.len and !closed) {
+                            const dj : u8 = s[j];
+                            if (dj == 92 and j + 1 < s.len) {
+                                if (first) { w = jw_byte(dst, w, s[j + 1]); }
+                                j += 2;
+                            } else if (dj == 44) {
+                                first = false;
+                                j += 1;
+                            } else if (dj == 124 and j + 1 < s.len and s[j + 1] == 125) {
+                                closed = true;
+                                j += 2;
+                            } else {
+                                if (first) { w = jw_byte(dst, w, dj); }
+                                j += 1;
+                            }
+                        }
+                        if (!closed) { status = SNIP318_UNTERMINATED; }
+                        i = j;
+                        continue;
+                    }
+                    status = SNIP318_SYNTAX;
+                    continue;
+                }
+                if (snip_is_name_start(c2)) {
+                    const e3 : usize = snip_name_end(s, i + 2);
+                    if (e3 >= s.len) {
+                        status = SNIP318_UNTERMINATED;
+                        continue;
+                    }
+                    if (s[e3] == 125) {
+                        i = e3 + 1;
+                        continue;
+                    }
+                    if (s[e3] == 58) {
+                        depth += 1;
+                        i = e3 + 1;
+                        continue;
+                    }
+                    status = SNIP318_SYNTAX;
+                    continue;
+                }
+                status = SNIP318_SYNTAX;
+                continue;
+            }
+            if (snip_is_name_start(c1)) {
+                i = snip_name_end(s, i + 1);
+                continue;
+            }
+        }
+        if (c == 125 and depth > 0) {
+            depth = depth - 1;
+            i += 1;
+            continue;
+        }
+        w = jw_byte(dst, w, c);
+        i += 1;
+    }
+    if (status == SNIP318_OK and depth > 0) { status = SNIP318_UNTERMINATED; }
+    if (status == SNIP318_OK and finals > 1) { status = SNIP318_MULTI_FINAL; }
+    return Snip318{ .status = status, .stops = stops, .finals = finals, .rich = rich, .plain_end = w, .cursor = cursor };
+}
+
+/// The scan with no output.
+pub fn snip_measure(s: []const u8) -> Snip318 {
+    var z : [1]u8 = undefined;
+    return snip_scan(s, z[0 .. 0], 0);
+}
+
+/// SNIP318_OK when s is a well-formed snippet.
+pub fn snip_check(s: []const u8) -> u32 {
+    return snip_measure(s).status;
+}
+
+/// Tabstops, placeholders and choices (the final $0 included).
+pub fn snip_stop_count(s: []const u8) -> u32 {
+    return snip_measure(s).stops;
+}
+
+/// How many final tabstops ($0).
+pub fn snip_final_count(s: []const u8) -> u32 {
+    return snip_measure(s).finals;
+}
+
+/// Placeholders and choices that carry text of their own.
+pub fn snip_rich_count(s: []const u8) -> u32 {
+    return snip_measure(s).rich;
+}
+
+/// Plain-text offset of $0, -1 when s has none or is not a well-formed snippet.
+pub fn snip_cursor_offset(s: []const u8) -> i32 {
+    const m : Snip318 = snip_measure(s);
+    if (m.status != SNIP318_OK) { return -1; }
+    return m.cursor as i32;
+}
+
+/// The plain rendering at w0; the returned cursor may pass dst.len (the caller checks jw_ok).
+pub fn snip_render(dst: []u8, w0: usize, s: []const u8) -> usize {
+    return snip_scan(s, dst, w0).plain_end;
+}
+
+/// Length of the plain rendering.
+pub fn snip_plain_len(s: []const u8) -> usize {
+    return snip_measure(s).plain_end;
+}
+
+/// Escape literal text so a snippet shows it as it is: $ } and \ get a backslash.
+pub fn snip_escape(dst: []u8, w0: usize, text: []const u8) -> usize {
+    var w : usize = w0;
+    var i : usize = 0;
+    while (i < text.len) {
+        if (snip_escapable(text[i])) { w = jw_byte(dst, w, 92); }
+        w = jw_byte(dst, w, text[i]);
+        i += 1;
+    }
+    return w;
+}
+
+// ============================================================================
+// Edits: snippet_or_plain_edit and the writers (FR-003)
+// ============================================================================
+
+/// An edit as a refactoring builds it: the range to replace and the new text in SNIPPET syntax.
+pub struct L318Edit {
+    range : Range,
+    text : []const u8,
+}
+
+/// The decision, made once for every module that builds edits: SE318_SNIPPET only when the snippet feature
+/// is on (wired and announced), the client takes documentChanges (a SnippetTextEdit lives only inside
+/// TextDocumentEdit.edits) and the text has a tabstop; SE318_PLAIN otherwise; SE318_INVALID for a malformed
+/// snippet, whatever the client.
+pub fn snippet_or_plain_edit(edit: L318Edit, c: Client318, wd: Wired318) -> u32 {
+    const m : Snip318 = snip_measure(edit.text);
+    if (m.status != SNIP318_OK) { return SE318_INVALID; }
+    if (!l318_feature_on(c, wd, F318_SNIPPET)) { return SE318_PLAIN; }
+    if (!c.doc_changes) { return SE318_PLAIN; }
+    if (m.stops == 0) { return SE318_PLAIN; }
+    return SE318_SNIPPET;
+}
+
+/// {"start":{"line":L,"character":C},"end":{"line":L,"character":C}}
+pub fn l318_put_range(dst: []u8, w0: usize, r: Range) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"start\":{\"line\":");
+    w = jw_uint(dst, w, r.start.line as u64);
+    w = jw_str(dst, w, ",\"character\":");
+    w = jw_uint(dst, w, r.start.character as u64);
+    w = jw_str(dst, w, "},\"end\":{\"line\":");
+    w = jw_uint(dst, w, r.end.line as u64);
+    w = jw_str(dst, w, ",\"character\":");
+    w = jw_uint(dst, w, r.end.character as u64);
+    return jw_str(dst, w, "}}");
+}
+
+/// One edit in the form `choice` says (the answer of snippet_or_plain_edit): a SnippetTextEdit
+/// {"range":R,"snippet":{"kind":"snippet","value":"..."}} or a TextEdit {"range":R,"newText":"..."} holding the
+/// plain rendering. L318_FAIL for SE318_INVALID or a plain text over L318_EDIT_CAP.
+pub fn l318_put_edit(dst: []u8, w0: usize, edit: L318Edit, choice: u32) -> usize {
+    if (choice == SE318_INVALID) { return L318_FAIL; }
+    var w : usize = jw_str(dst, w0, "{\"range\":");
+    w = l318_put_range(dst, w, edit.range);
+    if (choice == SE318_SNIPPET) {
+        w = jw_str(dst, w, ",\"snippet\":{\"kind\":\"snippet\",\"value\":");
+        w = jw_string(dst, w, edit.text);
+        return jw_str(dst, w, "}}");
+    }
+    var pb : [4096]u8 = undefined;
+    const pn : usize = snip_render(pb[0 .. 4096], 0, edit.text);
+    if (pn > L318_EDIT_CAP) { return L318_FAIL; }
+    w = jw_str(dst, w, ",\"newText\":");
+    w = jw_string(dst, w, jw_slice(pb[0 .. 4096], pn));
+    return jw_byte(dst, w, 125);
+}
+
+/// Decide and write one edit.
+pub fn l318_put_edit_for(dst: []u8, w0: usize, edit: L318Edit, c: Client318, wd: Wired318) -> usize {
+    return l318_put_edit(dst, w0, edit, snippet_or_plain_edit(edit, c, wd));
+}
+
+/// A WorkspaceEdit for one document. A client with documentChanges gets
+/// {"documentChanges":[{"textDocument":{"uri":U,"version":V},"edits":[...]}]} (snippet edits where the decision
+/// says so, version -1 written as null); any other client gets {"changes":{"U":[TextEdit...]}}. L318_FAIL when
+/// an edit is invalid.
+pub fn l318_put_workspace_edit(dst: []u8, w0: usize, uri: []const u8, version: i32, edits: []const L318Edit, c: Client318, wd: Wired318) -> usize {
+    var i : usize = 0;
+    while (i < edits.len) {
+        if (snippet_or_plain_edit(edits[i], c, wd) == SE318_INVALID) { return L318_FAIL; }
+        i += 1;
+    }
+    var w : usize = w0;
+    if (c.doc_changes) {
+        w = jw_str(dst, w, "{\"documentChanges\":[{\"textDocument\":{\"uri\":");
+        w = jw_string(dst, w, uri);
+        w = jw_str(dst, w, ",\"version\":");
+        if (version < 0) {
+            w = jw_null(dst, w);
+        } else {
+            w = jw_int(dst, w, version as i64);
+        }
+        w = jw_str(dst, w, "},\"edits\":[");
+    } else {
+        w = jw_str(dst, w, "{\"changes\":{");
+        w = jw_string(dst, w, uri);
+        w = jw_str(dst, w, ":[");
+    }
+    i = 0;
+    while (i < edits.len) {
+        if (i > 0) { w = jw_byte(dst, w, 44); }
+        w = l318_put_edit_for(dst, w, edits[i], c, wd);
+        i += 1;
+    }
+    if (c.doc_changes) { return jw_str(dst, w, "]}]}"); }
+    return jw_str(dst, w, "]}}");
+}
+
+/// The "tags":[1] member of a CodeAction (LLMGenerated): only for a model-made action and only when the client
+/// listed the tag in codeAction.tagSupport. Returns w0 otherwise. The caller writes the comma.
+pub fn l318_put_code_action_tags(dst: []u8, w0: usize, c: Client318, from_model: bool) -> usize {
+    if (!(from_model and c.llm_tag)) { return w0; }
+    return jw_str(dst, w0, "\"tags\":[1]");
+}
+
+// ============================================================================
+// Inline completion (FR-001, FR-004)
+// ============================================================================
+
+/// The model plug (FR-004): a function value, default none. It gets the text before the cursor and a buffer,
+/// and returns the number of bytes of continuation it wrote (0 for none).
+pub struct ModelPlug318 {
+    run : *const fn([]const u8, []u8) usize,
+    enabled : bool,
+}
+
+/// The default model function: nothing.
+pub fn l318_no_model(prefix: []const u8, dst: []u8) -> usize {
+    return 0;
+}
+
+/// The default plug: no model, disabled.
+pub fn l318_model_default() -> ModelPlug318 {
+    return ModelPlug318{ .run = &l318_no_model, .enabled = false };
+}
+
+/// Has the plug a real function?
+pub fn l318_model_wired(m: ModelPlug318) -> bool {
+    return m.run != &l318_no_model;
+}
+
+/// A parsed textDocument/inlineCompletion request.
+pub struct InlineReq318 {
+    ok : bool,
+    uri : []const u8,
+    pos : Position,
+    trigger : u32,
+    has_sel : bool,
+    sel : Range,
+    sel_text : i64,
+}
+
+/// A line range of a document: lo inclusive, hi exclusive.
+pub struct Span318 {
+    lo : usize,
+    hi : usize,
+}
+
+/// A non-negative integer at sp (digits only, at most 9), -1 otherwise.
+fn l318_uint(msg: []const u8, sp: i64) -> i64 {
+    if (kind(msg, sp) != J_NUMBER) { return -1; }
+    const lo : usize = span_lo(sp);
+    const hi : usize = span_hi(sp);
+    if (hi - lo > 9) { return -1; }
+    var v : i64 = 0;
+    var k : usize = lo;
+    while (k < hi) {
+        const ch : u8 = msg[k];
+        if (ch < 48 or ch > 57) { return -1; }
+        v = v * 10 + ((ch - 48) as i64);
+        k += 1;
+    }
+    return v;
+}
+
+/// Is sp a string without any backslash (so its raw bytes are its value)?
+fn l318_str_plain(msg: []const u8, sp: i64) -> bool {
+    if (kind(msg, sp) != J_STRING) { return false; }
+    const lo : usize = span_lo(sp) + 1;
+    const hi : usize = span_hi(sp) - 1;
+    var k : usize = lo;
+    while (k < hi) {
+        if (msg[k] == 92) { return false; }
+        k += 1;
+    }
+    return true;
+}
+
+/// The bytes between the quotes of a string span.
+fn l318_str_raw(msg: []const u8, sp: i64) -> []const u8 {
+    return msg[(span_lo(sp) + 1) .. (span_hi(sp) - 1)];
+}
+
+pub struct PosRead318 {
+    ok : bool,
+    pos : Position,
+}
+
+fn l318_read_pos(msg: []const u8, sp: i64) -> PosRead318 {
+    const ln : i64 = l318_uint(msg, obj_get(msg, sp, "line"));
+    const ch : i64 = l318_uint(msg, obj_get(msg, sp, "character"));
+    if (ln < 0 or ch < 0) { return PosRead318{ .ok = false, .pos = Position{ .line = 0, .character = 0 } }; }
+    return PosRead318{ .ok = true, .pos = Position{ .line = ln as usize, .character = ch as usize } };
+}
+
+/// Read uri, position, context.triggerKind and context.selectedCompletionInfo. ok is false for a missing or
+/// malformed part, a trigger other than 1 or 2, or a uri that has a backslash.
+pub fn l318_inline_parse(msg: []const u8) -> InlineReq318 {
+    const zero : Position = Position{ .line = 0, .character = 0 };
+    const zr : Range = Range{ .start = zero, .end = zero };
+    const bad : InlineReq318 = InlineReq318{ .ok = false, .uri = msg[0 .. 0], .pos = zero, .trigger = 0, .has_sel = false, .sel = zr, .sel_text = NO_SPAN };
+    const usp : i64 = obj_get(msg, tr_param(msg, "textDocument"), "uri");
+    if (!l318_str_plain(msg, usp)) { return bad; }
+    const p : PosRead318 = l318_read_pos(msg, tr_param(msg, "position"));
+    if (!p.ok) { return bad; }
+    const ctx : i64 = tr_param(msg, "context");
+    if (kind(msg, ctx) != J_OBJECT) { return bad; }
+    const tk : i64 = l318_uint(msg, obj_get(msg, ctx, "triggerKind"));
+    if (tk != 1 and tk != 2) { return bad; }
+    var q : InlineReq318 = InlineReq318{ .ok = true, .uri = l318_str_raw(msg, usp), .pos = p.pos, .trigger = tk as u32, .has_sel = false, .sel = zr, .sel_text = NO_SPAN };
+    const si : i64 = obj_get(msg, ctx, "selectedCompletionInfo");
+    if (kind(msg, si) == J_OBJECT) {
+        const rg : i64 = obj_get(msg, si, "range");
+        const a : PosRead318 = l318_read_pos(msg, obj_get(msg, rg, "start"));
+        const b : PosRead318 = l318_read_pos(msg, obj_get(msg, rg, "end"));
+        const tx : i64 = obj_get(msg, si, "text");
+        if (!a.ok or !b.ok or kind(msg, tx) != J_STRING) { return bad; }
+        q.has_sel = true;
+        q.sel = Range{ .start = a.pos, .end = b.pos };
+        q.sel_text = tx;
+    }
+    return q;
+}
+
+pub fn l318_snippet_key(i: u32) -> []const u8 {
+    return SNIPPET318_KEY[i as usize];
+}
+
+pub fn l318_snippet_body(i: u32) -> []const u8 {
+    return SNIPPET318_BODY[i as usize];
+}
+
+/// Does a start with b?
+pub fn l318_has_prefix(a: []const u8, b: []const u8) -> bool {
+    if (b.len > a.len) { return false; }
+    return std.mem.eql(u8, a[0 .. b.len], b);
+}
+
+/// Start of the line that holds byte pos.
+fn l318_line_start(text: []const u8, pos: usize) -> usize {
+    var k : usize = pos;
+    while (k > 0 and text[k - 1] != 10) { k = k - 1; }
+    return k;
+}
+
+/// Are text[a .. b] only spaces and tabs?
+fn l318_blank_between(text: []const u8, a: usize, b: usize) -> bool {
+    var k : usize = a;
+    while (k < b) {
+        if (text[k] != 32 and text[k] != 9) { return false; }
+        k += 1;
+    }
+    return true;
+}
+
+/// The nearest non-blank line before the line that starts at ls, trimmed on both sides; lo == hi when none.
+fn l318_prev_line(text: []const u8, ls: usize) -> Span318 {
+    var e : usize = ls;
+    while (e > 0) {
+        const stop : usize = e - 1;
+        var b : usize = stop;
+        while (b > 0 and text[b - 1] != 10) { b = b - 1; }
+        var h : usize = stop;
+        while (h > b and (text[h - 1] == 32 or text[h - 1] == 9 or text[h - 1] == 13)) { h = h - 1; }
+        var l : usize = b;
+        while (l < h and (text[l] == 32 or text[l] == 9)) { l = l + 1; }
+        if (l < h) { return Span318{ .lo = l, .hi = h }; }
+        e = b;
+    }
+    return Span318{ .lo = 0, .hi = 0 };
+}
+
+/// After a line `use a::b::c;` the template `use a::b::${1:Item};${0}`; L318_FAIL when the previous line is
+/// not such a line.
+fn l318_use_template(text: []const u8, ls: usize, dst: []u8, w0: usize) -> usize {
+    const pl : Span318 = l318_prev_line(text, ls);
+    if (pl.hi <= pl.lo) { return L318_FAIL; }
+    const line : []const u8 = text[pl.lo .. pl.hi];
+    if (line.len < 9) { return L318_FAIL; }
+    if (!l318_has_prefix(line, "use ")) { return L318_FAIL; }
+    if (line[line.len - 1] != 59) { return L318_FAIL; }
+    var k : usize = line.len - 2;
+    var cut : usize = 0;
+    while (k > 4 and cut == 0) {
+        if (line[k] == 58 and line[k - 1] == 58) { cut = k + 1; }
+        k = k - 1;
+    }
+    if (cut == 0) { return L318_FAIL; }
+    var w : usize = jw_str(dst, w0, "use ");
+    w = snip_escape(dst, w, line[4 .. cut]);
+    return jw_str(dst, w, "${1:Item};${0}");
+}
+
+/// One InlineCompletionItem. text is the snippet syntax (is_snippet) or the plain text; word is the typed
+/// word for filterText (omitted when empty); marker adds the model-generated command.
+fn l318_put_item(dst: []u8, w0: usize, text: []const u8, is_snippet: bool, word: []const u8, rg: Range, marker: bool) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"insertText\":");
+    if (is_snippet) {
+        w = jw_str(dst, w, "{\"kind\":\"snippet\",\"value\":");
+        w = jw_string(dst, w, text);
+        w = jw_byte(dst, w, 125);
+    } else {
+        w = jw_string(dst, w, text);
+    }
+    if (word.len > 0) {
+        w = jw_str(dst, w, ",\"filterText\":");
+        w = jw_string(dst, w, word);
+    }
+    w = jw_str(dst, w, ",\"range\":");
+    w = l318_put_range(dst, w, rg);
+    if (marker) {
+        w = jw_str(dst, w, ",\"command\":{\"title\":\"Model-generated suggestion\",\"command\":\"t27.modelGenerated\",\"arguments\":[\"inline\"]}");
+    }
+    return jw_byte(dst, w, 125);
+}
+
+/// A snippet candidate: dropped (cursor stays w0) when the body is malformed or, with a selected completion,
+/// when its plain text does not extend the selected text.
+fn l318_emit_snippet(dst: []u8, w0: usize, cnt: u32, body: []const u8, word: []const u8, rg: Range, sel: []const u8, has_sel: bool) -> usize {
+    if (snip_check(body) != SNIP318_OK) { return w0; }
+    if (has_sel) {
+        var pb : [1024]u8 = undefined;
+        const pn : usize = snip_render(pb[0 .. 1024], 0, body);
+        if (pn > 1024) { return w0; }
+        if (!l318_has_prefix(pb[0 .. pn], sel)) { return w0; }
+    }
+    var w : usize = w0;
+    if (cnt > 0) { w = jw_byte(dst, w, 44); }
+    return l318_put_item(dst, w, body, true, word, rg, false);
+}
+
+/// A model candidate: plain text (never a snippet, so a $ in it is safe), marked model-generated.
+fn l318_emit_model(dst: []u8, w0: usize, cnt: u32, text: []const u8, rg: Range, sel: []const u8, has_sel: bool) -> usize {
+    if (has_sel and !l318_has_prefix(text, sel)) { return w0; }
+    var w : usize = w0;
+    if (cnt > 0) { w = jw_byte(dst, w, 44); }
+    return l318_put_item(dst, w, text, false, text[0 .. 0], rg, true);
+}
+
+/// Answer textDocument/inlineCompletion for the open document in store. Writes one JSON-RPC response body at
+/// w0 (not framed) and returns the new cursor: a result {"items":[...]} or an error (-32601 when the feature is
+/// off, -32602 for bad params or a document that is not open).
+pub fn l318_inline_response(store: *DocStore, msg: []const u8, c: Client318, wd: Wired318, src: Sources318, model: ModelPlug318, dst: []u8, w0: usize) -> usize {
+    if (!l318_feature_on(c, wd, F318_INLINE)) { return tr_put_error_for(dst, w0, msg, TR_METHOD_NOT_FOUND); }
+    const q : InlineReq318 = l318_inline_parse(msg);
+    if (!q.ok) { return tr_put_error_for(dst, w0, msg, TR_INVALID_PARAMS); }
+    if (!doc_is_open(store, q.uri)) { return tr_put_error_for(dst, w0, msg, TR_INVALID_PARAMS); }
+    const text : []const u8 = doc_text(store, q.uri);
+    const off : usize = doc_offset_at(store, q.uri, q.pos) as usize;
+    var ws : usize = off;
+    while (ws > 0 and snip_is_name(text[ws - 1])) { ws = ws - 1; }
+    const ls : usize = l318_line_start(text, ws);
+    const at_start : bool = l318_blank_between(text, ls, ws);
+    const word : []const u8 = text[ws .. off];
+    var rg : Range = Range{ .start = doc_position_at(store, q.uri, ws as u32), .end = doc_position_at(store, q.uri, off as u32) };
+    if (q.has_sel) { rg = q.sel; }
+    // the selected completion text, decoded (at most 256 bytes; longer means nothing can extend it)
+    var selbuf : [256]u8 = undefined;
+    var sel_n : usize = 0;
+    var sel_ok : bool = true;
+    if (q.has_sel) {
+        const sn : u32 = str_len(msg, q.sel_text);
+        if (sn > 256) {
+            sel_ok = false;
+        } else {
+            var k : u32 = 0;
+            while (k < sn) {
+                selbuf[k as usize] = str_byte(msg, q.sel_text, k);
+                k += 1;
+            }
+            sel_n = sn as usize;
+        }
+    }
+    const sel : []const u8 = selbuf[0 .. sel_n];
+    const usable : bool = !q.has_sel or sel_ok;
+    var cur : usize = jw_str(dst, w0, "{\"jsonrpc\":\"2.0\",\"id\":");
+    cur = jw_str(dst, cur, tr_id_raw(msg));
+    cur = jw_str(dst, cur, ",\"result\":{\"items\":[");
+    var cnt : u32 = 0;
+    const typed : bool = word.len > 0;
+    const listing : bool = !typed and q.trigger == L318_TRIGGER_INVOKED;
+    const want : bool = at_start and (typed or listing) and usable;
+    if (src.snippet and want) {
+        var i : u32 = 0;
+        while (i < SNIPPET318_COUNT and cnt < L318_MAX_ITEMS) {
+            if (l318_has_prefix(l318_snippet_key(i), word)) {
+                const nw : usize = l318_emit_snippet(dst, cur, cnt, l318_snippet_body(i), word, rg, sel, q.has_sel);
+                if (nw != cur) {
+                    cur = nw;
+                    cnt += 1;
+                }
+            }
+            i += 1;
+        }
+    }
+    if (src.template and want and cnt < L318_MAX_ITEMS and l318_has_prefix("use", word)) {
+        var tb : [512]u8 = undefined;
+        const tn : usize = l318_use_template(text, ls, tb[0 .. 512], 0);
+        if (tn != L318_FAIL and tn <= 512) {
+            const nw : usize = l318_emit_snippet(dst, cur, cnt, tb[0 .. tn], word, rg, sel, q.has_sel);
+            if (nw != cur) {
+                cur = nw;
+                cnt += 1;
+            }
+        }
+    }
+    if (src.model and model.enabled and l318_model_wired(model) and cnt < L318_MAX_ITEMS and usable) {
+        var anchor : usize = off;
+        var mr : Range = Range{ .start = doc_position_at(store, q.uri, off as u32), .end = doc_position_at(store, q.uri, off as u32) };
+        if (q.has_sel) {
+            anchor = doc_offset_at(store, q.uri, q.sel.start) as usize;
+            mr = q.sel;
+        }
+        var from : usize = 0;
+        if (anchor > L318_MODEL_PREFIX) { from = anchor - L318_MODEL_PREFIX; }
+        var mb : [1024]u8 = undefined;
+        const mn : usize = model.run(text[from .. anchor], mb[0 .. 1024]);
+        if (mn > 0 and mn <= L318_MODEL_OUT) {
+            const nw : usize = l318_emit_model(dst, cur, cnt, mb[0 .. mn], mr, sel, q.has_sel);
+            if (nw != cur) {
+                cur = nw;
+                cnt += 1;
+            }
+        }
+    }
+    return jw_str(dst, cur, "]}}");
+}
+
+// ============================================================================
+// Virtual documents: workspace/textDocumentContent and its refresh (FR-002)
+// ============================================================================
+
+/// FNV-1a (32 bit) of text, the stamp the served set compares.
+pub fn l318_hash(text: []const u8) -> u32 {
+    var h : u64 = 2166136261;
+    var i : usize = 0;
+    while (i < text.len) {
+        h = ((h ^ (text[i] as u64)) * 16777619) % 4294967296;
+        i += 1;
+    }
+    return h as u32;
+}
+
+/// The uris served so far and the hash of the text each got. Caller-owned; start it with served318_reset.
+pub struct Served318 {
+    used : [16]bool,
+    ulen : [16]u32,
+    hash : [16]u32,
+    uri : [4096]u8,
+}
+
+pub fn served318_reset(s: *Served318) -> void {
+    var i : usize = 0;
+    while (i < 16) {
+        s.used[i] = false;
+        s.ulen[i] = 0;
+        s.hash[i] = 0;
+        i += 1;
+    }
+}
+
+/// The uri in slot i (empty when the slot is unused).
+pub fn served318_uri(s: *Served318, i: u32) -> []const u8 {
+    if (i >= SERVED318_MAX) { return s.uri[0 .. 0]; }
+    if (!s.used[i as usize]) { return s.uri[0 .. 0]; }
+    const a : usize = (i * SERVED318_URI_CAP) as usize;
+    return s.uri[a .. (a + (s.ulen[i as usize] as usize))];
+}
+
+/// Slot of a served uri, -1 when unknown.
+pub fn served318_find(s: *Served318, uri: []const u8) -> i32 {
+    var i : u32 = 0;
+    while (i < SERVED318_MAX) {
+        if (s.used[i as usize] and std.mem.eql(u8, served318_uri(s, i), uri)) { return i as i32; }
+        i += 1;
+    }
+    return -1;
+}
+
+/// Record that text was served for uri (new slot or the existing one); SERVED318_NONE when the uri is empty,
+/// too long or the set is full.
+pub fn served318_note(s: *Served318, uri: []const u8, text: []const u8) -> u32 {
+    if (uri.len == 0 or uri.len > (SERVED318_URI_CAP as usize)) { return SERVED318_NONE; }
+    const f : i32 = served318_find(s, uri);
+    var slot : u32 = SERVED318_NONE;
+    if (f >= 0) {
+        slot = f as u32;
+    } else {
+        var i : u32 = 0;
+        while (i < SERVED318_MAX and slot == SERVED318_NONE) {
+            if (!s.used[i as usize]) { slot = i; }
+            i += 1;
+        }
+        if (slot == SERVED318_NONE) { return SERVED318_NONE; }
+        const a : usize = (slot * SERVED318_URI_CAP) as usize;
+        var k : usize = 0;
+        while (k < uri.len) {
+            s.uri[a + k] = uri[k];
+            k += 1;
+        }
+        s.used[slot as usize] = true;
+        s.ulen[slot as usize] = uri.len as u32;
+    }
+    s.hash[slot as usize] = l318_hash(text);
+    return slot;
+}
+
+/// Was uri served and does text differ from what was served?
+pub fn served318_changed(s: *Served318, uri: []const u8, text: []const u8) -> bool {
+    const f : i32 = served318_find(s, uri);
+    if (f < 0) { return false; }
+    return s.hash[f as usize] != l318_hash(text);
+}
+
+/// Forget a uri; false when it was not served.
+pub fn served318_forget(s: *Served318, uri: []const u8) -> bool {
+    const f : i32 = served318_find(s, uri);
+    if (f < 0) { return false; }
+    s.used[f as usize] = false;
+    s.ulen[f as usize] = 0;
+    return true;
+}
+
+/// How many uris are served.
+pub fn served318_count(s: *Served318) -> u32 {
+    var n : u32 = 0;
+    var i : usize = 0;
+    while (i < 16) {
+        if (s.used[i]) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+/// The first slot at or after `from` whose document has changed since it was served: it is rendered again and
+/// its hash compared; a renderer that now says "no such document" or a scheme that is no longer wired counts as
+/// changed. -1 when every slot is current.
+pub fn l318_next_stale(s: *Served318, r: Renderers318, scratch: []u8, from: u32) -> i32 {
+    var i : u32 = from;
+    while (i < SERVED318_MAX) {
+        if (s.used[i as usize]) {
+            const uri : []const u8 = served318_uri(s, i);
+            const si : i32 = l318_uri_scheme(uri);
+            var stale : bool = true;
+            if (si >= 0 and l318_scheme_wired(r, si as u32)) {
+                const k : usize = (l318_colon(uri) + 1) as usize;
+                const n : usize = l318_render(r, si as u32, uri[k .. uri.len], scratch);
+                if (n != L318_FAIL and n <= scratch.len) {
+                    stale = l318_hash(scratch[0 .. n]) != s.hash[i as usize];
+                }
+            }
+            if (stale) { return i as i32; }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+/// Answer workspace/textDocumentContent: {"text":"..."} for a uri of a wired scheme. -32601 when the feature
+/// is off; -32602 for a missing, non-string or backslashed uri, a uri without a known and wired scheme;
+/// -32803 "No such document" when the renderer says so, "Document too large" when the text does not fit the
+/// scratch buffer; -32603 when the answer does not fit dst. The text served is noted in sv for the refresh.
+pub fn l318_content_request(msg: []const u8, c: Client318, wd: Wired318, r: Renderers318, sv: *Served318, scratch: []u8, dst: []u8, w0: usize) -> usize {
+    if (!l318_feature_on(c, wd, F318_CONTENT)) { return tr_put_error_for(dst, w0, msg, TR_METHOD_NOT_FOUND); }
+    const sp : i64 = tr_param(msg, "uri");
+    if (!l318_str_plain(msg, sp)) { return tr_put_error_for(dst, w0, msg, TR_INVALID_PARAMS); }
+    const uri : []const u8 = l318_str_raw(msg, sp);
+    const si : i32 = l318_uri_scheme(uri);
+    if (si < 0 or !l318_scheme_wired(r, si as u32)) {
+        return tr_put_error(dst, w0, tr_id_raw(msg), TR_INVALID_PARAMS, "Unknown scheme");
+    }
+    const k : usize = (l318_colon(uri) + 1) as usize;
+    const n : usize = l318_render(r, si as u32, uri[k .. uri.len], scratch);
+    if (n == L318_FAIL) { return tr_put_error(dst, w0, tr_id_raw(msg), TR_REQUEST_FAILED, "No such document"); }
+    if (n > scratch.len) { return tr_put_error(dst, w0, tr_id_raw(msg), TR_REQUEST_FAILED, "Document too large"); }
+    const body : []const u8 = scratch[0 .. n];
+    served318_note(sv, uri, body);
+    var w : usize = jw_str(dst, w0, "{\"jsonrpc\":\"2.0\",\"id\":");
+    w = jw_str(dst, w, tr_id_raw(msg));
+    w = jw_str(dst, w, ",\"result\":{\"text\":");
+    w = jw_string(dst, w, body);
+    w = jw_str(dst, w, "}}");
+    if (!jw_ok(dst, w)) { return tr_put_error(dst, w0, tr_id_raw(msg), TR_INTERNAL_ERROR, "Output buffer too small"); }
+    return w;
+}
+
+/// The server-to-client request workspace/textDocumentContent/refresh {"uri":U} (integer id). L318_FAIL when
+/// the feature is off, the uri is empty, over 256 bytes, has a control byte or belongs to no wired scheme.
+pub fn l318_put_refresh(dst: []u8, w0: usize, id: i64, uri: []const u8, c: Client318, wd: Wired318, r: Renderers318) -> usize {
+    if (!l318_feature_on(c, wd, F318_CONTENT)) { return L318_FAIL; }
+    if (uri.len == 0 or uri.len > (SERVED318_URI_CAP as usize)) { return L318_FAIL; }
+    var k : usize = 0;
+    while (k < uri.len) {
+        if (uri[k] < 32) { return L318_FAIL; }
+        k += 1;
+    }
+    const si : i32 = l318_uri_scheme(uri);
+    if (si < 0 or !l318_scheme_wired(r, si as u32)) { return L318_FAIL; }
+    var pb : [1024]u8 = undefined;
+    var p : usize = jw_str(pb[0 .. 1024], 0, "{\"uri\":");
+    p = jw_string(pb[0 .. 1024], p, uri);
+    p = jw_byte(pb[0 .. 1024], p, 125);
+    return tr_put_request(dst, w0, id, "workspace/textDocumentContent/refresh", jw_slice(pb[0 .. 1024], p));
+}
+
+// ============================================================================
+// Test scaffolding (pure helpers over buffers the tests own; prefix t318_)
+// ============================================================================
+
+fn t318_same(dst: []u8, n: usize, want: []const u8) -> bool {
+    if (n == L318_FAIL) { return false; }
+    if (n != want.len) { return false; }
+    return std.mem.eql(u8, dst[0 .. n], want);
+}
+
+fn t318_find(dst: []u8, n: usize, needle: []const u8, from: usize) -> i64 {
+    var p : usize = from;
+    while (p + needle.len <= n) {
+        if (std.mem.eql(u8, dst[p .. (p + needle.len)], needle)) { return p as i64; }
+        p += 1;
+    }
+    return -1;
+}
+
+fn t318_has(dst: []u8, n: usize, needle: []const u8) -> bool {
+    return t318_find(dst, n, needle, 0) >= 0;
+}
+
+fn t318_count(dst: []u8, n: usize, needle: []const u8) -> u32 {
+    var c : u32 = 0;
+    var p : usize = 0;
+    var f : i64 = t318_find(dst, n, needle, 0);
+    while (f >= 0) {
+        c += 1;
+        p = (f as usize) + needle.len;
+        f = t318_find(dst, n, needle, p);
+    }
+    return c;
+}
+
+fn t318_full() -> Client318 {
+    return Client318{ .inline_completion = true, .inline_dynamic = false, .content = true, .content_dynamic = false, .snippet_edits = true, .doc_changes = true, .llm_tag = true };
+}
+
+fn t318_old() -> Client318 {
+    return Client318{ .inline_completion = false, .inline_dynamic = false, .content = false, .content_dynamic = false, .snippet_edits = false, .doc_changes = false, .llm_tag = false };
+}
+
+fn t318_wired_all() -> Wired318 {
+    return Wired318{ .inline_ok = true, .content_ok = true, .snippet_ok = true };
+}
+
+fn t318_render_gen(path: []const u8, dst: []u8) -> usize {
+    if (std.mem.eql(u8, path, "/verilog/specs/numeric/gf.v")) { return jw_str(dst, 0, "module gf;\x0aendmodule\x0a"); }
+    if (std.mem.eql(u8, path, "/big")) { return jw_str(dst, 0, "0123456789abcdef0123456789abcdef"); }
+    if (std.mem.eql(u8, path, "/quote")) { return jw_str(dst, 0, "say \"hi\"\x09\\"); }
+    if (std.mem.eql(u8, path, "/long")) { return jw_str(dst, 0, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"); }
+    return L318_FAIL;
+}
+
+fn t318_render_gen2(path: []const u8, dst: []u8) -> usize {
+    if (std.mem.eql(u8, path, "/verilog/specs/numeric/gf.v")) { return jw_str(dst, 0, "module gf2;\x0aendmodule\x0a"); }
+    return L318_FAIL;
+}
+
+fn t318_render_ir(path: []const u8, dst: []u8) -> usize {
+    if (std.mem.eql(u8, path, "/ir/a")) { return jw_str(dst, 0, "ir a"); }
+    return L318_FAIL;
+}
+
+fn t318_rends() -> Renderers318 {
+    return Renderers318{ .generated = &t318_render_gen, .ir = &t318_render_ir };
+}
+
+fn t318_model_x(prefix: []const u8, dst: []u8) -> usize {
+    dst[0] = 120;
+    return 1;
+}
+
+fn t318_model_dollar(prefix: []const u8, dst: []u8) -> usize {
+    return jw_str(dst, 0, "a$1b");
+}
+
+fn t318_model_len(prefix: []const u8, dst: []u8) -> usize {
+    dst[0] = (48 + prefix.len) as u8;
+    return 1;
+}
+
+fn t318_model_test(prefix: []const u8, dst: []u8) -> usize {
+    return jw_str(dst, 0, "test model");
+}
+
+fn t318_open(s: *DocStore, text: []const u8) -> u32 {
+    docs_reset(s);
+    return doc_open(s, "file:///a.t27", "t27", 1, text);
+}
+
+fn t318_inline_req(dst: []u8, uri: []const u8, line: u64, ch: u64, trigger: u64, sel_raw: []const u8) -> usize {
+    var w : usize = jw_str(dst, 0, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/inlineCompletion\",\"params\":{\"textDocument\":{\"uri\":");
+    w = jw_string(dst, w, uri);
+    w = jw_str(dst, w, "},\"position\":{\"line\":");
+    w = jw_uint(dst, w, line);
+    w = jw_str(dst, w, ",\"character\":");
+    w = jw_uint(dst, w, ch);
+    w = jw_str(dst, w, "},\"context\":{\"triggerKind\":");
+    w = jw_uint(dst, w, trigger);
+    if (sel_raw.len > 0) {
+        w = jw_str(dst, w, ",\"selectedCompletionInfo\":");
+        w = jw_str(dst, w, sel_raw);
+    }
+    return jw_str(dst, w, "}}}");
+}
+
+fn t318_call(s: *DocStore, line: u64, ch: u64, trigger: u64, sel_raw: []const u8, src: Sources318, model: ModelPlug318, out: []u8) -> usize {
+    var rq : [1024]u8 = undefined;
+    const n : usize = t318_inline_req(rq[0 .. 1024], "file:///a.t27", line, ch, trigger, sel_raw);
+    return l318_inline_response(s, jw_slice(rq[0 .. 1024], n), t318_full(), t318_wired_all(), src, model, out, 0);
+}
+
+fn t318_content(msg: []const u8, c: Client318, wd: Wired318, r: Renderers318, sv: *Served318, out: []u8) -> usize {
+    var scratch : [64]u8 = undefined;
+    return l318_content_request(msg, c, wd, r, sv, scratch[0 .. 64], out, 0);
+}
+
+// ============================================================================
+// Tests: the client, the wiring and the capability object (FR-005)
+// ============================================================================
+
+test client_reads_the_full_318_announcement {
+    const m : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"textDocument\":{\"inlineCompletion\":{\"dynamicRegistration\":true},\"codeAction\":{\"tagSupport\":{\"valueSet\":[1]}}},\"workspace\":{\"textDocumentContent\":{},\"workspaceEdit\":{\"documentChanges\":true,\"snippetEditSupport\":true}}}}}";
+    const c : Client318 = l318_client_from_msg(m);
+    assert(c.inline_completion);
+    assert(c.inline_dynamic);
+    assert(c.content);
+    assert(!c.content_dynamic);
+    assert(c.snippet_edits);
+    assert(c.doc_changes);
+    assert(c.llm_tag);
+}
+
+test client_317_announces_none_of_the_three {
+    const m : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"textDocument\":{\"completion\":{\"dynamicRegistration\":true},\"codeAction\":{\"tagSupport\":{\"valueSet\":[]}}},\"workspace\":{\"workspaceEdit\":{\"documentChanges\":true}}}}}";
+    const c : Client318 = l318_client_from_msg(m);
+    assert(!c.inline_completion);
+    assert(!c.inline_dynamic);
+    assert(!c.content);
+    assert(!c.snippet_edits);
+    assert(c.doc_changes);
+    assert(!c.llm_tag);
+}
+
+test client_junk_shapes_announce_nothing {
+    const a : []const u8 = "{\"params\":{\"capabilities\":{\"textDocument\":{\"inlineCompletion\":true},\"workspace\":{\"textDocumentContent\":[],\"workspaceEdit\":{\"snippetEditSupport\":\"yes\"}}}}}";
+    const ca : Client318 = l318_client_from_msg(a);
+    assert(!ca.inline_completion);
+    assert(!ca.content);
+    assert(!ca.snippet_edits);
+    const b : []const u8 = "{\"params\":{\"capabilities\":{\"textDocument\":{\"codeAction\":{\"tagSupport\":{\"valueSet\":[2,3,\"1\"]}}}}}}";
+    assert(!l318_client_from_msg(b).llm_tag);
+    const d : []const u8 = "{\"params\":{}}";
+    const cd : Client318 = l318_client_from_msg(d);
+    assert(!cd.inline_completion);
+    assert(!cd.doc_changes);
+    const e : []const u8 = "not json at all";
+    assert(!l318_client_from_msg(e).content);
+}
+
+test feature_is_on_only_when_wired_and_announced {
+    const none : Wired318 = Wired318{ .inline_ok = false, .content_ok = false, .snippet_ok = false };
+    const all : Wired318 = t318_wired_all();
+    var f : u32 = 0;
+    while (f < 3) {
+        assert(l318_feature_on(t318_full(), all, f));
+        assert(!l318_feature_on(t318_full(), none, f));
+        assert(!l318_feature_on(t318_old(), all, f));
+        assert(!l318_feature_on(t318_old(), none, f));
+        f += 1;
+    }
+    assert(!l318_feature_on(t318_full(), all, 3));
+    const only_inline : Wired318 = Wired318{ .inline_ok = true, .content_ok = false, .snippet_ok = false };
+    assert(l318_feature_on(t318_full(), only_inline, F318_INLINE));
+    assert(!l318_feature_on(t318_full(), only_inline, F318_CONTENT));
+    assert(!l318_feature_on(t318_full(), only_inline, F318_SNIPPET));
+}
+
+test wiring_derives_the_content_flag_from_the_renderers {
+    const w0 : Wired318 = l318_wired(true, l318_renderers_none(), true);
+    assert(w0.inline_ok);
+    assert(!w0.content_ok);
+    assert(w0.snippet_ok);
+    const w1 : Wired318 = l318_wired(false, t318_rends(), false);
+    assert(!w1.inline_ok);
+    assert(w1.content_ok);
+    assert(!w1.snippet_ok);
+    const half : Renderers318 = Renderers318{ .generated = &render318_none, .ir = &t318_render_ir };
+    assert(l318_wired(true, half, true).content_ok);
+    assert(l318_wired_scheme_count(half) == 1);
+    assert(l318_wired_scheme_count(t318_rends()) == 2);
+    assert(l318_wired_scheme_count(l318_renderers_none()) == 0);
+}
+
+test a_317_client_gets_no_318_key_in_the_capability_object {
+    var out : [512]u8 = undefined;
+    const n : usize = l318_put_capabilities(out[0 .. 512], 7, t318_old(), t318_wired_all(), t318_rends(), false);
+    assert(n == 7);
+    const m : usize = l318_put_capabilities(out[0 .. 512], 0, t318_old(), t318_wired_all(), t318_rends(), true);
+    assert(m == 0);
+    // even with every flag but the announcement, no 3.18-only key appears
+    var c : Client318 = t318_old();
+    c.doc_changes = true;
+    const k : usize = l318_put_capabilities(out[0 .. 512], 0, c, t318_wired_all(), t318_rends(), false);
+    assert(k == 0);
+    assert(!t318_has(out[0 .. 512], 40, "inlineCompletion"));
+    assert(!t318_has(out[0 .. 512], 40, "textDocumentContent"));
+    assert(!t318_has(out[0 .. 512], 40, "snippet"));
+}
+
+test capabilities_of_a_318_client_are_the_static_members {
+    var out : [512]u8 = undefined;
+    const n : usize = l318_put_capabilities(out[0 .. 512], 0, t318_full(), t318_wired_all(), t318_rends(), false);
+    assert(t318_same(out[0 .. 512], n, "\"inlineCompletionProvider\":true,\"workspace\":{\"textDocumentContent\":{\"schemes\":[\"t27-generated\",\"t27-ir\"]}}"));
+}
+
+test capabilities_advertise_only_wired_schemes {
+    var out : [512]u8 = undefined;
+    const half : Renderers318 = Renderers318{ .generated = &render318_none, .ir = &t318_render_ir };
+    const n : usize = l318_put_capabilities(out[0 .. 512], 0, t318_full(), l318_wired(true, half, true), half, false);
+    assert(t318_same(out[0 .. 512], n, "\"inlineCompletionProvider\":true,\"workspace\":{\"textDocumentContent\":{\"schemes\":[\"t27-ir\"]}}"));
+    const m : usize = l318_put_workspace_member(out[0 .. 512], 0, half);
+    assert(t318_same(out[0 .. 512], m, "\"textDocumentContent\":{\"schemes\":[\"t27-ir\"]}"));
+    assert(l318_put_workspace_member(out[0 .. 512], 5, l318_renderers_none()) == 5);
+}
+
+test announced_but_not_wired_is_not_advertised {
+    var out : [512]u8 = undefined;
+    const none : Wired318 = Wired318{ .inline_ok = false, .content_ok = false, .snippet_ok = false };
+    assert(l318_put_capabilities(out[0 .. 512], 0, t318_full(), none, l318_renderers_none(), false) == 0);
+    // content announced and wired, inline not wired: only the workspace member
+    const w : Wired318 = Wired318{ .inline_ok = false, .content_ok = true, .snippet_ok = false };
+    const n : usize = l318_put_capabilities(out[0 .. 512], 0, t318_full(), w, t318_rends(), false);
+    assert(t318_same(out[0 .. 512], n, "\"workspace\":{\"textDocumentContent\":{\"schemes\":[\"t27-generated\",\"t27-ir\"]}}"));
+    // inline wired, no renderer: only the provider
+    const w2 : Wired318 = l318_wired(true, l318_renderers_none(), true);
+    const k : usize = l318_put_capabilities(out[0 .. 512], 0, t318_full(), w2, l318_renderers_none(), false);
+    assert(t318_same(out[0 .. 512], k, "\"inlineCompletionProvider\":true"));
+}
+
+test dynamic_registration_replaces_the_static_member {
+    var out : [768]u8 = undefined;
+    var c : Client318 = t318_full();
+    c.inline_dynamic = true;
+    c.content_dynamic = true;
+    // prefer dynamic: nothing static for either feature
+    assert(l318_put_capabilities(out[0 .. 768], 0, c, t318_wired_all(), t318_rends(), true) == 0);
+    const n : usize = l318_put_register(out[0 .. 768], 0, 7, c, t318_wired_all(), t318_rends());
+    assert(t318_same(out[0 .. 768], n, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"t27-reg-318-inline\",\"method\":\"textDocument/inlineCompletion\",\"registerOptions\":{\"documentSelector\":null}},{\"id\":\"t27-reg-318-content\",\"method\":\"workspace/textDocumentContent\",\"registerOptions\":{\"schemes\":[\"t27-generated\",\"t27-ir\"]}}]}}"));
+    // only the content feature dynamic
+    c.inline_dynamic = false;
+    const m : usize = l318_put_register(out[0 .. 768], 0, 8, c, t318_wired_all(), t318_rends());
+    assert(t318_has(out[0 .. 768], m, "t27-reg-318-content"));
+    assert(!t318_has(out[0 .. 768], m, "t27-reg-318-inline"));
+    const k : usize = l318_put_capabilities(out[0 .. 768], 0, c, t318_wired_all(), t318_rends(), true);
+    assert(t318_same(out[0 .. 768], k, "\"inlineCompletionProvider\":true"));
+}
+
+test nothing_to_register_for_static_or_old_clients {
+    var out : [768]u8 = undefined;
+    assert(l318_put_register(out[0 .. 768], 0, 1, t318_full(), t318_wired_all(), t318_rends()) == L318_FAIL);
+    assert(l318_put_register(out[0 .. 768], 0, 1, t318_old(), t318_wired_all(), t318_rends()) == L318_FAIL);
+    var c : Client318 = t318_full();
+    c.inline_dynamic = true;
+    assert(l318_put_register(out[0 .. 768], 0, 1, c, Wired318{ .inline_ok = false, .content_ok = true, .snippet_ok = true }, t318_rends()) == L318_FAIL);
+}
+
+// ============================================================================
+// Tests: the snippet scanner
+// ============================================================================
+
+test snippet_check_tells_good_from_bad {
+    assert(snip_check("test ${1:name} {\x0a    ${0}\x0a}") == SNIP318_OK);
+    assert(snip_check("plain $ text") == SNIP318_OK);
+    assert(snip_check("\\$1 and \\}") == SNIP318_OK);
+    assert(snip_check("a${1:b") == SNIP318_UNTERMINATED);
+    assert(snip_check("${1|a,b") == SNIP318_UNTERMINATED);
+    assert(snip_check("${x") == SNIP318_UNTERMINATED);
+    assert(snip_check("tail ${") == SNIP318_UNTERMINATED);
+    assert(snip_check("$0 and $0") == SNIP318_MULTI_FINAL);
+    assert(snip_check("") == SNIP318_EMPTY);
+    assert(snip_check("${}") == SNIP318_SYNTAX);
+    assert(snip_check("${1+}") == SNIP318_SYNTAX);
+    assert(snip_check("${name+x}") == SNIP318_SYNTAX);
+}
+
+test snippet_counts_stops_finals_and_rich_ones {
+    const s : []const u8 = "test ${1:name} {\x0a    ${0}\x0a}";
+    assert(snip_stop_count(s) == 2);
+    assert(snip_final_count(s) == 1);
+    assert(snip_rich_count(s) == 1);
+    assert(snip_stop_count("fn ${1:a}(${2}) ${3|x,y|} $0") == 4);
+    assert(snip_rich_count("fn ${1:a}(${2}) ${3|x,y|} $0") == 2);
+    assert(snip_stop_count("no stops \\$1") == 0);
+    assert(snip_stop_count("$name ${var:d}") == 0);
+}
+
+test snippet_renders_to_plain_text {
+    var out : [64]u8 = undefined;
+    const a : usize = snip_render(out[0 .. 64], 0, "foo(${1:x}, ${2|a,b,c|})$0");
+    assert(t318_same(out[0 .. 64], a, "foo(x, a)"));
+    const b : usize = snip_render(out[0 .. 64], 0, "${1:a ${2:b}} end");
+    assert(t318_same(out[0 .. 64], b, "a b end"));
+    const c : usize = snip_render(out[0 .. 64], 0, "\\${1\\}");
+    assert(t318_same(out[0 .. 64], c, "${1}"));
+    const d : usize = snip_render(out[0 .. 64], 0, "$name ${var:dflt} x");
+    assert(t318_same(out[0 .. 64], d, " dflt x"));
+    const e : usize = snip_render(out[0 .. 64], 0, "$$1.");
+    assert(t318_same(out[0 .. 64], e, "$."));
+    const f : usize = snip_render(out[0 .. 64], 3, "ab");
+    assert(f == 5);
+    assert(snip_plain_len("foo(${1:x})$0") == 6);
+}
+
+test snippet_cursor_is_the_plain_offset_of_the_final_tabstop {
+    assert(snip_cursor_offset("foo(${1:x})$0") == 6);
+    assert(snip_cursor_offset("foo ${0} bar") == 4);
+    assert(snip_cursor_offset("$0abc") == 0);
+    assert(snip_cursor_offset("a${1:b}") == -1);
+    assert(snip_cursor_offset("a${1:b") == -1);
+}
+
+test snippet_escape_round_trips {
+    var e : [64]u8 = undefined;
+    var p : [64]u8 = undefined;
+    const raw : []const u8 = "a$b}c\\d $1 ${x}";
+    const n : usize = snip_escape(e[0 .. 64], 0, raw);
+    assert(n == raw.len + 6);
+    assert(t318_same(e[0 .. 64], snip_escape(e[0 .. 64], 0, "a$b}c\\d"), "a\\$b\\}c\\\\d"));
+    const body : []const u8 = e[0 .. n];
+    assert(snip_check(body) == SNIP318_OK);
+    assert(snip_stop_count(body) == 0);
+    const m : usize = snip_render(p[0 .. 64], 0, body);
+    assert(t318_same(p[0 .. 64], m, raw));
+}
+
+// ============================================================================
+// Tests: snippet_or_plain_edit and the edit writers (FR-003)
+// ============================================================================
+
+fn t318_edit(text: []const u8) -> L318Edit {
+    return L318Edit{ .range = Range{ .start = Position{ .line = 1, .character = 2 }, .end = Position{ .line = 1, .character = 5 } }, .text = text };
+}
+
+test the_decision_is_made_once_for_every_edit {
+    const e : L318Edit = t318_edit("foo(${1:x})$0");
+    assert(snippet_or_plain_edit(e, t318_full(), t318_wired_all()) == SE318_SNIPPET);
+    assert(snippet_or_plain_edit(t318_edit("just text"), t318_full(), t318_wired_all()) == SE318_PLAIN);
+    assert(snippet_or_plain_edit(t318_edit("\\$1"), t318_full(), t318_wired_all()) == SE318_PLAIN);
+    assert(snippet_or_plain_edit(t318_edit("$0"), t318_full(), t318_wired_all()) == SE318_SNIPPET);
+}
+
+test a_317_client_gets_a_plain_edit {
+    const e : L318Edit = t318_edit("foo(${1:x})$0");
+    assert(snippet_or_plain_edit(e, t318_old(), t318_wired_all()) == SE318_PLAIN);
+    // snippetEditSupport without documentChanges: still plain (a SnippetTextEdit needs TextDocumentEdit)
+    var c : Client318 = t318_full();
+    c.doc_changes = false;
+    assert(snippet_or_plain_edit(e, c, t318_wired_all()) == SE318_PLAIN);
+    // documentChanges without snippetEditSupport
+    var d : Client318 = t318_full();
+    d.snippet_edits = false;
+    assert(snippet_or_plain_edit(e, d, t318_wired_all()) == SE318_PLAIN);
+    // the module not wired
+    const nw : Wired318 = Wired318{ .inline_ok = true, .content_ok = true, .snippet_ok = false };
+    assert(snippet_or_plain_edit(e, t318_full(), nw) == SE318_PLAIN);
+}
+
+test a_malformed_snippet_is_refused_for_every_client {
+    assert(snippet_or_plain_edit(t318_edit("${1:"), t318_full(), t318_wired_all()) == SE318_INVALID);
+    assert(snippet_or_plain_edit(t318_edit("${1:"), t318_old(), t318_wired_all()) == SE318_INVALID);
+    assert(snippet_or_plain_edit(t318_edit(""), t318_full(), t318_wired_all()) == SE318_INVALID);
+    assert(snippet_or_plain_edit(t318_edit("$0$0"), t318_full(), t318_wired_all()) == SE318_INVALID);
+    var out : [256]u8 = undefined;
+    assert(l318_put_edit_for(out[0 .. 256], 0, t318_edit("${1:"), t318_full(), t318_wired_all()) == L318_FAIL);
+}
+
+test a_snippet_edit_is_written_as_a_snippet_text_edit {
+    var out : [256]u8 = undefined;
+    const n : usize = l318_put_edit_for(out[0 .. 256], 0, t318_edit("foo(${1:x})$0"), t318_full(), t318_wired_all());
+    assert(t318_same(out[0 .. 256], n, "{\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":5}},\"snippet\":{\"kind\":\"snippet\",\"value\":\"foo(${1:x})$0\"}}"));
+}
+
+test the_same_edit_is_a_plain_text_edit_for_a_317_client {
+    var out : [256]u8 = undefined;
+    const n : usize = l318_put_edit_for(out[0 .. 256], 0, t318_edit("foo(${1:x})$0"), t318_old(), t318_wired_all());
+    assert(t318_same(out[0 .. 256], n, "{\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":5}},\"newText\":\"foo(x)\"}"));
+    assert(!t318_has(out[0 .. 256], n, "snippet"));
+    assert(!t318_has(out[0 .. 256], n, "$"));
+}
+
+test a_workspace_edit_for_a_318_client_uses_document_changes_and_a_snippet {
+    var out : [512]u8 = undefined;
+    var es : [2]L318Edit = undefined;
+    es[0] = t318_edit("foo(${1:x})$0");
+    es[1] = t318_edit("bar");
+    const n : usize = l318_put_workspace_edit(out[0 .. 512], 0, "file:///a.t27", 3, es[0 .. 2], t318_full(), t318_wired_all());
+    assert(t318_same(out[0 .. 512], n, "{\"documentChanges\":[{\"textDocument\":{\"uri\":\"file:///a.t27\",\"version\":3},\"edits\":[{\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":5}},\"snippet\":{\"kind\":\"snippet\",\"value\":\"foo(${1:x})$0\"}},{\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":5}},\"newText\":\"bar\"}]}]}"));
+    const m : usize = l318_put_workspace_edit(out[0 .. 512], 0, "file:///a.t27", -1, es[0 .. 1], t318_full(), t318_wired_all());
+    assert(t318_has(out[0 .. 512], m, "\"version\":null"));
+}
+
+test a_workspace_edit_for_a_317_client_is_plain_changes {
+    var out : [512]u8 = undefined;
+    var es : [1]L318Edit = undefined;
+    es[0] = t318_edit("foo(${1:x})$0");
+    const n : usize = l318_put_workspace_edit(out[0 .. 512], 0, "file:///a.t27", 3, es[0 .. 1], t318_old(), t318_wired_all());
+    assert(t318_same(out[0 .. 512], n, "{\"changes\":{\"file:///a.t27\":[{\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":5}},\"newText\":\"foo(x)\"}]}}"));
+    assert(!t318_has(out[0 .. 512], n, "documentChanges"));
+    assert(!t318_has(out[0 .. 512], n, "snippet"));
+    // documentChanges but no snippet support: TextDocumentEdit with a plain TextEdit
+    var c : Client318 = t318_old();
+    c.doc_changes = true;
+    const m : usize = l318_put_workspace_edit(out[0 .. 512], 0, "file:///a.t27", 3, es[0 .. 1], c, t318_wired_all());
+    assert(t318_has(out[0 .. 512], m, "\"documentChanges\""));
+    assert(t318_has(out[0 .. 512], m, "\"newText\":\"foo(x)\""));
+    assert(!t318_has(out[0 .. 512], m, "\"snippet\""));
+}
+
+test a_workspace_edit_with_a_bad_snippet_is_refused {
+    var out : [512]u8 = undefined;
+    var es : [2]L318Edit = undefined;
+    es[0] = t318_edit("fine");
+    es[1] = t318_edit("${1:");
+    assert(l318_put_workspace_edit(out[0 .. 512], 0, "file:///a.t27", 1, es[0 .. 2], t318_full(), t318_wired_all()) == L318_FAIL);
+}
+
+test edit_writers_measure_when_the_buffer_is_short {
+    var big : [512]u8 = undefined;
+    var small : [16]u8 = undefined;
+    const need : usize = l318_put_edit_for(big[0 .. 512], 0, t318_edit("foo(${1:x})$0"), t318_full(), t318_wired_all());
+    const got : usize = l318_put_edit_for(small[0 .. 16], 0, t318_edit("foo(${1:x})$0"), t318_full(), t318_wired_all());
+    assert(need == got);
+    assert(jw_ok(big[0 .. 512], need));
+    assert(!jw_ok(small[0 .. 16], got));
+}
+
+test the_llm_tag_is_written_only_for_a_model_action_on_a_tagging_client {
+    var out : [64]u8 = undefined;
+    const n : usize = l318_put_code_action_tags(out[0 .. 64], 0, t318_full(), true);
+    assert(t318_same(out[0 .. 64], n, "\"tags\":[1]"));
+    assert(l318_put_code_action_tags(out[0 .. 64], 3, t318_full(), false) == 3);
+    assert(l318_put_code_action_tags(out[0 .. 64], 3, t318_old(), true) == 3);
+    var c : Client318 = t318_full();
+    c.llm_tag = false;
+    assert(l318_put_code_action_tags(out[0 .. 64], 3, c, true) == 3);
+}
+
+// ============================================================================
+// Tests: inline completion (FR-001)
+// ============================================================================
+
+test typing_test_at_line_start_gives_one_snippet_item {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "test") == DOC_OK);
+    var out : [2048]u8 = undefined;
+    const n : usize = t318_call(&s, 0, 4, 2, "", l318_sources_default(), l318_model_default(), out[0 .. 2048]);
+    assert(t318_same(out[0 .. 2048], n, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"items\":[{\"insertText\":{\"kind\":\"snippet\",\"value\":\"test ${1:name} {\\n    ${0}\\n}\"},\"filterText\":\"test\",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":4}}}]}}"));
+}
+
+test a_partial_word_matches_by_prefix {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "  st") == DOC_OK);
+    var out : [2048]u8 = undefined;
+    const n : usize = t318_call(&s, 0, 4, 2, "", l318_sources_default(), l318_model_default(), out[0 .. 2048]);
+    assert(t318_count(out[0 .. 2048], n, "\"insertText\"") == 1);
+    assert(t318_has(out[0 .. 2048], n, "struct ${1:Name}"));
+    assert(t318_has(out[0 .. 2048], n, "\"filterText\":\"st\""));
+    assert(t318_has(out[0 .. 2048], n, "\"start\":{\"line\":0,\"character\":2},\"end\":{\"line\":0,\"character\":4}"));
+}
+
+test an_invoked_request_with_an_empty_word_lists_every_snippet {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "") == DOC_OK);
+    var out : [4096]u8 = undefined;
+    const n : usize = t318_call(&s, 0, 0, 1, "", l318_sources_default(), l318_model_default(), out[0 .. 4096]);
+    assert(t318_count(out[0 .. 4096], n, "\"insertText\"") == 7);
+    assert(!t318_has(out[0 .. 4096], n, "\"filterText\""));
+    // an Automatic request with an empty word is silent
+    const m : usize = t318_call(&s, 0, 0, 2, "", l318_sources_default(), l318_model_default(), out[0 .. 4096]);
+    assert(t318_same(out[0 .. 4096], m, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"items\":[]}}"));
+}
+
+test no_snippet_is_offered_inside_a_line {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "x = test") == DOC_OK);
+    var out : [2048]u8 = undefined;
+    const n : usize = t318_call(&s, 0, 8, 2, "", l318_sources_default(), l318_model_default(), out[0 .. 2048]);
+    assert(t318_same(out[0 .. 2048], n, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"items\":[]}}"));
+    const m : usize = t318_call(&s, 0, 8, 1, "", l318_sources_default(), l318_model_default(), out[0 .. 2048]);
+    assert(t318_count(out[0 .. 2048], m, "\"insertText\"") == 0);
+}
+
+test a_word_that_matches_no_keyword_gives_no_item {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "zebra") == DOC_OK);
+    var out : [2048]u8 = undefined;
+    const n : usize = t318_call(&s, 0, 5, 2, "", l318_sources_default(), l318_model_default(), out[0 .. 2048]);
+    assert(t318_same(out[0 .. 2048], n, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"items\":[]}}"));
+}
+
+test a_selected_completion_keeps_the_items_that_extend_it {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "te") == DOC_OK);
+    var out : [2048]u8 = undefined;
+    const sel : []const u8 = "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":2}},\"text\":\"test\"}";
+    const n : usize = t318_call(&s, 0, 2, 1, sel, l318_sources_default(), l318_model_default(), out[0 .. 2048]);
+    assert(t318_same(out[0 .. 2048], n, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"items\":[{\"insertText\":{\"kind\":\"snippet\",\"value\":\"test ${1:name} {\\n    ${0}\\n}\"},\"filterText\":\"te\",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":2}}}]}}"));
+}
+
+test a_selected_completion_drops_the_items_that_do_not_extend_it {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "te") == DOC_OK);
+    var out : [2048]u8 = undefined;
+    const sel : []const u8 = "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":2}},\"text\":\"tests\"}";
+    const n : usize = t318_call(&s, 0, 2, 1, sel, l318_sources_default(), l318_model_default(), out[0 .. 2048]);
+    assert(t318_same(out[0 .. 2048], n, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"items\":[]}}"));
+    // a selected text with an escape is decoded before the comparison
+    const sel2 : []const u8 = "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":2}},\"text\":\"t\\u0065st\"}";
+    const m : usize = t318_call(&s, 0, 2, 1, sel2, l318_sources_default(), l318_model_default(), out[0 .. 2048]);
+    assert(t318_count(out[0 .. 2048], m, "\"insertText\"") == 1);
+}
+
+test the_next_item_template_follows_a_use_line {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "use lsp::transport::jw_str;\x0au") == DOC_OK);
+    var out : [2048]u8 = undefined;
+    var src : Sources318 = l318_sources_default();
+    src.snippet = false;
+    const n : usize = t318_call(&s, 1, 1, 2, "", src, l318_model_default(), out[0 .. 2048]);
+    assert(t318_same(out[0 .. 2048], n, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"items\":[{\"insertText\":{\"kind\":\"snippet\",\"value\":\"use lsp::transport::${1:Item};${0}\"},\"filterText\":\"u\",\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":1}}}]}}"));
+    // both deterministic sources: the table entry first, then the template
+    const m : usize = t318_call(&s, 1, 1, 2, "", l318_sources_default(), l318_model_default(), out[0 .. 2048]);
+    assert(t318_count(out[0 .. 2048], m, "\"insertText\"") == 2);
+    assert(t318_find(out[0 .. 2048], m, "use ${1:module}", 0) < t318_find(out[0 .. 2048], m, "lsp::transport::", 0));
+}
+
+test no_template_without_a_use_line_before {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "const A : u32 = 1;\x0au") == DOC_OK);
+    var out : [2048]u8 = undefined;
+    var src : Sources318 = l318_sources_default();
+    src.snippet = false;
+    const n : usize = t318_call(&s, 1, 1, 2, "", src, l318_model_default(), out[0 .. 2048]);
+    assert(t318_same(out[0 .. 2048], n, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"items\":[]}}"));
+    // a use line without a path separator gives no template either
+    assert(t318_open(&s, "use a;\x0au") == DOC_OK);
+    const m : usize = t318_call(&s, 1, 1, 2, "", src, l318_model_default(), out[0 .. 2048]);
+    assert(t318_count(out[0 .. 2048], m, "\"insertText\"") == 0);
+}
+
+test the_template_skips_blank_lines_and_escapes_the_path {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "  use a::b$::c;  \x0d\x0a\x0a   \x0a  us") == DOC_OK);
+    var out : [2048]u8 = undefined;
+    var src : Sources318 = l318_sources_default();
+    src.snippet = false;
+    const n : usize = t318_call(&s, 3, 4, 2, "", src, l318_model_default(), out[0 .. 2048]);
+    assert(t318_count(out[0 .. 2048], n, "\"insertText\"") == 1);
+    assert(t318_has(out[0 .. 2048], n, "\"value\":\"use a::b\\\\$::${1:Item};${0}\""));
+}
+
+test bad_inline_params_are_invalid_params {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "test") == DOC_OK);
+    var out : [512]u8 = undefined;
+    const c : Client318 = t318_full();
+    const w : Wired318 = t318_wired_all();
+    const src : Sources318 = l318_sources_default();
+    const md : ModelPlug318 = l318_model_default();
+    const e : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}";
+    // no context
+    const a : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/inlineCompletion\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.t27\"},\"position\":{\"line\":0,\"character\":4}}}";
+    assert(t318_same(out[0 .. 512], l318_inline_response(&s, a, c, w, src, md, out[0 .. 512], 0), e));
+    // trigger 3
+    const b : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/inlineCompletion\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.t27\"},\"position\":{\"line\":0,\"character\":4},\"context\":{\"triggerKind\":3}}}";
+    assert(t318_same(out[0 .. 512], l318_inline_response(&s, b, c, w, src, md, out[0 .. 512], 0), e));
+    // a negative character
+    const d : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/inlineCompletion\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.t27\"},\"position\":{\"line\":0,\"character\":-4},\"context\":{\"triggerKind\":1}}}";
+    assert(t318_same(out[0 .. 512], l318_inline_response(&s, d, c, w, src, md, out[0 .. 512], 0), e));
+    // a uri with an escape
+    const f : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/inlineCompletion\",\"params\":{\"textDocument\":{\"uri\":\"file:\\/\\/\\/a.t27\"},\"position\":{\"line\":0,\"character\":4},\"context\":{\"triggerKind\":1}}}";
+    assert(t318_same(out[0 .. 512], l318_inline_response(&s, f, c, w, src, md, out[0 .. 512], 0), e));
+    // a broken selectedCompletionInfo
+    const g : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/inlineCompletion\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.t27\"},\"position\":{\"line\":0,\"character\":4},\"context\":{\"triggerKind\":1,\"selectedCompletionInfo\":{\"text\":\"x\"}}}}";
+    assert(t318_same(out[0 .. 512], l318_inline_response(&s, g, c, w, src, md, out[0 .. 512], 0), e));
+}
+
+test an_unknown_document_is_invalid_params {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "test") == DOC_OK);
+    var rq : [512]u8 = undefined;
+    var out : [512]u8 = undefined;
+    const n : usize = t318_inline_req(rq[0 .. 512], "file:///other.t27", 0, 4, 2, "");
+    const m : usize = l318_inline_response(&s, jw_slice(rq[0 .. 512], n), t318_full(), t318_wired_all(), l318_sources_default(), l318_model_default(), out[0 .. 512], 0);
+    assert(t318_same(out[0 .. 512], m, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}"));
+}
+
+test a_317_client_cannot_call_inline_completion {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "test") == DOC_OK);
+    var rq : [512]u8 = undefined;
+    var out : [512]u8 = undefined;
+    const n : usize = t318_inline_req(rq[0 .. 512], "file:///a.t27", 0, 4, 2, "");
+    const msg : []const u8 = jw_slice(rq[0 .. 512], n);
+    const e : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}";
+    const a : usize = l318_inline_response(&s, msg, t318_old(), t318_wired_all(), l318_sources_default(), l318_model_default(), out[0 .. 512], 0);
+    assert(t318_same(out[0 .. 512], a, e));
+    // announced but the module is not wired
+    const nw : Wired318 = Wired318{ .inline_ok = false, .content_ok = true, .snippet_ok = true };
+    const b : usize = l318_inline_response(&s, msg, t318_full(), nw, l318_sources_default(), l318_model_default(), out[0 .. 512], 0);
+    assert(t318_same(out[0 .. 512], b, e));
+}
+
+test the_sources_can_be_switched_off {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "test") == DOC_OK);
+    var out : [2048]u8 = undefined;
+    const off : Sources318 = Sources318{ .snippet = false, .template = false, .model = false };
+    const n : usize = t318_call(&s, 0, 4, 2, "", off, l318_model_default(), out[0 .. 2048]);
+    assert(t318_same(out[0 .. 2048], n, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"items\":[]}}"));
+}
+
+test the_answer_does_not_fit_a_short_buffer_but_its_length_is_known {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "test") == DOC_OK);
+    var big : [2048]u8 = undefined;
+    var small : [40]u8 = undefined;
+    const need : usize = t318_call(&s, 0, 4, 2, "", l318_sources_default(), l318_model_default(), big[0 .. 2048]);
+    const got : usize = t318_call(&s, 0, 4, 2, "", l318_sources_default(), l318_model_default(), small[0 .. 40]);
+    assert(need == got);
+    assert(jw_ok(big[0 .. 2048], need));
+    assert(!jw_ok(small[0 .. 40], got));
+}
+
+// ============================================================================
+// Tests: the model plug (FR-004)
+// ============================================================================
+
+test the_model_source_is_off_by_default {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "zebra") == DOC_OK);
+    var out : [2048]u8 = undefined;
+    // the default plug under a request that even asks for the model
+    var src : Sources318 = l318_sources_default();
+    src.model = true;
+    const n : usize = t318_call(&s, 0, 5, 2, "", src, l318_model_default(), out[0 .. 2048]);
+    assert(t318_same(out[0 .. 2048], n, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"items\":[]}}"));
+    assert(!l318_model_default().enabled);
+    assert(!l318_model_wired(l318_model_default()));
+    assert(!l318_sources_default().model);
+    // a real function in a disabled plug, and an enabled plug when the caller did not ask for the model
+    const dis : ModelPlug318 = ModelPlug318{ .run = &t318_model_x, .enabled = false };
+    assert(l318_model_wired(dis));
+    const m : usize = t318_call(&s, 0, 5, 2, "", src, dis, out[0 .. 2048]);
+    assert(t318_count(out[0 .. 2048], m, "\"insertText\"") == 0);
+    const en : ModelPlug318 = ModelPlug318{ .run = &t318_model_x, .enabled = true };
+    const k : usize = t318_call(&s, 0, 5, 2, "", l318_sources_default(), en, out[0 .. 2048]);
+    assert(t318_count(out[0 .. 2048], k, "\"insertText\"") == 0);
+}
+
+test a_model_item_is_plain_text_marked_model_generated {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "zebra") == DOC_OK);
+    var out : [2048]u8 = undefined;
+    var src : Sources318 = l318_sources_default();
+    src.model = true;
+    const en : ModelPlug318 = ModelPlug318{ .run = &t318_model_x, .enabled = true };
+    const n : usize = t318_call(&s, 0, 5, 2, "", src, en, out[0 .. 2048]);
+    assert(t318_same(out[0 .. 2048], n, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"items\":[{\"insertText\":\"x\",\"range\":{\"start\":{\"line\":0,\"character\":5},\"end\":{\"line\":0,\"character\":5}},\"command\":{\"title\":\"Model-generated suggestion\",\"command\":\"t27.modelGenerated\",\"arguments\":[\"inline\"]}}]}}"));
+}
+
+test a_dollar_in_model_text_stays_plain {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "zebra") == DOC_OK);
+    var out : [2048]u8 = undefined;
+    var src : Sources318 = l318_sources_default();
+    src.model = true;
+    const en : ModelPlug318 = ModelPlug318{ .run = &t318_model_dollar, .enabled = true };
+    const n : usize = t318_call(&s, 0, 5, 2, "", src, en, out[0 .. 2048]);
+    assert(t318_has(out[0 .. 2048], n, "\"insertText\":\"a$1b\""));
+    assert(!t318_has(out[0 .. 2048], n, "\"kind\":\"snippet\""));
+}
+
+test the_model_is_shown_the_text_before_the_cursor {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "abcde\x0afg") == DOC_OK);
+    var out : [2048]u8 = undefined;
+    var src : Sources318 = l318_sources_default();
+    src.model = true;
+    const en : ModelPlug318 = ModelPlug318{ .run = &t318_model_len, .enabled = true };
+    // cursor after "abcde\nf": the prefix has 7 bytes
+    const n : usize = t318_call(&s, 1, 1, 2, "", src, en, out[0 .. 2048]);
+    assert(t318_has(out[0 .. 2048], n, "\"insertText\":\"7\""));
+    assert(t318_has(out[0 .. 2048], n, "\"start\":{\"line\":1,\"character\":1},\"end\":{\"line\":1,\"character\":1}"));
+}
+
+test model_items_come_after_the_deterministic_ones {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "test") == DOC_OK);
+    var out : [2048]u8 = undefined;
+    var src : Sources318 = l318_sources_default();
+    src.model = true;
+    const en : ModelPlug318 = ModelPlug318{ .run = &t318_model_test, .enabled = true };
+    const n : usize = t318_call(&s, 0, 4, 2, "", src, en, out[0 .. 2048]);
+    assert(t318_count(out[0 .. 2048], n, "\"insertText\"") == 2);
+    assert(t318_count(out[0 .. 2048], n, "t27.modelGenerated") == 1);
+    assert(t318_find(out[0 .. 2048], n, "\"kind\":\"snippet\"", 0) < t318_find(out[0 .. 2048], n, "t27.modelGenerated", 0));
+}
+
+test a_model_item_must_extend_the_selected_completion {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "te") == DOC_OK);
+    var out : [2048]u8 = undefined;
+    var src : Sources318 = Sources318{ .snippet = false, .template = false, .model = true };
+    const en : ModelPlug318 = ModelPlug318{ .run = &t318_model_test, .enabled = true };
+    const keep : []const u8 = "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":2}},\"text\":\"test\"}";
+    const n : usize = t318_call(&s, 0, 2, 1, keep, src, en, out[0 .. 2048]);
+    assert(t318_count(out[0 .. 2048], n, "t27.modelGenerated") == 1);
+    assert(t318_has(out[0 .. 2048], n, "\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":2}"));
+    const drop : []const u8 = "{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":2}},\"text\":\"other\"}";
+    const m : usize = t318_call(&s, 0, 2, 1, drop, src, en, out[0 .. 2048]);
+    assert(t318_count(out[0 .. 2048], m, "\"insertText\"") == 0);
+}
+
+test inline_ranges_follow_the_negotiated_encoding {
+    var s : DocStore = undefined;
+    assert(t318_open(&s, "// \xc3\xa9") == DOC_OK);
+    var out : [2048]u8 = undefined;
+    var src : Sources318 = Sources318{ .snippet = false, .template = false, .model = true };
+    const en : ModelPlug318 = ModelPlug318{ .run = &t318_model_x, .enabled = true };
+    // UTF-16 (the default): the e-acute is one unit, the cursor after it is character 4
+    const a : usize = t318_call(&s, 0, 4, 2, "", src, en, out[0 .. 2048]);
+    assert(t318_has(out[0 .. 2048], a, "\"start\":{\"line\":0,\"character\":4},\"end\":{\"line\":0,\"character\":4}"));
+    // UTF-8: two bytes, character 5
+    assert(docs_set_encoding(&s, ENC_UTF8) == 0);
+    const b : usize = t318_call(&s, 0, 5, 2, "", src, en, out[0 .. 2048]);
+    assert(t318_has(out[0 .. 2048], b, "\"start\":{\"line\":0,\"character\":5},\"end\":{\"line\":0,\"character\":5}"));
+}
+
+// ============================================================================
+// Tests: virtual documents (FR-002)
+// ============================================================================
+
+test the_scheme_table_names_the_renderer_of_each_scheme {
+    assert(l318_scheme_index("t27-generated") == 0);
+    assert(l318_scheme_index("t27-ir") == 1);
+    assert(l318_scheme_index("file") == -1);
+    assert(l318_scheme_index("") == -1);
+    assert(std.mem.eql(u8, l318_scheme_renderer_name(0), "render_generated"));
+    assert(std.mem.eql(u8, l318_scheme_renderer_name(1), "render_ir"));
+    assert(l318_uri_scheme("t27-ir:/ir/a") == 1);
+    assert(l318_uri_scheme("t27-generated:/x") == 0);
+    assert(l318_uri_scheme("file:///a.t27") == -1);
+    assert(l318_uri_scheme(":x") == -1);
+    assert(l318_uri_scheme("nocolon") == -1);
+    assert(l318_scheme_wired(t318_rends(), 0));
+    assert(!l318_scheme_wired(l318_renderers_none(), 1));
+    assert(!l318_scheme_wired(t318_rends(), 2));
+}
+
+test opening_a_generated_document_gives_its_text {
+    var sv : Served318 = undefined;
+    served318_reset(&sv);
+    var out : [512]u8 = undefined;
+    const m : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"workspace/textDocumentContent\",\"params\":{\"uri\":\"t27-generated:/verilog/specs/numeric/gf.v\"}}";
+    const n : usize = t318_content(m, t318_full(), t318_wired_all(), t318_rends(), &sv, out[0 .. 512]);
+    assert(t318_same(out[0 .. 512], n, "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"text\":\"module gf;\\nendmodule\\n\"}}"));
+    assert(served318_count(&sv) == 1);
+    assert(served318_find(&sv, "t27-generated:/verilog/specs/numeric/gf.v") == 0);
+}
+
+test the_ir_scheme_is_served_by_its_own_renderer {
+    var sv : Served318 = undefined;
+    served318_reset(&sv);
+    var out : [512]u8 = undefined;
+    const m : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":\"q1\",\"method\":\"workspace/textDocumentContent\",\"params\":{\"uri\":\"t27-ir:/ir/a\"}}";
+    const n : usize = t318_content(m, t318_full(), t318_wired_all(), t318_rends(), &sv, out[0 .. 512]);
+    assert(t318_same(out[0 .. 512], n, "{\"jsonrpc\":\"2.0\",\"id\":\"q1\",\"result\":{\"text\":\"ir a\"}}"));
+}
+
+test content_errors_are_reported_with_their_codes {
+    var sv : Served318 = undefined;
+    served318_reset(&sv);
+    var out : [512]u8 = undefined;
+    const c : Client318 = t318_full();
+    const w : Wired318 = t318_wired_all();
+    // unknown scheme
+    const a : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"workspace/textDocumentContent\",\"params\":{\"uri\":\"file:///a.t27\"}}";
+    assert(t318_same(out[0 .. 512], t318_content(a, c, w, t318_rends(), &sv, out[0 .. 512]), "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"Unknown scheme\"}}"));
+    // a known scheme nobody renders
+    const b : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"workspace/textDocumentContent\",\"params\":{\"uri\":\"t27-ir:/ir/a\"}}";
+    const half : Renderers318 = Renderers318{ .generated = &t318_render_gen, .ir = &render318_none };
+    assert(t318_same(out[0 .. 512], t318_content(b, c, w, half, &sv, out[0 .. 512]), "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"Unknown scheme\"}}"));
+    // no uri, a non-string uri, an escaped uri
+    const d : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"workspace/textDocumentContent\",\"params\":{}}";
+    assert(t318_same(out[0 .. 512], t318_content(d, c, w, t318_rends(), &sv, out[0 .. 512]), "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}"));
+    const e : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"workspace/textDocumentContent\",\"params\":{\"uri\":5}}";
+    assert(t318_same(out[0 .. 512], t318_content(e, c, w, t318_rends(), &sv, out[0 .. 512]), "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}"));
+    const f : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"workspace/textDocumentContent\",\"params\":{\"uri\":\"t27-ir:\\/ir\\/a\"}}";
+    assert(t318_same(out[0 .. 512], t318_content(f, c, w, t318_rends(), &sv, out[0 .. 512]), "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"Invalid params\"}}"));
+    // a wired scheme, no such document
+    const g : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"workspace/textDocumentContent\",\"params\":{\"uri\":\"t27-ir:/nothing\"}}";
+    assert(t318_same(out[0 .. 512], t318_content(g, c, w, t318_rends(), &sv, out[0 .. 512]), "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32803,\"message\":\"No such document\"}}"));
+    assert(served318_count(&sv) == 0);
+}
+
+test a_317_client_cannot_ask_for_a_virtual_document {
+    var sv : Served318 = undefined;
+    served318_reset(&sv);
+    var out : [512]u8 = undefined;
+    const m : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"workspace/textDocumentContent\",\"params\":{\"uri\":\"t27-generated:/verilog/specs/numeric/gf.v\"}}";
+    const e : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}";
+    assert(t318_same(out[0 .. 512], t318_content(m, t318_old(), t318_wired_all(), t318_rends(), &sv, out[0 .. 512]), e));
+    // announced, but no renderer wired
+    const nw : Wired318 = l318_wired(true, l318_renderers_none(), true);
+    assert(t318_same(out[0 .. 512], t318_content(m, t318_full(), nw, l318_renderers_none(), &sv, out[0 .. 512]), e));
+    assert(served318_count(&sv) == 0);
+}
+
+test the_served_text_is_json_escaped {
+    var sv : Served318 = undefined;
+    served318_reset(&sv);
+    var out : [512]u8 = undefined;
+    const m : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace/textDocumentContent\",\"params\":{\"uri\":\"t27-generated:/quote\"}}";
+    const n : usize = t318_content(m, t318_full(), t318_wired_all(), t318_rends(), &sv, out[0 .. 512]);
+    assert(t318_same(out[0 .. 512], n, "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"text\":\"say \\\"hi\\\"\\t\\\\\"}}"));
+}
+
+test a_text_over_the_scratch_buffer_is_too_large {
+    var sv : Served318 = undefined;
+    served318_reset(&sv);
+    var out : [512]u8 = undefined;
+    var scratch : [16]u8 = undefined;
+    const m : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"workspace/textDocumentContent\",\"params\":{\"uri\":\"t27-generated:/big\"}}";
+    const n : usize = l318_content_request(m, t318_full(), t318_wired_all(), t318_rends(), &sv, scratch[0 .. 16], out[0 .. 512], 0);
+    assert(t318_same(out[0 .. 512], n, "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32803,\"message\":\"Document too large\"}}"));
+    assert(served318_count(&sv) == 0);
+    // the same request with room
+    const k : usize = t318_content(m, t318_full(), t318_wired_all(), t318_rends(), &sv, out[0 .. 512]);
+    assert(t318_has(out[0 .. 512], k, "\"text\":\"0123456789abcdef0123456789abcdef\""));
+}
+
+test an_answer_that_does_not_fit_is_an_internal_error {
+    var sv : Served318 = undefined;
+    served318_reset(&sv);
+    var small : [100]u8 = undefined;
+    var big : [256]u8 = undefined;
+    const m : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"workspace/textDocumentContent\",\"params\":{\"uri\":\"t27-generated:/long\"}}";
+    // the answer is 109 bytes, the error 84: a buffer of 100 holds only the error
+    const k : usize = t318_content(m, t318_full(), t318_wired_all(), t318_rends(), &sv, big[0 .. 256]);
+    assert(k == 109);
+    const n : usize = t318_content(m, t318_full(), t318_wired_all(), t318_rends(), &sv, small[0 .. 100]);
+    assert(t318_same(small[0 .. 100], n, "{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32603,\"message\":\"Output buffer too small\"}}"));
+}
+
+test the_refresh_request_names_the_uri {
+    var out : [512]u8 = undefined;
+    const n : usize = l318_put_refresh(out[0 .. 512], 0, 9, "t27-generated:/verilog/specs/numeric/gf.v", t318_full(), t318_wired_all(), t318_rends());
+    assert(t318_same(out[0 .. 512], n, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"workspace/textDocumentContent/refresh\",\"params\":{\"uri\":\"t27-generated:/verilog/specs/numeric/gf.v\"}}"));
+}
+
+test the_refresh_is_not_sent_when_it_cannot_be_served {
+    var out : [512]u8 = undefined;
+    const u : []const u8 = "t27-generated:/verilog/specs/numeric/gf.v";
+    assert(l318_put_refresh(out[0 .. 512], 0, 9, u, t318_old(), t318_wired_all(), t318_rends()) == L318_FAIL);
+    assert(l318_put_refresh(out[0 .. 512], 0, 9, u, t318_full(), l318_wired(true, l318_renderers_none(), true), l318_renderers_none()) == L318_FAIL);
+    assert(l318_put_refresh(out[0 .. 512], 0, 9, "file:///a.t27", t318_full(), t318_wired_all(), t318_rends()) == L318_FAIL);
+    assert(l318_put_refresh(out[0 .. 512], 0, 9, "", t318_full(), t318_wired_all(), t318_rends()) == L318_FAIL);
+    assert(l318_put_refresh(out[0 .. 512], 0, 9, "t27-ir:/a\x0ab", t318_full(), t318_wired_all(), t318_rends()) == L318_FAIL);
+}
+
+test the_served_set_finds_the_documents_that_changed {
+    var sv : Served318 = undefined;
+    served318_reset(&sv);
+    var scratch : [64]u8 = undefined;
+    const gf : []const u8 = "t27-generated:/verilog/specs/numeric/gf.v";
+    assert(l318_next_stale(&sv, t318_rends(), scratch[0 .. 64], 0) == -1);
+    const text : []const u8 = "module gf;\x0aendmodule\x0a";
+    assert(served318_note(&sv, gf, text) == 0);
+    assert(served318_note(&sv, "t27-ir:/ir/a", "ir a") == 1);
+    assert(served318_count(&sv) == 2);
+    assert(!served318_changed(&sv, gf, text));
+    assert(served318_changed(&sv, gf, "module gf2;\x0aendmodule\x0a"));
+    assert(!served318_changed(&sv, "t27-ir:/unknown", "x"));
+    // nothing changed yet
+    assert(l318_next_stale(&sv, t318_rends(), scratch[0 .. 64], 0) == -1);
+    // the generated spec changes: only slot 0 is stale
+    const next : Renderers318 = Renderers318{ .generated = &t318_render_gen2, .ir = &t318_render_ir };
+    assert(l318_next_stale(&sv, next, scratch[0 .. 64], 0) == 0);
+    assert(l318_next_stale(&sv, next, scratch[0 .. 64], 1) == -1);
+    // serving the new text clears it
+    assert(served318_note(&sv, gf, "module gf2;\x0aendmodule\x0a") == 0);
+    assert(l318_next_stale(&sv, next, scratch[0 .. 64], 0) == -1);
+    // a document that vanished is stale too
+    assert(l318_next_stale(&sv, l318_renderers_none(), scratch[0 .. 64], 0) == 0);
+    assert(served318_forget(&sv, gf));
+    assert(!served318_forget(&sv, gf));
+    assert(served318_count(&sv) == 1);
+    assert(served318_uri(&sv, 0).len == 0);
+    assert(std.mem.eql(u8, served318_uri(&sv, 1), "t27-ir:/ir/a"));
+}
+
+test the_served_set_has_bounds {
+    var sv : Served318 = undefined;
+    served318_reset(&sv);
+    var name : [8]u8 = undefined;
+    var i : u32 = 0;
+    while (i < 16) {
+        name[0] = 120;
+        name[1] = (48 + i / 10) as u8;
+        name[2] = (48 + i % 10) as u8;
+        assert(served318_note(&sv, name[0 .. 3], "t") == i);
+        i += 1;
+    }
+    assert(served318_note(&sv, "overflow", "t") == SERVED318_NONE);
+    assert(served318_note(&sv, "", "t") == SERVED318_NONE);
+    var longu : [300]u8 = undefined;
+    var k : usize = 0;
+    while (k < 300) {
+        longu[k] = 97;
+        k += 1;
+    }
+    assert(served318_forget(&sv, name[0 .. 3]) == true);
+    assert(served318_note(&sv, longu[0 .. 300], "t") == SERVED318_NONE);
+    assert(served318_note(&sv, longu[0 .. 256], "t") == 15);
+    assert(served318_count(&sv) == 16);
+}
+
+test the_hash_tells_texts_apart {
+    assert(l318_hash("") == 2166136261);
+    assert(l318_hash("a") == 3826002220);
+    assert(l318_hash("a") != l318_hash("b"));
+    assert(l318_hash("ab") != l318_hash("ba"));
+}
