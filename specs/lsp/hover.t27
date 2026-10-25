@@ -1,0 +1,2267 @@
+// SPDX-License-Identifier: Apache-2.0
+; LspHover (L12, Trinity-S-AI-DNA/t27#12224, epic #12209): textDocument/hover and textDocument/signatureHelp.
+; Hover answers a position with MarkupContent (markdown or plaintext, as the client prefers) and the
+; range of the token under the cursor. Over a declaration it shows the signature, the `///` doc block,
+; the declared type, the size in bits and the evaluated value of a constant; over a struct it lists the
+; fields with their types and sizes, over an enum its variants, over a `use` line the target module's
+; header, over an unresolved name the diagnostic message instead of nothing. A position that is not on a
+; token answers null.
+; Signature help finds the innermost call around the cursor (the open parenthesis, the callee, the commas
+; at the call's own depth), resolves the callee to a fn of the same document and answers one signature
+; with parameter label offsets (UTF-16, only for a client that asked for them), per-parameter docs and
+; activeParameter. Trigger characters are `(` and `,`, the retrigger character is `)`.
+; Doc convention: t27 has no doc grammar, so a doc line `/// @param NAME text` documents parameter NAME,
+; and every other `///` line is the summary.
+; Values: the Snapshot of analysis.t27 holds tokens, outline and diagnostics but no evaluated value, no
+; type and no size, and t27c has no command that resolves a named constant. So this module owns NO
+; evaluator. HoverFacts is a table of facts the COMPILER printed, filled by ingest functions that read
+; compiler output the same way ingest_compiler_line does: `t27c eval` for a value, `t27c stack` for sizes
+; in bytes, `t27c inspect` for declarations and types. hv_const_expr only rewrites a constant's initializer
+; into a literal expression (each named constant replaced by its already known value) for `t27c eval` to
+; fold. Gap: gaps/hover_const_values.t27 in the lane directory.
+; Memory model: every pub function is stateless. The caller owns the Snapshot, the text, the HoverFacts and
+; every output buffer, and nothing is allocated. A result that does not fit is detected with jw_ok.
+; Positions are LSP positions: 0-based line, 0-based UTF-16 column, the unit analysis.t27 reports.
+
+module LspHover;
+
+use lsp::schema::Range;
+use lsp::analysis::Snapshot;
+use lsp::analysis::CancelToken;
+use lsp::analysis::cancel_token_init;
+use lsp::analysis::snapshot_build;
+use lsp::analysis::token_kind;
+use lsp::analysis::token_text;
+use lsp::analysis::token_range;
+use lsp::analysis::item_name;
+use lsp::analysis::use_count;
+use lsp::analysis::use_module;
+use lsp::analysis::use_name;
+use lsp::analysis::diag_count;
+use lsp::analysis::diag_message;
+use lsp::analysis::diag_range;
+use lsp::analysis::diag_severity;
+use lsp::analysis::ingest_compiler_line;
+use lsp::lsp318::l318_put_range;
+use lsp::analysis::NONE;
+use lsp::analysis::COL_EOL;
+use lsp::analysis::ST_OK;
+use lsp::analysis::ST_CANCELLED;
+use lsp::analysis::ST_TRUNCATED;
+use lsp::analysis::ING_IGNORED;
+use lsp::analysis::ING_ADDED;
+use lsp::analysis::ING_DROPPED;
+use lsp::analysis::K_IDENT;
+use lsp::analysis::K_KEYWORD;
+use lsp::analysis::K_NUMBER;
+use lsp::analysis::K_STRING;
+use lsp::analysis::K_COMMENT;
+use lsp::analysis::K_PUNCT;
+use lsp::analysis::K_OP;
+use lsp::analysis::K_LBRACE;
+use lsp::analysis::K_RBRACE;
+use lsp::analysis::K_LPAREN;
+use lsp::analysis::K_RPAREN;
+use lsp::analysis::K_LBRACKET;
+use lsp::analysis::K_RBRACKET;
+use lsp::analysis::K_SEMI;
+use lsp::analysis::KW_FN;
+use lsp::analysis::I_MODULE;
+use lsp::analysis::I_FN;
+use lsp::analysis::I_STRUCT;
+use lsp::analysis::I_ENUM;
+use lsp::analysis::I_CONST;
+use lsp::analysis::I_VAR;
+use lsp::analysis::I_FIELD;
+use lsp::analysis::I_VARIANT;
+use lsp::analysis::SEV_ERROR;
+use lsp::analysis::SEV_WARNING;
+use lsp::analysis::SEV_INFO;
+use lsp::transport::jw_byte;
+use lsp::transport::jw_str;
+use lsp::transport::jw_escaped;
+use lsp::transport::jw_string;
+use lsp::transport::jw_uint;
+use lsp::transport::jw_null;
+use lsp::transport::jw_ok;
+use lsp::transport::jw_slice;
+use lsp::transport::tr_id_raw;
+use lsp::transport::tr_param;
+use lsp::transport::tr_str_is;
+use lsp::transport::tr_put_result;
+use lsp::transport::tr_put_error_for;
+use lsp::transport::TR_INVALID_PARAMS;
+use lsp::transport::TR_INTERNAL_ERROR;
+use widgets::json_scan::root;
+use widgets::json_scan::kind;
+use widgets::json_scan::obj_get;
+use widgets::json_scan::arr_len;
+use widgets::json_scan::arr_at;
+use widgets::json_scan::is_true;
+use widgets::json_scan::num_i64;
+use widgets::json_scan::NO_SPAN;
+use widgets::json_scan::J_ARRAY;
+use widgets::json_scan::J_NUMBER;
+
+// ============================================================================
+// Capacities and enumerations
+// ============================================================================
+
+pub const HV_MAX_FACTS : u32 = 256;
+pub const HV_POOL_CAP : u32 = 8192;
+pub const HV_DECL_CAP : usize = 240;
+pub const HV_LABEL_CAP : usize = 512;
+pub const HV_MAX_PARAMS : u32 = 32;
+pub const HV_DIAGS_SHOWN : u32 = 3;
+
+/// A fact row is (kind, name) -> value text, plus a size in bits for HV_F_BITS rows.
+pub const HV_F_VALUE : u8 = 1;
+pub const HV_F_BITS : u8 = 2;
+pub const HV_F_TYPE : u8 = 3;
+pub const HV_F_DECL : u8 = 4;
+/// The header of a module a use line names: name = the module path, value = its header text.
+pub const HV_F_HDR : u8 = 5;
+
+const HV_P_NONE : u8 = 0;
+const HV_P_ITEM : u8 = 1;
+const HV_P_USE : u8 = 2;
+const HV_P_PRIM : u8 = 3;
+const HV_P_NUM : u8 = 4;
+
+/// What the compiler told us, as rows. Fields carry the hf_ prefix (t27#12343).
+pub const HoverFacts = struct {
+    hf_n : u32,
+    hf_plen : u32,
+    hf_kind : [HV_MAX_FACTS]u8,
+    hf_noff : [HV_MAX_FACTS]u32,
+    hf_nlen : [HV_MAX_FACTS]u32,
+    hf_voff : [HV_MAX_FACTS]u32,
+    hf_vlen : [HV_MAX_FACTS]u32,
+    hf_bits : [HV_MAX_FACTS]u32,
+    hf_pool : [HV_POOL_CAP]u8,
+};
+
+/// What the hover and signature help need to know about the client (from the initialize params).
+pub const HoverClient = struct {
+    hc_md : bool,
+    hc_sig_md : bool,
+    hc_offsets : bool,
+    hc_active : bool,
+};
+
+const HvPlan = struct {
+    pl_kind : u8,
+    pl_ref : u32,
+};
+
+const HvCall = struct {
+    cl_callee : u32,
+    cl_commas : u32,
+};
+
+const HvPos = struct {
+    ps_ok : bool,
+    ps_line : u32,
+    ps_ch : u32,
+};
+
+// ============================================================================
+// Byte and text helpers
+// ============================================================================
+
+fn hv_is_ws(c: u8) -> bool {
+    return c == 32 or c == 9 or c == 10 or c == 13;
+}
+
+fn hv_is_name_byte(c: u8) -> bool {
+    return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95;
+}
+
+fn hv_has_prefix(a: []const u8, p: []const u8) -> bool {
+    if (p.len > a.len) { return false; }
+    return std.mem.eql(u8, a[0 .. p.len], p);
+}
+
+fn hv_trim(t: []const u8) -> []const u8 {
+    var a : usize = 0;
+    var b : usize = t.len;
+    while (a < b and hv_is_ws(t[a])) { a += 1; }
+    while (b > a and hv_is_ws(t[b - 1])) { b -= 1; }
+    return t[a .. b];
+}
+
+fn hv_contains(hay: []const u8, needle: []const u8) -> bool {
+    if (needle.len == 0) { return true; }
+    var i : usize = 0;
+    while (i + needle.len <= hay.len) {
+        if (std.mem.eql(u8, hay[i .. i + needle.len], needle)) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+/// Offset of the newline that ends the line starting at from (the length of t when there is none).
+fn hv_line_end(t: []const u8, from: usize) -> usize {
+    var j : usize = from;
+    while (j < t.len and t[j] != 10) { j += 1; }
+    return j;
+}
+
+/// The k-th word (0-based) of t, words being separated by white space; empty when there is none.
+fn hv_word(t: []const u8, k: u32) -> []const u8 {
+    var i : usize = 0;
+    var n : u32 = 0;
+    while (i < t.len) {
+        while (i < t.len and hv_is_ws(t[i])) { i += 1; }
+        const a : usize = i;
+        while (i < t.len and hv_is_ws(t[i]) == false) { i += 1; }
+        if (i > a) {
+            if (n == k) { return t[a .. i]; }
+            n += 1;
+        }
+    }
+    return t[0 .. 0];
+}
+
+/// Value of a run of 1..9 decimal digits, NONE for anything else.
+fn hv_num(t: []const u8) -> u32 {
+    if (t.len == 0 or t.len > 9) { return NONE; }
+    var v : u32 = 0;
+    var i : usize = 0;
+    while (i < t.len) {
+        if (t[i] < 48 or t[i] > 57) { return NONE; }
+        v = v * 10 + @as(u32, t[i] - 48);
+        i += 1;
+    }
+    return v;
+}
+
+/// UTF-16 code units of UTF-8 text: a continuation byte adds none, a four-byte lead adds two.
+fn hv_units(t: []const u8) -> usize {
+    var n : usize = 0;
+    var i : usize = 0;
+    while (i < t.len) {
+        const b : u8 = t[i];
+        if ((b & 192) != 128) {
+            n += 1;
+            if (b >= 240) { n += 1; }
+        }
+        i += 1;
+    }
+    return n;
+}
+
+/// The leading run of identifier bytes of t.
+fn hv_name_part(t: []const u8) -> []const u8 {
+    var i : usize = 0;
+    while (i < t.len and hv_is_name_byte(t[i])) { i += 1; }
+    return t[0 .. i];
+}
+
+/// Append t to dst[0 .. n0] without going past the capacity; with sq a run of white space becomes one
+/// space. Returns the new length.
+fn hv_cat(dst: []u8, n0: usize, t: []const u8, sq: bool) -> usize {
+    var n : usize = n0;
+    var i : usize = 0;
+    while (i < t.len and n < dst.len) {
+        const c : u8 = t[i];
+        if (sq and hv_is_ws(c)) {
+            if (n > 0 and dst[n - 1] != 32) {
+                dst[n] = 32;
+                n += 1;
+            }
+        } else {
+            dst[n] = c;
+            n += 1;
+        }
+        i += 1;
+    }
+    return n;
+}
+
+/// a, a dot, b in dst; returns the length written.
+fn hv_join(dst: []u8, a: []const u8, b: []const u8) -> usize {
+    var n : usize = hv_cat(dst, 0, a, false);
+    if (n < dst.len) {
+        dst[n] = 46;
+        n += 1;
+    }
+    return hv_cat(dst, n, b, false);
+}
+
+// ============================================================================
+// Facts: the table of what the compiler printed
+// ============================================================================
+
+pub fn hv_facts_init(f: *HoverFacts) -> void {
+    f.hf_n = 0;
+    f.hf_plen = 0;
+}
+
+fn hv_pool_put(f: *HoverFacts, v: []const u8) -> u32 {
+    const n : u32 = @as(u32, @intCast(v.len));
+    if (f.hf_plen + n > HV_POOL_CAP) { return NONE; }
+    const at : u32 = f.hf_plen;
+    var i : u32 = 0;
+    while (i < n) {
+        f.hf_pool[at + i] = v[i];
+        i += 1;
+    }
+    f.hf_plen = at + n;
+    return at;
+}
+
+/// Row of the fact (k, name), NONE when there is none.
+pub fn hv_fact_find(f: *const HoverFacts, k: u8, name: []const u8) -> u32 {
+    var i : u32 = 0;
+    while (i < f.hf_n) {
+        if (f.hf_kind[i] == k and f.hf_nlen[i] == name.len) {
+            if (std.mem.eql(u8, f.hf_pool[f.hf_noff[i] .. f.hf_noff[i] + f.hf_nlen[i]], name)) { return i; }
+        }
+        i += 1;
+    }
+    return NONE;
+}
+
+/// Set the fact (k, name) to the value text v and the size bits (a later fact replaces an earlier one).
+/// False when the table or the pool is full.
+pub fn hv_fact_put(f: *HoverFacts, k: u8, name: []const u8, v: []const u8, bits: u32) -> bool {
+    var i : u32 = hv_fact_find(f, k, name);
+    const vo : u32 = hv_pool_put(f, v);
+    if (vo == NONE) { return false; }
+    if (i == NONE) {
+        if (f.hf_n >= HV_MAX_FACTS) { return false; }
+        const no : u32 = hv_pool_put(f, name);
+        if (no == NONE) { return false; }
+        i = f.hf_n;
+        f.hf_n = i + 1;
+        f.hf_kind[i] = k;
+        f.hf_noff[i] = no;
+        f.hf_nlen[i] = @as(u32, @intCast(name.len));
+    }
+    f.hf_voff[i] = vo;
+    f.hf_vlen[i] = @as(u32, @intCast(v.len));
+    f.hf_bits[i] = bits;
+    return true;
+}
+
+pub fn hv_fact_val(f: *const HoverFacts, i: u32) -> []const u8 {
+    if (i >= f.hf_n) { return f.hf_pool[0 .. 0]; }
+    return f.hf_pool[f.hf_voff[i] .. f.hf_voff[i] + f.hf_vlen[i]];
+}
+
+/// Width in bits of the built-in types, 0 for any other name.
+fn hv_prim_bits(ty: []const u8) -> u32 {
+    if (std.mem.eql(u8, ty, "u8") or std.mem.eql(u8, ty, "i8") or std.mem.eql(u8, ty, "bool")) { return 8; }
+    if (std.mem.eql(u8, ty, "u16") or std.mem.eql(u8, ty, "i16")) { return 16; }
+    if (std.mem.eql(u8, ty, "u32") or std.mem.eql(u8, ty, "i32") or std.mem.eql(u8, ty, "f32")) { return 32; }
+    if (std.mem.eql(u8, ty, "u64") or std.mem.eql(u8, ty, "i64") or std.mem.eql(u8, ty, "f64")) { return 64; }
+    return 0;
+}
+
+/// Size in bits of a type name: a built-in width, else the size t27c stack printed for it; 0 when unknown.
+pub fn hv_type_bits(f: *const HoverFacts, ty: []const u8) -> u32 {
+    const p : u32 = hv_prim_bits(ty);
+    if (p != 0) { return p; }
+    const i : u32 = hv_fact_find(f, HV_F_BITS, ty);
+    if (i == NONE) { return 0; }
+    return f.hf_bits[i];
+}
+
+/// Size of field `name` of struct `owner`: the compiler's own row first, else the width of the type.
+fn hv_field_bits(f: *const HoverFacts, owner: []const u8, name: []const u8, ty: []const u8) -> u32 {
+    var key : [160]u8 = undefined;
+    const n : usize = hv_join(&key, owner, name);
+    const i : u32 = hv_fact_find(f, HV_F_BITS, key[0 .. n]);
+    if (i != NONE) { return f.hf_bits[i]; }
+    return hv_type_bits(f, ty);
+}
+
+fn hv_is_value(v: []const u8) -> bool {
+    if (v.len == 0 or v.len > 40) { return false; }
+    var i : usize = 0;
+    while (i < v.len) {
+        const c : u8 = v[i];
+        const ok : bool = hv_is_name_byte(c) or c == 46 or c == 45 or c == 43;
+        if (ok == false) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+/// Record the output of `t27c eval "EXPR"` as the value of the constant `name`. Only a first line that is
+/// a bare literal counts; t27c prints `(could not fold to constant)` for anything it cannot fold, and
+/// that line is ING_IGNORED. Returns ING_ADDED, ING_IGNORED or ING_DROPPED (the table was full).
+pub fn hv_ingest_eval(f: *HoverFacts, name: []const u8, out: []const u8) -> u32 {
+    var a : usize = 0;
+    while (a < out.len and hv_is_ws(out[a])) { a += 1; }
+    const v : []const u8 = hv_trim(out[a .. hv_line_end(out, a)]);
+    if (hv_is_value(v) == false) { return ING_IGNORED; }
+    if (hv_fact_put(f, HV_F_VALUE, name, v, 0)) { return ING_ADDED; }
+    return ING_DROPPED;
+}
+
+/// Record the output of `t27c stack FILE`: `struct NAME (N bytes):` gives the size of NAME, each indented
+/// `N bytes +OFF FIELD TYPE` row the size of NAME.FIELD (bits = 8 * bytes). Returns the rows added.
+pub fn hv_ingest_stack(f: *HoverFacts, out: []const u8) -> u32 {
+    var added : u32 = 0;
+    var cur : []const u8 = out[0 .. 0];
+    var key : [160]u8 = undefined;
+    var a : usize = 0;
+    while (a < out.len) {
+        const e : usize = hv_line_end(out, a);
+        const ln : []const u8 = out[a .. e];
+        a = e + 1;
+        if (hv_has_prefix(ln, "struct ")) {
+            const nm : []const u8 = hv_word(ln, 1);
+            const w2 : []const u8 = hv_word(ln, 2);
+            var by : u32 = NONE;
+            if (w2.len > 1 and w2[0] == 40) { by = hv_num(w2[1 .. w2.len]); }
+            cur = out[0 .. 0];
+            if (nm.len > 0 and by != NONE) {
+                cur = nm;
+                if (hv_fact_put(f, HV_F_BITS, nm, nm[0 .. 0], by * 8)) { added += 1; }
+            }
+        } else if (cur.len > 0 and hv_has_prefix(ln, "  ") and std.mem.eql(u8, hv_word(ln, 1), "bytes")) {
+            const sz : u32 = hv_num(hv_word(ln, 0));
+            const fnm : []const u8 = hv_word(ln, 3);
+            if (sz != NONE and fnm.len > 0) {
+                const n : usize = hv_join(&key, cur, fnm);
+                if (hv_fact_put(f, HV_F_BITS, key[0 .. n], hv_word(ln, 4), sz * 8)) { added += 1; }
+            }
+        }
+    }
+    return added;
+}
+
+/// Record the output of `t27c inspect FILE`: each indented const, struct, enum or fn row becomes the
+/// declaration of its name, and a const row with a type also the type of the constant.
+pub fn hv_ingest_inspect(f: *HoverFacts, out: []const u8) -> u32 {
+    var added : u32 = 0;
+    var a : usize = 0;
+    while (a < out.len) {
+        const e : usize = hv_line_end(out, a);
+        const ln : []const u8 = out[a .. e];
+        a = e + 1;
+        if (hv_has_prefix(ln, "  ")) {
+            const body : []const u8 = hv_trim(ln);
+            var rest : []const u8 = body;
+            if (hv_has_prefix(rest, "pub ")) { rest = rest[4 .. rest.len]; }
+            var skip : usize = 0;
+            if (hv_has_prefix(rest, "const ")) {
+                skip = 6;
+            } else if (hv_has_prefix(rest, "struct ")) {
+                skip = 7;
+            } else if (hv_has_prefix(rest, "enum ")) {
+                skip = 5;
+            } else if (hv_has_prefix(rest, "fn ")) {
+                skip = 3;
+            }
+            if (skip > 0) {
+                const nm : []const u8 = hv_name_part(rest[skip .. rest.len]);
+                if (nm.len > 0 and hv_fact_put(f, HV_F_DECL, nm, body, 0)) { added += 1; }
+                const tail : []const u8 = rest[skip + nm.len .. rest.len];
+                if (skip == 6 and nm.len > 0 and tail.len > 0 and tail[0] == 58) {
+                    const ty : []const u8 = hv_trim(tail[1 .. tail.len]);
+                    if (ty.len > 0 and hv_fact_put(f, HV_F_TYPE, nm, ty, 0)) { added += 1; }
+                }
+            }
+        }
+    }
+    return added;
+}
+
+// ============================================================================
+// The target module's header (a use line)
+// ============================================================================
+
+/// The header of a module source: its `; ` prose lines (prefix removed) and its `module NAME;` line, at
+/// most dst.len bytes. Lines before the module declaration that are blank or comments are skipped; code
+/// before the declaration ends the header. Returns the bytes written.
+pub fn hv_header_of(src: []const u8, dst: []u8) -> usize {
+    var n : usize = 0;
+    var a : usize = 0;
+    var seen : u32 = 0;
+    while (a < src.len and seen < 64) {
+        const e : usize = hv_line_end(src, a);
+        const ln : []const u8 = hv_trim(src[a .. e]);
+        a = e + 1;
+        seen += 1;
+        if (hv_has_prefix(ln, "; ")) {
+            n = hv_cat(dst, n, ln[2 .. ln.len], false);
+            n = hv_cat(dst, n, "\x0a", false);
+        } else if (hv_has_prefix(ln, "module ")) {
+            n = hv_cat(dst, n, ln, false);
+            return n;
+        } else if (ln.len > 0 and hv_has_prefix(ln, "//") == false and hv_has_prefix(ln, "#") == false) {
+            return n;
+        }
+    }
+    return n;
+}
+
+/// Record the header of the module `module` (the path as written on a use line, `lsp::schema`) from its
+/// source. False when there is no header or the table is full.
+pub fn hv_ingest_header(f: *HoverFacts, module: []const u8, src: []const u8) -> bool {
+    var buf : [1024]u8 = undefined;
+    const n : usize = hv_header_of(src, &buf);
+    if (n == 0) { return false; }
+    return hv_fact_put(f, HV_F_HDR, module, buf[0 .. n], 0);
+}
+
+// ============================================================================
+// Doc comments
+// ============================================================================
+
+fn hv_is_doc(t: []const u8) -> bool {
+    return hv_has_prefix(t, "///") and hv_has_prefix(t, "////") == false;
+}
+
+/// The text of a `///` line: without the slashes, one space and the trailing white space.
+fn hv_doc_line(t: []const u8) -> []const u8 {
+    var a : usize = 3;
+    if (a < t.len and t[a] == 32) { a += 1; }
+    var b : usize = t.len;
+    while (b > a and hv_is_ws(t[b - 1])) { b -= 1; }
+    return t[a .. b];
+}
+
+/// First token of the doc block that sits directly above token first (first itself when there is none).
+fn hv_doc_first(s: *const Snapshot, text: []const u8, first: u32) -> u32 {
+    var j : u32 = first;
+    var go : bool = true;
+    while (go and j > 0) {
+        const p : u32 = j - 1;
+        if (s.tk_kind[p] == K_COMMENT and hv_is_doc(token_text(s, text, p)) and s.tk_line[p] + 1 == s.tk_line[j]) {
+            j = p;
+        } else {
+            go = false;
+        }
+    }
+    return j;
+}
+
+/// How many doc lines item i has that are not `@param` lines.
+fn hv_summary_lines(s: *const Snapshot, text: []const u8, i: u32) -> u32 {
+    var n : u32 = 0;
+    const first : u32 = s.it_first[i];
+    var j : u32 = hv_doc_first(s, text, first);
+    while (j < first) {
+        if (hv_has_prefix(hv_doc_line(token_text(s, text, j)), "@param ") == false) { n += 1; }
+        j += 1;
+    }
+    return n;
+}
+
+/// The doc of parameter `pname` of item i (`/// @param NAME text`), empty when there is none.
+fn hv_param_doc(s: *const Snapshot, text: []const u8, i: u32, pname: []const u8) -> []const u8 {
+    const first : u32 = s.it_first[i];
+    var j : u32 = hv_doc_first(s, text, first);
+    while (j < first) {
+        const ln : []const u8 = hv_doc_line(token_text(s, text, j));
+        if (hv_has_prefix(ln, "@param ")) {
+            const rest : []const u8 = hv_trim(ln[7 .. ln.len]);
+            const nm : []const u8 = hv_word(rest, 0);
+            if (std.mem.eql(u8, nm, pname)) {
+                var d : []const u8 = hv_trim(rest[nm.len .. rest.len]);
+                if (hv_has_prefix(d, "- ")) { d = hv_trim(d[2 .. d.len]); }
+                return d;
+            }
+        }
+        j += 1;
+    }
+    return text[0 .. 0];
+}
+
+// ============================================================================
+// Tokens, items, uses
+// ============================================================================
+
+fn hv_punct(s: *const Snapshot, t: u32, c: u8) -> bool {
+    return t < s.n_tokens and s.tk_kind[t] == K_PUNCT and s.tk_sub[t] == c;
+}
+
+/// Does token i start at or before the position?
+fn hv_at_or_before(s: *const Snapshot, i: u32, line: u32, ch: u32) -> bool {
+    if (s.tk_line[i] != line) { return s.tk_line[i] < line; }
+    return s.tk_col[i] <= ch;
+}
+
+/// Number of tokens that start strictly before the position (a binary search over the token table).
+fn hv_count_before(s: *const Snapshot, line: u32, ch: u32) -> u32 {
+    var lo : u32 = 0;
+    var hi : u32 = s.n_tokens;
+    while (lo < hi) {
+        const mid : u32 = lo + (hi - lo) / 2;
+        const before : bool = s.tk_line[mid] < line or (s.tk_line[mid] == line and s.tk_col[mid] < ch);
+        if (before) { lo = mid + 1; } else { hi = mid; }
+    }
+    return lo;
+}
+
+/// The token whose range holds the position (start inclusive, end exclusive), NONE for white space, the
+/// end of a line or the end of the document.
+pub fn hv_token_at(s: *const Snapshot, text: []const u8, line: u32, ch: u32) -> u32 {
+    var lo : u32 = 0;
+    var hi : u32 = s.n_tokens;
+    while (lo < hi) {
+        const mid : u32 = lo + (hi - lo) / 2;
+        if (hv_at_or_before(s, mid, line, ch)) { lo = mid + 1; } else { hi = mid; }
+    }
+    if (lo == 0) { return NONE; }
+    const r : Range = token_range(s, text, lo - 1);
+    const el : usize = @as(usize, line);
+    const ec : usize = @as(usize, ch);
+    if (r.end.line > el or (r.end.line == el and r.end.character > ec)) { return lo - 1; }
+    return NONE;
+}
+
+fn hv_is_decl_kind(k: u8) -> bool {
+    return k == I_FN or k == I_STRUCT or k == I_ENUM or k == I_CONST or k == I_VAR or k == I_MODULE;
+}
+
+/// The top-level declaration with this name, NONE when there is none.
+pub fn hv_item_named(s: *const Snapshot, text: []const u8, name: []const u8) -> u32 {
+    var i : u32 = 0;
+    while (i < s.n_items) {
+        if (hv_is_decl_kind(s.it_kind[i]) and s.it_parent[i] == NONE) {
+            if (std.mem.eql(u8, item_name(s, text, i), name)) { return i; }
+        }
+        i += 1;
+    }
+    return NONE;
+}
+
+fn hv_member_named(s: *const Snapshot, text: []const u8, owner: u32, name: []const u8) -> u32 {
+    var i : u32 = 0;
+    while (i < s.n_items) {
+        if (s.it_parent[i] == owner and (s.it_kind[i] == I_FIELD or s.it_kind[i] == I_VARIANT)) {
+            if (std.mem.eql(u8, item_name(s, text, i), name)) { return i; }
+        }
+        i += 1;
+    }
+    return NONE;
+}
+
+/// The item that identifier token t declares or refers to, NONE when it is a local, a parameter or
+/// unknown. `Owner.member` resolves the member through the owner type.
+pub fn hv_resolve(s: *const Snapshot, text: []const u8, t: u32) -> u32 {
+    var i : u32 = 0;
+    while (i < s.n_items) {
+        if (s.it_nfirst[i] == t) { return i; }
+        i += 1;
+    }
+    if (t >= 2 and hv_punct(s, t - 1, 46) and s.tk_kind[t - 2] == K_IDENT) {
+        const owner : u32 = hv_item_named(s, text, token_text(s, text, t - 2));
+        if (owner == NONE) { return NONE; }
+        return hv_member_named(s, text, owner, token_text(s, text, t));
+    }
+    return hv_item_named(s, text, token_text(s, text, t));
+}
+
+/// The use row whose tokens hold token t, NONE when t is not on a use line.
+fn hv_use_at(s: *const Snapshot, t: u32) -> u32 {
+    var k : u32 = 0;
+    while (k < s.n_uses) {
+        if (s.us_first[k] <= t and t <= s.us_last[k]) { return k; }
+        k += 1;
+    }
+    return NONE;
+}
+
+fn hv_use_named(s: *const Snapshot, text: []const u8, name: []const u8) -> u32 {
+    var k : u32 = 0;
+    while (k < use_count(s)) {
+        if (std.mem.eql(u8, use_name(s, text, k), name)) { return k; }
+        k += 1;
+    }
+    return NONE;
+}
+
+/// Last token of the declaration header of item i: a fn, struct or enum up to its opening brace, a const
+/// or var up to its `=`, a field or variant without the trailing comma.
+fn hv_head_end(s: *const Snapshot, i: u32) -> u32 {
+    const k : u8 = s.it_kind[i];
+    const last : u32 = s.it_last[i];
+    if (s.it_nfirst[i] == NONE) { return last; }
+    var j : u32 = s.it_nlast[i] + 1;
+    while (j <= last and j < s.n_tokens) {
+        if (s.tk_kind[j] == K_LBRACE) { return j - 1; }
+        if ((k == I_CONST or k == I_VAR) and hv_punct(s, j, 61)) { return j - 1; }
+        j += 1;
+    }
+    var e : u32 = last;
+    if (e > s.it_nlast[i] and e < s.n_tokens and (s.tk_kind[e] == K_SEMI or hv_punct(s, e, 44))) { e -= 1; }
+    return e;
+}
+
+/// The declaration header as written in the source (`pub fn add3(a: u32) -> u32`).
+fn hv_decl_text(s: *const Snapshot, text: []const u8, i: u32) -> []const u8 {
+    return text[s.tk_start[s.it_first[i]] .. s.tk_end[hv_head_end(s, i)]];
+}
+
+/// The type written after the name of a const, var or field (`u32` in `BASE : u32 = 5`), empty when none.
+fn hv_decl_type(s: *const Snapshot, text: []const u8, i: u32) -> []const u8 {
+    if (s.it_nfirst[i] == NONE) { return text[0 .. 0]; }
+    const c : u32 = s.it_nlast[i] + 1;
+    if (hv_punct(s, c, 58) == false) { return text[0 .. 0]; }
+    const e : u32 = hv_head_end(s, i);
+    if (e <= c) { return text[0 .. 0]; }
+    return text[s.tk_start[c + 1] .. s.tk_end[e]];
+}
+
+// ============================================================================
+// JSON pieces
+// ============================================================================
+
+/// A JSON-escaped text line: the text, then a newline (the JSON escape of it).
+fn hv_line(dst: []u8, w0: usize, t: []const u8) -> usize {
+    return jw_str(dst, jw_escaped(dst, w0, t), "\\n");
+}
+
+/// Source text on one line: every run of white space becomes one space, at most HV_DECL_CAP bytes
+/// (then "..."), JSON-escaped.
+fn hv_put_flat(dst: []u8, w0: usize, t: []const u8) -> usize {
+    var w : usize = w0;
+    var gap : bool = false;
+    var n : usize = t.len;
+    var cut : bool = false;
+    if (n > HV_DECL_CAP) {
+        n = HV_DECL_CAP;
+        cut = true;
+        while (n > 0 and (t[n] & 192) == 128) { n -= 1; }
+    }
+    var i : usize = 0;
+    while (i < n) {
+        if (hv_is_ws(t[i])) {
+            gap = true;
+        } else {
+            if (gap and w > w0) { w = jw_byte(dst, w, 32); }
+            gap = false;
+            w = jw_escaped(dst, w, t[i .. i + 1]);
+        }
+        i += 1;
+    }
+    if (cut) { w = jw_str(dst, w, "..."); }
+    return w;
+}
+
+fn hv_fence_open(dst: []u8, w: usize, md: bool) -> usize {
+    if (md) { return jw_str(dst, w, "```t27\\n"); }
+    return w;
+}
+
+fn hv_fence_close(dst: []u8, w: usize, md: bool) -> usize {
+    if (md) { return jw_str(dst, w, "\\n```\\n"); }
+    return jw_str(dst, w, "\\n");
+}
+
+/// A code block holding t on one line (a fenced block for markdown, one plain line otherwise).
+fn hv_code(dst: []u8, w0: usize, md: bool, t: []const u8) -> usize {
+    var w : usize = hv_fence_open(dst, w0, md);
+    w = hv_put_flat(dst, w, t);
+    return hv_fence_close(dst, w, md);
+}
+
+/// One fact line: "- Label: `val`" for markdown, "Label: val" for plain text.
+fn hv_kv(dst: []u8, w0: usize, md: bool, label: []const u8, val: []const u8) -> usize {
+    var w : usize = w0;
+    if (md) { w = jw_escaped(dst, w, "- "); }
+    w = jw_escaped(dst, w, label);
+    w = jw_escaped(dst, w, ": ");
+    if (md) { w = jw_escaped(dst, w, "`"); }
+    w = jw_escaped(dst, w, val);
+    if (md) { w = jw_escaped(dst, w, "`"); }
+    return jw_str(dst, w, "\\n");
+}
+
+fn hv_put_size(dst: []u8, w0: usize, md: bool, bits: u32) -> usize {
+    var w : usize = w0;
+    if (md) { w = jw_escaped(dst, w, "- "); }
+    w = jw_escaped(dst, w, "Size: ");
+    w = jw_uint(dst, w, bits as u64);
+    return jw_str(dst, w, " bits\\n");
+}
+
+/// The doc block of item i, one line per `///` comment; with skip_params the `@param` lines are left out.
+fn hv_put_docs(dst: []u8, w0: usize, s: *const Snapshot, text: []const u8, i: u32, skip_params: bool) -> usize {
+    var w : usize = w0;
+    const first : u32 = s.it_first[i];
+    var j : u32 = hv_doc_first(s, text, first);
+    while (j < first) {
+        const ln : []const u8 = hv_doc_line(token_text(s, text, j));
+        if (skip_params == false or hv_has_prefix(ln, "@param ") == false) { w = hv_line(dst, w, ln); }
+        j += 1;
+    }
+    return w;
+}
+
+// ============================================================================
+// Diagnostics at a token
+// ============================================================================
+
+fn hv_sev_word(sev: u8) -> []const u8 {
+    if (sev >= SEV_ERROR) { return "error"; }
+    if (sev == SEV_WARNING) { return "warning"; }
+    if (sev == SEV_INFO) { return "info"; }
+    return "hint";
+}
+
+/// Is (al, ac) before (bl, bc)?
+fn hv_pos_lt(al: usize, ac: usize, bl: usize, bc: usize) -> bool {
+    return al < bl or (al == bl and ac < bc);
+}
+
+/// Does hay hold needle as a whole word (the bytes around it are not identifier bytes)?
+fn hv_has_word(hay: []const u8, needle: []const u8) -> bool {
+    if (needle.len == 0) { return false; }
+    var i : usize = 0;
+    while (i + needle.len <= hay.len) {
+        if (std.mem.eql(u8, hay[i .. i + needle.len], needle)) {
+            const lo_ok : bool = i == 0 or hv_is_name_byte(hay[i - 1]) == false;
+            const hi_ok : bool = i + needle.len == hay.len or hv_is_name_byte(hay[i + needle.len]) == false;
+            if (lo_ok and hi_ok) { return true; }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Does diagnostic k belong to token t? A row with its own tight range belongs to the token that range
+/// overlaps. A row with no position (a lint is placed at 0:0 with no width) or one that spans the whole
+/// line (the compiler prints no column for a type error) belongs to the token only when its message
+/// names the token as a word.
+fn hv_diag_hit(s: *const Snapshot, text: []const u8, t: u32, k: u32) -> bool {
+    const r : Range = diag_range(s, k);
+    const tr : Range = token_range(s, text, t);
+    const named : bool = hv_has_word(diag_message(s, k), token_text(s, text, t));
+    if (r.start.line == r.end.line and r.start.character == r.end.character) { return named; }
+    const overlaps : bool = hv_pos_lt(r.start.line, r.start.character, tr.end.line, tr.end.character) and hv_pos_lt(tr.start.line, tr.start.character, r.end.line, r.end.character);
+    if (overlaps == false) { return false; }
+    if (r.end.character != @as(usize, COL_EOL)) { return true; }
+    return named;
+}
+
+fn hv_diag_count_at(s: *const Snapshot, text: []const u8, t: u32) -> u32 {
+    var n : u32 = 0;
+    var k : u32 = 0;
+    while (k < diag_count(s) and n < HV_DIAGS_SHOWN) {
+        if (hv_diag_hit(s, text, t, k)) { n += 1; }
+        k += 1;
+    }
+    return n;
+}
+
+fn hv_put_diags(dst: []u8, w0: usize, s: *const Snapshot, text: []const u8, t: u32, md: bool) -> usize {
+    var w : usize = w0;
+    var n : u32 = 0;
+    var k : u32 = 0;
+    while (k < diag_count(s) and n < HV_DIAGS_SHOWN) {
+        if (hv_diag_hit(s, text, t, k)) {
+            if (md) { w = jw_escaped(dst, w, "- "); }
+            w = jw_escaped(dst, w, hv_sev_word(diag_severity(s, k)));
+            w = jw_escaped(dst, w, ": ");
+            w = hv_line(dst, w, diag_message(s, k));
+            n += 1;
+        }
+        k += 1;
+    }
+    return w;
+}
+
+// ============================================================================
+// Hover content
+// ============================================================================
+
+fn hv_put_field_row(dst: []u8, w0: usize, s: *const Snapshot, text: []const u8, f: *const HoverFacts, md: bool, owner: []const u8, j: u32) -> usize {
+    var w : usize = jw_escaped(dst, w0, "- ");
+    if (md) { w = jw_escaped(dst, w, "`"); }
+    w = hv_put_flat(dst, w, hv_decl_text(s, text, j));
+    if (md) { w = jw_escaped(dst, w, "`"); }
+    const bits : u32 = hv_field_bits(f, owner, item_name(s, text, j), hv_decl_type(s, text, j));
+    if (bits != 0) {
+        w = jw_escaped(dst, w, " (");
+        w = jw_uint(dst, w, bits as u64);
+        w = jw_escaped(dst, w, " bits)");
+    }
+    return jw_str(dst, w, "\\n");
+}
+
+/// The facts section of a declaration: value, type and size of a constant, fields of a struct, variants
+/// of an enum, the owner of a field or a variant.
+fn hv_put_facts(dst: []u8, w0: usize, s: *const Snapshot, text: []const u8, f: *const HoverFacts, md: bool, i: u32) -> usize {
+    var w : usize = w0;
+    const k : u8 = s.it_kind[i];
+    const name : []const u8 = item_name(s, text, i);
+    if (k == I_CONST or k == I_VAR) {
+        const vi : u32 = hv_fact_find(f, HV_F_VALUE, name);
+        var ty : []const u8 = hv_decl_type(s, text, i);
+        if (ty.len == 0) {
+            const ti : u32 = hv_fact_find(f, HV_F_TYPE, name);
+            if (ti != NONE) { ty = hv_fact_val(f, ti); }
+        }
+        if (vi != NONE or ty.len > 0) {
+            w = jw_str(dst, w, "\\n");
+            if (vi != NONE) { w = hv_kv(dst, w, md, "Value", hv_fact_val(f, vi)); }
+            if (ty.len > 0) { w = hv_kv(dst, w, md, "Type", ty); }
+            const bits : u32 = hv_type_bits(f, ty);
+            if (bits != 0) { w = hv_put_size(dst, w, md, bits); }
+        }
+    } else if (k == I_STRUCT) {
+        w = jw_str(dst, w, "\\n");
+        w = hv_line(dst, w, "Fields:");
+        var j : u32 = 0;
+        while (j < s.n_items) {
+            if (s.it_parent[j] == i and s.it_kind[j] == I_FIELD) { w = hv_put_field_row(dst, w, s, text, f, md, name, j); }
+            j += 1;
+        }
+        const bi : u32 = hv_fact_find(f, HV_F_BITS, name);
+        if (bi != NONE) { w = hv_put_size(dst, w, md, f.hf_bits[bi]); }
+    } else if (k == I_ENUM) {
+        w = jw_str(dst, w, "\\n");
+        w = jw_escaped(dst, w, "Variants:");
+        var first : bool = true;
+        var j : u32 = 0;
+        while (j < s.n_items) {
+            if (s.it_parent[j] == i and s.it_kind[j] == I_VARIANT) {
+                if (first) { w = jw_escaped(dst, w, " "); } else { w = jw_escaped(dst, w, ", "); }
+                w = jw_escaped(dst, w, item_name(s, text, j));
+                first = false;
+            }
+            j += 1;
+        }
+        w = jw_str(dst, w, "\\n");
+    } else if (k == I_FIELD or k == I_VARIANT) {
+        const owner : []const u8 = item_name(s, text, s.it_parent[i]);
+        w = jw_str(dst, w, "\\n");
+        if (k == I_FIELD) {
+            w = hv_kv(dst, w, md, "Field of", owner);
+            const ty : []const u8 = hv_decl_type(s, text, i);
+            const bits : u32 = hv_field_bits(f, owner, name, ty);
+            if (bits != 0) { w = hv_put_size(dst, w, md, bits); }
+        } else {
+            w = hv_kv(dst, w, md, "Variant of", owner);
+        }
+    }
+    return w;
+}
+
+fn hv_put_item(dst: []u8, w0: usize, s: *const Snapshot, text: []const u8, f: *const HoverFacts, md: bool, i: u32) -> usize {
+    var w : usize = hv_code(dst, w0, md, hv_decl_text(s, text, i));
+    if (hv_doc_first(s, text, s.it_first[i]) < s.it_first[i]) {
+        w = jw_str(dst, w, "\\n");
+        w = hv_put_docs(dst, w, s, text, i, false);
+    }
+    return hv_put_facts(dst, w, s, text, f, md, i);
+}
+
+/// The header text of a module, one JSON-escaped line per header line.
+fn hv_put_header(dst: []u8, w0: usize, hdr: []const u8) -> usize {
+    var w : usize = w0;
+    var a : usize = 0;
+    while (a < hdr.len) {
+        const e : usize = hv_line_end(hdr, a);
+        w = hv_line(dst, w, hdr[a .. e]);
+        a = e + 1;
+    }
+    return w;
+}
+
+/// A use line: the import, what the compiler printed for the imported name, the target module's header.
+fn hv_put_use(dst: []u8, w0: usize, s: *const Snapshot, text: []const u8, f: *const HoverFacts, md: bool, k: u32) -> usize {
+    var w : usize = hv_fence_open(dst, w0, md);
+    w = jw_escaped(dst, w, "use ");
+    w = jw_escaped(dst, w, use_module(s, text, k));
+    w = jw_escaped(dst, w, "::");
+    w = jw_escaped(dst, w, use_name(s, text, k));
+    w = jw_escaped(dst, w, ";");
+    w = hv_fence_close(dst, w, md);
+    const di : u32 = hv_fact_find(f, HV_F_DECL, use_name(s, text, k));
+    if (di != NONE) { w = hv_code(dst, w, md, hv_fact_val(f, di)); }
+    w = jw_str(dst, w, "\\n");
+    w = hv_kv(dst, w, md, "Module", use_module(s, text, k));
+    const hi : u32 = hv_fact_find(f, HV_F_HDR, use_module(s, text, k));
+    if (hi != NONE) {
+        w = jw_str(dst, w, "\\n");
+        w = hv_put_header(dst, w, hv_fact_val(f, hi));
+    }
+    return w;
+}
+
+fn hv_put_prim(dst: []u8, w0: usize, md: bool, name: []const u8) -> usize {
+    var w : usize = hv_code(dst, w0, md, name);
+    w = jw_str(dst, w, "\\n");
+    w = hv_line(dst, w, "Built-in type.");
+    return hv_put_size(dst, w, md, hv_prim_bits(name));
+}
+
+fn hv_plan(s: *const Snapshot, text: []const u8, f: *const HoverFacts, t: u32) -> HvPlan {
+    var p : HvPlan = HvPlan{ .pl_kind = HV_P_NONE, .pl_ref = NONE };
+    const tk : u8 = s.tk_kind[t];
+    const name : []const u8 = token_text(s, text, t);
+    if (tk == K_NUMBER) {
+        const fi : u32 = hv_fact_find(f, HV_F_VALUE, name);
+        if (fi != NONE) {
+            p.pl_kind = HV_P_NUM;
+            p.pl_ref = fi;
+        }
+        return p;
+    }
+    if (tk != K_IDENT) { return p; }
+    const u : u32 = hv_use_at(s, t);
+    if (u != NONE) {
+        p.pl_kind = HV_P_USE;
+        p.pl_ref = u;
+        return p;
+    }
+    const i : u32 = hv_resolve(s, text, t);
+    if (i != NONE) {
+        p.pl_kind = HV_P_ITEM;
+        p.pl_ref = i;
+        return p;
+    }
+    if (hv_prim_bits(name) != 0) {
+        p.pl_kind = HV_P_PRIM;
+        return p;
+    }
+    const un : u32 = hv_use_named(s, text, name);
+    if (un != NONE) {
+        p.pl_kind = HV_P_USE;
+        p.pl_ref = un;
+    }
+    return p;
+}
+
+fn hv_put_plan(dst: []u8, w0: usize, s: *const Snapshot, text: []const u8, f: *const HoverFacts, md: bool, t: u32, pl: HvPlan) -> usize {
+    var w : usize = w0;
+    if (pl.pl_kind == HV_P_ITEM) {
+        w = hv_put_item(dst, w, s, text, f, md, pl.pl_ref);
+    } else if (pl.pl_kind == HV_P_USE) {
+        w = hv_put_use(dst, w, s, text, f, md, pl.pl_ref);
+    } else if (pl.pl_kind == HV_P_PRIM) {
+        w = hv_put_prim(dst, w, md, token_text(s, text, t));
+    } else if (pl.pl_kind == HV_P_NUM) {
+        w = hv_code(dst, w, md, token_text(s, text, t));
+        w = jw_str(dst, w, "\\n");
+        w = hv_kv(dst, w, md, "Value", hv_fact_val(f, pl.pl_ref));
+    }
+    if (hv_diag_count_at(s, text, t) > 0) {
+        if (w > w0) { w = jw_str(dst, w, "\\n"); }
+        w = hv_put_diags(dst, w, s, text, t, md);
+    }
+    return w;
+}
+
+fn hv_ready(s: *const Snapshot) -> bool {
+    return s.status == ST_OK or s.status == ST_TRUNCATED;
+}
+
+/// The hover result at (line, ch): the Hover object, or null. The header of the module a use line names
+/// comes from the facts (hv_ingest_header), and is left out when the caller has not recorded it.
+pub fn hv_hover_result(dst: []u8, w0: usize, s: *const Snapshot, text: []const u8, f: *const HoverFacts, cli: *const HoverClient, line: u32, ch: u32) -> usize {
+    if (hv_ready(s) == false) { return jw_null(dst, w0); }
+    const t : u32 = hv_token_at(s, text, line, ch);
+    if (t == NONE) { return jw_null(dst, w0); }
+    const pl : HvPlan = hv_plan(s, text, f, t);
+    if (pl.pl_kind == HV_P_NONE and hv_diag_count_at(s, text, t) == 0) { return jw_null(dst, w0); }
+    const md : bool = cli.hc_md;
+    var w : usize = jw_str(dst, w0, "{\"contents\":{\"kind\":");
+    if (md) { w = jw_string(dst, w, "markdown"); } else { w = jw_string(dst, w, "plaintext"); }
+    w = jw_str(dst, w, ",\"value\":\"");
+    w = hv_put_plan(dst, w, s, text, f, md, t, pl);
+    w = jw_str(dst, w, "\"},\"range\":");
+    w = l318_put_range(dst, w, token_range(s, text, t));
+    return jw_byte(dst, w, 125);
+}
+
+// ============================================================================
+// Signature help
+// ============================================================================
+
+fn hv_fn_named(s: *const Snapshot, text: []const u8, name: []const u8) -> u32 {
+    const i : u32 = hv_item_named(s, text, name);
+    if (i == NONE or s.it_kind[i] != I_FN) { return NONE; }
+    return i;
+}
+
+/// The call around the cursor: walk back over the tokens that start before it, skipping balanced
+/// brackets; the first unclosed `(` that follows an identifier is the call, and the commas met at its own
+/// depth give the argument index. A `{` or `;` at depth 0 ends the search, a `[` resets the count (the
+/// commas of an array literal are not arguments), and a `(` that follows `fn` is a declaration.
+fn hv_call_at(s: *const Snapshot, line: u32, ch: u32) -> HvCall {
+    var r : HvCall = HvCall{ .cl_callee = NONE, .cl_commas = 0 };
+    var j : u32 = hv_count_before(s, line, ch);
+    var depth : u32 = 0;
+    var commas : u32 = 0;
+    var go : bool = true;
+    while (go and j > 0) {
+        j -= 1;
+        const tk : u8 = s.tk_kind[j];
+        if (tk == K_RPAREN or tk == K_RBRACKET or tk == K_RBRACE) {
+            depth += 1;
+        } else if (tk == K_LBRACKET) {
+            if (depth > 0) { depth -= 1; } else { commas = 0; }
+        } else if (tk == K_LBRACE or tk == K_SEMI) {
+            if (depth > 0 and tk == K_LBRACE) { depth -= 1; } else { go = false; }
+        } else if (tk == K_LPAREN) {
+            if (depth > 0) {
+                depth -= 1;
+            } else if (j > 0 and s.tk_kind[j - 1] == K_IDENT) {
+                go = false;
+                if (j < 2 or s.tk_kind[j - 2] != K_KEYWORD or s.tk_sub[j - 2] != KW_FN) {
+                    r.cl_callee = j - 1;
+                    r.cl_commas = commas;
+                }
+            }
+        } else if (tk == K_PUNCT and s.tk_sub[j] == 44 and depth == 0) {
+            commas += 1;
+        }
+    }
+    return r;
+}
+
+/// The `(` of the parameter list of fn item fi, NONE when it has none.
+fn hv_lparen(s: *const Snapshot, fi: u32) -> u32 {
+    if (s.it_nfirst[fi] == NONE) { return NONE; }
+    const lp : u32 = s.it_nlast[fi] + 1;
+    if (lp >= s.n_tokens or s.tk_kind[lp] != K_LPAREN) { return NONE; }
+    return lp;
+}
+
+/// Split the parameter list of fn item fi at the commas of its own depth: ps[n] is the first and pe[n]
+/// the last token of parameter n. Returns the number of parameters (at most HV_MAX_PARAMS).
+fn hv_params(s: *const Snapshot, fi: u32, ps: []u32, pe: []u32) -> u32 {
+    const lp : u32 = hv_lparen(s, fi);
+    if (lp == NONE) { return 0; }
+    var rp : u32 = s.tk_match[lp];
+    if (rp == NONE or rp > s.n_tokens) { rp = s.n_tokens; }
+    var np : u32 = 0;
+    var depth : u32 = 0;
+    var a : u32 = lp + 1;
+    var j : u32 = lp + 1;
+    while (j <= rp) {
+        var cut : bool = j == rp;
+        if (cut == false) {
+            const tk : u8 = s.tk_kind[j];
+            if (tk == K_LPAREN or tk == K_LBRACKET or tk == K_LBRACE) {
+                depth += 1;
+            } else if (tk == K_RPAREN or tk == K_RBRACKET or tk == K_RBRACE) {
+                if (depth > 0) { depth -= 1; }
+            } else if (depth == 0 and hv_punct(s, j, 44)) {
+                cut = true;
+            }
+        }
+        if (cut) {
+            if (j > a and np < HV_MAX_PARAMS and np < ps.len) {
+                ps[np] = a;
+                pe[np] = j - 1;
+                np += 1;
+            }
+            a = j + 1;
+        }
+        j += 1;
+    }
+    return np;
+}
+
+fn hv_put_markup(dst: []u8, w0: usize, md: bool) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"kind\":");
+    if (md) { w = jw_string(dst, w, "markdown"); } else { w = jw_string(dst, w, "plaintext"); }
+    return jw_str(dst, w, ",\"value\":");
+}
+
+/// The signature help result at (line, ch): the SignatureHelp object, or null when the cursor is not
+/// inside the argument list of a call to a fn of this document (or has passed its last parameter).
+pub fn hv_sig_result(dst: []u8, w0: usize, s: *const Snapshot, text: []const u8, cli: *const HoverClient, line: u32, ch: u32) -> usize {
+    if (hv_ready(s) == false) { return jw_null(dst, w0); }
+    const c : HvCall = hv_call_at(s, line, ch);
+    if (c.cl_callee == NONE) { return jw_null(dst, w0); }
+    const fi : u32 = hv_fn_named(s, text, token_text(s, text, c.cl_callee));
+    if (fi == NONE) { return jw_null(dst, w0); }
+    var ps : [32]u32 = undefined;
+    var pe : [32]u32 = undefined;
+    const np : u32 = hv_params(s, fi, &ps, &pe);
+    if (c.cl_commas > 0 and c.cl_commas >= np) { return jw_null(dst, w0); }
+    var lab : [512]u8 = undefined;
+    var ls : [32]usize = undefined;
+    var le : [32]usize = undefined;
+    var n : usize = hv_cat(&lab, 0, "fn ", false);
+    n = hv_cat(&lab, n, item_name(s, text, fi), false);
+    n = hv_cat(&lab, n, "(", false);
+    var i : u32 = 0;
+    while (i < np) {
+        if (i > 0) { n = hv_cat(&lab, n, ", ", false); }
+        ls[i] = n;
+        n = hv_cat(&lab, n, text[s.tk_start[ps[i]] .. s.tk_end[pe[i]]], true);
+        le[i] = n;
+        i += 1;
+    }
+    n = hv_cat(&lab, n, ")", false);
+    const lp : u32 = hv_lparen(s, fi);
+    if (lp != NONE and s.tk_match[lp] != NONE and s.tk_match[lp] < hv_head_end(s, fi)) {
+        n = hv_cat(&lab, n, " ", false);
+        n = hv_cat(&lab, n, text[s.tk_start[s.tk_match[lp] + 1] .. s.tk_end[hv_head_end(s, fi)]], true);
+    }
+    const md : bool = cli.hc_sig_md;
+    var w : usize = jw_str(dst, w0, "{\"signatures\":[{\"label\":");
+    w = jw_string(dst, w, lab[0 .. n]);
+    if (hv_summary_lines(s, text, fi) > 0) {
+        w = jw_str(dst, w, ",\"documentation\":");
+        w = hv_put_markup(dst, w, md);
+        w = jw_byte(dst, w, 34);
+        w = hv_put_docs(dst, w, s, text, fi, true);
+        w = jw_str(dst, w, "\"}");
+    }
+    w = jw_str(dst, w, ",\"parameters\":[");
+    i = 0;
+    while (i < np) {
+        if (i > 0) { w = jw_byte(dst, w, 44); }
+        w = jw_str(dst, w, "{\"label\":");
+        if (cli.hc_offsets) {
+            w = jw_byte(dst, w, 91);
+            w = jw_uint(dst, w, hv_units(lab[0 .. ls[i]]) as u64);
+            w = jw_byte(dst, w, 44);
+            w = jw_uint(dst, w, hv_units(lab[0 .. le[i]]) as u64);
+            w = jw_byte(dst, w, 93);
+        } else {
+            w = jw_string(dst, w, lab[ls[i] .. le[i]]);
+        }
+        const pd : []const u8 = hv_param_doc(s, text, fi, token_text(s, text, ps[i]));
+        if (pd.len > 0) {
+            w = jw_str(dst, w, ",\"documentation\":");
+            w = hv_put_markup(dst, w, md);
+            w = jw_string(dst, w, pd);
+            w = jw_byte(dst, w, 125);
+        }
+        w = jw_byte(dst, w, 125);
+        i += 1;
+    }
+    w = jw_byte(dst, w, 93);
+    if (np > 0 and cli.hc_active) {
+        w = jw_str(dst, w, ",\"activeParameter\":");
+        w = jw_uint(dst, w, c.cl_commas as u64);
+    }
+    w = jw_str(dst, w, "}],\"activeSignature\":0");
+    if (np > 0) {
+        w = jw_str(dst, w, ",\"activeParameter\":");
+        w = jw_uint(dst, w, c.cl_commas as u64);
+    }
+    return jw_byte(dst, w, 125);
+}
+
+// ============================================================================
+// Capabilities, client and request handlers
+// ============================================================================
+
+/// The ServerCapabilities members this module adds (no enclosing braces).
+pub fn hv_write_caps(dst: []u8, w0: usize) -> usize {
+    var w : usize = jw_str(dst, w0, "\"hoverProvider\":true,");
+    return jw_str(dst, w, "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"],\"retriggerCharacters\":[\")\"]}");
+}
+
+pub fn hv_client_default() -> HoverClient {
+    return HoverClient{ .hc_md = false, .hc_sig_md = false, .hc_offsets = false, .hc_active = false };
+}
+
+/// Does the format list name markdown before plaintext (or markdown alone)? The array order is the
+/// client's preference.
+fn hv_md_first(json: []const u8, arr: i64) -> bool {
+    if (arr == NO_SPAN or kind(json, arr) != J_ARRAY) { return false; }
+    const n : u32 = arr_len(json, arr);
+    var i : u32 = 0;
+    while (i < n) {
+        const e : i64 = arr_at(json, arr, i);
+        if (tr_str_is(json, e, "markdown")) { return true; }
+        if (tr_str_is(json, e, "plaintext")) { return false; }
+        i += 1;
+    }
+    return false;
+}
+
+/// Read what hover and signature help need from the initialize params (or from the capabilities object
+/// itself): hover.contentFormat, signatureHelp.signatureInformation.documentationFormat,
+/// parameterInformation.labelOffsetSupport and activeParameterSupport. Anything absent is false, so a
+/// client that says nothing gets plain text.
+pub fn hv_client_read(json: []const u8) -> HoverClient {
+    var c : HoverClient = hv_client_default();
+    var top : i64 = root(json);
+    const caps : i64 = obj_get(json, top, "capabilities");
+    if (caps != NO_SPAN) { top = caps; }
+    const td : i64 = obj_get(json, top, "textDocument");
+    const sig : i64 = obj_get(json, obj_get(json, td, "signatureHelp"), "signatureInformation");
+    c.hc_md = hv_md_first(json, obj_get(json, obj_get(json, td, "hover"), "contentFormat"));
+    c.hc_sig_md = hv_md_first(json, obj_get(json, sig, "documentationFormat"));
+    c.hc_offsets = is_true(json, obj_get(json, obj_get(json, sig, "parameterInformation"), "labelOffsetSupport"));
+    c.hc_active = is_true(json, obj_get(json, sig, "activeParameterSupport"));
+    return c;
+}
+
+/// params.position of a request as (line, character); not ok when it is missing, not a number or negative.
+fn hv_params_pos(msg: []const u8) -> HvPos {
+    var p : HvPos = HvPos{ .ps_ok = false, .ps_line = 0, .ps_ch = 0 };
+    const pos : i64 = tr_param(msg, "position");
+    const l : i64 = obj_get(msg, pos, "line");
+    const c : i64 = obj_get(msg, pos, "character");
+    if (l == NO_SPAN or c == NO_SPAN) { return p; }
+    if (kind(msg, l) != J_NUMBER or kind(msg, c) != J_NUMBER) { return p; }
+    const lv : i64 = num_i64(msg, l);
+    const cv : i64 = num_i64(msg, c);
+    if (lv < 0 or cv < 0 or lv > 2147483647) { return p; }
+    p.ps_ok = true;
+    p.ps_line = @as(u32, @intCast(lv));
+    p.ps_ch = @as(u32, @intCast(cv));
+    if (cv > 2147483647) { p.ps_ch = 2147483647; }
+    return p;
+}
+
+/// The whole response to a textDocument/hover request msg: the result (built in scratch), or an
+/// InvalidParams error when params.position is unusable.
+pub fn hv_hover_response(dst: []u8, w0: usize, msg: []const u8, s: *const Snapshot, text: []const u8, f: *const HoverFacts, cli: *const HoverClient, scratch: []u8) -> usize {
+    const p : HvPos = hv_params_pos(msg);
+    if (p.ps_ok == false) { return tr_put_error_for(dst, w0, msg, TR_INVALID_PARAMS); }
+    const rw : usize = hv_hover_result(scratch, 0, s, text, f, cli, p.ps_line, p.ps_ch);
+    if (jw_ok(scratch, rw) == false) { return tr_put_error_for(dst, w0, msg, TR_INTERNAL_ERROR); }
+    return tr_put_result(dst, w0, tr_id_raw(msg), jw_slice(scratch, rw));
+}
+
+/// The whole response to a textDocument/signatureHelp request msg.
+pub fn hv_sig_response(dst: []u8, w0: usize, msg: []const u8, s: *const Snapshot, text: []const u8, cli: *const HoverClient, scratch: []u8) -> usize {
+    const p : HvPos = hv_params_pos(msg);
+    if (p.ps_ok == false) { return tr_put_error_for(dst, w0, msg, TR_INVALID_PARAMS); }
+    const rw : usize = hv_sig_result(scratch, 0, s, text, cli, p.ps_line, p.ps_ch);
+    if (jw_ok(scratch, rw) == false) { return tr_put_error_for(dst, w0, msg, TR_INTERNAL_ERROR); }
+    return tr_put_result(dst, w0, tr_id_raw(msg), jw_slice(scratch, rw));
+}
+
+// ============================================================================
+// Constants for the compiler to evaluate
+// ============================================================================
+
+/// The next const or var item after `after` (NONE starts at the top) that has no value fact yet.
+pub fn hv_next_pending(s: *const Snapshot, text: []const u8, f: *const HoverFacts, after: u32) -> u32 {
+    var i : u32 = 0;
+    if (after != NONE) { i = after + 1; }
+    while (i < s.n_items) {
+        if ((s.it_kind[i] == I_CONST or s.it_kind[i] == I_VAR) and s.it_parent[i] == NONE) {
+            if (hv_fact_find(f, HV_F_VALUE, item_name(s, text, i)) == NONE) { return i; }
+        }
+        i += 1;
+    }
+    return NONE;
+}
+
+/// The initializer of const or var item i as a literal expression for `t27c eval`: every named constant
+/// is replaced by `(value)` from a fact, `_` digit separators are dropped, tokens are joined by one
+/// space. Returns the bytes written to dst, or 0 when there is nothing to evaluate (no initializer, a name
+/// whose value is not known yet, a string, a builtin, a block, or dst too small).
+pub fn hv_const_expr(s: *const Snapshot, text: []const u8, f: *const HoverFacts, i: u32, dst: []u8) -> usize {
+    if (i >= s.n_items or (s.it_kind[i] != I_CONST and s.it_kind[i] != I_VAR) or s.it_nfirst[i] == NONE) { return 0; }
+    var j : u32 = s.it_nlast[i] + 1;
+    while (j <= s.it_last[i] and j < s.n_tokens and hv_punct(s, j, 61) == false) { j += 1; }
+    if (j > s.it_last[i] or j >= s.n_tokens) { return 0; }
+    j += 1;
+    var last : u32 = s.it_last[i];
+    if (last < s.n_tokens and s.tk_kind[last] == K_SEMI) { last -= 1; }
+    if (j > last) { return 0; }
+    var n : usize = 0;
+    while (j <= last) {
+        const tk : u8 = s.tk_kind[j];
+        const t : []const u8 = token_text(s, text, j);
+        if (n > 0) { n = hv_cat(dst, n, " ", false); }
+        if (tk == K_IDENT) {
+            const vi : u32 = hv_fact_find(f, HV_F_VALUE, t);
+            if (vi == NONE) { return 0; }
+            n = hv_cat(dst, n, "(", false);
+            n = hv_cat(dst, n, hv_fact_val(f, vi), false);
+            n = hv_cat(dst, n, ")", false);
+        } else if (tk == K_NUMBER) {
+            var k : usize = 0;
+            while (k < t.len) {
+                if (t[k] != 95) { n = hv_cat(dst, n, t[k .. k + 1], false); }
+                k += 1;
+            }
+        } else if (tk == K_PUNCT or tk == K_OP or tk == K_LPAREN or tk == K_RPAREN) {
+            n = hv_cat(dst, n, t, false);
+        } else {
+            return 0;
+        }
+        if (n >= dst.len) { return 0; }
+        j += 1;
+    }
+    return n;
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+// Fixture. Line numbers (0-based) the tests rely on:
+//  3 use lsp::schema::Range;          5 BASE (cols 10-13)        7 TWICE        8 BIG
+// 10 Pt        11 x (col 4)           14 Color, red (col 25)     19 add3 (col 7)
+// 23 return add3(1, 2, 3);            29 nested call             32 array literal
+// 35 four arguments                   38 BASE(1) + zz(2)         41 return run();
+// 43 plain (no docs)  44 plain(1, true)   46 N (no annotation)   48 Pt.x + Color.red
+const HVT_A : []const u8 = "// SPDX-License-Identifier: Apache-2.0\n; Probe.\nmodule HoverProbe;\nuse lsp::schema::Range;\n/// Base width.\npub const BASE : u32 = 5;\n/// Twice the base.\npub const TWICE : u32 = BASE * 2;\npub const BIG : u32 = 1_000 + TWICE;\n/// A point.\npub const Pt = struct {\n    x : u32,\n    y : u8,\n};\npub const Color = enum { red, green, blue, };\n/// Add three numbers.\n/// @param a first addend\n/// @param b second addend\n/// @param c third addend\npub fn add3(a: u32, b: u32, c: u32) -> u32 {\n    return a + b + c;\n}\npub fn run() -> u32 {\n    return add3(1, 2, 3);\n}\ntest run_works {\n    assert(add3(1, 2, 3) == 6);\n}\npub fn nest() -> u32 {\n    return add3(add3(1, 2, 3), 4, 5);\n}\npub fn arr() -> u32 {\n    return add3([1, 2], 4, 5);\n}\npub fn many() -> u32 {\n    return add3(1, 2, 3, 4);\n}\npub fn other() -> u32 {\n    return BASE(1) + zz(2);\n}\npub fn zero() -> u32 {\n    return run();\n}\npub fn plain(p: u32, q: bool) -> bool {\n    return plain(1, true);\n}\npub const N = 7;\npub fn member() -> u32 {\n    return Pt.x + Color.red;\n}\n";
+
+// Real output of `t27c stack` and `t27c inspect` on the probe specs of this lane.
+const HVT_STACK : []const u8 = "=== file struct layout ===\nstruct Pt (5 bytes):\n  4 bytes +0 x                    u32\n  1 bytes +4 y                    u8\n";
+const HVT_STACK_Q : []const u8 = "struct Quad (13 bytes):\n  4 bytes +0 a                    u32\n  8 bytes +4 b                    [4]u8\n  1 bytes +12 c                   bool\n";
+const HVT_INSPECT : []const u8 = "=== file (module: HoverProbe) ===\n  pub const BASE: u32\n  pub const N: \n  const PRIV: u16\n  pub struct Pt { x: u32, y: u8 }\n  pub enum Color { red, green, blue }\n  pub fn add3(a: u32, b: u32, c: u32) -> u32\n  fn helper() -> bool\n  test add3_works\nAPI: 1 fn, 1 struct, 0 enum, 4 const | 1 test, 0 invariant, 0 bench\n";
+const HVT_SCHEMA_SRC : []const u8 = "// SPDX-License-Identifier: Apache-2.0\n; Schema of the protocol.\n\n; Second line.\nmodule LspSchema;\nuse x::y;\npub const A : u32 = 1;\n";
+const HVT_INIT_MD : []const u8 = "{\"capabilities\":{\"textDocument\":{\"hover\":{\"contentFormat\":[\"markdown\",\"plaintext\"]},\"signatureHelp\":{\"signatureInformation\":{\"documentationFormat\":[\"markdown\"],\"parameterInformation\":{\"labelOffsetSupport\":true},\"activeParameterSupport\":true}}}}}";
+const HVT_INIT_PLAIN : []const u8 = "{\"capabilities\":{\"textDocument\":{\"hover\":{\"contentFormat\":[\"plaintext\",\"markdown\"]},\"signatureHelp\":{\"signatureInformation\":{\"documentationFormat\":[\"plaintext\"],\"parameterInformation\":{\"labelOffsetSupport\":false}}}}}}";
+const HVT_REQ_HOVER : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.t27\"},\"position\":{\"line\":5,\"character\":10}}}";
+const HVT_REQ_BADPOS : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.t27\"},\"position\":{\"line\":-1,\"character\":0}}}";
+const HVT_REQ_NOPOS : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.t27\"}}}";
+const HVT_REQ_SIG : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"textDocument/signatureHelp\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.t27\"},\"position\":{\"line\":23,\"character\":16}}}";
+
+var T_SNAP : Snapshot = undefined;
+var T_FACTS : HoverFacts = undefined;
+var T_OUT : [8192]u8 = undefined;
+var T_RES : [8192]u8 = undefined;
+var T_SCR : [8192]u8 = undefined;
+var T_EXPR : [256]u8 = undefined;
+var T_BIG : [65536]u8 = undefined;
+var T_SMALL : [64]u8 = undefined;
+
+fn hvt_build(text: []const u8) -> u32 {
+    var c : CancelToken = undefined;
+    cancel_token_init(&c, 0);
+    return snapshot_build(&T_SNAP, 3, 1, text, &c);
+}
+
+/// What `t27c eval "EXPR"` printed for the expressions the fixture produces (captured, not computed).
+fn hvt_oracle(expr: []const u8) -> []const u8 {
+    if (std.mem.eql(u8, expr, "5")) { return "5\n"; }
+    if (std.mem.eql(u8, expr, "(5) * 2")) { return "10\n"; }
+    if (std.mem.eql(u8, expr, "1000 + (10)")) { return "1010\n"; }
+    if (std.mem.eql(u8, expr, "7")) { return "7\n"; }
+    return "(could not fold to constant)\n";
+}
+
+/// Snapshot of the fixture and an empty fact table.
+fn hvt_setup() -> bool {
+    hv_facts_init(&T_FACTS);
+    return hvt_build(HVT_A) == ST_OK;
+}
+
+/// Evaluate every constant of the fixture the way a host would: build the literal expression, ask the
+/// oracle, ingest the answer, repeat. Returns the number of values recorded.
+fn hvt_solve() -> u32 {
+    var done : u32 = 0;
+    var pass : u32 = 0;
+    while (pass < 8) {
+        var progressed : bool = false;
+        var i : u32 = hv_next_pending(&T_SNAP, HVT_A, &T_FACTS, NONE);
+        while (i != NONE) {
+            const n : usize = hv_const_expr(&T_SNAP, HVT_A, &T_FACTS, i, &T_EXPR);
+            if (n > 0) {
+                const out : []const u8 = hvt_oracle(T_EXPR[0 .. n]);
+                if (hv_ingest_eval(&T_FACTS, item_name(&T_SNAP, HVT_A, i), out) == ING_ADDED) {
+                    done += 1;
+                    progressed = true;
+                }
+            }
+            i = hv_next_pending(&T_SNAP, HVT_A, &T_FACTS, i);
+        }
+        if (progressed == false) { return done; }
+        pass += 1;
+    }
+    return done;
+}
+
+fn hvt_cli(md: bool) -> HoverClient {
+    var c : HoverClient = hv_client_default();
+    c.hc_md = md;
+    c.hc_sig_md = md;
+    c.hc_offsets = md;
+    c.hc_active = md;
+    return c;
+}
+
+fn hvt_hover(line: u32, ch: u32, md: bool) -> usize {
+    const cli : HoverClient = hvt_cli(md);
+    return hv_hover_result(&T_OUT, 0, &T_SNAP, HVT_A, &T_FACTS, &cli, line, ch);
+}
+
+fn hvt_sig(line: u32, ch: u32, md: bool) -> usize {
+    const cli : HoverClient = hvt_cli(md);
+    return hv_sig_result(&T_OUT, 0, &T_SNAP, HVT_A, &cli, line, ch);
+}
+
+fn hvt_has(n: usize, needle: []const u8) -> bool {
+    return hv_contains(T_OUT[0 .. n], needle);
+}
+
+fn hvt_is(n: usize, want: []const u8) -> bool {
+    return std.mem.eql(u8, T_OUT[0 .. n], want);
+}
+
+/// Text of the token at a position, empty when there is none.
+fn hvt_tok(line: u32, ch: u32) -> []const u8 {
+    const t : u32 = hv_token_at(&T_SNAP, HVT_A, line, ch);
+    if (t == NONE) { return HVT_A[0 .. 0]; }
+    return token_text(&T_SNAP, HVT_A, t);
+}
+
+/// Argument index the signature help reports at a position, -1 when there is no signature help.
+fn hvt_active(line: u32, ch: u32) -> i64 {
+    const n : usize = hvt_sig(line, ch, false);
+    if (hvt_is(n, "null")) { return -1; }
+    if (hvt_has(n, "\"activeSignature\":0,\"activeParameter\":0}")) { return 0; }
+    if (hvt_has(n, "\"activeSignature\":0,\"activeParameter\":1}")) { return 1; }
+    if (hvt_has(n, "\"activeSignature\":0,\"activeParameter\":2}")) { return 2; }
+    return -2;
+}
+
+// ---------------------------------------------------------------------------
+// Token at a position
+// ---------------------------------------------------------------------------
+
+test token_at_finds_the_identifier_under_the_cursor {
+    // FR-001: the range of the hovered token starts from this lookup.
+    assert(hvt_setup());
+    assert(std.mem.eql(u8, hvt_tok(5, 10), "BASE"));
+    assert(std.mem.eql(u8, hvt_tok(5, 13), "BASE"));
+    assert(std.mem.eql(u8, hvt_tok(5, 4), "const"));
+    assert(std.mem.eql(u8, hvt_tok(7, 24), "BASE"));
+}
+
+test token_at_answers_none_between_tokens {
+    // FR-005: white space, the end of a line and the end of the document are not tokens.
+    assert(hvt_setup());
+    assert(hv_token_at(&T_SNAP, HVT_A, 5, 14) == NONE);
+    assert(hv_token_at(&T_SNAP, HVT_A, 5, 9) == NONE);
+    assert(hv_token_at(&T_SNAP, HVT_A, 5, 60) == NONE);
+    assert(hv_token_at(&T_SNAP, HVT_A, 90, 0) == NONE);
+}
+
+// ---------------------------------------------------------------------------
+// More helpers
+// ---------------------------------------------------------------------------
+
+var T_BAD : u32 = 0;
+
+fn hvt_ok(n: usize) -> bool {
+    return jw_ok(&T_OUT, n);
+}
+
+/// Does the response written to T_RES hold the needle?
+fn hvt_rhas(n: usize, needle: []const u8) -> bool {
+    return hv_contains(T_RES[0 .. n], needle);
+}
+
+/// A 3001-line document: 3000 filler comments, then one documented constant LAST at line 3001, column 10.
+fn hvt_fill_big() -> usize {
+    var w : usize = 0;
+    var i : u32 = 0;
+    while (i < 3000) {
+        w = hv_cat(&T_BIG, w, "// filler line\n", false);
+        i += 1;
+    }
+    return hv_cat(&T_BIG, w, "/// The last.\npub const LAST : u32 = 9;\n", false);
+}
+
+/// Hover at every position of the fixture; counts the answers that are not null and records malformed ones
+/// in T_BAD.
+fn hvt_sweep_hits(md: bool) -> u32 {
+    var hits : u32 = 0;
+    T_BAD = 0;
+    var l : u32 = 0;
+    while (l < 50) {
+        var c : u32 = 0;
+        while (c < 45) {
+            const n : usize = hvt_hover(l, c, md);
+            if (hvt_ok(n) == false) {
+                T_BAD += 1;
+            } else if (hvt_is(n, "null") == false) {
+                hits += 1;
+                if (hvt_has(n, "{\"contents\":{\"kind\":") == false) { T_BAD += 1; }
+                if (hvt_has(n, "\"range\":{\"start\":{\"line\":") == false) { T_BAD += 1; }
+                if (hvt_has(n, "\"character\":") == false) { T_BAD += 1; }
+            }
+            c += 1;
+        }
+        l += 1;
+    }
+    return hits;
+}
+
+// ---------------------------------------------------------------------------
+// Hover on constants (FR-001, FR-002, FR-004)
+// ---------------------------------------------------------------------------
+
+test hover_const_shows_declaration_docs_and_evaluated_value {
+    // The whole answer for a documented constant, to a plain-text client.
+    assert(hvt_setup());
+    assert(hvt_solve() == 4);
+    const n : usize = hvt_hover(5, 10, false);
+    assert(hvt_is(n, "{\"contents\":{\"kind\":\"plaintext\",\"value\":\"pub const BASE : u32\\n\\nBase width.\\n\\nValue: 5\\nType: u32\\nSize: 32 bits\\n\"},\"range\":{\"start\":{\"line\":5,\"character\":10},\"end\":{\"line\":5,\"character\":14}}}"));
+}
+
+test hover_const_markdown_client_gets_a_fenced_block {
+    assert(hvt_setup());
+    assert(hvt_solve() == 4);
+    const n : usize = hvt_hover(5, 10, true);
+    assert(hvt_has(n, "\"kind\":\"markdown\""));
+    assert(hvt_has(n, "```t27\\npub const BASE : u32\\n```\\n"));
+    assert(hvt_has(n, "- Value: `5`\\n"));
+    assert(hvt_has(n, "- Type: `u32`\\n"));
+    assert(hvt_has(n, "- Size: 32 bits\\n"));
+    assert(hvt_has(n, "\"range\":{\"start\":{\"line\":5,\"character\":10}"));
+}
+
+test hover_content_kind_follows_the_client {
+    assert(hvt_setup());
+    assert(hvt_has(hvt_hover(5, 10, false), "\"kind\":\"plaintext\""));
+    assert(hvt_has(hvt_hover(5, 10, false), "```") == false);
+    assert(hvt_has(hvt_hover(5, 10, true), "\"kind\":\"markdown\""));
+    assert(hvt_has(hvt_hover(5, 10, true), "\"kind\":\"plaintext\"") == false);
+}
+
+test hover_shows_values_the_compiler_folded_through_a_chain {
+    // TWICE = BASE * 2 and BIG = 1_000 + TWICE each need an earlier answer; hvt_solve feeds them in order.
+    assert(hvt_setup());
+    assert(hvt_solve() == 4);
+    assert(hvt_has(hvt_hover(7, 10, false), "Value: 10\\n"));
+    assert(hvt_has(hvt_hover(7, 10, false), "Twice the base.\\n"));
+    assert(hvt_has(hvt_hover(8, 10, false), "Value: 1010\\n"));
+    assert(hvt_has(hvt_hover(7, 24, false), "Value: 5\\n"));
+    assert(hvt_has(hvt_hover(8, 30, false), "Value: 10\\n"));
+    assert(hvt_solve() == 0);
+}
+
+test hover_const_without_a_value_fact_shows_type_and_size_only {
+    assert(hvt_setup());
+    const n : usize = hvt_hover(5, 10, false);
+    assert(hvt_has(n, "pub const BASE : u32\\n\\nBase width.\\n"));
+    assert(hvt_has(n, "Type: u32\\nSize: 32 bits\\n"));
+    assert(hvt_has(n, "Value:") == false);
+}
+
+test hover_const_without_an_annotation_takes_its_type_from_the_facts {
+    // `pub const N = 7;` has no type to read, so it shows only what the compiler said.
+    assert(hvt_setup());
+    assert(hv_ingest_eval(&T_FACTS, "N", "7\n") == ING_ADDED);
+    assert(hvt_is(hvt_hover(46, 10, false), "{\"contents\":{\"kind\":\"plaintext\",\"value\":\"pub const N\\n\\nValue: 7\\n\"},\"range\":{\"start\":{\"line\":46,\"character\":10},\"end\":{\"line\":46,\"character\":11}}}"));
+    assert(hv_fact_put(&T_FACTS, HV_F_TYPE, "N", "u16", 0));
+    assert(hvt_has(hvt_hover(46, 10, false), "Value: 7\\nType: u16\\nSize: 16 bits\\n"));
+}
+
+test hover_number_literal_shows_the_value_the_compiler_folded {
+    assert(hvt_setup());
+    assert(hvt_is(hvt_hover(8, 22, false), "null"));
+    assert(hv_ingest_eval(&T_FACTS, "1_000", "1000\n") == ING_ADDED);
+    const n : usize = hvt_hover(8, 22, false);
+    assert(hvt_has(n, "1_000\\n\\nValue: 1000\\n"));
+    assert(hvt_has(n, "\"range\":{\"start\":{\"line\":8,\"character\":22},\"end\":{\"line\":8,\"character\":27}}"));
+}
+
+test fold_answers_that_are_not_values_are_ignored {
+    assert(hvt_setup());
+    assert(hv_ingest_eval(&T_FACTS, "BASE", "(could not fold to constant)\n") == ING_IGNORED);
+    assert(hv_fact_find(&T_FACTS, HV_F_VALUE, "BASE") == NONE);
+    assert(hv_next_pending(&T_SNAP, HVT_A, &T_FACTS, NONE) == hv_item_named(&T_SNAP, HVT_A, "BASE"));
+    assert(hvt_has(hvt_hover(5, 10, false), "Value:") == false);
+}
+
+test const_expr_replaces_known_names_by_their_values {
+    // FR-004: the module builds the literal expression; the compiler evaluates it.
+    assert(hvt_setup());
+    const base : u32 = hv_item_named(&T_SNAP, HVT_A, "BASE");
+    const twice : u32 = hv_item_named(&T_SNAP, HVT_A, "TWICE");
+    const big : u32 = hv_item_named(&T_SNAP, HVT_A, "BIG");
+    var n : usize = hv_const_expr(&T_SNAP, HVT_A, &T_FACTS, base, &T_EXPR);
+    assert(n == 1);
+    assert(T_EXPR[0] == 53);
+    assert(hv_ingest_eval(&T_FACTS, "BASE", "5\n") == ING_ADDED);
+    n = hv_const_expr(&T_SNAP, HVT_A, &T_FACTS, twice, &T_EXPR);
+    assert(n == 7);
+    assert(std.mem.eql(u8, T_EXPR[0 .. n], "(5) * 2"));
+    assert(hv_ingest_eval(&T_FACTS, "TWICE", "10\n") == ING_ADDED);
+    n = hv_const_expr(&T_SNAP, HVT_A, &T_FACTS, big, &T_EXPR);
+    assert(n == 11);
+    assert(std.mem.eql(u8, T_EXPR[0 .. n], "1000 + (10)"));
+}
+
+test const_expr_is_empty_when_there_is_nothing_to_evaluate {
+    assert(hvt_setup());
+    const twice : u32 = hv_item_named(&T_SNAP, HVT_A, "TWICE");
+    const add3 : u32 = hv_item_named(&T_SNAP, HVT_A, "add3");
+    assert(hv_const_expr(&T_SNAP, HVT_A, &T_FACTS, twice, &T_EXPR) == 0);
+    assert(hv_const_expr(&T_SNAP, HVT_A, &T_FACTS, add3, &T_EXPR) == 0);
+    assert(hv_const_expr(&T_SNAP, HVT_A, &T_FACTS, NONE, &T_EXPR) == 0);
+    assert(hv_ingest_eval(&T_FACTS, "BASE", "5\n") == ING_ADDED);
+    assert(hv_const_expr(&T_SNAP, HVT_A, &T_FACTS, twice, &T_EXPR) == 7);
+    assert(hv_const_expr(&T_SNAP, HVT_A, &T_FACTS, twice, T_SMALL[0 .. 3]) == 0);
+}
+
+test next_pending_walks_the_constants_in_order {
+    assert(hvt_setup());
+    const base : u32 = hv_item_named(&T_SNAP, HVT_A, "BASE");
+    const twice : u32 = hv_item_named(&T_SNAP, HVT_A, "TWICE");
+    assert(hv_next_pending(&T_SNAP, HVT_A, &T_FACTS, NONE) == base);
+    assert(hv_next_pending(&T_SNAP, HVT_A, &T_FACTS, base) == twice);
+    assert(hv_ingest_eval(&T_FACTS, "BASE", "5\n") == ING_ADDED);
+    assert(hv_next_pending(&T_SNAP, HVT_A, &T_FACTS, NONE) == twice);
+}
+
+// ---------------------------------------------------------------------------
+// Hover on types, fields, variants, functions, primitives
+// ---------------------------------------------------------------------------
+
+test hover_struct_shows_fields_size_and_docs {
+    assert(hvt_setup());
+    assert(hv_ingest_stack(&T_FACTS, HVT_STACK) == 3);
+    const n : usize = hvt_hover(10, 10, false);
+    assert(hvt_has(n, "pub const Pt = struct\\n\\nA point.\\n"));
+    assert(hvt_has(n, "Fields:\\n- x : u32 (32 bits)\\n- y : u8 (8 bits)\\nSize: 40 bits\\n"));
+}
+
+test hover_struct_without_a_layout_fact_has_no_size_line {
+    assert(hvt_setup());
+    const n : usize = hvt_hover(10, 10, false);
+    assert(hvt_has(n, "Fields:\\n- x : u32"));
+    assert(hvt_has(n, "Size: 40 bits") == false);
+}
+
+test hover_field_shows_its_owner_and_size {
+    assert(hvt_setup());
+    const n : usize = hvt_hover(11, 4, false);
+    assert(hvt_has(n, "x : u32\\n\\nField of: Pt\\nSize: 32 bits\\n"));
+    assert(hvt_has(n, "\"range\":{\"start\":{\"line\":11,\"character\":4},\"end\":{\"line\":11,\"character\":5}}"));
+}
+
+test hover_enum_lists_its_variants_and_a_variant_names_its_enum {
+    assert(hvt_setup());
+    assert(hvt_has(hvt_hover(14, 10, false), "Variants: red, green, blue\\n"));
+    assert(hvt_has(hvt_hover(14, 25, false), "Variant of: Color\\n"));
+    assert(hvt_has(hvt_hover(14, 25, true), "- Variant of: `Color`\\n"));
+}
+
+test hover_fn_shows_signature_and_docs {
+    assert(hvt_setup());
+    const n : usize = hvt_hover(19, 7, false);
+    assert(hvt_has(n, "pub fn add3(a: u32, b: u32, c: u32) -> u32\\n\\nAdd three numbers.\\n@param a first addend\\n"));
+    assert(hvt_has(n, "@param c third addend\\n"));
+}
+
+test hover_call_site_shows_the_declaration_of_the_callee {
+    assert(hvt_setup());
+    assert(hvt_has(hvt_hover(23, 11, false), "pub fn add3(a: u32, b: u32, c: u32) -> u32"));
+    assert(hvt_has(hvt_hover(41, 11, false), "pub fn run() -> u32"));
+    assert(hvt_has(hvt_hover(41, 11, false), "\"range\":{\"start\":{\"line\":41,\"character\":11},\"end\":{\"line\":41,\"character\":14}}"));
+}
+
+test hover_member_access_resolves_through_the_owner {
+    // `Pt.x + Color.red` on line 48.
+    assert(hvt_setup());
+    assert(hvt_has(hvt_hover(48, 11, false), "pub const Pt = struct"));
+    assert(hvt_has(hvt_hover(48, 14, false), "Field of: Pt\\n"));
+    assert(hvt_has(hvt_hover(48, 18, false), "pub const Color = enum"));
+    assert(hvt_has(hvt_hover(48, 24, false), "Variant of: Color\\n"));
+}
+
+test hover_primitive_type_shows_its_size {
+    assert(hvt_setup());
+    assert(hvt_is(hvt_hover(5, 17, false), "{\"contents\":{\"kind\":\"plaintext\",\"value\":\"u32\\n\\nBuilt-in type.\\nSize: 32 bits\\n\"},\"range\":{\"start\":{\"line\":5,\"character\":17},\"end\":{\"line\":5,\"character\":20}}}"));
+    assert(hvt_has(hvt_hover(5, 17, true), "```t27\\nu32\\n```\\n\\nBuilt-in type.\\n- Size: 32 bits\\n"));
+}
+
+// ---------------------------------------------------------------------------
+// Hover on a use line
+// ---------------------------------------------------------------------------
+
+test hover_use_line_shows_the_import_and_the_module_header {
+    assert(hvt_setup());
+    assert(hv_fact_put(&T_FACTS, HV_F_DECL, "Range", "pub struct Range { start: Position, end: Position }", 0));
+    assert(hv_ingest_header(&T_FACTS, "lsp::schema", HVT_SCHEMA_SRC));
+    const n : usize = hvt_hover(3, 17, false);
+    assert(hvt_has(n, "use lsp::schema::Range;\\n"));
+    assert(hvt_has(n, "pub struct Range { start: Position, end: Position }\\n"));
+    assert(hvt_has(n, "Module: lsp::schema\\n"));
+    assert(hvt_has(n, "Schema of the protocol.\\nSecond line.\\nmodule LspSchema;\\n"));
+    assert(hvt_has(n, "\"range\":{\"start\":{\"line\":3,\"character\":17},\"end\":{\"line\":3,\"character\":22}}"));
+}
+
+test hover_use_line_answers_on_the_module_path_too {
+    assert(hvt_setup());
+    assert(hv_ingest_header(&T_FACTS, "lsp::schema", HVT_SCHEMA_SRC));
+    assert(hvt_has(hvt_hover(3, 4, false), "Module: lsp::schema\\n"));
+    assert(hvt_has(hvt_hover(3, 4, false), "Second line."));
+    assert(hvt_is(hvt_hover(3, 0, false), "null"));
+}
+
+test hover_use_line_without_a_header_fact_stops_at_the_module_name {
+    assert(hvt_setup());
+    const n : usize = hvt_hover(3, 17, false);
+    assert(hvt_has(n, "Module: lsp::schema\\n"));
+    assert(hvt_has(n, "Second line.") == false);
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics under the cursor
+// ---------------------------------------------------------------------------
+
+test hover_unresolved_name_shows_the_diagnostic_instead_of_nothing {
+    assert(hvt_setup());
+    assert(hvt_is(hvt_hover(38, 21, false), "null"));
+    assert(ingest_compiler_line(&T_SNAP, "  - undeclared identifier 'zz' at line 39") == ING_ADDED);
+    const n : usize = hvt_hover(38, 21, false);
+    assert(hvt_has(n, "\"value\":\"error: undeclared identifier 'zz'\\n\""));
+    assert(hvt_has(n, "\"range\":{\"start\":{\"line\":38,\"character\":21},\"end\":{\"line\":38,\"character\":23}}"));
+    assert(hvt_has(hvt_hover(38, 11, false), "error:") == false);
+    assert(hvt_has(hvt_hover(38, 11, false), "pub const BASE : u32"));
+}
+
+test hover_tight_diagnostic_belongs_to_the_token_it_overlaps {
+    assert(hvt_setup());
+    assert(ingest_compiler_line(&T_SNAP, "Error: wrong base at line 6:11") == ING_ADDED);
+    assert(hvt_has(hvt_hover(5, 10, false), "error: wrong base\\n"));
+    assert(hvt_has(hvt_hover(5, 17, false), "wrong base") == false);
+}
+
+test hover_whole_line_diagnostic_needs_the_token_named_in_its_message {
+    assert(hvt_setup());
+    assert(ingest_compiler_line(&T_SNAP, "  - something odd at line 6") == ING_ADDED);
+    assert(hvt_has(hvt_hover(5, 10, false), "something odd") == false);
+    assert(ingest_compiler_line(&T_SNAP, "  - BASE is odd at line 6") == ING_ADDED);
+    assert(hvt_has(hvt_hover(5, 10, false), "error: BASE is odd\\n"));
+    assert(hvt_has(hvt_hover(5, 17, false), "BASE is odd") == false);
+}
+
+test hover_lint_finding_is_shown_on_the_constant_it_names {
+    assert(hvt_setup());
+    assert(ingest_compiler_line(&T_SNAP, "WARN: BASE has no test or invariant") == ING_ADDED);
+    assert(hvt_has(hvt_hover(5, 10, false), "warning: BASE has no test or invariant\\n"));
+    assert(hvt_has(hvt_hover(5, 17, false), "warning") == false);
+}
+
+// ---------------------------------------------------------------------------
+// FR-005: not on a token
+// ---------------------------------------------------------------------------
+
+test hover_off_a_token_answers_null {
+    assert(hvt_setup());
+    assert(hvt_is(hvt_hover(5, 14, false), "null"));
+    assert(hvt_is(hvt_hover(5, 60, false), "null"));
+    assert(hvt_is(hvt_hover(90, 0, false), "null"));
+    assert(hvt_is(hvt_hover(4, 2, false), "null"));
+    assert(hvt_is(hvt_hover(5, 0, false), "null"));
+    assert(hvt_is(hvt_hover(5, 4, false), "null"));
+}
+
+test hover_answers_null_unless_the_snapshot_is_ready {
+    assert(hvt_setup());
+    T_SNAP.status = ST_CANCELLED;
+    assert(hvt_is(hvt_hover(5, 10, false), "null"));
+    assert(hvt_is(hvt_sig(23, 16, false), "null"));
+    T_SNAP.status = 0;
+    assert(hvt_is(hvt_hover(5, 10, false), "null"));
+    T_SNAP.status = ST_TRUNCATED;
+    assert(hvt_has(hvt_hover(5, 10, false), "pub const BASE"));
+    assert(hvt_has(hvt_sig(23, 16, false), "fn add3"));
+}
+
+// ---------------------------------------------------------------------------
+// Request handlers
+// ---------------------------------------------------------------------------
+
+test hover_response_wraps_the_result_with_the_request_id {
+    assert(hvt_setup());
+    const cli : HoverClient = hvt_cli(false);
+    const n : usize = hv_hover_response(&T_OUT, 0, HVT_REQ_HOVER, &T_SNAP, HVT_A, &T_FACTS, &cli, &T_SCR);
+    assert(hvt_ok(n));
+    assert(hvt_has(n, "\"id\":7"));
+    assert(hvt_has(n, "\"result\":{\"contents\":{\"kind\":\"plaintext\""));
+    assert(hvt_has(n, "pub const BASE : u32"));
+}
+
+test hover_response_rejects_an_unusable_position {
+    assert(hvt_setup());
+    const cli : HoverClient = hvt_cli(false);
+    const a : usize = hv_hover_response(&T_OUT, 0, HVT_REQ_BADPOS, &T_SNAP, HVT_A, &T_FACTS, &cli, &T_SCR);
+    assert(hvt_has(a, "-32602"));
+    assert(hvt_has(a, "\"id\":8"));
+    const b : usize = hv_hover_response(&T_OUT, 0, HVT_REQ_NOPOS, &T_SNAP, HVT_A, &T_FACTS, &cli, &T_SCR);
+    assert(hvt_has(b, "-32602"));
+}
+
+test hover_response_reports_an_internal_error_when_the_scratch_is_too_small {
+    assert(hvt_setup());
+    const cli : HoverClient = hvt_cli(false);
+    const n : usize = hv_hover_response(&T_OUT, 0, HVT_REQ_HOVER, &T_SNAP, HVT_A, &T_FACTS, &cli, T_SMALL[0 .. 64]);
+    assert(hvt_has(n, "-32603"));
+    assert(hvt_has(n, "\"id\":7"));
+}
+
+// ---------------------------------------------------------------------------
+// Whole-document behaviour
+// ---------------------------------------------------------------------------
+
+test hover_sweep_over_the_fixture_is_always_well_formed {
+    assert(hvt_setup());
+    assert(hvt_solve() == 4);
+    assert(hvt_sweep_hits(false) > 10);
+    assert(T_BAD == 0);
+    assert(hvt_sweep_hits(true) > 10);
+    assert(T_BAD == 0);
+}
+
+test hover_counts_utf16_columns {
+    // /* e-acute, one astral character (two UTF-16 units) */ pub const WIDE : u32 = 3;
+    const src : []const u8 = "/* \xc3\xa9\xf0\x9f\x98\x80 */ pub const WIDE : u32 = 3;\n";
+    assert(hvt_build(src) == ST_OK);
+    hv_facts_init(&T_FACTS);
+    const cli : HoverClient = hvt_cli(false);
+    const n : usize = hv_hover_result(&T_OUT, 0, &T_SNAP, src, &T_FACTS, &cli, 0, 20);
+    assert(hvt_has(n, "pub const WIDE : u32"));
+    assert(hvt_has(n, "\"range\":{\"start\":{\"line\":0,\"character\":20},\"end\":{\"line\":0,\"character\":24}}"));
+}
+
+test hover_on_a_3000_line_document {
+    const w : usize = hvt_fill_big();
+    const src : []const u8 = T_BIG[0 .. w];
+    assert(hvt_build(src) == ST_OK);
+    hv_facts_init(&T_FACTS);
+    const cli : HoverClient = hvt_cli(false);
+    const n : usize = hv_hover_result(&T_OUT, 0, &T_SNAP, src, &T_FACTS, &cli, 3001, 10);
+    assert(hvt_has(n, "pub const LAST : u32"));
+    assert(hvt_has(n, "The last."));
+    assert(hvt_has(n, "\"range\":{\"start\":{\"line\":3001,\"character\":10},\"end\":{\"line\":3001,\"character\":14}}"));
+    assert(hvt_is(hv_hover_result(&T_OUT, 0, &T_SNAP, src, &T_FACTS, &cli, 0, 0), "null"));
+}
+
+// ---------------------------------------------------------------------------
+// Signature help (FR-003)
+// ---------------------------------------------------------------------------
+
+test sig_help_after_the_open_paren_shows_the_signature_and_every_doc {
+    // Three parameters, the docs of each, activeParameter 0.
+    assert(hvt_setup());
+    const n : usize = hvt_sig(23, 16, false);
+    assert(hvt_is(n, "{\"signatures\":[{\"label\":\"fn add3(a: u32, b: u32, c: u32) -> u32\",\"documentation\":{\"kind\":\"plaintext\",\"value\":\"Add three numbers.\\n\"},\"parameters\":[{\"label\":\"a: u32\",\"documentation\":{\"kind\":\"plaintext\",\"value\":\"first addend\"}},{\"label\":\"b: u32\",\"documentation\":{\"kind\":\"plaintext\",\"value\":\"second addend\"}},{\"label\":\"c: u32\",\"documentation\":{\"kind\":\"plaintext\",\"value\":\"third addend\"}}]}],\"activeSignature\":0,\"activeParameter\":0}"));
+}
+
+test sig_help_active_parameter_follows_the_commas {
+    assert(hvt_setup());
+    assert(hvt_active(23, 16) == 0);
+    assert(hvt_active(23, 18) == 1);
+    assert(hvt_active(23, 21) == 2);
+    assert(hvt_active(23, 23) == 2);
+}
+
+test sig_help_nested_call_reports_the_innermost_open_call {
+    // return add3(add3(1, 2, 3), 4, 5); the cursor in the inner list, then back in the outer one.
+    assert(hvt_setup());
+    assert(hvt_active(29, 21) == 0);
+    assert(hvt_active(29, 23) == 1);
+    assert(hvt_active(29, 30) == 1);
+    assert(hvt_active(29, 33) == 2);
+}
+
+test sig_help_commas_of_an_array_literal_are_not_arguments {
+    // return add3([1, 2], 4, 5);
+    assert(hvt_setup());
+    assert(hvt_active(32, 20) == 0);
+    assert(hvt_active(32, 23) == 1);
+}
+
+test sig_help_past_the_last_parameter_answers_null {
+    // return add3(1, 2, 3, 4);
+    assert(hvt_setup());
+    assert(hvt_active(35, 22) == 2);
+    assert(hvt_active(35, 25) == -1);
+}
+
+test sig_help_answers_null_outside_a_call_of_a_known_fn {
+    assert(hvt_setup());
+    assert(hvt_active(23, 24) == -1);
+    assert(hvt_active(23, 15) == -1);
+    assert(hvt_active(19, 28) == -1);
+    assert(hvt_active(38, 16) == -1);
+    assert(hvt_active(38, 24) == -1);
+    assert(hvt_active(5, 10) == -1);
+}
+
+test sig_help_for_a_fn_without_parameters {
+    assert(hvt_setup());
+    assert(hvt_is(hvt_sig(41, 15, false), "{\"signatures\":[{\"label\":\"fn run() -> u32\",\"parameters\":[]}],\"activeSignature\":0}"));
+}
+
+test sig_help_for_a_fn_without_docs_has_no_documentation_members {
+    assert(hvt_setup());
+    assert(hvt_is(hvt_sig(44, 17, false), "{\"signatures\":[{\"label\":\"fn plain(p: u32, q: bool) -> bool\",\"parameters\":[{\"label\":\"p: u32\"},{\"label\":\"q: bool\"}]}],\"activeSignature\":0,\"activeParameter\":0}"));
+    assert(hvt_active(44, 20) == 1);
+}
+
+test sig_help_offset_client_gets_label_offsets_and_markdown {
+    assert(hvt_setup());
+    const n : usize = hvt_sig(23, 18, true);
+    assert(hvt_has(n, "\"label\":[8,14]"));
+    assert(hvt_has(n, "\"label\":[16,22]"));
+    assert(hvt_has(n, "\"label\":[24,30]"));
+    assert(hvt_has(n, "\"kind\":\"markdown\""));
+    assert(hvt_has(n, ",\"activeParameter\":1}],\"activeSignature\":0,\"activeParameter\":1}"));
+}
+
+test sig_help_plain_client_gets_string_labels {
+    assert(hvt_setup());
+    const n : usize = hvt_sig(23, 18, false);
+    assert(hvt_has(n, "\"label\":[") == false);
+    assert(hvt_has(n, "\"label\":\"b: u32\""));
+    assert(hvt_has(n, "\"kind\":\"markdown\"") == false);
+    assert(hvt_has(n, "}],\"activeSignature\":0,\"activeParameter\":1}"));
+}
+
+test sig_help_response_wraps_the_result_with_the_request_id {
+    assert(hvt_setup());
+    const cli : HoverClient = hvt_cli(false);
+    const n : usize = hv_sig_response(&T_OUT, 0, HVT_REQ_SIG, &T_SNAP, HVT_A, &cli, &T_SCR);
+    assert(hvt_ok(n));
+    assert(hvt_has(n, "\"id\":11"));
+    assert(hvt_has(n, "\"result\":{\"signatures\":[{\"label\":\"fn add3("));
+    const b : usize = hv_sig_response(&T_OUT, 0, HVT_REQ_BADPOS, &T_SNAP, HVT_A, &cli, &T_SCR);
+    assert(hvt_has(b, "-32602"));
+    const m : usize = hv_sig_response(&T_OUT, 0, HVT_REQ_SIG, &T_SNAP, HVT_A, &cli, T_SMALL[0 .. 64]);
+    assert(hvt_has(m, "-32603"));
+}
+
+test sig_help_sweep_over_the_fixture_is_always_well_formed {
+    assert(hvt_setup());
+    T_BAD = 0;
+    var hits : u32 = 0;
+    var l : u32 = 0;
+    while (l < 50) {
+        var c : u32 = 0;
+        while (c < 45) {
+            const n : usize = hvt_sig(l, c, l % 2 == 0);
+            if (hvt_ok(n) == false) {
+                T_BAD += 1;
+            } else if (hvt_is(n, "null") == false) {
+                hits += 1;
+                if (hvt_has(n, "{\"signatures\":[{\"label\":\"fn ") == false) { T_BAD += 1; }
+                if (hvt_has(n, "\"activeSignature\":0") == false) { T_BAD += 1; }
+            }
+            c += 1;
+        }
+        l += 1;
+    }
+    assert(hits > 20);
+    assert(T_BAD == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities and the client
+// ---------------------------------------------------------------------------
+
+test caps_name_hover_and_the_signature_triggers {
+    const n : usize = hv_write_caps(&T_OUT, 0);
+    assert(hvt_is(n, "\"hoverProvider\":true,\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"],\"retriggerCharacters\":[\")\"]}"));
+}
+
+test client_read_takes_markdown_when_it_is_listed_first {
+    const c : HoverClient = hv_client_read(HVT_INIT_MD);
+    assert(c.hc_md);
+    assert(c.hc_sig_md);
+    assert(c.hc_offsets);
+    assert(c.hc_active);
+}
+
+test client_read_takes_plain_text_when_it_is_listed_first {
+    const c : HoverClient = hv_client_read(HVT_INIT_PLAIN);
+    assert(c.hc_md == false);
+    assert(c.hc_sig_md == false);
+    assert(c.hc_offsets == false);
+    assert(c.hc_active == false);
+}
+
+test client_read_accepts_a_bare_capabilities_object {
+    const c : HoverClient = hv_client_read("{\"textDocument\":{\"hover\":{\"contentFormat\":[\"markdown\"]}}}");
+    assert(c.hc_md);
+    assert(c.hc_sig_md == false);
+    assert(c.hc_offsets == false);
+}
+
+test client_read_defaults_to_plain_text_for_anything_else {
+    const a : HoverClient = hv_client_read("{}");
+    assert(a.hc_md == false);
+    assert(a.hc_active == false);
+    const b : HoverClient = hv_client_read("{\"capabilities\":{\"textDocument\":{\"hover\":{\"contentFormat\":[]}}}}");
+    assert(b.hc_md == false);
+    const c : HoverClient = hv_client_read("not json at all");
+    assert(c.hc_md == false);
+    assert(c.hc_sig_md == false);
+    const d : HoverClient = hv_client_default();
+    assert(d.hc_md == false);
+}
+
+// ---------------------------------------------------------------------------
+// Facts the compiler printed
+// ---------------------------------------------------------------------------
+
+test eval_ingest_takes_bare_literals {
+    hv_facts_init(&T_FACTS);
+    assert(hv_ingest_eval(&T_FACTS, "A", "5\n") == ING_ADDED);
+    assert(hv_ingest_eval(&T_FACTS, "B", "  -12 \n") == ING_ADDED);
+    assert(hv_ingest_eval(&T_FACTS, "C", "3.5\n") == ING_ADDED);
+    assert(hv_ingest_eval(&T_FACTS, "D", "0xFF\n") == ING_ADDED);
+    assert(hv_ingest_eval(&T_FACTS, "E", "5\nextra") == ING_ADDED);
+    assert(std.mem.eql(u8, hv_fact_val(&T_FACTS, hv_fact_find(&T_FACTS, HV_F_VALUE, "B")), "-12"));
+    assert(std.mem.eql(u8, hv_fact_val(&T_FACTS, hv_fact_find(&T_FACTS, HV_F_VALUE, "D")), "0xFF"));
+    assert(std.mem.eql(u8, hv_fact_val(&T_FACTS, hv_fact_find(&T_FACTS, HV_F_VALUE, "E")), "5"));
+}
+
+test eval_ingest_ignores_what_is_not_a_value {
+    hv_facts_init(&T_FACTS);
+    assert(hv_ingest_eval(&T_FACTS, "A", "(could not fold to constant)\n") == ING_IGNORED);
+    assert(hv_ingest_eval(&T_FACTS, "A", "") == ING_IGNORED);
+    assert(hv_ingest_eval(&T_FACTS, "A", "\n") == ING_IGNORED);
+    assert(hv_ingest_eval(&T_FACTS, "A", "5 6\n") == ING_IGNORED);
+    assert(hv_ingest_eval(&T_FACTS, "A", "\"str\"\n") == ING_IGNORED);
+    assert(hv_ingest_eval(&T_FACTS, "A", "12345678901234567890123456789012345678901\n") == ING_IGNORED);
+    assert(hv_ingest_eval(&T_FACTS, "A", "1234567890123456789012345678901234567890\n") == ING_ADDED);
+    assert(T_FACTS.hf_n == 1);
+}
+
+test eval_ingest_replaces_an_earlier_value {
+    hv_facts_init(&T_FACTS);
+    assert(hv_ingest_eval(&T_FACTS, "A", "5\n") == ING_ADDED);
+    assert(hv_ingest_eval(&T_FACTS, "A", "6\n") == ING_ADDED);
+    assert(T_FACTS.hf_n == 1);
+    assert(std.mem.eql(u8, hv_fact_val(&T_FACTS, hv_fact_find(&T_FACTS, HV_F_VALUE, "A")), "6"));
+}
+
+test fact_table_holds_256_rows_and_refuses_the_next {
+    hv_facts_init(&T_FACTS);
+    var i : u32 = 0;
+    var ok : u32 = 0;
+    while (i < 256) {
+        T_SMALL[0] = @as(u8, @intCast(97 + i / 16));
+        T_SMALL[1] = @as(u8, @intCast(97 + i % 16));
+        if (hv_fact_put(&T_FACTS, HV_F_VALUE, T_SMALL[0 .. 2], "1", 0)) { ok += 1; }
+        i += 1;
+    }
+    assert(ok == 256);
+    T_SMALL[0] = 122;
+    T_SMALL[1] = 122;
+    assert(hv_fact_put(&T_FACTS, HV_F_VALUE, T_SMALL[0 .. 2], "1", 0) == false);
+    assert(hv_ingest_eval(&T_FACTS, T_SMALL[0 .. 2], "1\n") == ING_DROPPED);
+    T_SMALL[0] = 97;
+    T_SMALL[1] = 97;
+    assert(hv_fact_put(&T_FACTS, HV_F_VALUE, T_SMALL[0 .. 2], "2", 0));
+    assert(hv_ingest_eval(&T_FACTS, T_SMALL[0 .. 2], "3\n") == ING_ADDED);
+    assert(T_FACTS.hf_n == 256);
+}
+
+test fact_pool_refuses_a_value_that_does_not_fit {
+    hv_facts_init(&T_FACTS);
+    assert(hv_fact_put(&T_FACTS, HV_F_DECL, "Big", T_BIG[0 .. 9000], 0) == false);
+    assert(T_FACTS.hf_n == 0);
+    assert(hv_fact_put(&T_FACTS, HV_F_DECL, "Big", T_BIG[0 .. 4000], 0));
+    assert(hv_fact_put(&T_FACTS, HV_F_DECL, "Big2", T_BIG[0 .. 4000], 0));
+    assert(hv_fact_put(&T_FACTS, HV_F_DECL, "Big3", T_BIG[0 .. 4000], 0) == false);
+}
+
+test facts_of_different_kinds_do_not_collide {
+    hv_facts_init(&T_FACTS);
+    assert(hv_fact_put(&T_FACTS, HV_F_VALUE, "X", "1", 0));
+    assert(hv_fact_put(&T_FACTS, HV_F_TYPE, "X", "u8", 0));
+    assert(hv_fact_put(&T_FACTS, HV_F_DECL, "X", "pub const X: u8", 0));
+    assert(T_FACTS.hf_n == 3);
+    assert(std.mem.eql(u8, hv_fact_val(&T_FACTS, hv_fact_find(&T_FACTS, HV_F_TYPE, "X")), "u8"));
+    assert(hv_fact_find(&T_FACTS, HV_F_BITS, "X") == NONE);
+    assert(hv_fact_find(&T_FACTS, HV_F_VALUE, "Y") == NONE);
+}
+
+test stack_ingest_records_struct_and_field_sizes {
+    hv_facts_init(&T_FACTS);
+    assert(hv_ingest_stack(&T_FACTS, HVT_STACK) == 3);
+    assert(hv_type_bits(&T_FACTS, "Pt") == 40);
+    assert(hv_type_bits(&T_FACTS, "Pt.x") == 32);
+    assert(hv_type_bits(&T_FACTS, "Pt.y") == 8);
+    assert(std.mem.eql(u8, hv_fact_val(&T_FACTS, hv_fact_find(&T_FACTS, HV_F_BITS, "Pt.x")), "u32"));
+}
+
+test stack_ingest_reports_the_sizes_as_the_compiler_printed_them {
+    // t27c stack counts a [4]u8 field as 8 bytes; the module shows what the compiler said.
+    hv_facts_init(&T_FACTS);
+    assert(hv_ingest_stack(&T_FACTS, HVT_STACK_Q) == 4);
+    assert(hv_type_bits(&T_FACTS, "Quad") == 104);
+    assert(hv_type_bits(&T_FACTS, "Quad.b") == 64);
+    assert(hv_type_bits(&T_FACTS, "Quad.c") == 8);
+}
+
+test stack_ingest_skips_rows_it_cannot_place {
+    hv_facts_init(&T_FACTS);
+    assert(hv_ingest_stack(&T_FACTS, "  4 bytes +0 x u32\nstruct broken\n  4 bytes +0 y u32\n") == 0);
+    assert(hv_ingest_stack(&T_FACTS, "") == 0);
+    assert(T_FACTS.hf_n == 0);
+}
+
+test inspect_ingest_records_declarations_and_constant_types {
+    hv_facts_init(&T_FACTS);
+    assert(hv_ingest_inspect(&T_FACTS, HVT_INSPECT) == 9);
+    assert(std.mem.eql(u8, hv_fact_val(&T_FACTS, hv_fact_find(&T_FACTS, HV_F_DECL, "BASE")), "pub const BASE: u32"));
+    assert(std.mem.eql(u8, hv_fact_val(&T_FACTS, hv_fact_find(&T_FACTS, HV_F_TYPE, "BASE")), "u32"));
+    assert(hv_fact_find(&T_FACTS, HV_F_DECL, "N") != NONE);
+    assert(hv_fact_find(&T_FACTS, HV_F_TYPE, "N") == NONE);
+    assert(hv_fact_find(&T_FACTS, HV_F_DECL, "Color") != NONE);
+    assert(hv_fact_find(&T_FACTS, HV_F_DECL, "helper") != NONE);
+    assert(hv_fact_find(&T_FACTS, HV_F_DECL, "add3_works") == NONE);
+    const d : u32 = hv_fact_find(&T_FACTS, HV_F_DECL, "add3");
+    assert(hv_fact_val(&T_FACTS, d)[0] == 112);
+    assert(hv_fact_val(&T_FACTS, d).len == 42);
+}
+
+test inspect_type_fills_in_for_an_unannotated_use_site {
+    // The inspect row gives the type of PRIV; a hover on a use of it would show the declaration text.
+    hv_facts_init(&T_FACTS);
+    assert(hv_ingest_inspect(&T_FACTS, HVT_INSPECT) == 9);
+    assert(hv_type_bits(&T_FACTS, "u16") == 16);
+    assert(std.mem.eql(u8, hv_fact_val(&T_FACTS, hv_fact_find(&T_FACTS, HV_F_TYPE, "PRIV")), "u16"));
+}
+
+test header_of_keeps_the_prose_lines_and_the_module_line {
+    const n : usize = hv_header_of(HVT_SCHEMA_SRC, &T_SCR);
+    assert(std.mem.eql(u8, T_SCR[0 .. n], "Schema of the protocol.\nSecond line.\nmodule LspSchema;"));
+}
+
+test header_of_stops_at_the_capacity {
+    const n : usize = hv_header_of(HVT_SCHEMA_SRC, T_SCR[0 .. 10]);
+    assert(n == 10);
+    assert(std.mem.eql(u8, T_SCR[0 .. n], "Schema of "));
+}
+
+test header_of_is_empty_when_code_comes_first {
+    assert(hv_header_of("pub const A : u32 = 1;\nmodule X;\n", &T_SCR) == 0);
+    assert(hv_header_of("", &T_SCR) == 0);
+    const n : usize = hv_header_of("; hi\n", &T_SCR);
+    assert(std.mem.eql(u8, T_SCR[0 .. n], "hi\n"));
+}
+
+test header_ingest_refuses_an_empty_header {
+    hv_facts_init(&T_FACTS);
+    assert(hv_ingest_header(&T_FACTS, "x::y", "pub const A : u32 = 1;\n") == false);
+    assert(hv_ingest_header(&T_FACTS, "x::y", "; Hello.\nmodule Y;\n"));
+    assert(hv_fact_find(&T_FACTS, HV_F_HDR, "x::y") != NONE);
+    assert(hv_fact_find(&T_FACTS, HV_F_HDR, "x::z") == NONE);
+}
+
+test type_bits_knows_the_built_in_widths {
+    hv_facts_init(&T_FACTS);
+    assert(hv_type_bits(&T_FACTS, "u8") == 8);
+    assert(hv_type_bits(&T_FACTS, "i8") == 8);
+    assert(hv_type_bits(&T_FACTS, "bool") == 8);
+    assert(hv_type_bits(&T_FACTS, "u16") == 16);
+    assert(hv_type_bits(&T_FACTS, "i16") == 16);
+    assert(hv_type_bits(&T_FACTS, "u32") == 32);
+    assert(hv_type_bits(&T_FACTS, "i32") == 32);
+    assert(hv_type_bits(&T_FACTS, "f32") == 32);
+    assert(hv_type_bits(&T_FACTS, "u64") == 64);
+    assert(hv_type_bits(&T_FACTS, "i64") == 64);
+    assert(hv_type_bits(&T_FACTS, "f64") == 64);
+    assert(hv_type_bits(&T_FACTS, "Mystery") == 0);
+}
+
+// END-OF-TESTS
