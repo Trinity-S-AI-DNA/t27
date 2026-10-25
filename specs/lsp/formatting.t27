@@ -1,0 +1,1712 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/lsp/formatting.t27 -- textDocument/formatting, rangeFormatting, rangesFormatting and onTypeFormatting
+; of the T27 language server. Epic Trinity-S-AI-DNA/t27#12209, issue #12227 (wave 1, standard features).
+; Prior art: LSP 3.18 rangesFormatting, rust-analyzer (a formatter plus edits, on-type for = and .), gopls.
+; --
+; What this module is. The formatter already exists: specs/tri/fmt_source.t27 (`t27c fmt`), a lossless
+; whitespace normaliser. This module never contains a second one. It calls fmt_source through `use`, then
+; adds three thin layers around it: an OPTIONS layer (tabSize, insertSpaces, trimTrailingWhitespace,
+; insertFinalNewline, trimFinalNewlines), a DIFF layer (formatted text against the original, as minimal
+; TextEdits in the negotiated position encoding) and a SELECTION layer (which lines may change).
+; --
+; The one fact everything rests on: fmt_source keeps line k of its output equal to line k of its input for
+; every line the output has (it trims, indents and drops trailing blank lines, it never merges or splits).
+; So the diff is positional, line by line: each changed line becomes ONE edit that covers only the bytes
+; that differ (common prefix and suffix are kept, cuts never land inside a UTF-8 character or inside a CR LF
+; pair), and the lines the formatter drops at the end become one deletion hunk. The result is a list of
+; edits sorted by position that never overlap, and an already formatted document gives an empty list.
+; Applying them (fm_apply, the test oracle) gives exactly the formatter output.
+; --
+; Options, honestly. fmt_source has fixed rules (a leading tab is four spaces, trailing white space is
+; dropped, one final newline). The options layer reaches the others like this: tabSize other than 4 expands
+; leading tabs to that many spaces BEFORE fmt_source runs; insertSpaces false turns the leading spaces of each
+; formatted line into tabs AFTER it; trimTrailingWhitespace false puts the original trailing white space
+; back; trimFinalNewlines false keeps the blank lines the formatter dropped; insertFinalNewline false does
+; not add the last newline. With the defaults (4, true, true, true, true) the text is byte for byte the
+; fmt_source output, except that line ends are kept: a CR LF document stays CR LF (one EOL per line is
+; copied from the original; an added final newline copies the style of the last one).
+; --
+; Selections. A statement here is a UNIT of whole lines, found by a small lexical scan that skips strings,
+; character literals, `//` and `#` comments, `/* */` comments (nested) and `;` prose lines at column 1:
+; a unit ends at a line whose last significant character is `;`, `{`, `}` or `,` while no parenthesis or
+; bracket is open; blank and comment-only lines are units of their own. rangeFormatting widens the range to
+; the units it touches (a range ending at column 0 of a line does not include that line); rangesFormatting
+; does it for each range; only lines inside those units can change, so edits of different ranges never
+; overlap. The tail rules (dropping trailing blank lines, the final newline) apply only when a range
+; reaches the last line. onTypeFormatting: `}` re-indents the closing brace to the first line of the unit
+; that holds its matching `{` (rendered with tabSize and insertSpaces); a newline formats the line just
+; finished and never the end of the file (the new empty line must survive); any other character is ignored.
+; --
+; Limits, stated plainly. (1) The formatter is a whitespace normaliser, not a style engine: it does not
+; re-indent by brace depth, so only `}` on-type corrects indentation. (2) A document with a lone CR (a CR
+; that is not followed by LF) is refused with FM_E_CR, because fmt_source and LSP would then disagree about
+; what a line is. (3) Everything is a pure function over caller-owned buffers (t27c has no allocator):
+; scratch holds the formatter's work, out holds the new text, edits point into out (off, len). Sizes:
+; out >= n * tabSize + 4, scratch >= 2 * n * tabSize + 4 bytes are always enough (fm_need_out and
+; fm_need_scratch). (4) The document store (L04) and the encoding negotiation (L03, lifecycle.t27) are not
+; called from here: the text and the negotiated encoding are arguments. (5) The idempotence test runs over
+; 25 embedded spec-shaped samples, not over files of specs/, because a t27 test cannot read a file.
+; ASCII only (L3). phi^2 + 1/phi^2 = 3 | TRINITY
+
+module LspFormatting;
+
+use tri::fmt_source::fmt_source;
+use tri::fmt_source::fmt_accept;
+use lsp::schema::Position;
+use lsp::schema::Range;
+use lsp::transport::jw_byte;
+use lsp::transport::jw_str;
+use lsp::transport::jw_string;
+use lsp::transport::jw_uint;
+use widgets::json_scan::NO_SPAN;
+use widgets::json_scan::J_OBJECT;
+use widgets::json_scan::J_ARRAY;
+use widgets::json_scan::J_STRING;
+use widgets::json_scan::J_NUMBER;
+use widgets::json_scan::root;
+use widgets::json_scan::kind;
+use widgets::json_scan::obj_get;
+use widgets::json_scan::arr_len;
+use widgets::json_scan::arr_at;
+use widgets::json_scan::is_true;
+use widgets::json_scan::is_false;
+use widgets::json_scan::num_i64;
+use widgets::json_scan::str_len;
+use widgets::json_scan::str_byte;
+
+// ---- constants -------------------------------------------------------------------------------------
+
+/// "Not there": a line number that no document has.
+pub const FM_NONE : usize = 1099511627776;
+
+/// A buffer is too small (scratch, out, or the destination of a writer).
+pub const FM_E_CAP : i64 = -1;
+/// The document has a CR that is not followed by LF.
+pub const FM_E_CR : i64 = -2;
+/// fmt_accept refused the formatter output (a non-white-space byte would change).
+pub const FM_E_REJECT : i64 = -3;
+/// A range is malformed or its start is after its end.
+pub const FM_E_RANGE : i64 = -4;
+/// More ranges than FM_MAX_RANGES.
+pub const FM_E_RANGES : i64 = -5;
+/// The edits array is too small for the result.
+pub const FM_E_EDITS : i64 = -6;
+/// The request params are not usable.
+pub const FM_E_PARAMS : i64 = -7;
+/// fm_apply: the edits are not sorted or they overlap.
+pub const FM_E_OVERLAP : i64 = -8;
+
+/// Position encodings, the same numbers as ENC_UTF8/16/32 in specs/lsp/lifecycle.t27 (1, 2, 3). They are
+/// restated here, not imported: a `use` of lifecycle splices all of its functions, and one of its helpers
+/// reads a module-level `var` that `use` never carries, so the importer did not compile (OUT undeclared).
+pub const FM_ENC_UTF8 : u8 = 1;
+pub const FM_ENC_UTF16 : u8 = 2;
+pub const FM_ENC_UTF32 : u8 = 3;
+
+pub const FM_MAX_RANGES : usize = 32;
+pub const FM_TAB_DEFAULT : usize = 4;
+pub const FM_TAB_MAX : usize = 32;
+
+/// The first on-type trigger character, and the one more.
+pub const FM_TRIGGER_FIRST : u8 = 125;
+pub const FM_TRIGGER_MORE : u8 = 10;
+
+/// Method ids for fm_handle.
+pub const FM_M_FORMATTING : u32 = 0;
+pub const FM_M_RANGE : u32 = 1;
+pub const FM_M_RANGES : u32 = 2;
+pub const FM_M_ON_TYPE : u32 = 3;
+pub const FM_M_NONE : u32 = 99;
+
+// ---- types -----------------------------------------------------------------------------------------
+
+/// LSP FormattingOptions, trimmed to what the module honours.
+pub struct FmOpts {
+    tab_size: usize,
+    insert_spaces: bool,
+    trim_trailing: bool,
+    insert_final: bool,
+    trim_final: bool,
+}
+
+/// One text edit. The new text is pool[off .. off + len] of the buffer the producing call was given.
+pub struct FmEdit {
+    range: Range,
+    off: usize,
+    len: usize,
+}
+
+/// A statement unit: the first and the last line (zero based, both inside).
+pub struct FmUnit {
+    lo: usize,
+    hi: usize,
+}
+
+pub fn fm_opts(p_ts: usize, p_spaces: bool, p_trim: bool, p_final: bool, p_tail: bool) -> FmOpts {
+    return FmOpts{ .tab_size = p_ts, .insert_spaces = p_spaces, .trim_trailing = p_trim, .insert_final = p_final, .trim_final = p_tail };
+}
+
+/// The options under which the output is the fmt_source output.
+pub fn fm_opts_default() -> FmOpts {
+    return fm_opts(4, true, true, true, true);
+}
+
+fn fm_ts(v: usize) -> usize {
+    if (v < 1) { return FM_TAB_DEFAULT; }
+    if (v > FM_TAB_MAX) { return FM_TAB_MAX; }
+    return v;
+}
+
+/// Bytes of out that are always enough for a document of n bytes.
+pub fn fm_need_out(n: usize, o: FmOpts) -> usize {
+    return n * fm_ts(o.tab_size) + 4;
+}
+
+/// Bytes of scratch that are always enough for a document of n bytes.
+pub fn fm_need_scratch(n: usize, o: FmOpts) -> usize {
+    return 2 * n * fm_ts(o.tab_size) + 4;
+}
+
+// ---- text, lines and positions ---------------------------------------------------------------------
+
+/// Bytes of the UTF-8 character that starts with lead byte b (1 for ASCII and for an invalid byte).
+pub fn fm_char_len(b: u8) -> usize {
+    if (b >= 194 and b <= 223) { return 2; }
+    if (b >= 224 and b <= 239) { return 3; }
+    if (b >= 240 and b <= 244) { return 4; }
+    return 1;
+}
+
+fn fm_is_cont(b: u8) -> bool {
+    return b >= 128 and b < 192;
+}
+
+/// Index of the LF that ends the line starting at a; n when the line has none.
+fn fm_nl(s: []const u8, n: usize, a: usize) -> usize {
+    var q : usize = a;
+    while (q < n and s[q] != 10) {
+        q += 1;
+    }
+    return q;
+}
+
+/// Lines of s as LSP counts them: the line breaks plus one (a final newline opens an empty last line).
+pub fn fm_line_count(s: []const u8, n: usize) -> usize {
+    var c : usize = 1;
+    var i : usize = 0;
+    while (i < n) {
+        if (s[i] == 10) { c += 1; }
+        i += 1;
+    }
+    return c;
+}
+
+/// Units of s[a .. b) (inside one line) in encoding enc: bytes for utf-8, code points for utf-32 and UTF-16
+/// code units (a four byte character is two) for anything else.
+pub fn fm_units(s: []const u8, a: usize, b: usize, enc: u8) -> usize {
+    if (b <= a) { return 0; }
+    if (enc == FM_ENC_UTF8) { return b - a; }
+    var i : usize = a;
+    var u : usize = 0;
+    while (i < b) {
+        const l : usize = fm_char_len(s[i]);
+        if (enc != FM_ENC_UTF32 and l == 4) {
+            u += 2;
+        } else {
+            u += 1;
+        }
+        i += l;
+    }
+    return u;
+}
+
+/// Byte offset of (line, col) when the scan starts at i0, the start of line l0 (l0 <= line). A column past
+/// the end of the line gives the end of its content (before a CR LF), a line past the last gives n, a
+/// column inside a surrogate pair rounds down to the character.
+pub fn fm_off_from(s: []const u8, n: usize, i0: usize, l0: usize, line: usize, col: usize, enc: u8) -> usize {
+    var i : usize = i0;
+    var l : usize = l0;
+    while (l < line and i < n) {
+        const q : usize = fm_nl(s, n, i);
+        if (q >= n) { return n; }
+        i = q + 1;
+        l += 1;
+    }
+    if (l < line) { return n; }
+    var ce : usize = fm_nl(s, n, i);
+    if (ce > i and ce < n and s[ce - 1] == 13) { ce -= 1; }
+    if (enc == FM_ENC_UTF8) {
+        if (i + col < ce) { return i + col; }
+        return ce;
+    }
+    var u : usize = 0;
+    var p : usize = i;
+    while (p < ce and u < col) {
+        const cl : usize = fm_char_len(s[p]);
+        var du : usize = 1;
+        if (enc != FM_ENC_UTF32 and cl == 4) { du = 2; }
+        if (u + du > col) { return p; }
+        u += du;
+        p += cl;
+    }
+    if (p > ce) { return ce; }
+    return p;
+}
+
+/// Byte offset of a position in s[0 .. n).
+pub fn fm_offset(s: []const u8, n: usize, pos: Position, enc: u8) -> usize {
+    return fm_off_from(s, n, 0, 0, pos.line, pos.character, enc);
+}
+
+/// The position of byte offset off in s[0 .. n).
+pub fn fm_pos(s: []const u8, n: usize, off: usize, enc: u8) -> Position {
+    var line : usize = 0;
+    var ls : usize = 0;
+    var i : usize = 0;
+    while (i < off and i < n) {
+        if (s[i] == 10) {
+            line += 1;
+            ls = i + 1;
+        }
+        i += 1;
+    }
+    var e : usize = off;
+    if (e > n) { e = n; }
+    return Position{ .line = line, .character = fm_units(s, ls, e, enc) };
+}
+
+fn fm_lone_cr(s: []const u8, n: usize) -> bool {
+    var i : usize = 0;
+    while (i < n) {
+        if (s[i] == 13) {
+            if (i + 1 >= n or s[i + 1] != 10) { return true; }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// ---- the options layer around fmt_source -----------------------------------------------------------
+
+/// Copy s[0 .. n) to dst with every leading tab of a line replaced by ts spaces. Returns the bytes needed.
+fn fm_expand(s: []const u8, n: usize, ts: usize, dst: []u8) -> usize {
+    var w : usize = 0;
+    var i : usize = 0;
+    while (i < n) {
+        while (i < n and (s[i] == 32 or s[i] == 9)) {
+            if (s[i] == 9) {
+                var t : usize = 0;
+                while (t < ts) {
+                    w = jw_byte(dst, w, 32);
+                    t += 1;
+                }
+            } else {
+                w = jw_byte(dst, w, 32);
+            }
+            i += 1;
+        }
+        while (i < n and s[i] != 10) {
+            w = jw_byte(dst, w, s[i]);
+            i += 1;
+        }
+        if (i < n) {
+            w = jw_byte(dst, w, 10);
+            i += 1;
+        }
+    }
+    return w;
+}
+
+/// The trailing run of spaces and tabs of s[a .. e), copied to dst (the whole line when it is blank).
+fn fm_put_trail(dst: []u8, w0: usize, s: []const u8, a: usize, e: usize) -> usize {
+    var b : usize = e;
+    while (b > a and (s[b - 1] == 32 or s[b - 1] == 9)) {
+        b -= 1;
+    }
+    var w : usize = w0;
+    while (b < e) {
+        w = jw_byte(dst, w, s[b]);
+        b += 1;
+    }
+    return w;
+}
+
+fn fm_put_spaces(dst: []u8, w0: usize, cnt: usize) -> usize {
+    var w : usize = w0;
+    var r : usize = cnt;
+    while (r > 0) {
+        w = jw_byte(dst, w, 32);
+        r -= 1;
+    }
+    return w;
+}
+
+/// Leading indentation of `cols` columns: spaces, or tabs plus the remainder when insert_spaces is false.
+fn fm_put_indent(dst: []u8, w0: usize, cols: usize, ts: usize, spaces: bool) -> usize {
+    if (spaces) { return fm_put_spaces(dst, w0, cols); }
+    var w : usize = w0;
+    var t : usize = cols / ts;
+    while (t > 0) {
+        w = jw_byte(dst, w, 9);
+        t -= 1;
+    }
+    return fm_put_spaces(dst, w, cols % ts);
+}
+
+/// Compose the result: line k of the formatter output c, its indentation in the requested style, the
+/// original trailing white space when it is to be kept, the original end of line; then the blank lines the
+/// formatter dropped when trimFinalNewlines is off; then the final newline when it is wanted.
+fn fm_compose(src: []const u8, n: usize, c: []const u8, cn: usize, o: FmOpts, ts: usize, dst: []u8) -> usize {
+    var w : usize = 0;
+    var si : usize = 0;
+    var ci : usize = 0;
+    var crlf : bool = false;
+    while (ci < cn) {
+        const ce : usize = fm_nl(c, cn, ci);
+        const se : usize = fm_nl(src, n, si);
+        const has_eol : bool = se < n;
+        var cr : bool = false;
+        var te : usize = se;
+        if (has_eol and se > si and src[se - 1] == 13) {
+            cr = true;
+            te = se - 1;
+        }
+        var k : usize = ci;
+        while (k < ce and c[k] == 32) {
+            k += 1;
+        }
+        w = fm_put_indent(dst, w, k - ci, ts, o.insert_spaces);
+        while (k < ce) {
+            w = jw_byte(dst, w, c[k]);
+            k += 1;
+        }
+        if (o.trim_trailing == false) {
+            w = fm_put_trail(dst, w, src, si, te);
+        }
+        if (has_eol) {
+            if (cr) { w = jw_byte(dst, w, 13); }
+            w = jw_byte(dst, w, 10);
+            crlf = cr;
+        }
+        si = se + 1;
+        ci = ce + 1;
+    }
+    if (o.trim_final == false) {
+        while (si < n) {
+            const se : usize = fm_nl(src, n, si);
+            const has_eol : bool = se < n;
+            var cr : bool = false;
+            var te : usize = se;
+            if (has_eol and se > si and src[se - 1] == 13) {
+                cr = true;
+                te = se - 1;
+            }
+            if (o.trim_trailing == false) {
+                w = fm_put_trail(dst, w, src, si, te);
+            }
+            if (has_eol) {
+                if (cr) { w = jw_byte(dst, w, 13); }
+                w = jw_byte(dst, w, 10);
+                crlf = cr;
+            }
+            si = se + 1;
+        }
+    }
+    if (o.insert_final and w > 0 and w <= dst.len and dst[w - 1] != 10) {
+        if (crlf) { w = jw_byte(dst, w, 13); }
+        w = jw_byte(dst, w, 10);
+    }
+    return w;
+}
+
+/// The whole document formatted under the options. Returns the bytes written to out, or a negative FM_E_*.
+/// scratch is the formatter's work space (fm_need_scratch bytes are always enough).
+pub fn fm_format(src: []const u8, n: usize, o: FmOpts, scratch: []u8, out: []u8) -> i64 {
+    if (fm_lone_cr(src, n)) { return FM_E_CR; }
+    const ts : usize = fm_ts(o.tab_size);
+    var nx : usize = n;
+    var xs : []const u8 = src;
+    var cbuf : []u8 = scratch;
+    if (ts != FM_TAB_DEFAULT) {
+        nx = fm_expand(src, n, ts, scratch);
+        if (nx > scratch.len) { return FM_E_CAP; }
+        xs = scratch[0 .. nx];
+        cbuf = scratch[nx .. scratch.len];
+    }
+    const cn : usize = fmt_source(xs, nx, cbuf, cbuf.len);
+    if (cn > cbuf.len) { return FM_E_CAP; }
+    if (fmt_accept(xs, nx, cbuf, cn, cbuf.len) == false) { return FM_E_REJECT; }
+    const w : usize = fm_compose(src, n, cbuf, cn, o, ts, out);
+    if (w > out.len) { return FM_E_CAP; }
+    return w as i64;
+}
+
+// ---- the diff layer --------------------------------------------------------------------------------
+
+/// Whether line is inside one of the ns spans (pairs of first and last line in spans); true without a filter.
+fn fm_in_spans(spans: []usize, ns: usize, filter: bool, line: usize) -> bool {
+    if (filter == false) { return true; }
+    var t : usize = 0;
+    while (t < ns) {
+        if (line >= spans[2 * t] and line <= spans[2 * t + 1]) { return true; }
+        t += 1;
+    }
+    return false;
+}
+
+/// Whether some span reaches the last of the `line` walked lines (the tail rules belong to it).
+fn fm_reaches(spans: []usize, ns: usize, filter: bool, line: usize) -> bool {
+    if (filter == false) { return true; }
+    var t : usize = 0;
+    while (t < ns) {
+        if (spans[2 * t + 1] + 1 >= line) { return true; }
+        t += 1;
+    }
+    return false;
+}
+
+/// The position of byte q of the line region s[i .. ie) that is line `line`: a boundary right after the
+/// LF is the start of the next line.
+fn fm_edge(s: []const u8, i: usize, ie: usize, q: usize, line: usize, enc: u8) -> Position {
+    if (q >= ie and ie > i and s[ie - 1] == 10) {
+        return Position{ .line = line + 1, .character = 0 };
+    }
+    return Position{ .line = line, .character = fm_units(s, i, q, enc) };
+}
+
+/// The diff of ot[0 .. olen) against nt[0 .. nlen), line k against line k. filter = false: every line;
+/// true: only the lines inside the spans. tail_ok = false drops the hunks for lines that exist on one side
+/// only (the blank lines the formatter removes). Returns the number of edits or FM_E_EDITS.
+fn fm_diff_core(ot: []const u8, nt: []const u8, enc: u8, spans: []usize, ns: usize, filter: bool, tail_ok: bool, edits: []FmEdit) -> i64 {
+    const olen : usize = ot.len;
+    const nlen : usize = nt.len;
+    var cnt : usize = 0;
+    var i : usize = 0;
+    var j : usize = 0;
+    var line : usize = 0;
+    while (i < olen and j < nlen) {
+        var ie : usize = fm_nl(ot, olen, i);
+        if (ie < olen) { ie += 1; }
+        var je : usize = fm_nl(nt, nlen, j);
+        if (je < nlen) { je += 1; }
+        if (fm_in_spans(spans, ns, filter, line)) {
+            const al : usize = ie - i;
+            const bl : usize = je - j;
+            var p : usize = 0;
+            while (p < al and p < bl and ot[i + p] == nt[j + p]) {
+                p += 1;
+            }
+            if (p < al or p < bl) {
+                var s : usize = 0;
+                while (s < al - p and s < bl - p and ot[ie - 1 - s] == nt[je - 1 - s]) {
+                    s += 1;
+                }
+                while (p > 0 and ((p < al and fm_is_cont(ot[i + p])) or (p < bl and fm_is_cont(nt[j + p])))) {
+                    p -= 1;
+                }
+                if (p > 0 and ((p < al and ot[i + p - 1] == 13 and ot[i + p] == 10) or (p < bl and nt[j + p - 1] == 13 and nt[j + p] == 10))) {
+                    p -= 1;
+                }
+                while (s > 0 and (fm_is_cont(ot[ie - s]) or fm_is_cont(nt[je - s]))) {
+                    s -= 1;
+                }
+                if (s > 0 and ((ie - s > i and ot[ie - s - 1] == 13 and ot[ie - s] == 10) or (je - s > j and nt[je - s - 1] == 13 and nt[je - s] == 10))) {
+                    s -= 1;
+                }
+                if (cnt >= edits.len) { return FM_E_EDITS; }
+                edits[cnt] = FmEdit{ .range = Range{ .start = fm_edge(ot, i, ie, i + p, line, enc), .end = fm_edge(ot, i, ie, ie - s, line, enc) }, .off = j + p, .len = (je - s) - (j + p) };
+                cnt += 1;
+            }
+        }
+        i = ie;
+        j = je;
+        line += 1;
+    }
+    if (tail_ok and i < olen and fm_reaches(spans, ns, filter, line)) {
+        if (cnt >= edits.len) { return FM_E_EDITS; }
+        edits[cnt] = FmEdit{ .range = Range{ .start = Position{ .line = line, .character = 0 }, .end = fm_pos(ot, olen, olen, enc) }, .off = 0, .len = 0 };
+        cnt += 1;
+    }
+    if (tail_ok and j < nlen and fm_reaches(spans, ns, filter, line)) {
+        if (cnt >= edits.len) { return FM_E_EDITS; }
+        const eod : Position = fm_pos(ot, olen, olen, enc);
+        edits[cnt] = FmEdit{ .range = Range{ .start = eod, .end = eod }, .off = j, .len = nlen - j };
+        cnt += 1;
+    }
+    return cnt as i64;
+}
+
+/// Minimal edits that turn ot into nt, one per changed line plus one tail hunk, positions in encoding enc.
+/// Applying them with fm_apply gives nt. Returns the count or FM_E_EDITS.
+pub fn fm_diff(ot: []const u8, olen: usize, nt: []const u8, nlen: usize, enc: u8, edits: []FmEdit) -> i64 {
+    var none : [2]usize = undefined;
+    return fm_diff_core(ot[0 .. olen], nt[0 .. nlen], enc, &none, 0, false, true, edits);
+}
+
+/// Apply edits (sorted, disjoint) to old[0 .. olen); the new text of an edit is text[off .. off + len].
+/// Returns the bytes written to dst, FM_E_OVERLAP when the edits are not ascending, or FM_E_CAP.
+pub fn fm_apply(old: []const u8, olen: usize, edits: []FmEdit, cnt: usize, text: []const u8, enc: u8, dst: []u8) -> i64 {
+    var w : usize = 0;
+    var cur : usize = 0;
+    var li : usize = 0;
+    var ll : usize = 0;
+    var k : usize = 0;
+    while (k < cnt) {
+        const e : FmEdit = edits[k];
+        li = fm_off_from(old, olen, li, ll, e.range.start.line, 0, enc);
+        ll = e.range.start.line;
+        const a : usize = fm_off_from(old, olen, li, ll, e.range.start.line, e.range.start.character, enc);
+        const b : usize = fm_off_from(old, olen, li, ll, e.range.end.line, e.range.end.character, enc);
+        if (a < cur or b < a) { return FM_E_OVERLAP; }
+        while (cur < a) {
+            w = jw_byte(dst, w, old[cur]);
+            cur += 1;
+        }
+        var t : usize = 0;
+        while (t < e.len) {
+            w = jw_byte(dst, w, text[e.off + t]);
+            t += 1;
+        }
+        cur = b;
+        k += 1;
+    }
+    while (cur < olen) {
+        w = jw_byte(dst, w, old[cur]);
+        cur += 1;
+    }
+    if (w > dst.len) { return FM_E_CAP; }
+    return w as i64;
+}
+
+// ---- the statement scan ----------------------------------------------------------------------------
+
+const FM_SC_BLK : usize = 0;
+const FM_SC_PD : usize = 1;
+const FM_SC_CUR : usize = 2;
+const FM_SC_ULAST : usize = 3;
+const FM_SC_DEPTH : usize = 4;
+const FM_SC_FCLOSE : usize = 5;
+const FM_SC_SIG : usize = 6;
+const FM_SC_LAST : usize = 7;
+const FM_SC_UST : usize = 8;
+const FM_SC_ENDED : usize = 9;
+const FM_SC_UFIRST : usize = 10;
+const FM_SC_STACK : usize = 11;
+const FM_SC_SIZE : usize = 75;
+const FM_SC_STACK_MAX : usize = 64;
+
+fn fm_scan_init(st: []usize) -> void {
+    st[FM_SC_BLK] = 0;
+    st[FM_SC_PD] = 0;
+    st[FM_SC_CUR] = FM_NONE;
+    st[FM_SC_ULAST] = 0;
+    st[FM_SC_DEPTH] = 0;
+    st[FM_SC_FCLOSE] = FM_NONE;
+    st[FM_SC_SIG] = 0;
+    st[FM_SC_LAST] = 0;
+    st[FM_SC_UST] = 0;
+    st[FM_SC_ENDED] = 0;
+    st[FM_SC_UFIRST] = 0;
+}
+
+/// The end of a quoted literal that starts at a: the index after its closing quote, or le.
+fn fm_skip_quoted(s: []const u8, a: usize, le: usize) -> usize {
+    const q : u8 = s[a];
+    var j : usize = a + 1;
+    while (j < le) {
+        if (s[j] == 92) {
+            j += 2;
+        } else if (s[j] == q) {
+            return j + 1;
+        } else {
+            j += 1;
+        }
+    }
+    return le;
+}
+
+/// A character that can end a statement unit: ; { } or a comma.
+fn fm_is_term(c: usize) -> bool {
+    return c == 59 or c == 123 or c == 125 or c == 44;
+}
+
+/// Scan the line s[ls .. le) (line number `line`) and update the state st: block comment depth, open
+/// parentheses, the unit in progress, the open braces (as the first line of the unit that holds each `{`).
+/// Afterwards st[FM_SC_ENDED] is 1 when a unit ended on this line (its first line in st[FM_SC_UFIRST]) and
+/// st[FM_SC_FCLOSE] is the first line of the unit of the `{` that the first significant `}` of the line
+/// closes, when that `}` is the first significant character (FM_NONE otherwise).
+fn fm_scan_line(s: []const u8, ls: usize, le: usize, line: usize, st: []usize) -> void {
+    st[FM_SC_SIG] = 0;
+    st[FM_SC_LAST] = 0;
+    st[FM_SC_FCLOSE] = FM_NONE;
+    st[FM_SC_ENDED] = 0;
+    if (st[FM_SC_CUR] == FM_NONE) {
+        st[FM_SC_UST] = line;
+    } else {
+        st[FM_SC_UST] = st[FM_SC_CUR];
+    }
+    var i : usize = ls;
+    var live : bool = true;
+    while (i < le and live) {
+        const c : u8 = s[i];
+        var c2 : u8 = 0;
+        if (i + 1 < le) { c2 = s[i + 1]; }
+        if (st[FM_SC_BLK] > 0) {
+            if (c == 42 and c2 == 47) {
+                st[FM_SC_BLK] = st[FM_SC_BLK] - 1;
+                i += 2;
+            } else if (c == 47 and c2 == 42) {
+                st[FM_SC_BLK] = st[FM_SC_BLK] + 1;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if (c == 32 or c == 9 or c == 13) {
+            i += 1;
+        } else if (c == 47 and c2 == 47) {
+            live = false;
+        } else if (c == 47 and c2 == 42) {
+            st[FM_SC_BLK] = 1;
+            i += 2;
+        } else if (c == 35) {
+            live = false;
+        } else if (c == 59 and i == ls and (i + 1 >= le or c2 == 32 or c2 == 9)) {
+            live = false;
+        } else {
+            var first : bool = false;
+            if (st[FM_SC_SIG] == 0) { first = true; }
+            st[FM_SC_SIG] = 1;
+            st[FM_SC_LAST] = c as usize;
+            if (c == 34 or c == 39) {
+                i = fm_skip_quoted(s, i, le);
+            } else {
+                if (c == 40 or c == 91) {
+                    st[FM_SC_PD] = st[FM_SC_PD] + 1;
+                } else if ((c == 41 or c == 93) and st[FM_SC_PD] > 0) {
+                    st[FM_SC_PD] = st[FM_SC_PD] - 1;
+                } else if (c == 123) {
+                    const d : usize = st[FM_SC_DEPTH];
+                    if (d < FM_SC_STACK_MAX) { st[FM_SC_STACK + d] = st[FM_SC_UST]; }
+                    st[FM_SC_DEPTH] = d + 1;
+                } else if (c == 125) {
+                    if (st[FM_SC_DEPTH] > 0) {
+                        const d : usize = st[FM_SC_DEPTH] - 1;
+                        st[FM_SC_DEPTH] = d;
+                        if (first and st[FM_SC_FCLOSE] == FM_NONE and d < FM_SC_STACK_MAX) {
+                            st[FM_SC_FCLOSE] = st[FM_SC_STACK + d];
+                        }
+                    }
+                }
+                i += 1;
+            }
+        }
+    }
+    if (st[FM_SC_SIG] == 1) {
+        if (st[FM_SC_CUR] == FM_NONE) { st[FM_SC_CUR] = line; }
+        st[FM_SC_ULAST] = st[FM_SC_LAST];
+    } else if (st[FM_SC_CUR] == FM_NONE) {
+        st[FM_SC_ENDED] = 1;
+        st[FM_SC_UFIRST] = line;
+    }
+    if (st[FM_SC_ENDED] == 0 and st[FM_SC_CUR] != FM_NONE and st[FM_SC_PD] == 0 and st[FM_SC_BLK] == 0 and fm_is_term(st[FM_SC_ULAST])) {
+        st[FM_SC_ENDED] = 1;
+        st[FM_SC_UFIRST] = st[FM_SC_CUR];
+        st[FM_SC_CUR] = FM_NONE;
+        st[FM_SC_ULAST] = 0;
+    }
+}
+
+/// The statement unit that holds line `target`: a line past the last gives the last unit.
+pub fn fm_unit_at(s: []const u8, n: usize, target: usize) -> FmUnit {
+    var st : [75]usize = undefined;
+    fm_scan_init(&st);
+    var ls : usize = 0;
+    var line : usize = 0;
+    var uf : usize = 0;
+    var ul : usize = 0;
+    while (ls < n) {
+        const le : usize = fm_nl(s, n, ls);
+        fm_scan_line(s, ls, le, line, &st);
+        if (st[FM_SC_ENDED] == 1) {
+            uf = st[FM_SC_UFIRST];
+            ul = line;
+            if (line >= target) { return FmUnit{ .lo = uf, .hi = ul }; }
+        }
+        ls = le + 1;
+        line += 1;
+    }
+    if (st[FM_SC_CUR] != FM_NONE) { return FmUnit{ .lo = st[FM_SC_CUR], .hi = line - 1 }; }
+    return FmUnit{ .lo = uf, .hi = ul };
+}
+
+// ---- selections ------------------------------------------------------------------------------------
+
+/// The lines a range may change: from the first line of the unit of its start to the last line of the unit
+/// of its end (a range that ends at column 0 of a later line stops at the line before). Stored in
+/// spans[2 * t] and spans[2 * t + 1]. Lines past the document are clamped to its last line.
+fn fm_span_range(src: []const u8, n: usize, r: Range, spans: []usize, t: usize) -> i64 {
+    if (r.start.line == FM_NONE or r.end.line == FM_NONE) { return FM_E_RANGE; }
+    if (r.start.line > r.end.line) { return FM_E_RANGE; }
+    if (r.start.line == r.end.line and r.start.character > r.end.character) { return FM_E_RANGE; }
+    const nl : usize = fm_line_count(src, n);
+    var sl : usize = r.start.line;
+    var el : usize = r.end.line;
+    if (el > sl and r.end.character == 0) { el -= 1; }
+    if (sl >= nl) { sl = nl - 1; }
+    if (el >= nl) { el = nl - 1; }
+    const u1 : FmUnit = fm_unit_at(src, n, sl);
+    const u2 : FmUnit = fm_unit_at(src, n, el);
+    spans[2 * t] = u1.lo;
+    spans[2 * t + 1] = u2.hi;
+    return 0;
+}
+
+/// textDocument/formatting. src is exactly the document (pass buf[0 .. n]). The edits turn src into the
+/// formatted text, which is also left in out (the new text of every edit is out[off .. off + len]).
+/// Returns the number of edits or a negative FM_E_*.
+pub fn fm_formatting(src: []const u8, enc: u8, o: FmOpts, scratch: []u8, out: []u8, edits: []FmEdit) -> i64 {
+    const m : i64 = fm_format(src, src.len, o, scratch, out);
+    if (m < 0) { return m; }
+    return fm_diff(src, src.len, out, m as usize, enc, edits);
+}
+
+/// textDocument/rangeFormatting: only the complete statements that overlap the range change.
+pub fn fm_range_formatting(src: []const u8, r: Range, enc: u8, o: FmOpts, scratch: []u8, out: []u8, edits: []FmEdit) -> i64 {
+    var sp : [2]usize = undefined;
+    const e : i64 = fm_span_range(src, src.len, r, &sp, 0);
+    if (e < 0) { return e; }
+    const m : i64 = fm_format(src, src.len, o, scratch, out);
+    if (m < 0) { return m; }
+    return fm_diff_core(src, out[0 .. m as usize], enc, &sp, 1, true, true, edits);
+}
+
+/// textDocument/rangesFormatting (LSP 3.18): the ranges rs (at most FM_MAX_RANGES; pass a slice such as
+/// buf[0 .. count]); each is widened to its statements; a line inside several of them is edited once, so
+/// the edits are disjoint and sorted.
+pub fn fm_ranges_formatting(src: []const u8, rs: []Range, enc: u8, o: FmOpts, scratch: []u8, out: []u8, edits: []FmEdit) -> i64 {
+    const nr : usize = rs.len;
+    if (nr > FM_MAX_RANGES) { return FM_E_RANGES; }
+    var sp : [64]usize = undefined;
+    var t : usize = 0;
+    while (t < nr) {
+        const e : i64 = fm_span_range(src, src.len, rs[t], &sp, t);
+        if (e < 0) { return e; }
+        t += 1;
+    }
+    if (nr == 0) { return 0; }
+    const m : i64 = fm_format(src, src.len, o, scratch, out);
+    if (m < 0) { return m; }
+    return fm_diff_core(src, out[0 .. m as usize], enc, &sp, nr, true, true, edits);
+}
+
+// ---- on-type formatting ----------------------------------------------------------------------------
+
+/// Columns of the leading white space of s[a .. e): a space is one, a tab is ts.
+fn fm_indent_cols(s: []const u8, a: usize, e: usize, ts: usize) -> usize {
+    var cols : usize = 0;
+    var i : usize = a;
+    while (i < e and (s[i] == 32 or s[i] == 9)) {
+        if (s[i] == 9) {
+            cols += ts;
+        } else {
+            cols += 1;
+        }
+        i += 1;
+    }
+    return cols;
+}
+
+/// `}` typed on `line`: when the first significant character of the line is a `}` that closes a `{`, the
+/// leading white space becomes the indentation of the first line of the unit that holds that `{`.
+fn fm_on_type_brace(src: []const u8, n: usize, line: usize, enc: u8, o: FmOpts, out: []u8, edits: []FmEdit) -> i64 {
+    var st : [75]usize = undefined;
+    fm_scan_init(&st);
+    var ls : usize = 0;
+    var l : usize = 0;
+    var fc : usize = FM_NONE;
+    var tls : usize = n;
+    var tle : usize = n;
+    var go : bool = true;
+    while (ls < n and go) {
+        const le : usize = fm_nl(src, n, ls);
+        fm_scan_line(src, ls, le, l, &st);
+        if (l == line) {
+            fc = st[FM_SC_FCLOSE];
+            tls = ls;
+            tle = le;
+            go = false;
+        }
+        ls = le + 1;
+        l += 1;
+    }
+    if (fc == FM_NONE) { return 0; }
+    const ts : usize = fm_ts(o.tab_size);
+    const os : usize = fm_off_from(src, n, 0, 0, fc, 0, enc);
+    const oe : usize = fm_nl(src, n, os);
+    const k : usize = fm_put_indent(out, 0, fm_indent_cols(src, os, oe, ts), ts, o.insert_spaces);
+    if (k > out.len) { return FM_E_CAP; }
+    var we : usize = tls;
+    while (we < tle and (src[we] == 32 or src[we] == 9)) {
+        we += 1;
+    }
+    var same : bool = (we - tls) == k;
+    var x : usize = 0;
+    while (same and x < k) {
+        if (out[x] != src[tls + x]) { same = false; }
+        x += 1;
+    }
+    if (same) { return 0; }
+    if (edits.len < 1) { return FM_E_EDITS; }
+    edits[0] = FmEdit{ .range = Range{ .start = Position{ .line = line, .character = 0 }, .end = Position{ .line = line, .character = fm_units(src, tls, we, enc) } }, .off = 0, .len = k };
+    return 1;
+}
+
+/// textDocument/onTypeFormatting. `}`: re-indent the closing brace. A newline: format the line before the
+/// cursor line (never the end of the file). Any other character: no edits.
+pub fn fm_on_type(src: []const u8, pos: Position, ch: u8, enc: u8, o: FmOpts, scratch: []u8, out: []u8, edits: []FmEdit) -> i64 {
+    if (ch == FM_TRIGGER_FIRST) {
+        return fm_on_type_brace(src, src.len, pos.line, enc, o, out, edits);
+    }
+    if (ch == FM_TRIGGER_MORE) {
+        if (pos.line == 0 or pos.line > fm_line_count(src, src.len)) { return 0; }
+        var sp : [2]usize = undefined;
+        sp[0] = pos.line - 1;
+        sp[1] = pos.line - 1;
+        const m : i64 = fm_format(src, src.len, o, scratch, out);
+        if (m < 0) { return m; }
+        return fm_diff_core(src, out[0 .. m as usize], enc, &sp, 1, true, false, edits);
+    }
+    return 0;
+}
+
+// ---- JSON: capabilities, edits, params -------------------------------------------------------------
+
+/// The capability members this module adds to ServerCapabilities (no enclosing braces).
+pub fn fm_write_caps(dst: []u8, w0: usize) -> usize {
+    var one : [1]u8 = undefined;
+    var w : usize = jw_str(dst, w0, "\"documentFormattingProvider\":true,");
+    w = jw_str(dst, w, "\"documentRangeFormattingProvider\":{\"rangesSupport\":true},");
+    w = jw_str(dst, w, "\"documentOnTypeFormattingProvider\":{\"firstTriggerCharacter\":");
+    one[0] = FM_TRIGGER_FIRST;
+    w = jw_string(dst, w, &one);
+    w = jw_str(dst, w, ",\"moreTriggerCharacter\":[");
+    one[0] = FM_TRIGGER_MORE;
+    w = jw_string(dst, w, &one);
+    return jw_str(dst, w, "]}");
+}
+
+/// The TextEdit[] array for the first cnt edits; the new text is read from text[off .. off + len].
+pub fn fm_write_edits(dst: []u8, w0: usize, edits: []FmEdit, cnt: usize, text: []const u8) -> usize {
+    var w : usize = jw_byte(dst, w0, 91);
+    var k : usize = 0;
+    while (k < cnt) {
+        if (k > 0) { w = jw_byte(dst, w, 44); }
+        const e : FmEdit = edits[k];
+        w = jw_str(dst, w, "{\"range\":{\"start\":{\"line\":");
+        w = jw_uint(dst, w, e.range.start.line as u64);
+        w = jw_str(dst, w, ",\"character\":");
+        w = jw_uint(dst, w, e.range.start.character as u64);
+        w = jw_str(dst, w, "},\"end\":{\"line\":");
+        w = jw_uint(dst, w, e.range.end.line as u64);
+        w = jw_str(dst, w, ",\"character\":");
+        w = jw_uint(dst, w, e.range.end.character as u64);
+        w = jw_str(dst, w, "}},\"newText\":");
+        w = jw_string(dst, w, text[e.off .. e.off + e.len]);
+        w = jw_byte(dst, w, 125);
+        k += 1;
+    }
+    return jw_byte(dst, w, 93);
+}
+
+fn fm_get_num(s: []const u8, sp: i64, key: []const u8, dflt: i64) -> i64 {
+    const v : i64 = obj_get(s, sp, key);
+    if (kind(s, v) != J_NUMBER) { return dflt; }
+    return num_i64(s, v);
+}
+
+fn fm_get_bool(s: []const u8, sp: i64, key: []const u8, dflt: bool) -> bool {
+    const v : i64 = obj_get(s, sp, key);
+    if (is_true(s, v)) { return true; }
+    if (is_false(s, v)) { return false; }
+    return dflt;
+}
+
+/// FormattingOptions from the JSON object at sp. Absent members take the defaults (4, true, true, true,
+/// true); a tabSize outside 1 .. 32 is 4.
+pub fn fm_parse_opts(s: []const u8, sp: i64) -> FmOpts {
+    var t : i64 = fm_get_num(s, sp, "tabSize", 4);
+    if (t < 1 or t > 32) { t = 4; }
+    return fm_opts(t as usize, fm_get_bool(s, sp, "insertSpaces", true), fm_get_bool(s, sp, "trimTrailingWhitespace", true), fm_get_bool(s, sp, "insertFinalNewline", true), fm_get_bool(s, sp, "trimFinalNewlines", true));
+}
+
+fn fm_parse_pos(s: []const u8, sp: i64) -> Position {
+    const l : i64 = fm_get_num(s, sp, "line", -1);
+    const c : i64 = fm_get_num(s, sp, "character", -1);
+    if (l < 0 or c < 0) { return Position{ .line = FM_NONE, .character = 0 }; }
+    return Position{ .line = l as usize, .character = c as usize };
+}
+
+/// A Range from the JSON object at sp; both lines are FM_NONE when it is malformed.
+pub fn fm_parse_range(s: []const u8, sp: i64) -> Range {
+    const a : Position = fm_parse_pos(s, obj_get(s, sp, "start"));
+    const b : Position = fm_parse_pos(s, obj_get(s, sp, "end"));
+    if (a.line == FM_NONE or b.line == FM_NONE) {
+        return Range{ .start = Position{ .line = FM_NONE, .character = 0 }, .end = Position{ .line = FM_NONE, .character = 0 } };
+    }
+    return Range{ .start = a, .end = b };
+}
+
+/// The FM_M_* id of a method name; FM_M_NONE for any other.
+pub fn fm_method_id(name: []const u8) -> u32 {
+    if (std.mem.eql(u8, name, "textDocument/formatting")) { return FM_M_FORMATTING; }
+    if (std.mem.eql(u8, name, "textDocument/rangeFormatting")) { return FM_M_RANGE; }
+    if (std.mem.eql(u8, name, "textDocument/rangesFormatting")) { return FM_M_RANGES; }
+    if (std.mem.eql(u8, name, "textDocument/onTypeFormatting")) { return FM_M_ON_TYPE; }
+    return FM_M_NONE;
+}
+
+/// One request end to end: the params JSON in, the result JSON (a TextEdit[]) written to dst[0 ..].
+/// Returns the bytes of the result or a negative FM_E_*. pool receives the new text the edits point into.
+pub fn fm_handle(method: u32, params: []const u8, text: []const u8, enc: u8, scratch: []u8, pool: []u8, edits: []FmEdit, dst: []u8) -> i64 {
+    const sp : i64 = root(params);
+    if (kind(params, sp) != J_OBJECT) { return FM_E_PARAMS; }
+    const o : FmOpts = fm_parse_opts(params, obj_get(params, sp, "options"));
+    var cnt : i64 = 0;
+    if (method == FM_M_FORMATTING) {
+        cnt = fm_formatting(text, enc, o, scratch, pool, edits);
+    } else if (method == FM_M_RANGE) {
+        const r : Range = fm_parse_range(params, obj_get(params, sp, "range"));
+        if (r.start.line == FM_NONE) { return FM_E_PARAMS; }
+        cnt = fm_range_formatting(text, r, enc, o, scratch, pool, edits);
+    } else if (method == FM_M_RANGES) {
+        const arr : i64 = obj_get(params, sp, "ranges");
+        if (kind(params, arr) != J_ARRAY) { return FM_E_PARAMS; }
+        const nr : usize = arr_len(params, arr) as usize;
+        if (nr > FM_MAX_RANGES) { return FM_E_RANGES; }
+        var rs : [32]Range = undefined;
+        var t : usize = 0;
+        while (t < nr) {
+            rs[t] = fm_parse_range(params, arr_at(params, arr, t as u32));
+            if (rs[t].start.line == FM_NONE) { return FM_E_PARAMS; }
+            t += 1;
+        }
+        cnt = fm_ranges_formatting(text, rs[0 .. nr], enc, o, scratch, pool, edits);
+    } else if (method == FM_M_ON_TYPE) {
+        const p : Position = fm_parse_pos(params, obj_get(params, sp, "position"));
+        const chs : i64 = obj_get(params, sp, "ch");
+        if (p.line == FM_NONE or kind(params, chs) != J_STRING or str_len(params, chs) != 1) { return FM_E_PARAMS; }
+        cnt = fm_on_type(text, p, str_byte(params, chs, 0), enc, o, scratch, pool, edits);
+    } else {
+        return FM_E_PARAMS;
+    }
+    if (cnt < 0) { return cnt; }
+    const w : usize = fm_write_edits(dst, 0, edits, cnt as usize, pool);
+    if (w > dst.len) { return FM_E_CAP; }
+    return w as i64;
+}
+
+// ---- tests -----------------------------------------------------------------------------------------
+
+var T_SCR : [16384]u8 = undefined;
+var T_OUT : [8192]u8 = undefined;
+var T_NEW : [8192]u8 = undefined;
+var T_EDS : [64]FmEdit = undefined;
+var T_JSON : [4096]u8 = undefined;
+var T_BDOC : [32768]u8 = undefined;
+var T_BSCR : [65536]u8 = undefined;
+var T_BOUT : [65536]u8 = undefined;
+var T_BNEW : [65536]u8 = undefined;
+var T_BEDS : [1100]FmEdit = undefined;
+
+fn t_fmt(src: []const u8, o: FmOpts) -> i64 {
+    return fm_format(src, src.len, o, &T_SCR, &T_OUT);
+}
+
+fn t_diff(src: []const u8, o: FmOpts, enc: u8) -> i64 {
+    return fm_formatting(src, enc, o, &T_SCR, &T_OUT, &T_EDS);
+}
+
+fn t_apply(src: []const u8, cnt: i64, enc: u8) -> i64 {
+    return fm_apply(src, src.len, &T_EDS, cnt as usize, &T_OUT, enc, &T_NEW);
+}
+
+fn t_eq(a: []const u8, an: usize, b: []const u8) -> bool {
+    return std.mem.eql(u8, a[0 .. an], b);
+}
+
+/// Format, diff, apply: the applied edits must give exactly the formatted text.
+fn t_round(src: []const u8, o: FmOpts, enc: u8) -> bool {
+    const m : i64 = fm_format(src, src.len, o, &T_SCR, &T_OUT);
+    if (m < 0) { return false; }
+    const c : i64 = fm_diff(src, src.len, &T_OUT, m as usize, enc, &T_EDS);
+    if (c < 0) { return false; }
+    const a : i64 = fm_apply(src, src.len, &T_EDS, c as usize, &T_OUT, enc, &T_NEW);
+    if (a != m) { return false; }
+    return std.mem.eql(u8, T_NEW[0 .. m as usize], T_OUT[0 .. m as usize]);
+}
+
+fn t_sl(i: usize) -> usize { return T_EDS[i].range.start.line; }
+fn t_sc(i: usize) -> usize { return T_EDS[i].range.start.character; }
+fn t_el(i: usize) -> usize { return T_EDS[i].range.end.line; }
+fn t_ec(i: usize) -> usize { return T_EDS[i].range.end.character; }
+fn t_len(i: usize) -> usize { return T_EDS[i].len; }
+
+fn t_rng(sl: usize, sc: usize, el: usize, ec: usize) -> Range {
+    return Range{ .start = Position{ .line = sl, .character = sc }, .end = Position{ .line = el, .character = ec } };
+}
+
+fn t_range(src: []const u8, r: Range) -> i64 {
+    return fm_range_formatting(src, r, FM_ENC_UTF16, fm_opts_default(), &T_SCR, &T_OUT, &T_EDS);
+}
+
+fn t_ontype(src: []const u8, line: usize, ch: u8) -> i64 {
+    const p : Position = Position{ .line = line, .character = 0 };
+    return fm_on_type(src, p, ch, FM_ENC_UTF16, fm_opts_default(), &T_SCR, &T_OUT, &T_EDS);
+}
+
+fn t_unit_lo(src: []const u8, line: usize) -> usize { return fm_unit_at(src, src.len, line).lo; }
+fn t_unit_hi(src: []const u8, line: usize) -> usize { return fm_unit_at(src, src.len, line).hi; }
+
+test fm_defaults_are_the_formatter_output {
+    // FR-001: with the default options the text is byte for byte what fmt_source gives.
+    var ref : [128]u8 = undefined;
+    var samples : [6]str = ["\tx = 1;  \n\n\n", "; c\n\tb += 1;\t\n", "no newline", "a;\n\n\nb;\n  \n\n", "", "  \n\t\n"];
+    for i in 0..6 {
+        const rn : usize = fmt_source(samples[i], samples[i].len, &ref, 128);
+        const m : i64 = t_fmt(samples[i], fm_opts_default());
+        assert m == (rn as i64);
+        assert t_eq(&T_OUT, rn, ref[0 .. rn]);
+    }
+}
+
+test fm_units_count_in_three_encodings {
+    // a, e-acute (2 bytes), a four byte character, b: 8 bytes.
+    const s : str = "a\xc3\xa9\xf0\x9f\x98\x80b";
+    assert s.len == 8;
+    assert fm_units(s, 0, 8, FM_ENC_UTF8) == 8;
+    assert fm_units(s, 0, 8, FM_ENC_UTF16) == 5;
+    assert fm_units(s, 0, 8, FM_ENC_UTF32) == 4;
+    assert fm_units(s, 0, 3, FM_ENC_UTF16) == 2;
+    assert fm_units(s, 0, 3, FM_ENC_UTF32) == 2;
+    assert fm_units(s, 3, 3, FM_ENC_UTF16) == 0;
+}
+
+test fm_offsets_and_positions_round_trip {
+    const s : str = "x\na\xc3\xa9\xf0\x9f\x98\x80b\n";
+    assert s.len == 11;
+    assert fm_off_from(s, 11, 0, 0, 1, 4, FM_ENC_UTF16) == 9;
+    assert fm_off_from(s, 11, 0, 0, 1, 7, FM_ENC_UTF8) == 9;
+    assert fm_off_from(s, 11, 0, 0, 1, 3, FM_ENC_UTF32) == 9;
+    assert fm_off_from(s, 11, 0, 0, 1, 3, FM_ENC_UTF16) == 5;
+    assert fm_off_from(s, 11, 0, 0, 1, 99, FM_ENC_UTF16) == 10;
+    assert fm_off_from(s, 11, 0, 0, 7, 0, FM_ENC_UTF16) == 11;
+    assert fm_pos(s, 11, 9, FM_ENC_UTF16).character == 4;
+    assert fm_pos(s, 11, 9, FM_ENC_UTF8).character == 7;
+    assert fm_pos(s, 11, 9, FM_ENC_UTF32).character == 3;
+    assert fm_pos(s, 11, 9, FM_ENC_UTF16).line == 1;
+    assert fm_pos(s, 11, 11, FM_ENC_UTF16).line == 2;
+    assert fm_offset(s, 11, fm_pos(s, 11, 9, FM_ENC_UTF16), FM_ENC_UTF16) == 9;
+}
+
+test fm_a_formatted_document_gives_no_edits {
+    // FR-002: nothing to change, an empty list.
+    const s : str = "module M;\n\nfn f() {\n    x = 1;\n}\n";
+    assert t_diff(s, fm_opts_default(), FM_ENC_UTF16) == 0;
+    var w : usize = fm_write_edits(&T_JSON, 0, &T_EDS, 0, &T_OUT);
+    assert t_eq(&T_JSON, w, "[]");
+}
+
+test fm_trailing_white_space_is_one_minimal_edit {
+    const s : str = "x = 1;   \n";
+    assert t_diff(s, fm_opts_default(), FM_ENC_UTF16) == 1;
+    assert t_sl(0) == 0;
+    assert t_sc(0) == 6;
+    assert t_el(0) == 0;
+    assert t_ec(0) == 9;
+    assert t_len(0) == 0;
+    assert t_round(s, fm_opts_default(), FM_ENC_UTF16);
+}
+
+test fm_a_leading_tab_is_one_minimal_edit {
+    const s : str = "\tx = 1;\n";
+    assert t_diff(s, fm_opts_default(), FM_ENC_UTF16) == 1;
+    assert t_sc(0) == 0;
+    assert t_ec(0) == 1;
+    assert t_len(0) == 4;
+    assert T_OUT[0] == 32;
+    assert T_OUT[3] == 32;
+    assert T_OUT[4] == 120;
+}
+
+test fm_applying_the_edits_gives_the_formatter_output {
+    // FR-001 and FR-002: edits per changed line, one tail hunk for the dropped blank lines.
+    const s : str = "\tfn f() {  \n\t\tx = 1;\t\n\n\n\t}\n\n\n";
+    assert t_diff(s, fm_opts_default(), FM_ENC_UTF16) == 4;
+    assert t_sl(0) == 0;
+    assert t_sl(1) == 1;
+    assert t_sl(2) == 4;
+    assert t_sl(3) == 5;
+    assert t_sc(3) == 0;
+    assert t_el(3) == 7;
+    assert t_ec(3) == 0;
+    assert t_round(s, fm_opts_default(), FM_ENC_UTF16);
+    assert t_eq(&T_NEW, 36, "    fn f() {\n        x = 1;\n\n\n    }\n");
+}
+
+test fm_the_final_newline_is_an_insertion {
+    assert t_diff("a;", fm_opts_default(), FM_ENC_UTF16) == 1;
+    assert t_sl(0) == 0;
+    assert t_sc(0) == 2;
+    assert t_el(0) == 0;
+    assert t_ec(0) == 2;
+    assert t_len(0) == 1;
+    assert t_round("a;", fm_opts_default(), FM_ENC_UTF16);
+    assert t_diff("a;", fm_opts(4, true, true, false, true), FM_ENC_UTF16) == 0;
+}
+
+test fm_trailing_blank_lines_are_one_deletion {
+    const s : str = "a;\n\n\n";
+    assert t_diff(s, fm_opts_default(), FM_ENC_UTF16) == 1;
+    assert t_sl(0) == 1;
+    assert t_sc(0) == 0;
+    assert t_el(0) == 3;
+    assert t_ec(0) == 0;
+    assert t_len(0) == 0;
+    assert t_diff(s, fm_opts(4, true, true, true, false), FM_ENC_UTF16) == 0;
+    assert t_diff("a;\n  ", fm_opts_default(), FM_ENC_UTF16) == 1;
+    assert t_el(0) == 1;
+    assert t_ec(0) == 2;
+}
+
+test fm_a_crlf_document_keeps_its_line_ends {
+    const s : str = "a;  \x0d\x0ab;\x0d\x0a";
+    assert t_diff(s, fm_opts_default(), FM_ENC_UTF16) == 1;
+    assert t_sc(0) == 2;
+    assert t_ec(0) == 4;
+    assert t_fmt(s, fm_opts_default()) == 8;
+    assert T_OUT[2] == 13;
+    assert T_OUT[3] == 10;
+    assert T_OUT[6] == 13;
+    assert T_OUT[7] == 10;
+    assert t_round(s, fm_opts_default(), FM_ENC_UTF16);
+    // the added final newline copies the style of the last one
+    assert t_fmt("a;\x0d\x0a\tx;", fm_opts_default()) == 12;
+    assert T_OUT[10] == 13;
+    assert T_OUT[11] == 10;
+}
+
+test fm_a_lone_cr_is_refused {
+    assert t_fmt("a;\x0db;\n", fm_opts_default()) == FM_E_CR;
+    assert t_fmt("a;\x0d", fm_opts_default()) == FM_E_CR;
+    assert t_diff("a;\x0db;\n", fm_opts_default(), FM_ENC_UTF16) == FM_E_CR;
+}
+
+test fm_edit_columns_follow_the_negotiated_encoding {
+    // FR-006: a four byte character before the change.
+    const s : str = "\xf0\x9f\x98\x80;  \n";
+    assert t_diff(s, fm_opts_default(), FM_ENC_UTF8) == 1;
+    assert t_sc(0) == 5;
+    assert t_ec(0) == 7;
+    assert t_diff(s, fm_opts_default(), FM_ENC_UTF16) == 1;
+    assert t_sc(0) == 3;
+    assert t_ec(0) == 5;
+    assert t_diff(s, fm_opts_default(), FM_ENC_UTF32) == 1;
+    assert t_sc(0) == 2;
+    assert t_ec(0) == 4;
+    assert t_round(s, fm_opts_default(), FM_ENC_UTF8);
+    assert t_round(s, fm_opts_default(), FM_ENC_UTF16);
+    assert t_round(s, fm_opts_default(), FM_ENC_UTF32);
+}
+
+test fm_an_edit_never_cuts_inside_a_character {
+    // e-acute C3 A9 against e-grave C3 A8: the shared lead byte is not a boundary.
+    assert fm_diff("a\xc3\xa9", 3, "a\xc3\xa8", 3, FM_ENC_UTF16, &T_EDS) == 1;
+    assert t_sc(0) == 1;
+    assert t_ec(0) == 2;
+    assert T_EDS[0].off == 1;
+    assert t_len(0) == 2;
+    // the shared trail byte A9 is not a boundary either
+    assert fm_diff("\xc3\xa9", 2, "\xc4\xa9", 2, FM_ENC_UTF16, &T_EDS) == 1;
+    assert t_sc(0) == 0;
+    assert t_ec(0) == 1;
+    assert t_len(0) == 2;
+}
+
+test fm_an_edit_never_splits_a_cr_lf_pair {
+    // x CR LF against y LF: the LF is shared but the CR before it is not.
+    assert fm_diff("x\x0d\x0a", 3, "y\x0a", 2, FM_ENC_UTF16, &T_EDS) == 1;
+    assert t_sc(0) == 0;
+    assert t_el(0) == 1;
+    assert t_ec(0) == 0;
+    assert t_len(0) == 2;
+}
+
+test fm_tab_size_sets_the_width_of_a_leading_tab {
+    // FR-004: tabSize 8.
+    const o : FmOpts = fm_opts(8, true, true, true, true);
+    assert t_diff("\tx;\n", o, FM_ENC_UTF16) == 1;
+    assert t_ec(0) == 1;
+    assert t_len(0) == 8;
+    assert t_round("\tx;\n", o, FM_ENC_UTF16);
+    assert t_fmt("\t\tx;\n", o) == 19;
+    assert t_fmt("  \tx;\n", o) == 13;
+}
+
+test fm_insert_spaces_false_indents_with_tabs {
+    // FR-004: insertSpaces false, tabSize 4.
+    const o : FmOpts = fm_opts(4, false, true, true, true);
+    assert t_diff("        x;\n", o, FM_ENC_UTF16) == 1;
+    assert t_sc(0) == 0;
+    assert t_ec(0) == 8;
+    assert t_len(0) == 2;
+    assert t_fmt("        x;\n", o) == 5;
+    assert T_OUT[0] == 9;
+    assert T_OUT[1] == 9;
+    assert T_OUT[2] == 120;
+    // six columns: one tab and two spaces
+    assert t_fmt("      x;\n", o) == 6;
+    assert T_OUT[0] == 9;
+    assert T_OUT[1] == 32;
+    assert T_OUT[2] == 32;
+    // a tab-indented document is already formatted
+    assert t_diff("\t\tx;\n", o, FM_ENC_UTF16) == 0;
+}
+
+test fm_insert_spaces_false_is_idempotent_for_mixed_indentation {
+    const o : FmOpts = fm_opts(4, false, true, true, true);
+    assert t_fmt("  \tx;\n", o) == 6;
+    assert T_OUT[0] == 9;
+    assert T_OUT[1] == 32;
+    assert T_OUT[2] == 32;
+    assert t_diff("  \tx;\n", o, FM_ENC_UTF16) == 1;
+    assert t_diff("\t  x;\n", o, FM_ENC_UTF16) == 0;
+}
+
+test fm_trim_trailing_whitespace_false_keeps_it {
+    const keep : FmOpts = fm_opts(4, true, false, true, true);
+    assert t_diff("x;  \n", keep, FM_ENC_UTF16) == 0;
+    assert t_diff("x;  \n", fm_opts_default(), FM_ENC_UTF16) == 1;
+    // a blank line of spaces stays as it is
+    assert t_diff("a;\n   \nb;\n", keep, FM_ENC_UTF16) == 0;
+    assert t_diff("a;\n   \nb;\n", fm_opts_default(), FM_ENC_UTF16) == 1;
+    assert t_sl(0) == 1;
+    assert t_ec(0) == 3;
+    // the indentation is still normalised
+    assert t_diff("\tx;  \n", keep, FM_ENC_UTF16) == 1;
+    assert t_len(0) == 4;
+}
+
+test fm_insert_final_newline_false_does_not_add_it {
+    assert t_diff("a;", fm_opts(4, true, true, false, true), FM_ENC_UTF16) == 0;
+    assert t_diff("a;", fm_opts_default(), FM_ENC_UTF16) == 1;
+    assert t_diff("a;\nb;", fm_opts(4, true, true, false, true), FM_ENC_UTF16) == 0;
+    // a document that has one keeps it
+    assert t_diff("a;\n", fm_opts(4, true, true, false, true), FM_ENC_UTF16) == 0;
+}
+
+test fm_trim_final_newlines_false_keeps_the_blank_lines {
+    const keep : FmOpts = fm_opts(4, true, true, true, false);
+    assert t_diff("a;\n\n\n", keep, FM_ENC_UTF16) == 0;
+    assert t_diff("a;\n\n\n", fm_opts_default(), FM_ENC_UTF16) == 1;
+    // the blank lines are still cleaned of their white space
+    assert t_diff("a;\n   \n", keep, FM_ENC_UTF16) == 1;
+    assert t_sl(0) == 1;
+    assert t_ec(0) == 3;
+    assert t_round("a;\n   \n\n", keep, FM_ENC_UTF16);
+}
+
+test fm_every_option_off_changes_only_the_indentation {
+    const off : FmOpts = fm_opts(4, true, false, false, false);
+    const s : str = "\tx;  \n   \n\n";
+    assert t_diff(s, off, FM_ENC_UTF16) == 1;
+    assert t_len(0) == 4;
+    assert t_round(s, off, FM_ENC_UTF16);
+    assert t_eq(&T_NEW, 14, "    x;  \n   \n\n");
+}
+
+test fm_range_changes_only_the_statements_it_overlaps {
+    // FR-003: a selection over two statements.
+    const s : str = "module M;\nfn f() {\n\tx = 1;  \n\ty = 2;  \n\tz = 3;  \n\tw = 4;  \n}\n";
+    assert t_range(s, t_rng(3, 0, 4, 5)) == 2;
+    assert t_sl(0) == 3;
+    assert t_sc(0) == 0;
+    assert t_ec(0) == 9;
+    assert t_len(0) == 10;
+    assert t_sl(1) == 4;
+    assert t_eq(&T_OUT, 8, "module M");
+    // the lines outside stay untouched when the edits are applied
+    assert fm_apply(s, s.len, &T_EDS, 2, &T_OUT, FM_ENC_UTF16, &T_NEW) == 63;
+    assert t_eq(&T_NEW, 63,"module M;\nfn f() {\n\tx = 1;  \n    y = 2;\n    z = 3;\n\tw = 4;  \n}\n");
+}
+
+test fm_range_widens_to_complete_statements {
+    const s : str = "fn f() {\n\tcall(a,  \n\t\tb,  \n\t\tc);  \n\tx = 1;  \n}\n";
+    assert t_unit_lo(s, 2) == 1;
+    assert t_unit_hi(s, 2) == 3;
+    // a range inside the middle line of the call covers all three lines of it
+    assert t_range(s, t_rng(2, 1, 2, 2)) == 3;
+    assert t_sl(0) == 1;
+    assert t_sl(1) == 2;
+    assert t_sl(2) == 3;
+    // the next statement is not touched
+    assert t_range(s, t_rng(4, 0, 4, 1)) == 1;
+    assert t_sl(0) == 4;
+}
+
+test fm_range_ending_at_column_zero_leaves_that_line_out {
+    const s : str = "a;  \nb;  \nc;  \nd;  \n";
+    assert t_range(s, t_rng(1, 0, 3, 0)) == 2;
+    assert t_sl(0) == 1;
+    assert t_sl(1) == 2;
+    assert t_range(s, t_rng(1, 0, 3, 1)) == 3;
+    assert t_sl(2) == 3;
+    // an empty range at the cursor formats the statement under it
+    assert t_range(s, t_rng(0, 2, 0, 2)) == 1;
+    assert t_sl(0) == 0;
+}
+
+test fm_range_reaching_the_last_line_also_applies_the_tail_rules {
+    const s : str = "a;  \nb;  \n\n\n";
+    assert t_range(s, t_rng(0, 0, 0, 1)) == 1;
+    assert t_range(s, t_rng(1, 0, 1, 1)) == 2;
+    assert t_sl(1) == 2;
+    assert t_el(1) == 4;
+}
+
+test fm_ranges_give_disjoint_edits_inside_their_statements {
+    // FR-003: three disjoint ranges.
+    const s : str = "a;\n\tb;\nc;  \n\td;\ne;  \n\tf;\ng;\n";
+    var rs : [3]Range = undefined;
+    rs[0] = t_rng(1, 0, 1, 2);
+    rs[1] = t_rng(3, 0, 3, 2);
+    rs[2] = t_rng(5, 0, 5, 2);
+    assert fm_ranges_formatting(s, rs[0 .. 3], FM_ENC_UTF16, fm_opts_default(), &T_SCR, &T_OUT, &T_EDS) == 3;
+    assert t_sl(0) == 1;
+    assert t_sl(1) == 3;
+    assert t_sl(2) == 5;
+    assert fm_apply(s, s.len, &T_EDS, 3, &T_OUT, FM_ENC_UTF16, &T_NEW) == 37;
+    assert t_eq(&T_NEW, 37, "a;\n    b;\nc;  \n    d;\ne;  \n    f;\ng;\n");
+}
+
+test fm_overlapping_ranges_edit_a_line_once {
+    const s : str = "a;\n\tb;\nc;  \n\td;\ne;\n";
+    var rs : [3]Range = undefined;
+    rs[0] = t_rng(1, 0, 3, 1);
+    rs[1] = t_rng(2, 0, 3, 2);
+    rs[2] = t_rng(1, 0, 1, 1);
+    assert fm_ranges_formatting(s, rs[0 .. 3], FM_ENC_UTF16, fm_opts_default(), &T_SCR, &T_OUT, &T_EDS) == 3;
+    assert t_sl(0) == 1;
+    assert t_sl(1) == 2;
+    assert t_sl(2) == 3;
+    assert fm_apply(s, s.len, &T_EDS, 3, &T_OUT, FM_ENC_UTF16, &T_NEW) >= 0;
+    assert fm_ranges_formatting(s, rs[0 .. 0], FM_ENC_UTF16, fm_opts_default(), &T_SCR, &T_OUT, &T_EDS) == 0;
+}
+
+test fm_on_type_close_brace_reindents_to_its_block {
+    // FR-003: the brace goes back to the line of the statement that opened the block.
+    const s : str = "fn f() {\n    if (x) {\n        y = 1;\n            }\n}\n";
+    assert t_ontype(s, 3, 125) == 1;
+    assert t_sl(0) == 3;
+    assert t_sc(0) == 0;
+    assert t_el(0) == 3;
+    assert t_ec(0) == 12;
+    assert t_len(0) == 4;
+    assert fm_apply(s, s.len, &T_EDS, 1, &T_OUT, FM_ENC_UTF16, &T_NEW) == 45;
+    assert t_eq(&T_NEW, 45,"fn f() {\n    if (x) {\n        y = 1;\n    }\n}\n");
+    // indentation by tabs
+    const o : FmOpts = fm_opts(4, false, true, true, true);
+    const p : Position = Position{ .line = 3, .character = 13 };
+    assert fm_on_type(s, p, 125, FM_ENC_UTF16, o, &T_SCR, &T_OUT, &T_EDS) == 1;
+    assert t_len(0) == 1;
+    assert T_OUT[0] == 9;
+}
+
+test fm_on_type_close_brace_leaves_a_correct_brace_alone {
+    assert t_ontype("fn f() {\n    x;\n}\n", 2, 125) == 0;
+    assert t_ontype("fn f() {\n    if (x) {\n        y;\n    }\n}\n", 3, 125) == 0;
+    // a top level brace with extra indentation loses it
+    assert t_ontype("fn f() {\n    x;\n  }\n", 2, 125) == 1;
+    assert t_ec(0) == 2;
+    assert t_len(0) == 0;
+}
+
+test fm_on_type_close_brace_follows_the_head_of_a_multi_line_statement {
+    // the `{` is on line 1 but its statement starts on line 0 with no indentation.
+    const s : str = "fn g(a: u8,\n     b: u8) {\n    return 1;\n        }\n";
+    assert t_unit_lo(s, 1) == 0;
+    assert t_ontype(s, 3, 125) == 1;
+    assert t_ec(0) == 8;
+    assert t_len(0) == 0;
+}
+
+test fm_on_type_ignores_braces_in_strings_and_comments {
+    const s : str = "fn f() {\n    s = \"{\";   // {\n  }\n";
+    assert t_ontype(s, 2, 125) == 1;
+    assert t_ec(0) == 2;
+    assert t_len(0) == 0;
+    // a brace that is not the first thing on its line, or that closes nothing, is left alone
+    assert t_ontype("fn f() {\n    x; }\n", 1, 125) == 0;
+    assert t_ontype("    }\n", 0, 125) == 0;
+}
+
+test fm_on_type_newline_formats_the_line_just_finished {
+    const s : str = "\tx = 1;  \n\n";
+    assert t_ontype(s, 1, 10) == 1;
+    assert t_sl(0) == 0;
+    assert t_sc(0) == 0;
+    // the empty line the user just opened is not removed: no tail hunk
+    assert t_ontype("x;\n\n", 1, 10) == 0;
+    assert t_diff("x;\n\n", fm_opts_default(), FM_ENC_UTF16) == 1;
+    assert t_ontype("x;  \n", 0, 10) == 0;
+}
+
+test fm_on_type_ignores_other_characters {
+    assert t_ontype("\tx = 1;  \n\n", 1, 97) == 0;
+    assert t_ontype("\tx = 1;  \n\n", 1, 59) == 0;
+}
+
+test fm_statement_units_tile_a_document {
+    const s : str = "// header\nmodule M;\n\npub fn f(a: u8,\n         b: u8) -> bool {\n    return a == b;\n}\n";
+    assert t_unit_lo(s, 0) == 0;
+    assert t_unit_hi(s, 0) == 0;
+    assert t_unit_lo(s, 1) == 1;
+    assert t_unit_lo(s, 2) == 2;
+    assert t_unit_hi(s, 2) == 2;
+    assert t_unit_lo(s, 3) == 3;
+    assert t_unit_hi(s, 3) == 4;
+    assert t_unit_lo(s, 4) == 3;
+    assert t_unit_lo(s, 5) == 5;
+    assert t_unit_hi(s, 6) == 6;
+    assert t_unit_lo(s, 99) == 6;
+}
+
+test fm_statement_units_skip_strings_and_comments {
+    // a brace, a paren and a semicolon inside a string, a comment or a prose line do not count
+    const s : str = "s = \"a;b{(\";\n; prose ( with {\nx = 1; // open (\ny = 2;\n";
+    assert t_unit_lo(s, 0) == 0;
+    assert t_unit_hi(s, 0) == 0;
+    assert t_unit_hi(s, 1) == 1;
+    assert t_unit_hi(s, 2) == 2;
+    assert t_unit_hi(s, 3) == 3;
+    // a block comment that opens inside a statement keeps it open until the comment closes
+    const b : str = "a; /* start\n still comment\n end */ b;\nc;\n";
+    assert t_unit_lo(b, 1) == 0;
+    assert t_unit_hi(b, 1) == 2;
+    assert t_unit_lo(b, 3) == 3;
+}
+
+test fm_every_sample_formats_idempotently {
+    // FR-005: format twice, nothing changes. 25 spec-shaped samples under four option sets. (A t27 test
+    // cannot read the files of specs/, so the samples are embedded.)
+    var samples : [25]str = [
+        "// SPDX-License-Identifier: Apache-2.0\n; specs/x.t27 -- a note.\nmodule X;\n",
+        "module X;\n\n\tpub fn f(a: u8) -> u8 {  \n\t\treturn a;\t\n\t}\n\n\n",
+        "pub const A : u32 = 1;\npub const B : u32 = 2;   \n",
+        "test t {\n\tassert 1 == 1;\n}",
+        "fn g() {\n    if (x) {\n\t    y = 1;\n    }\n}\n",
+        "; prose { brace\n; more prose\n\nmodule Y;\n",
+        "use a::b;\nuse a::c;  \n\n\tfn h() {}\n",
+        "fn k() {\n\ts = \"a;b{\";  // }\n}\n",
+        "\n\n\nmodule Z;\n",
+        "  \n\t\n",
+        "",
+        "x\n",
+        "fn m(a: u8,\n\t\tb: u8) -> u8 {\n\treturn a + b;\n}\n",
+        "/* block\n\tcomment */\nfn n() {}\n",
+        "fn o() {\n\twhile (i < 3) {\n\t\ti += 1;\n\t}\n}   \n\n",
+        "pub fn p() -> bool {\n    return true;\n}\n",
+        "module Q;\x0d\x0afn q() {}\x0d\x0a",
+        "a;  \x0d\x0a\tb;\x0d\x0a\x0d\x0a",
+        "test a {\n\tvar buf : [4]u8 = undefined;\n\tassert buf.len == 4;\n}\n\ntest b {\n\tassert 2 > 1;\n}\n",
+        "pub struct S {\n\tx : u8,\n\ty : u8,\n}\n",
+        "fn r() {\n\t// c\n\t# d\n\t; e\n}\n",
+        "\tfn s() { return 1; }  ",
+        "fn t() {\n\t\n\t\n\tx = 1;\n}\n",
+        "const T : str = \"tab\\there\";\n",
+        "fn u() {\n\t; caf\xc3\xa9  \n}\n"
+    ];
+    var opts : [4]FmOpts = [fm_opts(4, true, true, true, true), fm_opts(8, true, true, true, true), fm_opts(4, false, true, true, true), fm_opts(4, true, false, false, false)];
+    for i in 0..25 {
+        for k in 0..4 {
+            const m1 : i64 = fm_format(samples[i], samples[i].len, opts[k], &T_SCR, &T_OUT);
+            assert m1 >= 0;
+            const mu : usize = m1 as usize;
+            var q : usize = 0;
+            while (q < mu) {
+                T_NEW[q] = T_OUT[q];
+                q += 1;
+            }
+            const m2 : i64 = fm_format(&T_NEW, mu, opts[k], &T_SCR, &T_BOUT);
+            assert m2 == m1;
+            assert std.mem.eql(u8, T_NEW[0 .. mu], T_BOUT[0 .. mu]);
+            assert fm_formatting(T_NEW[0 .. mu], FM_ENC_UTF16, opts[k], &T_SCR, &T_BOUT, &T_EDS) == 0;
+        }
+    }
+}
+
+test fm_every_sample_round_trips_through_its_edits {
+    var samples : [8]str = ["\tx;  \n", "a;\n\n\n", "  \n\t\n", "a;\x0d\x0a b;  \x0d\x0a", "fn f() {\n\t\treturn 1;  \n}", "\xf0\x9f\x98\x80 x;  \n\t\xc3\xa9;\n", "", "; p\n\n\t\n\ty;\n\n"];
+    for i in 0..8 {
+        assert t_round(samples[i], fm_opts_default(), FM_ENC_UTF16);
+        assert t_round(samples[i], fm_opts_default(), FM_ENC_UTF8);
+        assert t_round(samples[i], fm_opts(4, false, false, true, false), FM_ENC_UTF32);
+    }
+}
+
+test fm_a_thousand_line_document_formats_to_the_expected_edits {
+    // 250 groups of four lines; the first and the third line of a group are messy.
+    var w : usize = 0;
+    var g : usize = 0;
+    while (g < 250) {
+        w = jw_str(&T_BDOC, w, "\tx = 1;  \ny = 2;\n\t\tz = 3;\t\nw = 4;\n");
+        g += 1;
+    }
+    assert w == 8500;
+    assert fm_line_count(T_BDOC[0 .. w], w) == 1001;
+    const m : i64 = fm_format(T_BDOC[0 .. w], w, fm_opts_default(), &T_BSCR, &T_BOUT);
+    assert m == 10000;
+    const c : i64 = fm_diff(T_BDOC[0 .. w], w, &T_BOUT, m as usize, FM_ENC_UTF16, &T_BEDS);
+    assert c == 500;
+    assert fm_apply(T_BDOC[0 .. w], w, &T_BEDS, 500, &T_BOUT, FM_ENC_UTF16, &T_BNEW) == m;
+    assert std.mem.eql(u8, T_BNEW[0 .. 10000], T_BOUT[0 .. 10000]);
+    // the answer is stable
+    const c2 : i64 = fm_formatting(T_BNEW[0 .. 10000], FM_ENC_UTF16, fm_opts_default(), &T_BSCR, &T_BOUT, &T_BEDS);
+    assert c2 == 0;
+}
+
+test fm_capabilities_json {
+    const w : usize = fm_write_caps(&T_JSON, 0);
+    assert t_eq(&T_JSON, w, "\"documentFormattingProvider\":true,\"documentRangeFormattingProvider\":{\"rangesSupport\":true},\"documentOnTypeFormattingProvider\":{\"firstTriggerCharacter\":\"}\",\"moreTriggerCharacter\":[\"\\n\"]}");
+}
+
+test fm_edits_json {
+    assert t_diff("x = 1;   \n", fm_opts_default(), FM_ENC_UTF16) == 1;
+    var w : usize = fm_write_edits(&T_JSON, 0, &T_EDS, 1, &T_OUT);
+    assert t_eq(&T_JSON, w, "[{\"range\":{\"start\":{\"line\":0,\"character\":6},\"end\":{\"line\":0,\"character\":9}},\"newText\":\"\"}]");
+    assert t_diff("\tx;\ny;  \n", fm_opts_default(), FM_ENC_UTF16) == 2;
+    w = fm_write_edits(&T_JSON, 0, &T_EDS, 2, &T_OUT);
+    assert t_eq(&T_JSON, w, "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"newText\":\"    \"},{\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":4}},\"newText\":\"\"}]");
+}
+
+test fm_options_are_read_from_json {
+    const a : str = "{\"tabSize\":2,\"insertSpaces\":false,\"trimTrailingWhitespace\":false,\"insertFinalNewline\":false,\"trimFinalNewlines\":false}";
+    const o : FmOpts = fm_parse_opts(a, root(a));
+    assert o.tab_size == 2;
+    assert o.insert_spaces == false;
+    assert o.trim_trailing == false;
+    assert o.insert_final == false;
+    assert o.trim_final == false;
+    const b : str = "{\"tabSize\":0}";
+    const d : FmOpts = fm_parse_opts(b, root(b));
+    assert d.tab_size == 4;
+    assert d.insert_spaces;
+    assert d.trim_trailing;
+    assert d.insert_final;
+    assert d.trim_final;
+    const e : str = "{}";
+    assert fm_parse_opts(e, root(e)).tab_size == 4;
+    assert fm_parse_opts(e, NO_SPAN).tab_size == 4;
+}
+
+test fm_method_names {
+    assert fm_method_id("textDocument/formatting") == FM_M_FORMATTING;
+    assert fm_method_id("textDocument/rangeFormatting") == FM_M_RANGE;
+    assert fm_method_id("textDocument/rangesFormatting") == FM_M_RANGES;
+    assert fm_method_id("textDocument/onTypeFormatting") == FM_M_ON_TYPE;
+    assert fm_method_id("textDocument/hover") == FM_M_NONE;
+}
+
+test fm_handle_formatting_end_to_end {
+    const p : str = "{\"textDocument\":{\"uri\":\"file:///a.t27\"},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}";
+    const w : i64 = fm_handle(FM_M_FORMATTING, p, "x = 1;   \n", FM_ENC_UTF16, &T_SCR, &T_OUT, &T_EDS, &T_JSON);
+    assert w == 90;
+    assert t_eq(&T_JSON, 90, "[{\"range\":{\"start\":{\"line\":0,\"character\":6},\"end\":{\"line\":0,\"character\":9}},\"newText\":\"\"}]");
+    // tabSize 8 from the options
+    const p8 : str = "{\"options\":{\"tabSize\":8,\"insertSpaces\":true}}";
+    assert fm_handle(FM_M_FORMATTING, p8, "\tx;\n", FM_ENC_UTF16, &T_SCR, &T_OUT, &T_EDS, &T_JSON) == 98;
+    assert t_eq(&T_JSON, 98, "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"newText\":\"        \"}]");
+    // nothing to do
+    assert fm_handle(FM_M_FORMATTING, p, "x = 1;\n", FM_ENC_UTF16, &T_SCR, &T_OUT, &T_EDS, &T_JSON) == 2;
+}
+
+test fm_handle_range_ranges_and_on_type {
+    const pr : str = "{\"textDocument\":{\"uri\":\"file:///a.t27\"},\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":3}},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}";
+    const doc : str = "a;  \nb;  \nc;  \n";
+    const w : i64 = fm_handle(FM_M_RANGE, pr, doc, FM_ENC_UTF16, &T_SCR, &T_OUT, &T_EDS, &T_JSON);
+    assert w == 90;
+    assert t_eq(&T_JSON, 90, "[{\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":4}},\"newText\":\"\"}]");
+    const ps : str = "{\"ranges\":[{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},{\"start\":{\"line\":2,\"character\":0},\"end\":{\"line\":2,\"character\":1}}],\"options\":{\"tabSize\":4,\"insertSpaces\":true}}";
+    assert fm_handle(FM_M_RANGES, ps, doc, FM_ENC_UTF16, &T_SCR, &T_OUT, &T_EDS, &T_JSON) == 179;
+    assert T_EDS[0].range.start.line == 0;
+    assert T_EDS[1].range.start.line == 2;
+    const po : str = "{\"position\":{\"line\":2,\"character\":3},\"ch\":\"}\",\"options\":{\"tabSize\":4,\"insertSpaces\":true}}";
+    const bd : str = "fn f() {\n    x;\n  }\n";
+    const wo : i64 = fm_handle(FM_M_ON_TYPE, po, bd, FM_ENC_UTF16, &T_SCR, &T_OUT, &T_EDS, &T_JSON);
+    assert wo == 90;
+    assert t_eq(&T_JSON, 90, "[{\"range\":{\"start\":{\"line\":2,\"character\":0},\"end\":{\"line\":2,\"character\":2}},\"newText\":\"\"}]");
+}
+
+test fm_negative_controls_buffers_and_capacity {
+    // an output buffer that is too small
+    var tiny : [3]u8 = undefined;
+    assert fm_format("abcdef\n", 7, fm_opts_default(), &T_SCR, &tiny) == FM_E_CAP;
+    // a scratch buffer that is too small, with and without the tab pre-pass
+    var tiny2 : [3]u8 = undefined;
+    assert fm_format("abcdef\n", 7, fm_opts_default(), &tiny2, &T_OUT) == FM_E_CAP;
+    assert fm_format("\tabcdef\n", 8, fm_opts(8, true, true, true, true), &tiny2, &T_OUT) == FM_E_CAP;
+    // two changes, room for one edit
+    var one : [1]FmEdit = undefined;
+    assert fm_formatting("\ta;\n\tb;\n", FM_ENC_UTF16, fm_opts_default(), &T_SCR, &T_OUT, &one) == FM_E_EDITS;
+    // the sizes that fm_need_* promise are enough
+    assert fm_need_out(8, fm_opts_default()) == 36;
+    assert fm_need_scratch(8, fm_opts(8, true, true, true, true)) == 132;
+}
+
+test fm_negative_controls_ranges {
+    const s : str = "a;  \nb;  \n";
+    assert t_range(s, t_rng(3, 0, 1, 0)) == FM_E_RANGE;
+    assert t_range(s, t_rng(1, 5, 1, 2)) == FM_E_RANGE;
+    var rs : [33]Range = undefined;
+    for i in 0..33 {
+        rs[i] = t_rng(0, 0, 0, 1);
+    }
+    assert fm_ranges_formatting(s, rs[0 .. 33], FM_ENC_UTF16, fm_opts_default(), &T_SCR, &T_OUT, &T_EDS) == FM_E_RANGES;
+    assert fm_ranges_formatting(s, rs[0 .. 32], FM_ENC_UTF16, fm_opts_default(), &T_SCR, &T_OUT, &T_EDS) == 1;
+    // a range far past the end is clamped to the last statement
+    assert t_range(s, t_rng(50, 0, 60, 0)) == 1;
+    assert t_sl(0) == 1;
+}
+
+test fm_negative_controls_params {
+    var w : i64 = fm_handle(FM_M_FORMATTING, "[1]", "a;\n", FM_ENC_UTF16, &T_SCR, &T_OUT, &T_EDS, &T_JSON);
+    assert w == FM_E_PARAMS;
+    w = fm_handle(FM_M_RANGE, "{\"options\":{}}", "a;\n", FM_ENC_UTF16, &T_SCR, &T_OUT, &T_EDS, &T_JSON);
+    assert w == FM_E_PARAMS;
+    w = fm_handle(FM_M_RANGES, "{\"ranges\":3}", "a;\n", FM_ENC_UTF16, &T_SCR, &T_OUT, &T_EDS, &T_JSON);
+    assert w == FM_E_PARAMS;
+    w = fm_handle(FM_M_ON_TYPE, "{\"position\":{\"line\":0,\"character\":0}}", "a;\n", FM_ENC_UTF16, &T_SCR, &T_OUT, &T_EDS, &T_JSON);
+    assert w == FM_E_PARAMS;
+    w = fm_handle(FM_M_NONE, "{}", "a;\n", FM_ENC_UTF16, &T_SCR, &T_OUT, &T_EDS, &T_JSON);
+    assert w == FM_E_PARAMS;
+    // a lone CR in the document is an error, not an empty answer
+    w = fm_handle(FM_M_FORMATTING, "{}", "a;\x0db\n", FM_ENC_UTF16, &T_SCR, &T_OUT, &T_EDS, &T_JSON);
+    assert w == FM_E_CR;
+    // a destination that is too small
+    var tiny : [8]u8 = undefined;
+    w = fm_handle(FM_M_FORMATTING, "{}", "x;   \n", FM_ENC_UTF16, &T_SCR, &T_OUT, &T_EDS, &tiny);
+    assert w == FM_E_CAP;
+}
+
+test fm_the_oracle_can_fail {
+    // a negative control for fm_apply itself: a wrong edit gives wrong text, unsorted edits are refused
+    assert t_diff("x = 1;   \n", fm_opts_default(), FM_ENC_UTF16) == 1;
+    assert fm_apply("x = 1;   \n", 10, &T_EDS, 1, &T_OUT, FM_ENC_UTF16, &T_NEW) == 7;
+    T_EDS[0].range.end.character = 8;
+    assert fm_apply("x = 1;   \n", 10, &T_EDS, 1, &T_OUT, FM_ENC_UTF16, &T_NEW) == 8;
+    assert T_NEW[6] == 32;
+    assert t_diff("\ta;\n\tb;\n", fm_opts_default(), FM_ENC_UTF16) == 2;
+    const first : FmEdit = T_EDS[0];
+    T_EDS[0] = T_EDS[1];
+    T_EDS[1] = first;
+    assert fm_apply("\ta;\n\tb;\n", 8, &T_EDS, 2, &T_OUT, FM_ENC_UTF16, &T_NEW) == FM_E_OVERLAP;
+}
