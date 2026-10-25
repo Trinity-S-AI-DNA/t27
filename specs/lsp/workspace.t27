@@ -1,0 +1,2412 @@
+// SPDX-License-Identifier: Apache-2.0
+; LspWorkspace: workspace folders, settings values, watched files, executeCommand and applyEdit
+; for the t27 language server (sub-issue L25, Trinity-S-AI-DNA/t27#12243, epic #12209).
+//
+; Shape. Every function takes caller-owned storage: a WorkspaceState (folders, settings layers,
+; watcher registry, in-flight applyEdit slots) or plain byte slices. `use` splices fn, const and
+; type declarations but never a module-level var, so this module owns no static buffer. Messages
+; come in as whole JSON-RPC texts (request, notification or response) and are read as byte spans
+; through widgets/json_scan.t27; answers go out through the lsp/transport.t27 writer (jw_*) and
+; its message builders (tr_put_*). Nothing here allocates.
+//
+; Folders. ws_folders_from_initialize reads params.workspaceFolders, else params.rootUri.
+; ws_folders_changed applies workspace/didChangeWorkspaceFolders (removed first, then added;
+; duplicates and a 17th folder are counted in f_dropped, never an error). Capacity: 16 folders,
+; 192 bytes of uri and 48 bytes of name each.
+//
+; Settings. The module owns no settings format (FR-005): it stores raw JSON values and hands
+; them on. There are three layers, lowest first: the defaults (a parameter, the caller reads
+; them from specs/lsp/config.t27), the workspace file (ws_set_file_layer, JSON text produced by
+; config.t27) and the client settings (push through workspace/didChangeConfiguration or pull
+; through workspace/configuration, one slot per scope uri, slot 0 is the global value).
+; ws_merge3 is the pure merge: objects merge key by key, any other value replaces what is below
+; it, null removes the key, and the key order is the order of first appearance from the lowest
+; layer. Values are the t27 section: a pushed {"t27":{...}} is unwrapped, a bare object is kept.
+//
+; Watched files. ws_watch_start registers workspace/didChangeWatchedFiles dynamically for
+; **/*.t27 and **/t27.toml (one watcher per folder with a relative pattern when the client has
+; relativePatternSupport), or, when the client cannot register dynamically, writes a logMessage
+; and registers nothing (state WS_W_FALLBACK, no error). ws_watched_changes turns a change list
+; into one decision per change: an open document always wins (WS_WC_IGNORE_OPEN), so the editor
+; buffer is never overwritten by the disk. The caller does the re-read and the re-analysis.
+//
+; Commands. WS_COMMANDS is the one command table (id, positional argument schema, handler name,
+; edit flag). The capability fragment, the lookup and the argument check all read it. A schema is
+; a comma list of name:T items, T is U (uri string), s (string), n (non-negative integer) or
+; b (boolean), and a trailing ? makes the argument optional. An unknown command answers -32601,
+; a wrong or missing argument answers -32602 with the argument named in the message.
+//
+; applyEdit. ws_build_apply_edit writes a workspace/applyEdit request into one of 4 in-flight
+; slots and remembers the id of the executeCommand request that caused it; ws_on_response stores
+; the client's applied flag; ws_put_apply_report answers the original request with it.
+//
+; Request ids sent by the server are integers 7000000 + kind * 100000 + slot * 1000 + seq % 1000,
+; so a response is routed by its id alone and no pending table is needed. The watcher
+; registration id is t27-ws-watch: do not also set P_WATCHED_FILES in the lifecycle providers
+; mask when this module registers the watchers, or the client sees two registrations.
+
+module LspWorkspace;
+
+use widgets::json_scan::NO_SPAN;
+use widgets::json_scan::J_OBJECT;
+use widgets::json_scan::J_ARRAY;
+use widgets::json_scan::J_STRING;
+use widgets::json_scan::J_NUMBER;
+use widgets::json_scan::J_TRUE;
+use widgets::json_scan::J_FALSE;
+use widgets::json_scan::J_NULL;
+use widgets::json_scan::jspan;
+use widgets::json_scan::span_lo;
+use widgets::json_scan::span_hi;
+use widgets::json_scan::skip_ws;
+use widgets::json_scan::string_end;
+use widgets::json_scan::value_end;
+use widgets::json_scan::root;
+use widgets::json_scan::kind;
+use widgets::json_scan::obj_get;
+use widgets::json_scan::arr_len;
+use widgets::json_scan::arr_at;
+use widgets::json_scan::str_len;
+use widgets::json_scan::str_byte;
+use widgets::json_scan::is_true;
+use lsp::transport::jw_byte;
+use lsp::transport::jw_str;
+use lsp::transport::jw_string;
+use lsp::transport::jw_uint;
+use lsp::transport::jw_int;
+use lsp::transport::jw_bool;
+use lsp::transport::jw_ok;
+use lsp::transport::jw_slice;
+use lsp::transport::tr_json_ok;
+use lsp::transport::tr_classify;
+use lsp::transport::TR_K_REQUEST;
+use lsp::transport::TR_K_NOTIFICATION;
+use lsp::transport::TR_K_RESPONSE;
+use lsp::transport::tr_msg_id;
+use lsp::transport::tr_id_raw;
+use lsp::transport::tr_id_ok;
+use lsp::transport::tr_int_of;
+use lsp::transport::tr_param;
+use lsp::transport::tr_put_error;
+use lsp::transport::tr_put_result;
+use lsp::transport::tr_put_notification;
+use lsp::transport::tr_put_request;
+use lsp::transport::TR_INVALID_PARAMS;
+use lsp::transport::TR_METHOD_NOT_FOUND;
+use lsp::transport::TR_INVALID_REQUEST;
+use lsp::lifecycle::ClientCaps;
+use lsp::lifecycle::parse_client_caps_text;
+use lsp::lifecycle::bit_set;
+use lsp::lifecycle::feat_bit;
+use lsp::lifecycle::P_WATCHED_FILES;
+use lsp::lifecycle::BUILD_FAIL;
+use lsp::lifecycle::json_safe;
+use lsp::lifecycle::id_ok;
+use lsp::lifecycle::server_info;
+use lsp::lifecycle::build_initialize_result;
+
+// ---------------------------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------------------------
+
+/// Returned by a builder that wrote nothing (same value as the lifecycle BUILD_FAIL).
+pub const WS_FAIL : usize = 4294967295;
+/// Returned by a reader whose input is not the message it expects.
+pub const WS_E_BAD : i32 = -1;
+
+pub const WS_MAX_FOLDERS : usize = 16;
+pub const WS_URI_CAP : usize = 192;
+pub const WS_NAME_CAP : usize = 48;
+pub const WS_SLOTS : usize = 4;
+pub const WS_SCOPE_CAP : usize = 128;
+pub const WS_BLOB_CAP : usize = 1024;
+pub const WS_FILE_CAP : usize = 1024;
+pub const WS_AP_SLOTS : usize = 4;
+pub const WS_AP_ID_CAP : usize = 64;
+pub const WS_REASON_CAP : usize = 96;
+pub const WS_KEY_CAP : usize = 64;
+pub const WS_DEPTH_MAX : u32 = 8;
+
+pub const WS_ADD_DUP : u32 = 0;
+pub const WS_ADD_OK : u32 = 1;
+pub const WS_ADD_FULL : u32 = 2;
+pub const WS_ADD_LONG : u32 = 3;
+
+/// Ids of the requests the server sends: WS_ID_BASE + kind * 100000 + slot * 1000 + seq % 1000.
+pub const WS_ID_BASE : i64 = 7000000;
+pub const WS_RQ_CONFIG : u32 = 1;
+pub const WS_RQ_FOLDERS : u32 = 2;
+pub const WS_RQ_REGISTER : u32 = 3;
+pub const WS_RQ_UNREGISTER : u32 = 4;
+pub const WS_RQ_APPLY : u32 = 5;
+
+pub const WS_W_NONE : u32 = 0;
+pub const WS_W_REQUESTED : u32 = 1;
+pub const WS_W_REGISTERED : u32 = 2;
+pub const WS_W_FALLBACK : u32 = 3;
+pub const WS_W_UNREG : u32 = 4;
+
+/// What ws_on_response did with a response.
+pub const WS_EV_NONE : u32 = 0;
+pub const WS_EV_FOLDERS : u32 = 1;
+pub const WS_EV_CONFIG : u32 = 2;
+pub const WS_EV_WATCH_OK : u32 = 3;
+pub const WS_EV_WATCH_FAIL : u32 = 4;
+pub const WS_EV_UNWATCHED : u32 = 5;
+pub const WS_EV_APPLY : u32 = 6;
+pub const WS_EV_ERROR : u32 = 7;
+
+/// ws_on_did_change_configuration: the settings arrived (1) or must be pulled (2).
+pub const WS_CFG_STORED : i32 = 1;
+pub const WS_CFG_PULL : i32 = 2;
+
+pub const WS_AP_FREE : u32 = 0;
+pub const WS_AP_PENDING : u32 = 1;
+pub const WS_AP_APPLIED : u32 = 2;
+pub const WS_AP_REFUSED : u32 = 3;
+pub const WS_AP_FAILED : u32 = 4;
+
+pub const WS_PLAN_FOLDERS : u32 = 1;
+pub const WS_PLAN_CONFIG : u32 = 2;
+pub const WS_PLAN_WATCH : u32 = 4;
+pub const WS_PLAN_NO_WATCH : u32 = 8;
+
+/// One decision per entry of a didChangeWatchedFiles change list.
+pub const WS_WC_BAD : u8 = 0;
+pub const WS_WC_REREAD : u8 = 1;
+pub const WS_WC_FORGET : u8 = 2;
+pub const WS_WC_IGNORE_OPEN : u8 = 3;
+pub const WS_WC_SKIP : u8 = 4;
+pub const WS_WC_RELOAD_CONFIG : u8 = 5;
+
+pub const WS_WHY_NONE : u32 = 0;
+pub const WS_WHY_UNKNOWN : u32 = 1;
+pub const WS_WHY_COMMAND : u32 = 2;
+pub const WS_WHY_ARGS : u32 = 3;
+pub const WS_WHY_MISSING : u32 = 4;
+pub const WS_WHY_TYPE : u32 = 5;
+pub const WS_WHY_REQUEST : u32 = 6;
+
+/// Index of workspace/didChangeWatchedFiles in the lifecycle feature list.
+pub const WS_FEAT_WATCH : u32 = 18;
+/// create | change | delete
+pub const WS_WATCH_KIND : u32 = 7;
+pub const WS_REG_ID : str = "t27-ws-watch";
+pub const WS_GLOBS : [2]str = ["**/*.t27", "**/t27.toml"];
+pub const WS_LOG_NO_WATCH : str = "t27 workspace: the client cannot register workspace/didChangeWatchedFiles dynamically; no file watchers are registered, document notifications are the only source of changes";
+
+// ---------------------------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------------------------
+
+/// Everything the module remembers, in storage the caller owns. Start it with workspace_reset.
+pub struct WorkspaceState {
+    seq: u32,
+    nfolders: u32,
+    folder_gen: u32,
+    f_dropped: u32,
+    f_ulen: [16]u32,
+    f_nlen: [16]u32,
+    f_uri: [3072]u8,
+    f_name: [768]u8,
+    cfg_version: u32,
+    file_len: u32,
+    file_blob: [1024]u8,
+    s_used: [4]u32,
+    s_slen: [4]u32,
+    s_blen: [4]u32,
+    s_scope: [512]u8,
+    s_blob: [4096]u8,
+    w_state: u32,
+    w_rel: u32,
+    w_count: u32,
+    w_gen: u32,
+    a_state: [4]u32,
+    a_idlen: [4]u32,
+    a_rlen: [4]u32,
+    a_failed: [4]i32,
+    a_id: [256]u8,
+    a_reason: [384]u8,
+    last_slot: u32,
+}
+
+pub fn workspace_reset(s: *WorkspaceState) -> void {
+    s.seq = 0;
+    s.nfolders = 0;
+    s.folder_gen = 0;
+    s.f_dropped = 0;
+    s.cfg_version = 0;
+    s.file_len = 0;
+    s.w_state = 0;
+    s.w_rel = 0;
+    s.w_count = 0;
+    s.w_gen = 0;
+    s.last_slot = 0;
+    var i : usize = 0;
+    while (i < WS_MAX_FOLDERS) {
+        s.f_ulen[i] = 0;
+        s.f_nlen[i] = 0;
+        i += 1;
+    }
+    i = 0;
+    while (i < WS_SLOTS) {
+        s.s_used[i] = 0;
+        s.s_slen[i] = 0;
+        s.s_blen[i] = 0;
+        i += 1;
+    }
+    i = 0;
+    while (i < WS_AP_SLOTS) {
+        s.a_state[i] = 0;
+        s.a_idlen[i] = 0;
+        s.a_rlen[i] = 0;
+        s.a_failed[i] = -1;
+        i += 1;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Small text helpers (private except the two the tests and callers share)
+// ---------------------------------------------------------------------------------------------
+
+/// Index of the first occurrence of needle in hay, -1 when there is none.
+pub fn ws_find(hay: []const u8, needle: []const u8) -> i32 {
+    if (needle.len == 0) { return 0; }
+    if (needle.len > hay.len) { return -1; }
+    var i : usize = 0;
+    while (i + needle.len <= hay.len) {
+        var k : usize = 0;
+        while (k < needle.len and hay[i + k] == needle[k]) { k += 1; }
+        if (k == needle.len) { return i as i32; }
+        i += 1;
+    }
+    return -1;
+}
+
+/// Is item one of the lines of list (lines are separated by the byte 10)?
+pub fn ws_list_has(list: []const u8, item: []const u8) -> bool {
+    if (item.len == 0) { return false; }
+    var start : usize = 0;
+    var p : usize = 0;
+    while (p <= list.len) {
+        if (p == list.len or list[p] == 10) {
+            if (p - start == item.len and std.mem.eql(u8, list[start .. p], item)) { return true; }
+            start = p + 1;
+        }
+        p += 1;
+    }
+    return false;
+}
+
+fn ws_ends_with(s: []const u8, suffix: []const u8) -> bool {
+    if (suffix.len > s.len) { return false; }
+    return std.mem.eql(u8, s[s.len - suffix.len .. s.len], suffix);
+}
+
+/// The decoded string at sp copied into dst; its length, or WS_FAIL when sp is not a string or
+/// does not fit.
+fn ws_copy_str(s: []const u8, sp: i64, dst: []u8) -> usize {
+    if (kind(s, sp) != J_STRING) { return WS_FAIL; }
+    const n : usize = str_len(s, sp) as usize;
+    if (n > dst.len) { return WS_FAIL; }
+    var k : usize = 0;
+    while (k < n) {
+        dst[k] = str_byte(s, sp, k as u32);
+        k += 1;
+    }
+    return n;
+}
+
+/// The last path segment of a uri, for a folder that came without a name.
+fn ws_last_segment(uri: []const u8) -> []const u8 {
+    var end : usize = uri.len;
+    while (end > 0 and uri[end - 1] == 47) { end -= 1; }
+    var start : usize = end;
+    while (start > 0 and uri[start - 1] != 47) { start -= 1; }
+    return uri[start .. end];
+}
+
+// ---------------------------------------------------------------------------------------------
+// Request ids and the request envelope
+// ---------------------------------------------------------------------------------------------
+
+pub fn ws_id_make(k: u32, slot: u32, seq: u32) -> i64 {
+    return WS_ID_BASE + (k as i64) * 100000 + (slot as i64) * 1000 + ((seq % 1000) as i64);
+}
+
+/// The kind of one of our request ids, 0 for any other id.
+pub fn ws_id_kind(id: i64) -> u32 {
+    if (id < WS_ID_BASE or id >= WS_ID_BASE + 1000000) { return 0; }
+    return ((id - WS_ID_BASE) / 100000) as u32;
+}
+
+pub fn ws_id_slot(id: i64) -> u32 {
+    if (id < WS_ID_BASE or id >= WS_ID_BASE + 1000000) { return 0; }
+    return (((id - WS_ID_BASE) / 1000) % 100) as u32;
+}
+
+pub fn ws_owns_id(id: i64) -> bool {
+    return ws_id_kind(id) != 0;
+}
+
+/// {"jsonrpc":"2.0","id":N,"method":"M" without the closing brace; the caller adds params.
+fn ws_put_req_open(out: []u8, at: usize, id: i64, method: []const u8) -> usize {
+    var w : usize = jw_str(out, at, "{\"jsonrpc\":\"2.0\",\"id\":");
+    w = jw_int(out, w, id);
+    w = jw_str(out, w, ",\"method\":");
+    return jw_string(out, w, method);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workspace folders (FR-001)
+// ---------------------------------------------------------------------------------------------
+
+pub fn ws_folder_count(s: *const WorkspaceState) -> u32 {
+    return s.nfolders;
+}
+
+pub fn ws_folder_uri(s: *const WorkspaceState, i: u32) -> []const u8 {
+    if (i >= s.nfolders) { return ""; }
+    const base : usize = (i as usize) * WS_URI_CAP;
+    return s.f_uri[base .. base + (s.f_ulen[i as usize] as usize)];
+}
+
+pub fn ws_folder_name(s: *const WorkspaceState, i: u32) -> []const u8 {
+    if (i >= s.nfolders) { return ""; }
+    const base : usize = (i as usize) * WS_NAME_CAP;
+    return s.f_name[base .. base + (s.f_nlen[i as usize] as usize)];
+}
+
+/// Index of the folder with exactly this uri, -1 when there is none.
+pub fn ws_folder_find(s: *const WorkspaceState, uri: []const u8) -> i32 {
+    var i : u32 = 0;
+    while (i < s.nfolders) {
+        if (std.mem.eql(u8, ws_folder_uri(s, i), uri)) { return i as i32; }
+        i += 1;
+    }
+    return -1;
+}
+
+/// The folder that contains the file uri (the longest folder uri that is a path prefix of it),
+/// -1 when the file is outside every folder.
+pub fn ws_folder_for(s: *const WorkspaceState, file: []const u8) -> i32 {
+    var best : i32 = -1;
+    var best_len : usize = 0;
+    var i : u32 = 0;
+    while (i < s.nfolders) {
+        const f : []const u8 = ws_folder_uri(s, i);
+        if (f.len > 0 and f.len <= file.len and std.mem.eql(u8, file[0 .. f.len], f)) {
+            const boundary : bool = f.len == file.len or f[f.len - 1] == 47 or file[f.len] == 47;
+            if (boundary and f.len > best_len) {
+                best = i as i32;
+                best_len = f.len;
+            }
+        }
+        i += 1;
+    }
+    return best;
+}
+
+/// Add a folder. WS_ADD_OK, WS_ADD_DUP (already there), WS_ADD_FULL (16 folders) or WS_ADD_LONG
+/// (empty uri or more than 192 bytes). An empty name becomes the last segment of the uri and a
+/// name above 48 bytes is cut.
+pub fn ws_folder_add(s: *WorkspaceState, uri: []const u8, name: []const u8) -> u32 {
+    if (uri.len == 0 or uri.len > WS_URI_CAP) { return WS_ADD_LONG; }
+    if (ws_folder_find(s, uri) >= 0) { return WS_ADD_DUP; }
+    if ((s.nfolders as usize) >= WS_MAX_FOLDERS) { return WS_ADD_FULL; }
+    var nm : []const u8 = name;
+    if (nm.len == 0) { nm = ws_last_segment(uri); }
+    if (nm.len > WS_NAME_CAP) { nm = nm[0 .. WS_NAME_CAP]; }
+    const i : usize = s.nfolders as usize;
+    const wu : usize = jw_str(s.f_uri[i * WS_URI_CAP .. i * WS_URI_CAP + WS_URI_CAP], 0, uri);
+    s.f_ulen[i] = wu as u32;
+    const wn : usize = jw_str(s.f_name[i * WS_NAME_CAP .. i * WS_NAME_CAP + WS_NAME_CAP], 0, nm);
+    s.f_nlen[i] = wn as u32;
+    s.nfolders += 1;
+    return WS_ADD_OK;
+}
+
+fn ws_folder_remove(s: *WorkspaceState, idx: usize) -> void {
+    const n : usize = s.nfolders as usize;
+    var i : usize = idx;
+    while (i + 1 < n) {
+        const ul : usize = s.f_ulen[i + 1] as usize;
+        var k : usize = 0;
+        while (k < ul) {
+            s.f_uri[i * WS_URI_CAP + k] = s.f_uri[(i + 1) * WS_URI_CAP + k];
+            k += 1;
+        }
+        s.f_ulen[i] = ul as u32;
+        const nl : usize = s.f_nlen[i + 1] as usize;
+        k = 0;
+        while (k < nl) {
+            s.f_name[i * WS_NAME_CAP + k] = s.f_name[(i + 1) * WS_NAME_CAP + k];
+            k += 1;
+        }
+        s.f_nlen[i] = nl as u32;
+        i += 1;
+    }
+    if (n > 0) { s.nfolders = (n - 1) as u32; }
+}
+
+/// Add every WorkspaceFolder of the array at arr; returns how many were added. A folder that is
+/// refused (full, too long, no uri) adds one to f_dropped; a duplicate is not counted.
+fn ws_load_folder_array(s: *WorkspaceState, msg: []const u8, arr: i64) -> u32 {
+    var ub : [192]u8 = undefined;
+    var nb : [48]u8 = undefined;
+    var added : u32 = 0;
+    const n : u32 = arr_len(msg, arr);
+    var i : u32 = 0;
+    while (i < n) {
+        const e : i64 = arr_at(msg, arr, i);
+        const ul : usize = ws_copy_str(msg, obj_get(msg, e, "uri"), ub[0 .. 192]);
+        if (ul == WS_FAIL) {
+            s.f_dropped += 1;
+        } else {
+            var nn : usize = ws_copy_str(msg, obj_get(msg, e, "name"), nb[0 .. 48]);
+            if (nn == WS_FAIL) { nn = 0; }
+            const r : u32 = ws_folder_add(s, ub[0 .. ul], nb[0 .. nn]);
+            if (r == WS_ADD_OK) { added += 1; }
+            if (r == WS_ADD_FULL or r == WS_ADD_LONG) { s.f_dropped += 1; }
+        }
+        i += 1;
+    }
+    return added;
+}
+
+/// Read the folders out of an initialize request: params.workspaceFolders, else params.rootUri
+/// as the only folder. The old list is replaced. Returns the folder count, WS_E_BAD when msg is
+/// not a request.
+pub fn ws_folders_from_initialize(s: *WorkspaceState, msg: []const u8) -> i32 {
+    if (tr_classify(msg) != TR_K_REQUEST) { return WS_E_BAD; }
+    s.nfolders = 0;
+    s.f_dropped = 0;
+    s.folder_gen += 1;
+    const wf : i64 = tr_param(msg, "workspaceFolders");
+    if (kind(msg, wf) == J_ARRAY) {
+        const k : u32 = ws_load_folder_array(s, msg, wf);
+        return s.nfolders as i32;
+    }
+    var ub : [192]u8 = undefined;
+    const ul : usize = ws_copy_str(msg, tr_param(msg, "rootUri"), ub[0 .. 192]);
+    if (ul != WS_FAIL) {
+        const r : u32 = ws_folder_add(s, ub[0 .. ul], "");
+    }
+    return s.nfolders as i32;
+}
+
+/// Apply workspace/didChangeWorkspaceFolders (a notification): the removed folders first, then
+/// the added ones. Returns how many folders changed, WS_E_BAD (state untouched) when the event
+/// or one of its two arrays is missing.
+pub fn ws_folders_changed(s: *WorkspaceState, msg: []const u8) -> i32 {
+    if (tr_classify(msg) != TR_K_NOTIFICATION) { return WS_E_BAD; }
+    const ev : i64 = tr_param(msg, "event");
+    if (kind(msg, ev) != J_OBJECT) { return WS_E_BAD; }
+    const added : i64 = obj_get(msg, ev, "added");
+    const removed : i64 = obj_get(msg, ev, "removed");
+    if (kind(msg, added) != J_ARRAY or kind(msg, removed) != J_ARRAY) { return WS_E_BAD; }
+    var changes : u32 = 0;
+    var ub : [192]u8 = undefined;
+    const nr : u32 = arr_len(msg, removed);
+    var i : u32 = 0;
+    while (i < nr) {
+        const ul : usize = ws_copy_str(msg, obj_get(msg, arr_at(msg, removed, i), "uri"), ub[0 .. 192]);
+        if (ul != WS_FAIL) {
+            const idx : i32 = ws_folder_find(s, ub[0 .. ul]);
+            if (idx >= 0) {
+                ws_folder_remove(s, idx as usize);
+                changes += 1;
+            }
+        }
+        i += 1;
+    }
+    changes += ws_load_folder_array(s, msg, added);
+    if (changes > 0) { s.folder_gen += 1; }
+    return changes as i32;
+}
+
+/// The workspace/workspaceFolders request (no params), for a client that did not send folders
+/// at initialize. WS_FAIL when out is too small.
+pub fn ws_build_folders_request(s: *WorkspaceState, out: []u8, at: usize) -> usize {
+    var w : usize = ws_put_req_open(out, at, ws_id_make(WS_RQ_FOLDERS, 0, s.seq), "workspace/workspaceFolders");
+    w = jw_byte(out, w, 125);
+    if (!jw_ok(out, w)) { return WS_FAIL; }
+    s.seq += 1;
+    return w;
+}
+
+fn ws_resp_folders(s: *WorkspaceState, msg: []const u8, res: i64, err: i64) -> u32 {
+    if (kind(msg, err) == J_OBJECT) { return WS_EV_ERROR; }
+    const k : u8 = kind(msg, res);
+    if (k == J_NULL) {
+        s.nfolders = 0;
+        s.folder_gen += 1;
+        return WS_EV_FOLDERS;
+    }
+    if (k != J_ARRAY) { return WS_EV_ERROR; }
+    s.nfolders = 0;
+    s.f_dropped = 0;
+    s.folder_gen += 1;
+    if (ws_load_folder_array(s, msg, res) > 16) { return WS_EV_ERROR; }
+    return WS_EV_FOLDERS;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Settings values (FR-001, FR-004, FR-005)
+// ---------------------------------------------------------------------------------------------
+
+/// The i-th key of the object at sp as a string span, NO_SPAN past the last one.
+fn ws_key_at(s: []const u8, sp: i64, idx: u32) -> i64 {
+    if (kind(s, sp) != J_OBJECT) { return NO_SPAN; }
+    const hi : usize = span_hi(sp);
+    var p : usize = skip_ws(s, span_lo(sp) + 1);
+    var n : u32 = 0;
+    while (p < hi and s[p] == 34) {
+        const ke : usize = string_end(s, p);
+        if (ke > hi) { return NO_SPAN; }
+        const q : usize = skip_ws(s, ke);
+        if (q >= hi or s[q] != 58) { return NO_SPAN; }
+        const v : usize = skip_ws(s, q + 1);
+        const ve : usize = value_end(s, v);
+        if (ve > hi) { return NO_SPAN; }
+        if (n == idx) { return jspan(p, ke); }
+        n += 1;
+        p = skip_ws(s, ve);
+        if (p < hi and s[p] == 44) { p = skip_ws(s, p + 1); }
+    }
+    return NO_SPAN;
+}
+
+fn ws_child(txt: []const u8, sp: i64, key: []const u8) -> i64 {
+    if (sp == NO_SPAN) { return NO_SPAN; }
+    return obj_get(txt, sp, key);
+}
+
+/// One value seen through the three settings layers: the text of each layer and the span of the
+/// value in it (NO_SPAN = that layer lacks the value). Layer a is the lowest, layer c the highest.
+/// The text fields carry a layer prefix on purpose: t27c types a bare identifier that matches a
+/// slice-typed struct field name as a slice everywhere in the file, which breaks scalar locals.
+pub struct WsTri {
+    txa: []const u8,
+    txb: []const u8,
+    txc: []const u8,
+    sa: i64,
+    sb: i64,
+    sc: i64,
+}
+
+fn ws_tri_child(t: WsTri, key: []const u8) -> WsTri {
+    return WsTri { .txa = t.txa, .txb = t.txb, .txc = t.txc, .sa = ws_child(t.txa, t.sa, key), .sb = ws_child(t.txb, t.sb, key), .sc = ws_child(t.txc, t.sc, key) };
+}
+
+/// Keep only the layers that are objects and join the chain from the top down: a layer below a
+/// layer that is not an object is dropped, so a scalar or an array breaks the merge.
+fn ws_tri_join(t: WsTri) -> WsTri {
+    var ja : i64 = NO_SPAN;
+    var jb : i64 = NO_SPAN;
+    var jc : i64 = NO_SPAN;
+    var joined : bool = true;
+    if (t.sc != NO_SPAN) {
+        if (kind(t.txc, t.sc) == J_OBJECT) { jc = t.sc; } else { joined = false; }
+    }
+    if (t.sb != NO_SPAN) {
+        if (joined and kind(t.txb, t.sb) == J_OBJECT) { jb = t.sb; } else { joined = false; }
+    }
+    if (t.sa != NO_SPAN) {
+        if (joined and kind(t.txa, t.sa) == J_OBJECT) { ja = t.sa; } else { joined = false; }
+    }
+    return WsTri { .txa = t.txa, .txb = t.txb, .txc = t.txc, .sa = ja, .sb = jb, .sc = jc };
+}
+
+fn ws_tri_text(t: WsTri, layer: u32) -> []const u8 {
+    if (layer == 1) { return t.txb; }
+    if (layer == 2) { return t.txc; }
+    return t.txa;
+}
+
+fn ws_tri_span(t: WsTri, layer: u32) -> i64 {
+    if (layer == 1) { return t.sb; }
+    if (layer == 2) { return t.sc; }
+    return t.sa;
+}
+
+/// Kind of the winning (highest present) value; J_NULL when nothing is present or the winner is
+/// null, both of which mean "unset".
+fn ws_top_kind(t: WsTri) -> u8 {
+    if (t.sc != NO_SPAN) { return kind(t.txc, t.sc); }
+    if (t.sb != NO_SPAN) { return kind(t.txb, t.sb); }
+    if (t.sa != NO_SPAN) { return kind(t.txa, t.sa); }
+    return J_NULL;
+}
+
+fn ws_put_top_raw(dst: []u8, w: usize, t: WsTri) -> usize {
+    if (t.sc != NO_SPAN) { return jw_str(dst, w, t.txc[span_lo(t.sc) .. span_hi(t.sc)]); }
+    if (t.sb != NO_SPAN) { return jw_str(dst, w, t.txb[span_lo(t.sb) .. span_hi(t.sb)]); }
+    return jw_str(dst, w, t.txa[span_lo(t.sa) .. span_hi(t.sa)]);
+}
+
+/// Is the byte before the cursor the opening brace (the next member is the first one)?
+fn ws_after_open(dst: []u8, w: usize) -> bool {
+    return w > 0 and w <= dst.len and dst[w - 1] == 123;
+}
+
+/// The members of one layer (0 = a, 1 = b, 2 = c) of the joined value j that no lower joined
+/// layer has, each with its merged value. WS_FAIL when a key is longer than 64 bytes or the
+/// nesting is too deep.
+fn ws_pass(dst: []u8, w0: usize, j: WsTri, layer: u32, depth: u32) -> usize {
+    const txt : []const u8 = ws_tri_text(j, layer);
+    const sp : i64 = ws_tri_span(j, layer);
+    if (sp == NO_SPAN) { return w0; }
+    var kb : [64]u8 = undefined;
+    var w : usize = w0;
+    var i : u32 = 0;
+    var more : bool = true;
+    while (more) {
+        const ks : i64 = ws_key_at(txt, sp, i);
+        if (ks == NO_SPAN) {
+            more = false;
+        } else {
+            const kn : usize = ws_copy_str(txt, ks, kb[0 .. 64]);
+            if (kn == WS_FAIL) { return WS_FAIL; }
+            const key : []const u8 = kb[0 .. kn];
+            var seen : bool = false;
+            if (layer >= 1 and ws_child(j.txa, j.sa, key) != NO_SPAN) { seen = true; }
+            if (layer >= 2 and ws_child(j.txb, j.sb, key) != NO_SPAN) { seen = true; }
+            if (!seen) {
+                const ch : WsTri = ws_tri_child(j, key);
+                if (ws_top_kind(ch) != J_NULL) {
+                    if (!ws_after_open(dst, w)) { w = jw_byte(dst, w, 44); }
+                    w = jw_string(dst, w, key);
+                    w = jw_byte(dst, w, 58);
+                    w = ws_emit_value(dst, w, ch, depth + 1);
+                    if (w == WS_FAIL) { return WS_FAIL; }
+                }
+            }
+            i += 1;
+        }
+    }
+    return w;
+}
+
+/// The effective value of one key over three layers (NO_SPAN = the layer lacks the key). The
+/// caller has checked that the winner is not null.
+fn ws_emit_value(dst: []u8, w0: usize, t: WsTri, depth: u32) -> usize {
+    if (depth > WS_DEPTH_MAX) { return WS_FAIL; }
+    if (ws_top_kind(t) != J_OBJECT) { return ws_put_top_raw(dst, w0, t); }
+    const j : WsTri = ws_tri_join(t);
+    var w : usize = jw_byte(dst, w0, 123);
+    w = ws_pass(dst, w, j, 0, depth);
+    if (w == WS_FAIL) { return WS_FAIL; }
+    w = ws_pass(dst, w, j, 1, depth);
+    if (w == WS_FAIL) { return WS_FAIL; }
+    w = ws_pass(dst, w, j, 2, depth);
+    if (w == WS_FAIL) { return WS_FAIL; }
+    return jw_byte(dst, w, 125);
+}
+
+fn ws_norm(t: []const u8) -> []const u8 {
+    if (t.len == 0) { return "{}"; }
+    return t;
+}
+
+fn ws_layer_ok(t: []const u8) -> bool {
+    if (!tr_json_ok(t)) { return false; }
+    return kind(t, root(t)) == J_OBJECT;
+}
+
+/// The settings merge, pure: defaults < file < client, each a JSON object text (empty means {}).
+/// Writes the merged object at `at` and returns the end offset; WS_FAIL when a layer is not a
+/// JSON object, a key is longer than 64 bytes, objects nest deeper than 8 levels, or out is too
+/// small (nothing is then usable).
+pub fn ws_merge3(out: []u8, at: usize, defaults: []const u8, filev: []const u8, client: []const u8) -> usize {
+    const a : []const u8 = ws_norm(defaults);
+    const b : []const u8 = ws_norm(filev);
+    const c : []const u8 = ws_norm(client);
+    if (!ws_layer_ok(a) or !ws_layer_ok(b) or !ws_layer_ok(c)) { return WS_FAIL; }
+    const t : WsTri = WsTri { .txa = a, .txb = b, .txc = c, .sa = root(a), .sb = root(b), .sc = root(c) };
+    const w : usize = ws_emit_value(out, at, t, 0);
+    if (w == WS_FAIL) { return WS_FAIL; }
+    if (!jw_ok(out, w)) { return WS_FAIL; }
+    return w;
+}
+
+/// The t27 section of a pushed settings object, or the object itself when it has no t27 member.
+fn ws_unwrap(text: []const u8) -> []const u8 {
+    const r : i64 = root(text);
+    const t : i64 = obj_get(text, r, "t27");
+    if (kind(text, t) == J_OBJECT) { return text[span_lo(t) .. span_hi(t)]; }
+    return text[span_lo(r) .. span_hi(r)];
+}
+
+fn ws_slot_store(s: *WorkspaceState, slot: usize, text: []const u8) -> bool {
+    if (slot >= WS_SLOTS or text.len > WS_BLOB_CAP) { return false; }
+    if (kind(text, root(text)) != J_OBJECT) { return false; }
+    const w : usize = jw_str(s.s_blob[slot * WS_BLOB_CAP .. slot * WS_BLOB_CAP + WS_BLOB_CAP], 0, text);
+    s.s_blen[slot] = w as u32;
+    s.s_used[slot] = 2;
+    return true;
+}
+
+/// The slot of a scope uri, -1 when it has none; the empty scope is the global slot 0.
+pub fn ws_slot_find(s: *const WorkspaceState, scope: []const u8) -> i32 {
+    if (scope.len == 0) { return 0; }
+    var i : usize = 1;
+    while (i < WS_SLOTS) {
+        const n : usize = s.s_slen[i] as usize;
+        if (s.s_used[i] != 0 and n == scope.len) {
+            if (std.mem.eql(u8, s.s_scope[i * WS_SCOPE_CAP .. i * WS_SCOPE_CAP + n], scope)) { return i as i32; }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+/// The slot of a scope uri, taking a free one (or evicting the last scoped slot) when it has
+/// none; -1 for a scope longer than 128 bytes.
+pub fn ws_slot_alloc(s: *WorkspaceState, scope: []const u8) -> i32 {
+    if (scope.len == 0) { return 0; }
+    if (scope.len > WS_SCOPE_CAP) { return -1; }
+    const f : i32 = ws_slot_find(s, scope);
+    if (f >= 0) { return f; }
+    var i : usize = 1;
+    while (i < WS_SLOTS and s.s_used[i] != 0) { i += 1; }
+    if (i >= WS_SLOTS) { i = WS_SLOTS - 1; }
+    const w : usize = jw_str(s.s_scope[i * WS_SCOPE_CAP .. i * WS_SCOPE_CAP + WS_SCOPE_CAP], 0, scope);
+    s.s_slen[i] = w as u32;
+    s.s_used[i] = 1;
+    s.s_blen[i] = 0;
+    return i as i32;
+}
+
+/// The raw client settings stored in a slot; empty when the slot has none.
+pub fn ws_slot_text(s: *const WorkspaceState, slot: usize) -> []const u8 {
+    if (slot >= WS_SLOTS or s.s_used[slot] != 2) { return ""; }
+    return s.s_blob[slot * WS_BLOB_CAP .. slot * WS_BLOB_CAP + (s.s_blen[slot] as usize)];
+}
+
+pub fn ws_file_text(s: *const WorkspaceState) -> []const u8 {
+    return s.file_blob[0 .. (s.file_len as usize)];
+}
+
+/// Set the workspace-file layer (JSON object text made by config.t27 from the project file).
+/// Empty text clears it. False, and the old layer kept, for text that is not a JSON object or
+/// is longer than 1024 bytes.
+pub fn ws_set_file_layer(s: *WorkspaceState, text: []const u8) -> bool {
+    if (text.len == 0) {
+        s.file_len = 0;
+        s.cfg_version += 1;
+        return true;
+    }
+    if (text.len > WS_FILE_CAP or !ws_layer_ok(text)) { return false; }
+    const w : usize = jw_str(s.file_blob[0 .. WS_FILE_CAP], 0, text);
+    s.file_len = w as u32;
+    s.cfg_version += 1;
+    return true;
+}
+
+/// workspace/didChangeConfiguration (a notification). Settings present: the t27 section is stored
+/// as the global value (WS_CFG_STORED). Settings absent or null: the client wants the server to
+/// pull (WS_CFG_PULL). Anything else, or a value that does not fit: WS_E_BAD, nothing changed.
+pub fn ws_on_did_change_configuration(s: *WorkspaceState, msg: []const u8) -> i32 {
+    if (tr_classify(msg) != TR_K_NOTIFICATION) { return WS_E_BAD; }
+    const st : i64 = tr_param(msg, "settings");
+    const k : u8 = kind(msg, st);
+    if (st == NO_SPAN or k == J_NULL) {
+        s.cfg_version += 1;
+        return WS_CFG_PULL;
+    }
+    if (k != J_OBJECT) { return WS_E_BAD; }
+    if (!ws_slot_store(s, 0, ws_unwrap(msg[span_lo(st) .. span_hi(st)]))) { return WS_E_BAD; }
+    s.cfg_version += 1;
+    return WS_CFG_STORED;
+}
+
+/// The workspace/configuration request for section t27 at a scope uri (empty scope = global).
+/// WS_FAIL for a scope above 128 bytes or an out that is too small.
+pub fn ws_build_config_request(s: *WorkspaceState, out: []u8, at: usize, scope: []const u8) -> usize {
+    const slot : i32 = ws_slot_alloc(s, scope);
+    if (slot < 0) { return WS_FAIL; }
+    var w : usize = ws_put_req_open(out, at, ws_id_make(WS_RQ_CONFIG, slot as u32, s.seq), "workspace/configuration");
+    w = jw_str(out, w, ",\"params\":{\"items\":[{");
+    if (scope.len > 0) {
+        w = jw_str(out, w, "\"scopeUri\":");
+        w = jw_string(out, w, scope);
+        w = jw_byte(out, w, 44);
+    }
+    w = jw_str(out, w, "\"section\":\"t27\"}]}}");
+    if (!jw_ok(out, w)) { return WS_FAIL; }
+    s.seq += 1;
+    return w;
+}
+
+fn ws_resp_config(s: *WorkspaceState, msg: []const u8, slot: usize, res: i64, err: i64) -> u32 {
+    if (slot >= WS_SLOTS) { return WS_EV_NONE; }
+    if (slot > 0 and s.s_used[slot] == 0) { return WS_EV_NONE; }
+    if (kind(msg, err) == J_OBJECT or kind(msg, res) != J_ARRAY) { return WS_EV_ERROR; }
+    const e : i64 = arr_at(msg, res, 0);
+    const k : u8 = kind(msg, e);
+    if (k == J_NULL) {
+        s.s_blen[slot] = 0;
+        s.s_used[slot] = 2;
+        s.cfg_version += 1;
+        return WS_EV_CONFIG;
+    }
+    if (k != J_OBJECT) { return WS_EV_ERROR; }
+    if (!ws_slot_store(s, slot, ws_unwrap(msg[span_lo(e) .. span_hi(e)]))) { return WS_EV_ERROR; }
+    s.cfg_version += 1;
+    return WS_EV_CONFIG;
+}
+
+/// The effective settings for a scope uri: defaults, then the workspace file, then the client
+/// value of that scope (else the global client value). Written at `at`; its end offset, or WS_FAIL.
+pub fn ws_effective(s: *const WorkspaceState, scope: []const u8, defaults: []const u8, out: []u8, at: usize) -> usize {
+    var client : []const u8 = "";
+    const k : i32 = ws_slot_find(s, scope);
+    if (k >= 0 and s.s_used[k as usize] == 2) {
+        client = ws_slot_text(s, k as usize);
+    } else if (s.s_used[0] == 2) {
+        client = ws_slot_text(s, 0);
+    }
+    return ws_merge3(out, at, defaults, ws_file_text(s), client);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Watched files (FR-001, FR-003)
+// ---------------------------------------------------------------------------------------------
+
+/// Did the client announce dynamic registration for workspace/didChangeWatchedFiles?
+pub fn ws_watch_dynamic(caps: ClientCaps) -> bool {
+    return bit_set(caps.dyn_mask, WS_FEAT_WATCH);
+}
+
+/// Does the initialize request announce relativePatternSupport for the file watchers?
+pub fn ws_client_rel_patterns(init: []const u8) -> bool {
+    const p : i64 = obj_get(init, root(init), "params");
+    const cap : i64 = obj_get(init, p, "capabilities");
+    const dw : i64 = obj_get(init, obj_get(init, cap, "workspace"), "didChangeWatchedFiles");
+    return is_true(init, obj_get(init, dw, "relativePatternSupport"));
+}
+
+/// What the server does once the client sent `initialized`, as a sum of WS_PLAN_* bits: ask for
+/// the folders (the client supports them and none are known), pull the configuration, register
+/// the watchers, or note that there is no dynamic registration.
+pub fn ws_startup_plan(caps: ClientCaps, folders_known: bool) -> u32 {
+    var p : u32 = 0;
+    if (caps.ws_folders and !folders_known) { p += WS_PLAN_FOLDERS; }
+    if (caps.ws_config) { p += WS_PLAN_CONFIG; }
+    if (ws_watch_dynamic(caps)) {
+        p += WS_PLAN_WATCH;
+    } else {
+        p += WS_PLAN_NO_WATCH;
+    }
+    return p;
+}
+
+fn ws_put_watcher_plain(out: []u8, w0: usize, glob: []const u8) -> usize {
+    var w : usize = jw_str(out, w0, "{\"globPattern\":");
+    w = jw_string(out, w, glob);
+    w = jw_str(out, w, ",\"kind\":");
+    w = jw_uint(out, w, WS_WATCH_KIND as u64);
+    return jw_byte(out, w, 125);
+}
+
+fn ws_put_watcher_rel(out: []u8, w0: usize, base: []const u8, glob: []const u8) -> usize {
+    var w : usize = jw_str(out, w0, "{\"globPattern\":{\"baseUri\":");
+    w = jw_string(out, w, base);
+    w = jw_str(out, w, ",\"pattern\":");
+    w = jw_string(out, w, glob);
+    w = jw_str(out, w, "},\"kind\":");
+    w = jw_uint(out, w, WS_WATCH_KIND as u64);
+    return jw_byte(out, w, 125);
+}
+
+/// The client/registerCapability request for workspace/didChangeWatchedFiles. With rel and at
+/// least one folder there is one watcher per folder and glob (baseUri + pattern), otherwise one
+/// per glob. Sets the registry (state requested, watcher count). WS_FAIL when out is too small.
+pub fn ws_build_watch_register(s: *WorkspaceState, out: []u8, at: usize, rel: bool) -> usize {
+    var w : usize = ws_put_req_open(out, at, ws_id_make(WS_RQ_REGISTER, 0, s.seq), "client/registerCapability");
+    w = jw_str(out, w, ",\"params\":{\"registrations\":[{\"id\":");
+    w = jw_string(out, w, WS_REG_ID);
+    w = jw_str(out, w, ",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[");
+    var count : u32 = 0;
+    const per_folder : bool = rel and s.nfolders > 0;
+    if (per_folder) {
+        var f : u32 = 0;
+        while (f < s.nfolders) {
+            var g : usize = 0;
+            while (g < 2) {
+                if (count > 0) { w = jw_byte(out, w, 44); }
+                w = ws_put_watcher_rel(out, w, ws_folder_uri(s, f), WS_GLOBS[g]);
+                count += 1;
+                g += 1;
+            }
+            f += 1;
+        }
+    } else {
+        var g : usize = 0;
+        while (g < 2) {
+            if (count > 0) { w = jw_byte(out, w, 44); }
+            w = ws_put_watcher_plain(out, w, WS_GLOBS[g]);
+            count += 1;
+            g += 1;
+        }
+    }
+    w = jw_str(out, w, "]}}]}}");
+    if (!jw_ok(out, w)) { return WS_FAIL; }
+    s.seq += 1;
+    s.w_state = WS_W_REQUESTED;
+    if (per_folder) { s.w_rel = 1; } else { s.w_rel = 0; }
+    s.w_count = count;
+    s.w_gen = s.folder_gen;
+    return w;
+}
+
+/// The client/unregisterCapability request for the watchers; writes nothing and returns `at`
+/// when no registration is requested or held.
+pub fn ws_build_watch_unregister(s: *WorkspaceState, out: []u8, at: usize) -> usize {
+    if (s.w_state != WS_W_REQUESTED and s.w_state != WS_W_REGISTERED) { return at; }
+    var w : usize = ws_put_req_open(out, at, ws_id_make(WS_RQ_UNREGISTER, 0, s.seq), "client/unregisterCapability");
+    w = jw_str(out, w, ",\"params\":{\"unregisterations\":[{\"id\":");
+    w = jw_string(out, w, WS_REG_ID);
+    w = jw_str(out, w, ",\"method\":\"workspace/didChangeWatchedFiles\"}]}}");
+    if (!jw_ok(out, w)) { return WS_FAIL; }
+    s.seq += 1;
+    s.w_state = WS_W_UNREG;
+    return w;
+}
+
+/// After a folder change, relative-pattern watchers name the old folders: they must be
+/// unregistered and registered again.
+pub fn ws_watch_needs_refresh(s: *const WorkspaceState) -> bool {
+    return s.w_state == WS_W_REGISTERED and s.w_rel != 0 and s.w_gen != s.folder_gen;
+}
+
+/// A window/logMessage notification (typ 1 error, 2 warning, 3 info, 4 log).
+pub fn ws_build_log(out: []u8, at: usize, typ: u32, text: []const u8) -> usize {
+    var w : usize = jw_str(out, at, "{\"jsonrpc\":\"2.0\",\"method\":\"window/logMessage\",\"params\":{\"type\":");
+    w = jw_uint(out, w, typ as u64);
+    w = jw_str(out, w, ",\"message\":");
+    w = jw_string(out, w, text);
+    w = jw_str(out, w, "}}");
+    if (!jw_ok(out, w)) { return WS_FAIL; }
+    return w;
+}
+
+/// Start watching: the register request when the client registers dynamically, otherwise (no
+/// error) the logMessage that says so and the fallback state. Returns the end offset, WS_FAIL
+/// when out is too small.
+pub fn ws_watch_start(s: *WorkspaceState, out: []u8, at: usize, dynamic: bool, rel: bool) -> usize {
+    if (dynamic) { return ws_build_watch_register(s, out, at, rel); }
+    const w : usize = ws_build_log(out, at, 3, WS_LOG_NO_WATCH);
+    if (w != WS_FAIL) {
+        s.w_state = WS_W_FALLBACK;
+        s.w_count = 0;
+    }
+    return w;
+}
+
+/// What to do with one change. An open document always wins, whatever the change type.
+/// type: 1 created, 2 changed, 3 deleted.
+pub fn ws_decide(uri: []const u8, typ: i64, open_uris: []const u8) -> u8 {
+    if (typ < 1 or typ > 3 or uri.len == 0) { return WS_WC_BAD; }
+    if (ws_list_has(open_uris, uri)) { return WS_WC_IGNORE_OPEN; }
+    if (ws_ends_with(uri, "/t27.toml")) { return WS_WC_RELOAD_CONFIG; }
+    if (ws_ends_with(uri, ".t27")) {
+        if (typ == 3) { return WS_WC_FORGET; }
+        return WS_WC_REREAD;
+    }
+    return WS_WC_SKIP;
+}
+
+/// workspace/didChangeWatchedFiles (a notification): one decision per change in dec, in order
+/// (entries past dec.len are counted but not stored). open_uris lists the open documents, one
+/// uri per line. Returns the number of changes, WS_E_BAD when msg has no changes array.
+pub fn ws_watched_changes(msg: []const u8, open_uris: []const u8, dec: []u8) -> i32 {
+    if (tr_classify(msg) != TR_K_NOTIFICATION) { return WS_E_BAD; }
+    const arr : i64 = tr_param(msg, "changes");
+    if (kind(msg, arr) != J_ARRAY) { return WS_E_BAD; }
+    const n : u32 = arr_len(msg, arr);
+    var ub : [256]u8 = undefined;
+    var i : u32 = 0;
+    while (i < n) {
+        const e : i64 = arr_at(msg, arr, i);
+        const ts : i64 = obj_get(msg, e, "type");
+        const un : usize = ws_copy_str(msg, obj_get(msg, e, "uri"), ub[0 .. 256]);
+        var d : u8 = WS_WC_BAD;
+        if (un != WS_FAIL and kind(msg, ts) == J_NUMBER and tr_id_ok(msg, ts)) {
+            d = ws_decide(ub[0 .. un], tr_int_of(msg, ts), open_uris);
+        }
+        if ((i as usize) < dec.len) { dec[i as usize] = d; }
+        i += 1;
+    }
+    return n as i32;
+}
+
+/// How many of the first n decisions are `which`.
+pub fn ws_wc_count(dec: []const u8, n: usize, which: u8) -> u32 {
+    var c : u32 = 0;
+    var i : usize = 0;
+    while (i < n and i < dec.len) {
+        if (dec[i] == which) { c += 1; }
+        i += 1;
+    }
+    return c;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Commands (FR-001, FR-002)
+// ---------------------------------------------------------------------------------------------
+
+pub struct WsCommand {
+    cmd_id: str,
+    cmd_args: str,
+    cmd_handler: str,
+    cmd_edit: bool,
+}
+
+pub const WS_COMMAND_COUNT : usize = 7;
+
+/// The one command table. The capability builder, the lookup and the argument check read it;
+/// the client generator reads it for the ids and the argument shapes.
+pub const WS_COMMANDS : [7]WsCommand = [
+    WsCommand { .cmd_id = "t27.runTest", .cmd_args = "uri:U,name:s", .cmd_handler = "run_test", .cmd_edit = false },
+    WsCommand { .cmd_id = "t27.runAll", .cmd_args = "uri:U", .cmd_handler = "run_all", .cmd_edit = false },
+    WsCommand { .cmd_id = "t27.showReferences", .cmd_args = "uri:U,line:n,character:n", .cmd_handler = "show_references", .cmd_edit = false },
+    WsCommand { .cmd_id = "t27.showGenerated", .cmd_args = "uri:U,target:s?", .cmd_handler = "show_generated", .cmd_edit = false },
+    WsCommand { .cmd_id = "t27.fixAll", .cmd_args = "uri:U", .cmd_handler = "fix_all", .cmd_edit = true },
+    WsCommand { .cmd_id = "t27.organizeUses", .cmd_args = "uri:U", .cmd_handler = "organize_uses", .cmd_edit = true },
+    WsCommand { .cmd_id = "t27.reloadConfig", .cmd_args = "", .cmd_handler = "reload_config", .cmd_edit = false },
+];
+
+/// Index of a command id in WS_COMMANDS, -1 for an unknown one.
+pub fn ws_command_find(id: []const u8) -> i32 {
+    var i : usize = 0;
+    while (i < WS_COMMAND_COUNT) {
+        if (std.mem.eql(u8, WS_COMMANDS[i].cmd_id, id)) { return i as i32; }
+        i += 1;
+    }
+    return -1;
+}
+
+/// Does running this command end in a WorkspaceEdit (so the server sends workspace/applyEdit)?
+pub fn ws_command_is_edit(idx: i32) -> bool {
+    if (idx < 0 or (idx as usize) >= WS_COMMAND_COUNT) { return false; }
+    return WS_COMMANDS[idx as usize].cmd_edit;
+}
+
+/// Number of items of an argument schema.
+pub fn ws_schema_count(args: []const u8) -> u32 {
+    if (args.len == 0) { return 0; }
+    var n : u32 = 1;
+    var p : usize = 0;
+    while (p < args.len) {
+        if (args[p] == 44) { n += 1; }
+        p += 1;
+    }
+    return n;
+}
+
+/// Item idx of a schema, name:T or name:T?; empty past the last item.
+pub fn ws_schema_item(args: []const u8, idx: u32) -> []const u8 {
+    var start : usize = 0;
+    var n : u32 = 0;
+    var p : usize = 0;
+    while (p <= args.len) {
+        if (p == args.len or args[p] == 44) {
+            if (n == idx) { return args[start .. p]; }
+            n += 1;
+            start = p + 1;
+        }
+        p += 1;
+    }
+    return "";
+}
+
+/// The argument name of a schema item.
+pub fn ws_item_name(item: []const u8) -> []const u8 {
+    const c : i32 = ws_find(item, ":");
+    if (c < 0) { return item; }
+    return item[0 .. (c as usize)];
+}
+
+/// The type letter of a schema item (U, s, n, b), 0 when it has none.
+pub fn ws_item_type(item: []const u8) -> u8 {
+    const c : i32 = ws_find(item, ":");
+    if (c < 0 or (c as usize) + 1 >= item.len) { return 0; }
+    return item[(c as usize) + 1];
+}
+
+pub fn ws_item_optional(item: []const u8) -> bool {
+    return item.len > 0 and item[item.len - 1] == 63;
+}
+
+/// Is every item of the schema name:T or name:T? with T one of U s n b?
+pub fn ws_schema_valid(args: []const u8) -> bool {
+    const n : u32 = ws_schema_count(args);
+    var i : u32 = 0;
+    while (i < n) {
+        const item : []const u8 = ws_schema_item(args, i);
+        const c : i32 = ws_find(item, ":");
+        if (c < 1) { return false; }
+        const t : usize = (c as usize) + 1;
+        if (t >= item.len) { return false; }
+        const tc : u8 = item[t];
+        if (tc != 85 and tc != 115 and tc != 110 and tc != 98) { return false; }
+        if (item.len > t + 1 and !(item.len == t + 2 and item[t + 1] == 63)) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+/// Is the table sound: every id is t27.something and JSON safe, ids are unique, handlers are not
+/// empty and every schema is valid?
+pub fn ws_commands_valid() -> bool {
+    var i : usize = 0;
+    while (i < WS_COMMAND_COUNT) {
+        const id : []const u8 = WS_COMMANDS[i].cmd_id;
+        if (id.len < 5 or !std.mem.eql(u8, id[0 .. 4], "t27.") or !json_safe(id)) { return false; }
+        if (WS_COMMANDS[i].cmd_handler.len == 0 or !ws_schema_valid(WS_COMMANDS[i].cmd_args)) { return false; }
+        var j : usize = 0;
+        while (j < i) {
+            if (std.mem.eql(u8, WS_COMMANDS[j].cmd_id, id)) { return false; }
+            j += 1;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+/// The server capability members for the initialize result, as raw members without braces (the
+/// ServerInfo.extra of the lifecycle module): executeCommandProvider with every command id, and
+/// workspace.workspaceFolders when the client supports folders. WS_FAIL when out is too small.
+pub fn ws_put_server_caps(out: []u8, at: usize, caps: ClientCaps) -> usize {
+    var w : usize = jw_str(out, at, "\"executeCommandProvider\":{\"commands\":[");
+    var i : usize = 0;
+    while (i < WS_COMMAND_COUNT) {
+        if (i > 0) { w = jw_byte(out, w, 44); }
+        w = jw_string(out, w, WS_COMMANDS[i].cmd_id);
+        i += 1;
+    }
+    w = jw_str(out, w, "]}");
+    if (caps.ws_folders) {
+        w = jw_str(out, w, ",\"workspace\":{\"workspaceFolders\":{\"supported\":true,\"changeNotifications\":true}}");
+    }
+    if (!jw_ok(out, w)) { return WS_FAIL; }
+    return w;
+}
+
+/// The verdict of ws_exec_check: code 0 (run it), -32601 (unknown command), -32602 (bad
+/// params) or -32600 (not a request); cmd the table index (-1 unknown); arg the index of the
+/// offending argument (-1 none); why a WS_WHY_* reason.
+pub struct WsExec {
+    code: i32,
+    cmd: i32,
+    arg: i32,
+    why: u32,
+}
+
+fn ws_exec(code: i32, cmd: i32, arg: i32, why: u32) -> WsExec {
+    return WsExec { .code = code, .cmd = cmd, .arg = arg, .why = why };
+}
+
+/// A uri string: a scheme (letters, digits, + - .) that starts with a letter, a colon, and
+/// something after it.
+fn ws_uri_like(msg: []const u8, sp: i64) -> bool {
+    const n : u32 = str_len(msg, sp);
+    var k : u32 = 0;
+    while (k < n and k < 32) {
+        const c : u8 = str_byte(msg, sp, k);
+        if (c == 58) { return k > 0 and k + 1 < n; }
+        const letter : bool = (c >= 65 and c <= 90) or (c >= 97 and c <= 122);
+        const other : bool = (c >= 48 and c <= 57) or c == 43 or c == 45 or c == 46;
+        if (!(letter or (k > 0 and other))) { return false; }
+        k += 1;
+    }
+    return false;
+}
+
+/// Are the bytes of the number at sp only digits (a non-negative integer)?
+fn ws_uint_span(msg: []const u8, sp: i64) -> bool {
+    var i : usize = span_lo(sp);
+    const hi : usize = span_hi(sp);
+    if (i >= hi) { return false; }
+    while (i < hi) {
+        if (msg[i] < 48 or msg[i] > 57) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn ws_arg_ok(msg: []const u8, sp: i64, t: u8) -> bool {
+    const k : u8 = kind(msg, sp);
+    if (t == 115) { return k == J_STRING; }
+    if (t == 85) { return k == J_STRING and ws_uri_like(msg, sp); }
+    if (t == 110) { return k == J_NUMBER and ws_uint_span(msg, sp); }
+    if (t == 98) { return k == J_TRUE or k == J_FALSE; }
+    return false;
+}
+
+/// Check a workspace/executeCommand request against the table: the command must be known (-32601
+/// otherwise) and params.arguments, a positional array, must match the schema (-32602 otherwise,
+/// with the offending argument index). Extra arguments are ignored; null counts as absent.
+pub fn ws_exec_check(msg: []const u8) -> WsExec {
+    if (tr_classify(msg) != TR_K_REQUEST) { return ws_exec(TR_INVALID_REQUEST, -1, -1, WS_WHY_REQUEST); }
+    const cs : i64 = tr_param(msg, "command");
+    if (kind(msg, cs) != J_STRING) { return ws_exec(TR_INVALID_PARAMS, -1, -1, WS_WHY_COMMAND); }
+    var cb : [64]u8 = undefined;
+    const cn : usize = ws_copy_str(msg, cs, cb[0 .. 64]);
+    var ci : i32 = -1;
+    if (cn != WS_FAIL) { ci = ws_command_find(cb[0 .. cn]); }
+    if (ci < 0) { return ws_exec(TR_METHOD_NOT_FOUND, -1, -1, WS_WHY_UNKNOWN); }
+    const argv : i64 = tr_param(msg, "arguments");
+    var have : u32 = 0;
+    if (argv != NO_SPAN and kind(msg, argv) != J_NULL) {
+        if (kind(msg, argv) != J_ARRAY) { return ws_exec(TR_INVALID_PARAMS, ci, -1, WS_WHY_ARGS); }
+        have = arr_len(msg, argv);
+    }
+    const schema : []const u8 = WS_COMMANDS[ci as usize].cmd_args;
+    const items : u32 = ws_schema_count(schema);
+    var i : u32 = 0;
+    while (i < items) {
+        const item : []const u8 = ws_schema_item(schema, i);
+        var arg_sp : i64 = NO_SPAN;
+        if (i < have) { arg_sp = arr_at(msg, argv, i); }
+        if (arg_sp == NO_SPAN or kind(msg, arg_sp) == J_NULL) {
+            if (!ws_item_optional(item)) { return ws_exec(TR_INVALID_PARAMS, ci, i as i32, WS_WHY_MISSING); }
+        } else if (!ws_arg_ok(msg, arg_sp, ws_item_type(item))) {
+            return ws_exec(TR_INVALID_PARAMS, ci, i as i32, WS_WHY_TYPE);
+        }
+        i += 1;
+    }
+    return ws_exec(0, ci, -1, WS_WHY_NONE);
+}
+
+fn ws_type_phrase(t: u8) -> []const u8 {
+    if (t == 85) { return "a uri string"; }
+    if (t == 115) { return "a string"; }
+    if (t == 110) { return "a non-negative integer"; }
+    if (t == 98) { return "a boolean"; }
+    return "valid";
+}
+
+/// The error response for a verdict that is not code 0, with the id of msg. The message names the
+/// offending argument ('name') and the command, or the unknown command.
+pub fn ws_put_exec_error(dst: []u8, w0: usize, msg: []const u8, ex: WsExec) -> usize {
+    var tb : [240]u8 = undefined;
+    var n : usize = 0;
+    if (ex.why == WS_WHY_UNKNOWN) {
+        var cb : [64]u8 = undefined;
+        const cn : usize = ws_copy_str(msg, tr_param(msg, "command"), cb[0 .. 64]);
+        n = jw_str(tb[0 .. 240], 0, "Method not found: unknown command ");
+        if (cn == WS_FAIL) {
+            n = jw_str(tb[0 .. 240], n, "(name too long)");
+        } else {
+            n = jw_str(tb[0 .. 240], n, cb[0 .. cn]);
+        }
+    } else if (ex.why == WS_WHY_COMMAND) {
+        n = jw_str(tb[0 .. 240], 0, "Invalid params: command must be a string");
+    } else if (ex.why == WS_WHY_REQUEST) {
+        n = jw_str(tb[0 .. 240], 0, "Invalid Request: executeCommand is a request");
+    } else if (ex.why == WS_WHY_ARGS) {
+        n = jw_str(tb[0 .. 240], 0, "Invalid params: arguments must be an array");
+    } else if (ex.cmd >= 0 and ex.arg >= 0) {
+        const item : []const u8 = ws_schema_item(WS_COMMANDS[ex.cmd as usize].cmd_args, ex.arg as u32);
+        n = jw_str(tb[0 .. 240], 0, "Invalid params: argument '");
+        n = jw_str(tb[0 .. 240], n, ws_item_name(item));
+        n = jw_str(tb[0 .. 240], n, "' of ");
+        n = jw_str(tb[0 .. 240], n, WS_COMMANDS[ex.cmd as usize].cmd_id);
+        if (ex.why == WS_WHY_MISSING) {
+            n = jw_str(tb[0 .. 240], n, " is required");
+        } else {
+            n = jw_str(tb[0 .. 240], n, " must be ");
+            n = jw_str(tb[0 .. 240], n, ws_type_phrase(ws_item_type(item)));
+        }
+    } else {
+        n = jw_str(tb[0 .. 240], 0, "Invalid params");
+    }
+    if (n > 240) { n = 240; }
+    return tr_put_error(dst, w0, tr_id_raw(msg), ex.code, tb[0 .. n]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// applyEdit (FR-001)
+// ---------------------------------------------------------------------------------------------
+
+/// Can the client apply edits (workspace.applyEdit)?
+pub fn ws_can_apply(caps: ClientCaps) -> bool {
+    return caps.ws_apply_edit;
+}
+
+/// The workspace/applyEdit request for a WorkspaceEdit (edit_raw, a JSON object). origin_id is
+/// the raw id of the executeCommand request that wanted the edit; ws_put_apply_report answers it
+/// once the client has answered. One of 4 slots is taken. WS_FAIL when the client cannot apply
+/// edits, the id or the edit is not valid JSON, all slots are busy, or out is too small.
+pub fn ws_build_apply_edit(s: *WorkspaceState, out: []u8, at: usize, caps: ClientCaps, origin_id: []const u8, label: []const u8, edit_raw: []const u8) -> usize {
+    if (!caps.ws_apply_edit) { return WS_FAIL; }
+    if (!id_ok(origin_id) or origin_id.len > WS_AP_ID_CAP) { return WS_FAIL; }
+    if (!tr_json_ok(edit_raw)) { return WS_FAIL; }
+    if (kind(edit_raw, root(edit_raw)) != J_OBJECT) { return WS_FAIL; }
+    var slot : usize = 0;
+    while (slot < WS_AP_SLOTS and s.a_state[slot] != WS_AP_FREE) { slot += 1; }
+    if (slot >= WS_AP_SLOTS) { return WS_FAIL; }
+    var w : usize = ws_put_req_open(out, at, ws_id_make(WS_RQ_APPLY, slot as u32, s.seq), "workspace/applyEdit");
+    w = jw_str(out, w, ",\"params\":{\"label\":");
+    w = jw_string(out, w, label);
+    w = jw_str(out, w, ",\"edit\":");
+    w = jw_str(out, w, edit_raw);
+    w = jw_str(out, w, "}}");
+    if (!jw_ok(out, w)) { return WS_FAIL; }
+    const wi : usize = jw_str(s.a_id[slot * WS_AP_ID_CAP .. slot * WS_AP_ID_CAP + WS_AP_ID_CAP], 0, origin_id);
+    s.a_idlen[slot] = wi as u32;
+    s.a_state[slot] = WS_AP_PENDING;
+    s.a_rlen[slot] = 0;
+    s.a_failed[slot] = -1;
+    s.seq += 1;
+    return w;
+}
+
+/// Store the failure text (a JSON string at sp, cut at 96 bytes) of a slot.
+fn ws_store_reason(s: *WorkspaceState, slot: usize, msg: []const u8, sp: i64) -> void {
+    if (kind(msg, sp) != J_STRING) { return; }
+    var n : usize = str_len(msg, sp) as usize;
+    if (n > WS_REASON_CAP) { n = WS_REASON_CAP; }
+    var k : usize = 0;
+    while (k < n) {
+        s.a_reason[slot * WS_REASON_CAP + k] = str_byte(msg, sp, k as u32);
+        k += 1;
+    }
+    s.a_rlen[slot] = n as u32;
+}
+
+fn ws_resp_apply(s: *WorkspaceState, msg: []const u8, slot: usize, res: i64, err: i64) -> u32 {
+    if (slot >= WS_AP_SLOTS or s.a_state[slot] != WS_AP_PENDING) { return WS_EV_NONE; }
+    s.last_slot = slot as u32;
+    if (kind(msg, err) == J_OBJECT) {
+        s.a_state[slot] = WS_AP_FAILED;
+        ws_store_reason(s, slot, msg, obj_get(msg, err, "message"));
+        return WS_EV_APPLY;
+    }
+    const ap : i64 = obj_get(msg, res, "applied");
+    if (is_true(msg, ap)) {
+        s.a_state[slot] = WS_AP_APPLIED;
+        return WS_EV_APPLY;
+    }
+    s.a_state[slot] = WS_AP_REFUSED;
+    if (kind(msg, ap) != J_FALSE) {
+        const w : usize = jw_str(s.a_reason[slot * WS_REASON_CAP .. slot * WS_REASON_CAP + WS_REASON_CAP], 0, "malformed applyEdit response");
+        s.a_rlen[slot] = w as u32;
+        return WS_EV_APPLY;
+    }
+    ws_store_reason(s, slot, msg, obj_get(msg, res, "failureReason"));
+    const fc : i64 = obj_get(msg, res, "failedChange");
+    if (kind(msg, fc) == J_NUMBER and tr_id_ok(msg, fc)) { s.a_failed[slot] = tr_int_of(msg, fc) as i32; }
+    return WS_EV_APPLY;
+}
+
+pub fn ws_apply_state(s: *const WorkspaceState, slot: usize) -> u32 {
+    if (slot >= WS_AP_SLOTS) { return WS_AP_FREE; }
+    return s.a_state[slot];
+}
+
+/// Free a slot without reporting (the originating request was cancelled).
+pub fn ws_apply_release(s: *WorkspaceState, slot: usize) -> void {
+    if (slot < WS_AP_SLOTS) { s.a_state[slot] = WS_AP_FREE; }
+}
+
+/// The answer to the executeCommand request that caused the edit: {"applied":true} or
+/// {"applied":false,"failureReason":...,"failedChange":N}, with the original id. Frees the slot.
+/// WS_FAIL (slot kept) while the client has not answered or when out is too small.
+pub fn ws_put_apply_report(s: *WorkspaceState, slot: usize, out: []u8, at: usize) -> usize {
+    if (slot >= WS_AP_SLOTS) { return WS_FAIL; }
+    const st : u32 = s.a_state[slot];
+    if (st < WS_AP_APPLIED) { return WS_FAIL; }
+    var rb : [800]u8 = undefined;
+    var n : usize = jw_str(rb[0 .. 800], 0, "{\"applied\":");
+    n = jw_bool(rb[0 .. 800], n, st == WS_AP_APPLIED);
+    if (st != WS_AP_APPLIED) {
+        n = jw_str(rb[0 .. 800], n, ",\"failureReason\":");
+        n = jw_string(rb[0 .. 800], n, s.a_reason[slot * WS_REASON_CAP .. slot * WS_REASON_CAP + (s.a_rlen[slot] as usize)]);
+        if (s.a_failed[slot] >= 0) {
+            n = jw_str(rb[0 .. 800], n, ",\"failedChange\":");
+            n = jw_int(rb[0 .. 800], n, s.a_failed[slot] as i64);
+        }
+    }
+    n = jw_byte(rb[0 .. 800], n, 125);
+    if (!jw_ok(rb[0 .. 800], n)) { return WS_FAIL; }
+    const id : []const u8 = s.a_id[slot * WS_AP_ID_CAP .. slot * WS_AP_ID_CAP + (s.a_idlen[slot] as usize)];
+    const w : usize = tr_put_result(out, at, id, rb[0 .. n]);
+    if (!jw_ok(out, w)) { return WS_FAIL; }
+    s.a_state[slot] = WS_AP_FREE;
+    return w;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Responses to the requests above
+// ---------------------------------------------------------------------------------------------
+
+/// Route a response by the id of the request it answers. Returns a WS_EV_* event, WS_EV_NONE for
+/// a message that is not a response to one of our requests (another id, a string id, a
+/// request). The slot that was answered is s.last_slot for WS_EV_APPLY.
+pub fn ws_on_response(s: *WorkspaceState, msg: []const u8) -> u32 {
+    if (tr_classify(msg) != TR_K_RESPONSE) { return WS_EV_NONE; }
+    const sp : i64 = tr_msg_id(msg);
+    if (sp == NO_SPAN or kind(msg, sp) != J_NUMBER) { return WS_EV_NONE; }
+    const id : i64 = tr_int_of(msg, sp);
+    const k : u32 = ws_id_kind(id);
+    const slot : usize = ws_id_slot(id) as usize;
+    const r : i64 = root(msg);
+    const res : i64 = obj_get(msg, r, "result");
+    const err : i64 = obj_get(msg, r, "error");
+    const failed : bool = kind(msg, err) == J_OBJECT;
+    if (k == WS_RQ_FOLDERS) { return ws_resp_folders(s, msg, res, err); }
+    if (k == WS_RQ_CONFIG) { return ws_resp_config(s, msg, slot, res, err); }
+    if (k == WS_RQ_APPLY) { return ws_resp_apply(s, msg, slot, res, err); }
+    if (k == WS_RQ_REGISTER) {
+        if (s.w_state != WS_W_REQUESTED) { return WS_EV_NONE; }
+        if (failed) {
+            s.w_state = WS_W_FALLBACK;
+            s.w_count = 0;
+            return WS_EV_WATCH_FAIL;
+        }
+        s.w_state = WS_W_REGISTERED;
+        return WS_EV_WATCH_OK;
+    }
+    if (k == WS_RQ_UNREGISTER) {
+        if (s.w_state != WS_W_UNREG) { return WS_EV_NONE; }
+        if (failed) {
+            s.w_state = WS_W_REGISTERED;
+            return WS_EV_ERROR;
+        }
+        s.w_state = WS_W_NONE;
+        s.w_count = 0;
+        return WS_EV_UNWATCHED;
+    }
+    return WS_EV_NONE;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+fn t_caps_all() -> ClientCaps {
+    return parse_client_caps_text("{\"capabilities\":{\"workspace\":{\"applyEdit\":true,\"workspaceFolders\":true,\"configuration\":true,\"didChangeWatchedFiles\":{\"dynamicRegistration\":true,\"relativePatternSupport\":true}}}}");
+}
+
+fn t_caps_none() -> ClientCaps {
+    return parse_client_caps_text("{\"capabilities\":{}}");
+}
+
+fn t_len(b: []const u8) -> usize {
+    return b.len;
+}
+
+fn t_jok(out: []u8, w: usize) -> bool {
+    return w != WS_FAIL and jw_ok(out, w) and tr_json_ok(jw_slice(out, w));
+}
+
+fn t_has(out: []u8, w: usize, needle: []const u8) -> bool {
+    return ws_find(jw_slice(out, w), needle) >= 0;
+}
+
+test ws_capacity_constants_match_storage {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    assert(t_len(s.f_uri[0 .. s.f_uri.len]) == WS_MAX_FOLDERS * WS_URI_CAP);
+    assert(t_len(s.f_name[0 .. s.f_name.len]) == WS_MAX_FOLDERS * WS_NAME_CAP);
+    assert(t_len(s.s_blob[0 .. s.s_blob.len]) == WS_SLOTS * WS_BLOB_CAP);
+    assert(t_len(s.s_scope[0 .. s.s_scope.len]) == WS_SLOTS * WS_SCOPE_CAP);
+    assert(t_len(s.file_blob[0 .. s.file_blob.len]) == WS_FILE_CAP);
+    assert(t_len(s.a_id[0 .. s.a_id.len]) == WS_AP_SLOTS * WS_AP_ID_CAP);
+    assert(t_len(s.a_reason[0 .. s.a_reason.len]) == WS_AP_SLOTS * WS_REASON_CAP);
+    assert(WS_FAIL == BUILD_FAIL);
+    assert(feat_bit(WS_FEAT_WATCH) == P_WATCHED_FILES);
+}
+
+test ws_folders_from_initialize_two_folders {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [512]u8 = undefined;
+    const w : usize = tr_put_request(b[0 .. 512], 0, 1, "initialize", "{\"workspaceFolders\":[{\"uri\":\"file:///w/a\",\"name\":\"alpha\"},{\"uri\":\"file:///w/b\",\"name\":\"beta\"}],\"capabilities\":{}}");
+    const msg : []const u8 = jw_slice(b[0 .. 512], w);
+    assert(tr_classify(msg) == TR_K_REQUEST);
+    assert(ws_folders_from_initialize(&s, msg) == 2);
+    assert(ws_folder_count(&s) == 2);
+    assert(std.mem.eql(u8, ws_folder_uri(&s, 0), "file:///w/a"));
+    assert(std.mem.eql(u8, ws_folder_name(&s, 1), "beta"));
+    assert(ws_folder_find(&s, "file:///w/b") == 1);
+    assert(ws_folder_find(&s, "file:///w/zzz") == -1);
+    assert(t_len(ws_folder_uri(&s, 2)) == 0);
+}
+
+test ws_folders_from_initialize_root_uri_fallback {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [512]u8 = undefined;
+    const w : usize = tr_put_request(b[0 .. 512], 0, 1, "initialize", "{\"rootUri\":\"file:///w/proj/\",\"workspaceFolders\":null,\"capabilities\":{}}");
+    assert(ws_folders_from_initialize(&s, jw_slice(b[0 .. 512], w)) == 1);
+    assert(std.mem.eql(u8, ws_folder_uri(&s, 0), "file:///w/proj/"));
+    assert(std.mem.eql(u8, ws_folder_name(&s, 0), "proj"));
+}
+
+test ws_folders_from_initialize_none_and_not_a_request {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [512]u8 = undefined;
+    const w : usize = tr_put_request(b[0 .. 512], 0, 1, "initialize", "{\"rootUri\":null,\"capabilities\":{}}");
+    assert(ws_folders_from_initialize(&s, jw_slice(b[0 .. 512], w)) == 0);
+    const n : usize = tr_put_notification(b[0 .. 512], 0, "initialized", "{}");
+    assert(ws_folders_from_initialize(&s, jw_slice(b[0 .. 512], n)) == WS_E_BAD);
+    assert(ws_folders_from_initialize(&s, "{not json") == WS_E_BAD);
+}
+
+test ws_did_change_adds_a_third_folder {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    assert(ws_folder_add(&s, "file:///w/a", "alpha") == WS_ADD_OK);
+    assert(ws_folder_add(&s, "file:///w/b", "beta") == WS_ADD_OK);
+    var b : [512]u8 = undefined;
+    const w : usize = tr_put_notification(b[0 .. 512], 0, "workspace/didChangeWorkspaceFolders", "{\"event\":{\"added\":[{\"uri\":\"file:///w/c\",\"name\":\"gamma\"}],\"removed\":[]}}");
+    assert(ws_folders_changed(&s, jw_slice(b[0 .. 512], w)) == 1);
+    assert(ws_folder_count(&s) == 3);
+    assert(std.mem.eql(u8, ws_folder_uri(&s, 2), "file:///w/c"));
+    assert(std.mem.eql(u8, ws_folder_name(&s, 2), "gamma"));
+}
+
+test ws_did_change_removes_and_shifts {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    assert(ws_folder_add(&s, "file:///w/a", "alpha") == WS_ADD_OK);
+    assert(ws_folder_add(&s, "file:///w/b", "beta") == WS_ADD_OK);
+    assert(ws_folder_add(&s, "file:///w/c", "gamma") == WS_ADD_OK);
+    var b : [512]u8 = undefined;
+    const w : usize = tr_put_notification(b[0 .. 512], 0, "workspace/didChangeWorkspaceFolders", "{\"event\":{\"added\":[],\"removed\":[{\"uri\":\"file:///w/a\",\"name\":\"alpha\"}]}}");
+    assert(ws_folders_changed(&s, jw_slice(b[0 .. 512], w)) == 1);
+    assert(ws_folder_count(&s) == 2);
+    assert(std.mem.eql(u8, ws_folder_uri(&s, 0), "file:///w/b"));
+    assert(std.mem.eql(u8, ws_folder_name(&s, 0), "beta"));
+    assert(std.mem.eql(u8, ws_folder_uri(&s, 1), "file:///w/c"));
+    assert(std.mem.eql(u8, ws_folder_name(&s, 1), "gamma"));
+    assert(ws_folder_find(&s, "file:///w/a") == -1);
+}
+
+test ws_did_change_duplicate_and_unknown_are_no_ops {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    assert(ws_folder_add(&s, "file:///w/b", "beta") == WS_ADD_OK);
+    assert(ws_folder_add(&s, "file:///w/b", "again") == WS_ADD_DUP);
+    var b : [512]u8 = undefined;
+    const w : usize = tr_put_notification(b[0 .. 512], 0, "workspace/didChangeWorkspaceFolders", "{\"event\":{\"added\":[{\"uri\":\"file:///w/b\",\"name\":\"beta\"}],\"removed\":[{\"uri\":\"file:///w/zzz\",\"name\":\"z\"}]}}");
+    assert(ws_folders_changed(&s, jw_slice(b[0 .. 512], w)) == 0);
+    assert(ws_folder_count(&s) == 1);
+    assert(s.f_dropped == 0);
+    assert(std.mem.eql(u8, ws_folder_name(&s, 0), "beta"));
+}
+
+test ws_folders_capacity_sixteen_then_refuse {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [256]u8 = undefined;
+    var n : u32 = 0;
+    var got : u32 = 0;
+    while (n < 16) {
+        var w : usize = jw_str(b[0 .. 256], 0, "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWorkspaceFolders\",\"params\":{\"event\":{\"added\":[{\"uri\":\"file:///w/f");
+        w = jw_uint(b[0 .. 256], w, n as u64);
+        w = jw_str(b[0 .. 256], w, "\",\"name\":\"n\"}],\"removed\":[]}}}");
+        if (ws_folders_changed(&s, jw_slice(b[0 .. 256], w)) == 1) { got += 1; }
+        n += 1;
+    }
+    assert(got == 16);
+    assert(ws_folder_count(&s) == 16);
+    const x : usize = jw_str(b[0 .. 256], 0, "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWorkspaceFolders\",\"params\":{\"event\":{\"added\":[{\"uri\":\"file:///w/extra\",\"name\":\"x\"}],\"removed\":[]}}}");
+    assert(ws_folders_changed(&s, jw_slice(b[0 .. 256], x)) == 0);
+    assert(ws_folder_count(&s) == 16);
+    assert(s.f_dropped == 1);
+    assert(ws_folder_find(&s, "file:///w/extra") == -1);
+    assert(ws_folder_find(&s, "file:///w/f15") == 15);
+}
+
+test ws_folder_add_limits {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    assert(ws_folder_add(&s, "", "x") == WS_ADD_LONG);
+    var big : [200]u8 = undefined;
+    var k : usize = 0;
+    while (k < 200) {
+        big[k] = 97;
+        k += 1;
+    }
+    assert(ws_folder_add(&s, big[0 .. 193], "x") == WS_ADD_LONG);
+    assert(ws_folder_add(&s, big[0 .. 192], "") == WS_ADD_OK);
+    assert(t_len(ws_folder_uri(&s, 0)) == 192);
+    assert(t_len(ws_folder_name(&s, 0)) == 48);
+    assert(ws_folder_count(&s) == 1);
+}
+
+test ws_folder_for_longest_prefix_with_boundary {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    assert(ws_folder_add(&s, "file:///w/a", "a") == WS_ADD_OK);
+    assert(ws_folder_add(&s, "file:///w/a/sub", "sub") == WS_ADD_OK);
+    assert(ws_folder_add(&s, "file:///w/b", "b") == WS_ADD_OK);
+    assert(ws_folder_for(&s, "file:///w/a/sub/x.t27") == 1);
+    assert(ws_folder_for(&s, "file:///w/a/y.t27") == 0);
+    assert(ws_folder_for(&s, "file:///w/ab/z.t27") == -1);
+    assert(ws_folder_for(&s, "file:///w/b") == 2);
+    assert(ws_folder_for(&s, "file:///other/q.t27") == -1);
+}
+
+test ws_did_change_bad_params_leave_state {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    assert(ws_folder_add(&s, "file:///w/a", "a") == WS_ADD_OK);
+    var b : [512]u8 = undefined;
+    const w1 : usize = tr_put_notification(b[0 .. 512], 0, "workspace/didChangeWorkspaceFolders", "{}");
+    assert(ws_folders_changed(&s, jw_slice(b[0 .. 512], w1)) == WS_E_BAD);
+    const w2 : usize = tr_put_notification(b[0 .. 512], 0, "workspace/didChangeWorkspaceFolders", "{\"event\":{\"added\":5,\"removed\":[]}}");
+    assert(ws_folders_changed(&s, jw_slice(b[0 .. 512], w2)) == WS_E_BAD);
+    const w3 : usize = tr_put_notification(b[0 .. 512], 0, "workspace/didChangeWorkspaceFolders", "{\"event\":{\"added\":[]}}");
+    assert(ws_folders_changed(&s, jw_slice(b[0 .. 512], w3)) == WS_E_BAD);
+    const w4 : usize = tr_put_request(b[0 .. 512], 0, 3, "workspace/didChangeWorkspaceFolders", "{\"event\":{\"added\":[],\"removed\":[]}}");
+    assert(ws_folders_changed(&s, jw_slice(b[0 .. 512], w4)) == WS_E_BAD);
+    assert(ws_folder_count(&s) == 1);
+    assert(s.folder_gen == 0);
+}
+
+test ws_folders_request_and_response {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [512]u8 = undefined;
+    const w : usize = ws_build_folders_request(&s, b[0 .. 512], 0);
+    assert(std.mem.eql(u8, jw_slice(b[0 .. 512], w), "{\"jsonrpc\":\"2.0\",\"id\":7200000,\"method\":\"workspace/workspaceFolders\"}"));
+    assert(t_jok(b[0 .. 512], w));
+    const r : usize = tr_put_result(b[0 .. 512], 0, "7200000", "[{\"uri\":\"file:///w/z\",\"name\":\"zed\"}]");
+    assert(ws_on_response(&s, jw_slice(b[0 .. 512], r)) == WS_EV_FOLDERS);
+    assert(ws_folder_count(&s) == 1);
+    assert(std.mem.eql(u8, ws_folder_name(&s, 0), "zed"));
+    const e : usize = tr_put_error(b[0 .. 512], 0, "7200001", -32603, "no");
+    assert(ws_on_response(&s, jw_slice(b[0 .. 512], e)) == WS_EV_ERROR);
+    assert(ws_folder_count(&s) == 1);
+    const n : usize = tr_put_result(b[0 .. 512], 0, "7200000", "null");
+    assert(ws_on_response(&s, jw_slice(b[0 .. 512], n)) == WS_EV_FOLDERS);
+    assert(ws_folder_count(&s) == 0);
+}
+
+test ws_merge_precedence_defaults_file_client {
+    var o : [128]u8 = undefined;
+    const w : usize = ws_merge3(o[0 .. 128], 0, "{\"a\":1,\"b\":2,\"c\":3}", "{\"b\":20,\"c\":30}", "{\"c\":300}");
+    assert(std.mem.eql(u8, jw_slice(o[0 .. 128], w), "{\"a\":1,\"b\":20,\"c\":300}"));
+    const v : usize = ws_merge3(o[0 .. 128], 0, "{\"a\":1}", "", "{\"z\":\"s\"}");
+    assert(std.mem.eql(u8, jw_slice(o[0 .. 128], v), "{\"a\":1,\"z\":\"s\"}"));
+}
+
+test ws_merge_deep_objects {
+    var o : [256]u8 = undefined;
+    const w : usize = ws_merge3(o[0 .. 256], 0, "{\"lint\":{\"profile\":\"basic\",\"max\":10},\"fmt\":{\"indent\":4}}", "{\"lint\":{\"max\":20}}", "{\"lint\":{\"profile\":\"strict\"},\"extra\":true}");
+    assert(std.mem.eql(u8, jw_slice(o[0 .. 256], w), "{\"lint\":{\"profile\":\"strict\",\"max\":20},\"fmt\":{\"indent\":4},\"extra\":true}"));
+    assert(t_jok(o[0 .. 256], w));
+}
+
+test ws_merge_null_unsets_arrays_and_scalars_replace {
+    var o : [256]u8 = undefined;
+    const w : usize = ws_merge3(o[0 .. 256], 0, "{\"a\":[1,2],\"b\":{\"x\":1},\"c\":5}", "{\"a\":[3],\"c\":null}", "{\"b\":null,\"d\":[]}");
+    assert(std.mem.eql(u8, jw_slice(o[0 .. 256], w), "{\"a\":[3],\"d\":[]}"));
+    const v : usize = ws_merge3(o[0 .. 256], 0, "{\"o\":{\"x\":1}}", "{\"o\":7}", "{\"o\":{\"y\":2}}");
+    assert(std.mem.eql(u8, jw_slice(o[0 .. 256], v), "{\"o\":{\"y\":2}}"));
+    const u : usize = ws_merge3(o[0 .. 256], 0, "{\"o\":{\"x\":1,\"y\":2}}", "", "{\"o\":{\"x\":null}}");
+    assert(std.mem.eql(u8, jw_slice(o[0 .. 256], u), "{\"o\":{\"y\":2}}"));
+}
+
+test ws_merge_empty_layers_and_white_space {
+    var o : [64]u8 = undefined;
+    const w : usize = ws_merge3(o[0 .. 64], 0, "", "", "");
+    assert(std.mem.eql(u8, jw_slice(o[0 .. 64], w), "{}"));
+    const v : usize = ws_merge3(o[0 .. 64], 0, " { \"a\" : 1 } ", "{}", "");
+    assert(std.mem.eql(u8, jw_slice(o[0 .. 64], v), "{\"a\":1}"));
+    const u : usize = ws_merge3(o[0 .. 64], 3, "{\"a\":1}", "", "");
+    assert(u == 10);
+}
+
+test ws_merge_invalid_layers_fail {
+    var o : [64]u8 = undefined;
+    assert(ws_merge3(o[0 .. 64], 0, "{\"a\":1}", "{\"a\":", "") == WS_FAIL);
+    assert(ws_merge3(o[0 .. 64], 0, "{\"a\":1}", "", "[1]") == WS_FAIL);
+    assert(ws_merge3(o[0 .. 64], 0, "5", "", "") == WS_FAIL);
+    assert(ws_merge3(o[0 .. 64], 0, "{\"a\":1}", "{\"a\":2}", "") != WS_FAIL);
+}
+
+test ws_merge_buffer_exact_fit_and_overflow {
+    var small : [13]u8 = undefined;
+    assert(ws_merge3(small[0 .. 13], 0, "{\"a\":1,\"b\":2}", "", "") == 13);
+    var tiny : [12]u8 = undefined;
+    assert(ws_merge3(tiny[0 .. 12], 0, "{\"a\":1,\"b\":2}", "", "") == WS_FAIL);
+}
+
+test ws_merge_depth_guard_and_idempotence {
+    var o : [256]u8 = undefined;
+    const deep : []const u8 = "{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":{\"a\":1}}}}}}}}}}";
+    assert(ws_merge3(o[0 .. 256], 0, deep, deep, deep) == WS_FAIL);
+    const mid : []const u8 = "{\"a\":{\"a\":{\"a\":{\"a\":1}}}}";
+    const w : usize = ws_merge3(o[0 .. 256], 0, mid, mid, mid);
+    assert(std.mem.eql(u8, jw_slice(o[0 .. 256], w), mid));
+    const twin : []const u8 = "{\"a\":{\"b\":[1,2],\"c\":\"s\"},\"d\":false}";
+    const v : usize = ws_merge3(o[0 .. 256], 0, twin, twin, twin);
+    assert(std.mem.eql(u8, jw_slice(o[0 .. 256], v), twin));
+}
+
+test ws_push_configuration_unwraps_t27_section {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [512]u8 = undefined;
+    var o : [256]u8 = undefined;
+    const w : usize = tr_put_notification(b[0 .. 512], 0, "workspace/didChangeConfiguration", "{\"settings\":{\"t27\":{\"lint\":{\"profile\":\"strict\"}}}}");
+    assert(ws_on_did_change_configuration(&s, jw_slice(b[0 .. 512], w)) == WS_CFG_STORED);
+    assert(std.mem.eql(u8, ws_slot_text(&s, 0), "{\"lint\":{\"profile\":\"strict\"}}"));
+    const e : usize = ws_effective(&s, "", "{\"lint\":{\"profile\":\"basic\",\"max\":10}}", o[0 .. 256], 0);
+    assert(std.mem.eql(u8, jw_slice(o[0 .. 256], e), "{\"lint\":{\"profile\":\"strict\",\"max\":10}}"));
+    const w2 : usize = tr_put_notification(b[0 .. 512], 0, "workspace/didChangeConfiguration", "{\"settings\":{\"lint\":{\"x\":1}}}");
+    assert(ws_on_did_change_configuration(&s, jw_slice(b[0 .. 512], w2)) == WS_CFG_STORED);
+    assert(std.mem.eql(u8, ws_slot_text(&s, 0), "{\"lint\":{\"x\":1}}"));
+    assert(s.cfg_version == 2);
+}
+
+test ws_configuration_without_settings_asks_for_a_pull {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [512]u8 = undefined;
+    const w1 : usize = tr_put_notification(b[0 .. 512], 0, "workspace/didChangeConfiguration", "{\"settings\":null}");
+    assert(ws_on_did_change_configuration(&s, jw_slice(b[0 .. 512], w1)) == WS_CFG_PULL);
+    const w2 : usize = tr_put_notification(b[0 .. 512], 0, "workspace/didChangeConfiguration", "{}");
+    assert(ws_on_did_change_configuration(&s, jw_slice(b[0 .. 512], w2)) == WS_CFG_PULL);
+    assert(s.cfg_version == 2);
+    assert(t_len(ws_slot_text(&s, 0)) == 0);
+    const w3 : usize = tr_put_notification(b[0 .. 512], 0, "workspace/didChangeConfiguration", "{\"settings\":5}");
+    assert(ws_on_did_change_configuration(&s, jw_slice(b[0 .. 512], w3)) == WS_E_BAD);
+    assert(s.cfg_version == 2);
+}
+
+test ws_configuration_request_exact_text {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [512]u8 = undefined;
+    const w : usize = ws_build_config_request(&s, b[0 .. 512], 0, "file:///w/a");
+    assert(std.mem.eql(u8, jw_slice(b[0 .. 512], w), "{\"jsonrpc\":\"2.0\",\"id\":7101000,\"method\":\"workspace/configuration\",\"params\":{\"items\":[{\"scopeUri\":\"file:///w/a\",\"section\":\"t27\"}]}}"));
+    assert(t_jok(b[0 .. 512], w));
+    const g : usize = ws_build_config_request(&s, b[0 .. 512], 0, "");
+    assert(std.mem.eql(u8, jw_slice(b[0 .. 512], g), "{\"jsonrpc\":\"2.0\",\"id\":7100001,\"method\":\"workspace/configuration\",\"params\":{\"items\":[{\"section\":\"t27\"}]}}"));
+    assert(ws_slot_find(&s, "file:///w/a") == 1);
+    assert(ws_slot_find(&s, "file:///w/none") == -1);
+    var tiny : [20]u8 = undefined;
+    assert(ws_build_config_request(&s, tiny[0 .. 20], 0, "file:///w/a") == WS_FAIL);
+}
+
+test ws_configuration_response_fills_the_scope_slot {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [512]u8 = undefined;
+    var o : [256]u8 = undefined;
+    const q : usize = ws_build_config_request(&s, b[0 .. 512], 0, "file:///w/a");
+    assert(q != WS_FAIL);
+    const r : usize = tr_put_result(b[0 .. 512], 0, "7101000", "[{\"lint\":{\"profile\":\"paranoid\"}}]");
+    assert(ws_on_response(&s, jw_slice(b[0 .. 512], r)) == WS_EV_CONFIG);
+    const d : []const u8 = "{\"lint\":{\"profile\":\"basic\"}}";
+    const a : usize = ws_effective(&s, "file:///w/a", d, o[0 .. 256], 0);
+    assert(std.mem.eql(u8, jw_slice(o[0 .. 256], a), "{\"lint\":{\"profile\":\"paranoid\"}}"));
+    const x : usize = ws_effective(&s, "file:///w/other", d, o[0 .. 256], 0);
+    assert(std.mem.eql(u8, jw_slice(o[0 .. 256], x), d));
+    const p : usize = tr_put_notification(b[0 .. 512], 0, "workspace/didChangeConfiguration", "{\"settings\":{\"t27\":{\"lint\":{\"profile\":\"strict\"}}}}");
+    assert(ws_on_did_change_configuration(&s, jw_slice(b[0 .. 512], p)) == WS_CFG_STORED);
+    const x2 : usize = ws_effective(&s, "file:///w/other", d, o[0 .. 256], 0);
+    assert(std.mem.eql(u8, jw_slice(o[0 .. 256], x2), "{\"lint\":{\"profile\":\"strict\"}}"));
+    const a2 : usize = ws_effective(&s, "file:///w/a", d, o[0 .. 256], 0);
+    assert(std.mem.eql(u8, jw_slice(o[0 .. 256], a2), "{\"lint\":{\"profile\":\"paranoid\"}}"));
+}
+
+test ws_configuration_error_and_bad_answers_keep_state {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [512]u8 = undefined;
+    var o : [64]u8 = undefined;
+    const q : usize = ws_build_config_request(&s, b[0 .. 512], 0, "file:///w/a");
+    assert(q != WS_FAIL);
+    const e : usize = tr_put_error(b[0 .. 512], 0, "7101000", -32603, "x");
+    assert(ws_on_response(&s, jw_slice(b[0 .. 512], e)) == WS_EV_ERROR);
+    const n5 : usize = tr_put_result(b[0 .. 512], 0, "7101000", "[5]");
+    assert(ws_on_response(&s, jw_slice(b[0 .. 512], n5)) == WS_EV_ERROR);
+    const nr : usize = tr_put_result(b[0 .. 512], 0, "7101000", "5");
+    assert(ws_on_response(&s, jw_slice(b[0 .. 512], nr)) == WS_EV_ERROR);
+    const u : usize = tr_put_result(b[0 .. 512], 0, "7103000", "[{}]");
+    assert(ws_on_response(&s, jw_slice(b[0 .. 512], u)) == WS_EV_NONE);
+    const ef : usize = ws_effective(&s, "file:///w/a", "{\"k\":1}", o[0 .. 64], 0);
+    assert(std.mem.eql(u8, jw_slice(o[0 .. 64], ef), "{\"k\":1}"));
+    const nl : usize = tr_put_result(b[0 .. 512], 0, "7101000", "[null]");
+    assert(ws_on_response(&s, jw_slice(b[0 .. 512], nl)) == WS_EV_CONFIG);
+    assert(s.s_used[1] == 2);
+}
+
+test ws_file_layer_set_clear_and_refuse {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var o : [128]u8 = undefined;
+    assert(ws_set_file_layer(&s, "{\"lint\":{\"max\":20}}"));
+    const w : usize = ws_effective(&s, "", "{\"lint\":{\"max\":10,\"p\":\"b\"}}", o[0 .. 128], 0);
+    assert(std.mem.eql(u8, jw_slice(o[0 .. 128], w), "{\"lint\":{\"max\":20,\"p\":\"b\"}}"));
+    assert(!ws_set_file_layer(&s, "{bad"));
+    assert(!ws_set_file_layer(&s, "[1]"));
+    assert(std.mem.eql(u8, ws_file_text(&s), "{\"lint\":{\"max\":20}}"));
+    var big : [1100]u8 = undefined;
+    var k : usize = 0;
+    while (k < 1100) {
+        big[k] = 120;
+        k += 1;
+    }
+    big[0] = 123;
+    big[1099] = 125;
+    assert(!ws_set_file_layer(&s, big[0 .. 1100]));
+    assert(ws_set_file_layer(&s, ""));
+    assert(t_len(ws_file_text(&s)) == 0);
+}
+
+test ws_client_settings_are_too_big_to_store {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var big : [1200]u8 = undefined;
+    var w : usize = jw_str(big[0 .. 1200], 0, "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeConfiguration\",\"params\":{\"settings\":{\"k\":\"");
+    var k : usize = 0;
+    while (k < 1030) {
+        w = jw_byte(big[0 .. 1200], w, 120);
+        k += 1;
+    }
+    w = jw_str(big[0 .. 1200], w, "\"}}}");
+    assert(ws_on_did_change_configuration(&s, jw_slice(big[0 .. 1200], w)) == WS_E_BAD);
+    assert(t_len(ws_slot_text(&s, 0)) == 0);
+    assert(s.cfg_version == 0);
+}
+
+test ws_scope_slots_evict_the_last_when_full {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    assert(ws_slot_alloc(&s, "file:///1") == 1);
+    assert(ws_slot_alloc(&s, "file:///2") == 2);
+    assert(ws_slot_alloc(&s, "file:///3") == 3);
+    assert(ws_slot_alloc(&s, "file:///2") == 2);
+    assert(ws_slot_alloc(&s, "file:///4") == 3);
+    assert(ws_slot_find(&s, "file:///3") == -1);
+    assert(ws_slot_find(&s, "file:///4") == 3);
+    assert(ws_slot_alloc(&s, "") == 0);
+    var long : [140]u8 = undefined;
+    var k : usize = 0;
+    while (k < 140) {
+        long[k] = 97;
+        k += 1;
+    }
+    assert(ws_slot_alloc(&s, long[0 .. 129]) == -1);
+}
+
+test ws_reset_clears_everything {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [1024]u8 = undefined;
+    assert(ws_folder_add(&s, "file:///w/a", "a") == WS_ADD_OK);
+    assert(ws_set_file_layer(&s, "{\"a\":1}"));
+    assert(ws_build_config_request(&s, b[0 .. 1024], 0, "file:///w/a") != WS_FAIL);
+    assert(ws_build_watch_register(&s, b[0 .. 1024], 0, false) != WS_FAIL);
+    assert(ws_build_apply_edit(&s, b[0 .. 1024], 0, t_caps_all(), "1", "x", "{}") != WS_FAIL);
+    workspace_reset(&s);
+    assert(ws_folder_count(&s) == 0);
+    assert(t_len(ws_file_text(&s)) == 0);
+    assert(ws_slot_find(&s, "file:///w/a") == -1);
+    assert(s.w_state == WS_W_NONE);
+    assert(ws_apply_state(&s, 0) == WS_AP_FREE);
+    assert(s.seq == 0);
+    assert(s.cfg_version == 0);
+}
+
+test ws_watch_client_caps_and_startup_plan {
+    var b : [512]u8 = undefined;
+    const w : usize = tr_put_request(b[0 .. 512], 0, 1, "initialize", "{\"capabilities\":{\"workspace\":{\"didChangeWatchedFiles\":{\"dynamicRegistration\":true,\"relativePatternSupport\":true}}}}");
+    assert(ws_client_rel_patterns(jw_slice(b[0 .. 512], w)));
+    const v : usize = tr_put_request(b[0 .. 512], 0, 1, "initialize", "{\"capabilities\":{\"workspace\":{\"didChangeWatchedFiles\":{\"dynamicRegistration\":true}}}}");
+    assert(!ws_client_rel_patterns(jw_slice(b[0 .. 512], v)));
+    assert(ws_watch_dynamic(t_caps_all()));
+    assert(!ws_watch_dynamic(t_caps_none()));
+    assert(ws_startup_plan(t_caps_all(), false) == 7);
+    assert(ws_startup_plan(t_caps_all(), true) == 6);
+    assert(ws_startup_plan(t_caps_none(), false) == 8);
+}
+
+test ws_watch_register_plain_globs_exact_text {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [768]u8 = undefined;
+    const w : usize = ws_build_watch_register(&s, b[0 .. 768], 0, false);
+    assert(std.mem.eql(u8, jw_slice(b[0 .. 768], w), "{\"jsonrpc\":\"2.0\",\"id\":7300000,\"method\":\"client/registerCapability\",\"params\":{\"registrations\":[{\"id\":\"t27-ws-watch\",\"method\":\"workspace/didChangeWatchedFiles\",\"registerOptions\":{\"watchers\":[{\"globPattern\":\"**/*.t27\",\"kind\":7},{\"globPattern\":\"**/t27.toml\",\"kind\":7}]}}]}}"));
+    assert(t_jok(b[0 .. 768], w));
+    assert(s.w_state == WS_W_REQUESTED);
+    assert(s.w_count == 2);
+    assert(s.w_rel == 0);
+    var tiny : [40]u8 = undefined;
+    assert(ws_build_watch_register(&s, tiny[0 .. 40], 0, false) == WS_FAIL);
+    assert(s.seq == 1);
+}
+
+test ws_watch_register_relative_patterns_per_folder {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    assert(ws_folder_add(&s, "file:///w/a", "a") == WS_ADD_OK);
+    assert(ws_folder_add(&s, "file:///w/b", "b") == WS_ADD_OK);
+    var b : [1024]u8 = undefined;
+    const w : usize = ws_build_watch_register(&s, b[0 .. 1024], 0, true);
+    assert(t_jok(b[0 .. 1024], w));
+    assert(s.w_count == 4);
+    assert(s.w_rel == 1);
+    assert(t_has(b[0 .. 1024], w, "{\"globPattern\":{\"baseUri\":\"file:///w/a\",\"pattern\":\"**/*.t27\"},\"kind\":7}"));
+    assert(t_has(b[0 .. 1024], w, "{\"baseUri\":\"file:///w/b\",\"pattern\":\"**/t27.toml\"}"));
+    var z : WorkspaceState = undefined;
+    workspace_reset(&z);
+    const v : usize = ws_build_watch_register(&z, b[0 .. 1024], 0, true);
+    assert(z.w_count == 2);
+    assert(z.w_rel == 0);
+    assert(!t_has(b[0 .. 1024], v, "baseUri"));
+}
+
+test ws_watch_without_dynamic_registration_falls_back_with_a_log {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [512]u8 = undefined;
+    const w : usize = ws_watch_start(&s, b[0 .. 512], 0, false, false);
+    assert(t_jok(b[0 .. 512], w));
+    assert(s.w_state == WS_W_FALLBACK);
+    assert(s.w_count == 0);
+    assert(t_has(b[0 .. 512], w, "window/logMessage"));
+    assert(!t_has(b[0 .. 512], w, "registerCapability"));
+    assert(t_has(b[0 .. 512], w, "no file watchers are registered"));
+    assert(s.seq == 0);
+    var z : WorkspaceState = undefined;
+    workspace_reset(&z);
+    const v : usize = ws_watch_start(&z, b[0 .. 512], 0, true, false);
+    assert(t_has(b[0 .. 512], v, "client/registerCapability"));
+    assert(z.w_state == WS_W_REQUESTED);
+}
+
+test ws_watched_changes_decisions {
+    var b : [768]u8 = undefined;
+    var d : [8]u8 = undefined;
+    const w : usize = tr_put_notification(b[0 .. 768], 0, "workspace/didChangeWatchedFiles", "{\"changes\":[{\"uri\":\"file:///w/a.t27\",\"type\":2},{\"uri\":\"file:///w/b.t27\",\"type\":1},{\"uri\":\"file:///w/c.t27\",\"type\":3},{\"uri\":\"file:///w/readme.md\",\"type\":2},{\"uri\":\"file:///w/t27.toml\",\"type\":2},{\"uri\":\"file:///w/d.t27\",\"type\":9}]}");
+    const msg : []const u8 = jw_slice(b[0 .. 768], w);
+    assert(ws_watched_changes(msg, "file:///w/b.t27", d[0 .. 8]) == 6);
+    assert(d[0] == WS_WC_REREAD);
+    assert(d[1] == WS_WC_IGNORE_OPEN);
+    assert(d[2] == WS_WC_FORGET);
+    assert(d[3] == WS_WC_SKIP);
+    assert(d[4] == WS_WC_RELOAD_CONFIG);
+    assert(d[5] == WS_WC_BAD);
+    assert(ws_wc_count(d[0 .. 8], 6, WS_WC_REREAD) == 1);
+    assert(ws_watched_changes(msg, "file:///w/a.t27\x0afile:///w/c.t27", d[0 .. 8]) == 6);
+    assert(d[0] == WS_WC_IGNORE_OPEN);
+    assert(d[1] == WS_WC_REREAD);
+    assert(d[2] == WS_WC_IGNORE_OPEN);
+    assert(ws_wc_count(d[0 .. 8], 6, WS_WC_REREAD) == 1);
+}
+
+// Test-local stand-in for the document store: the text of one open file. A real caller applies
+// the same decision to documents.t27 (doc_replace for a re-read, nothing for an open file).
+fn t_store_apply(store: []u8, len: usize, dec: u8, disk: []const u8) -> usize {
+    if (dec != WS_WC_REREAD) { return len; }
+    return jw_str(store, 0, disk);
+}
+
+test ws_negative_control_open_document_text_is_not_overwritten {
+    var b : [256]u8 = undefined;
+    var d : [2]u8 = undefined;
+    var store : [64]u8 = undefined;
+    var len : usize = jw_str(store[0 .. 64], 0, "editor buffer");
+    const w : usize = tr_put_notification(b[0 .. 256], 0, "workspace/didChangeWatchedFiles", "{\"changes\":[{\"uri\":\"file:///w/a.t27\",\"type\":2}]}");
+    const msg : []const u8 = jw_slice(b[0 .. 256], w);
+    assert(ws_watched_changes(msg, "file:///w/a.t27", d[0 .. 2]) == 1);
+    assert(d[0] == WS_WC_IGNORE_OPEN);
+    len = t_store_apply(store[0 .. 64], len, d[0], "disk text");
+    assert(std.mem.eql(u8, store[0 .. len], "editor buffer"));
+    assert(ws_wc_count(d[0 .. 2], 1, WS_WC_REREAD) == 0);
+    assert(ws_watched_changes(msg, "", d[0 .. 2]) == 1);
+    assert(d[0] == WS_WC_REREAD);
+    len = t_store_apply(store[0 .. 64], len, d[0], "disk text");
+    assert(std.mem.eql(u8, store[0 .. len], "disk text"));
+}
+
+test ws_watched_changes_bad_input {
+    var b : [512]u8 = undefined;
+    var d : [4]u8 = undefined;
+    const n1 : usize = tr_put_notification(b[0 .. 512], 0, "workspace/didChangeWatchedFiles", "{\"changes\":5}");
+    assert(ws_watched_changes(jw_slice(b[0 .. 512], n1), "", d[0 .. 4]) == WS_E_BAD);
+    const n2 : usize = tr_put_notification(b[0 .. 512], 0, "workspace/didChangeWatchedFiles", "{}");
+    assert(ws_watched_changes(jw_slice(b[0 .. 512], n2), "", d[0 .. 4]) == WS_E_BAD);
+    const r : usize = tr_put_request(b[0 .. 512], 0, 1, "workspace/didChangeWatchedFiles", "{\"changes\":[]}");
+    assert(ws_watched_changes(jw_slice(b[0 .. 512], r), "", d[0 .. 4]) == WS_E_BAD);
+    const n3 : usize = tr_put_notification(b[0 .. 512], 0, "workspace/didChangeWatchedFiles", "{\"changes\":[{\"type\":2},{\"uri\":\"file:///w/x.t27\"},{\"uri\":\"file:///w/y.t27\",\"type\":1.5},{\"uri\":\"file:///w/z.t27\",\"type\":1}]}");
+    assert(ws_watched_changes(jw_slice(b[0 .. 512], n3), "", d[0 .. 4]) == 4);
+    assert(d[0] == WS_WC_BAD);
+    assert(d[1] == WS_WC_BAD);
+    assert(d[2] == WS_WC_BAD);
+    assert(d[3] == WS_WC_REREAD);
+    const n4 : usize = tr_put_notification(b[0 .. 512], 0, "workspace/didChangeWatchedFiles", "{\"changes\":[{\"uri\":\"file:///a.t27\",\"type\":1},{\"uri\":\"file:///b.t27\",\"type\":1}]}");
+    var one : [1]u8 = undefined;
+    assert(ws_watched_changes(jw_slice(b[0 .. 512], n4), "", one[0 .. 1]) == 2);
+}
+
+test ws_watch_registration_responses {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [768]u8 = undefined;
+    var m : [128]u8 = undefined;
+    assert(ws_build_watch_register(&s, b[0 .. 768], 0, false) != WS_FAIL);
+    const ok : usize = tr_put_result(m[0 .. 128], 0, "7300000", "null");
+    assert(ws_on_response(&s, jw_slice(m[0 .. 128], ok)) == WS_EV_WATCH_OK);
+    assert(s.w_state == WS_W_REGISTERED);
+    const again : usize = tr_put_result(m[0 .. 128], 0, "7300000", "null");
+    assert(ws_on_response(&s, jw_slice(m[0 .. 128], again)) == WS_EV_NONE);
+    var z : WorkspaceState = undefined;
+    workspace_reset(&z);
+    assert(ws_build_watch_register(&z, b[0 .. 768], 0, false) != WS_FAIL);
+    const bad : usize = tr_put_error(m[0 .. 128], 0, "7300000", -32601, "no");
+    assert(ws_on_response(&z, jw_slice(m[0 .. 128], bad)) == WS_EV_WATCH_FAIL);
+    assert(z.w_state == WS_W_FALLBACK);
+    assert(z.w_count == 0);
+}
+
+test ws_foreign_responses_are_ignored {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var m : [128]u8 = undefined;
+    const a : usize = tr_put_result(m[0 .. 128], 0, "5", "null");
+    assert(ws_on_response(&s, jw_slice(m[0 .. 128], a)) == WS_EV_NONE);
+    const b : usize = tr_put_result(m[0 .. 128], 0, "\"7300000\"", "null");
+    assert(ws_on_response(&s, jw_slice(m[0 .. 128], b)) == WS_EV_NONE);
+    const c : usize = tr_put_request(m[0 .. 128], 0, 7300000, "x/y", "");
+    assert(ws_on_response(&s, jw_slice(m[0 .. 128], c)) == WS_EV_NONE);
+    const d : usize = tr_put_result(m[0 .. 128], 0, "7300000", "null");
+    assert(ws_on_response(&s, jw_slice(m[0 .. 128], d)) == WS_EV_NONE);
+    assert(ws_on_response(&s, "not json") == WS_EV_NONE);
+    assert(s.w_state == WS_W_NONE);
+}
+
+test ws_watch_unregister_flow {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [768]u8 = undefined;
+    var m : [128]u8 = undefined;
+    assert(ws_build_watch_unregister(&s, b[0 .. 768], 5) == 5);
+    assert(ws_build_watch_register(&s, b[0 .. 768], 0, false) != WS_FAIL);
+    const ok : usize = tr_put_result(m[0 .. 128], 0, "7300000", "null");
+    assert(ws_on_response(&s, jw_slice(m[0 .. 128], ok)) == WS_EV_WATCH_OK);
+    const w : usize = ws_build_watch_unregister(&s, b[0 .. 768], 0);
+    assert(std.mem.eql(u8, jw_slice(b[0 .. 768], w), "{\"jsonrpc\":\"2.0\",\"id\":7400001,\"method\":\"client/unregisterCapability\",\"params\":{\"unregisterations\":[{\"id\":\"t27-ws-watch\",\"method\":\"workspace/didChangeWatchedFiles\"}]}}"));
+    assert(s.w_state == WS_W_UNREG);
+    const un : usize = tr_put_result(m[0 .. 128], 0, "7400001", "null");
+    assert(ws_on_response(&s, jw_slice(m[0 .. 128], un)) == WS_EV_UNWATCHED);
+    assert(s.w_state == WS_W_NONE);
+}
+
+test ws_watch_refresh_only_for_relative_registrations {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [1024]u8 = undefined;
+    var m : [128]u8 = undefined;
+    assert(ws_folder_add(&s, "file:///w/a", "a") == WS_ADD_OK);
+    assert(ws_build_watch_register(&s, b[0 .. 1024], 0, true) != WS_FAIL);
+    const ok : usize = tr_put_result(m[0 .. 128], 0, "7300000", "null");
+    assert(ws_on_response(&s, jw_slice(m[0 .. 128], ok)) == WS_EV_WATCH_OK);
+    assert(!ws_watch_needs_refresh(&s));
+    const c : usize = tr_put_notification(b[0 .. 1024], 0, "workspace/didChangeWorkspaceFolders", "{\"event\":{\"added\":[{\"uri\":\"file:///w/b\",\"name\":\"b\"}],\"removed\":[]}}");
+    assert(ws_folders_changed(&s, jw_slice(b[0 .. 1024], c)) == 1);
+    assert(ws_watch_needs_refresh(&s));
+    var z : WorkspaceState = undefined;
+    workspace_reset(&z);
+    assert(ws_folder_add(&z, "file:///w/a", "a") == WS_ADD_OK);
+    assert(ws_build_watch_register(&z, b[0 .. 1024], 0, false) != WS_FAIL);
+    assert(ws_on_response(&z, jw_slice(m[0 .. 128], ok)) == WS_EV_WATCH_OK);
+    z.folder_gen += 1;
+    assert(!ws_watch_needs_refresh(&z));
+}
+
+test ws_command_table_is_sound {
+    assert(ws_commands_valid());
+    assert(ws_command_find("t27.runTest") == 0);
+    assert(ws_command_find("t27.reloadConfig") == 6);
+    assert(ws_command_find("t27.nope") == -1);
+    assert(ws_command_find("") == -1);
+    assert(!ws_command_is_edit(0));
+    assert(ws_command_is_edit(ws_command_find("t27.fixAll")));
+    assert(!ws_command_is_edit(-1));
+    assert(!ws_command_is_edit(99));
+    assert(ws_schema_valid("uri:U,name:s"));
+    assert(ws_schema_valid("uri:U,target:s?"));
+    assert(ws_schema_valid(""));
+    assert(!ws_schema_valid("uri:X"));
+    assert(!ws_schema_valid("uri"));
+    assert(!ws_schema_valid(":U"));
+    assert(!ws_schema_valid("uri:U??"));
+    assert(ws_schema_count("uri:U,name:s") == 2);
+    assert(ws_schema_count("") == 0);
+    assert(std.mem.eql(u8, ws_schema_item("uri:U,name:s", 1), "name:s"));
+    assert(std.mem.eql(u8, ws_item_name("name:s?"), "name"));
+    assert(ws_item_type("name:s?") == 115);
+    assert(ws_item_optional("name:s?"));
+    assert(!ws_item_optional("name:s"));
+}
+
+test ws_server_caps_list_every_command {
+    var b : [768]u8 = undefined;
+    var w : usize = jw_byte(b[0 .. 768], 0, 123);
+    w = ws_put_server_caps(b[0 .. 768], w, t_caps_all());
+    w = jw_byte(b[0 .. 768], w, 125);
+    assert(t_jok(b[0 .. 768], w));
+    assert(t_has(b[0 .. 768], w, "\"executeCommandProvider\":{\"commands\":[\"t27.runTest\",\"t27.runAll\",\"t27.showReferences\",\"t27.showGenerated\",\"t27.fixAll\",\"t27.organizeUses\",\"t27.reloadConfig\"]}"));
+    assert(t_has(b[0 .. 768], w, "\"workspaceFolders\":{\"supported\":true,\"changeNotifications\":true}"));
+    var n : usize = 0;
+    var i : usize = 0;
+    while (i < WS_COMMAND_COUNT) {
+        if (t_has(b[0 .. 768], w, WS_COMMANDS[i].cmd_id)) { n += 1; }
+        i += 1;
+    }
+    assert(n == WS_COMMAND_COUNT);
+    const v : usize = ws_put_server_caps(b[0 .. 768], 0, t_caps_none());
+    assert(!t_has(b[0 .. 768], v, "workspaceFolders"));
+    assert(ws_put_server_caps(b[0 .. 20], 0, t_caps_none()) == WS_FAIL);
+}
+
+test ws_server_caps_go_into_the_lifecycle_initialize_result {
+    var frag : [768]u8 = undefined;
+    const fw : usize = ws_put_server_caps(frag[0 .. 768], 0, t_caps_all());
+    var out : [2048]u8 = undefined;
+    const w : usize = build_initialize_result(out[0 .. 2048], 0, t_caps_all(), 0, server_info("t27", "0.1", jw_slice(frag[0 .. 768], fw), ""));
+    assert(t_jok(out[0 .. 2048], w));
+    assert(t_has(out[0 .. 2048], w, "\"executeCommandProvider\":{\"commands\":[\"t27.runTest\""));
+    assert(t_has(out[0 .. 2048], w, "\"serverInfo\":{\"name\":\"t27\""));
+}
+
+test ws_exec_check_accepts_valid_calls {
+    var b : [512]u8 = undefined;
+    const w : usize = tr_put_request(b[0 .. 512], 0, 9, "workspace/executeCommand", "{\"command\":\"t27.runTest\",\"arguments\":[\"file:///w/a.t27\",\"t1\"]}");
+    const ex : WsExec = ws_exec_check(jw_slice(b[0 .. 512], w));
+    assert(ex.code == 0);
+    assert(ex.cmd == 0);
+    assert(ex.why == WS_WHY_NONE);
+    const v : usize = tr_put_request(b[0 .. 512], 0, 9, "workspace/executeCommand", "{\"command\":\"t27.runTest\",\"arguments\":[\"file:///w/a.t27\",\"t1\",\"extra\",7]}");
+    assert(ws_exec_check(jw_slice(b[0 .. 512], v)).code == 0);
+    const u : usize = tr_put_request(b[0 .. 512], 0, 9, "workspace/executeCommand", "{\"command\":\"t27.reloadConfig\"}");
+    assert(ws_exec_check(jw_slice(b[0 .. 512], u)).code == 0);
+}
+
+test ws_exec_unknown_command_is_method_not_found {
+    var b : [512]u8 = undefined;
+    var o : [512]u8 = undefined;
+    const w : usize = tr_put_request(b[0 .. 512], 0, 9, "workspace/executeCommand", "{\"command\":\"t27.nope\",\"arguments\":[]}");
+    const msg : []const u8 = jw_slice(b[0 .. 512], w);
+    const ex : WsExec = ws_exec_check(msg);
+    assert(ex.code == -32601);
+    assert(ex.cmd == -1);
+    assert(ex.why == WS_WHY_UNKNOWN);
+    const e : usize = ws_put_exec_error(o[0 .. 512], 0, msg, ex);
+    assert(t_jok(o[0 .. 512], e));
+    assert(t_has(o[0 .. 512], e, "\"id\":9,"));
+    assert(t_has(o[0 .. 512], e, "\"code\":-32601"));
+    assert(t_has(o[0 .. 512], e, "unknown command t27.nope"));
+}
+
+test ws_exec_bad_argument_type_names_the_argument {
+    var b : [512]u8 = undefined;
+    var o : [512]u8 = undefined;
+    const w : usize = tr_put_request(b[0 .. 512], 0, 9, "workspace/executeCommand", "{\"command\":\"t27.runTest\",\"arguments\":[\"file:///w/a.t27\",5]}");
+    const msg : []const u8 = jw_slice(b[0 .. 512], w);
+    const ex : WsExec = ws_exec_check(msg);
+    assert(ex.code == -32602);
+    assert(ex.cmd == 0);
+    assert(ex.arg == 1);
+    assert(ex.why == WS_WHY_TYPE);
+    const e : usize = ws_put_exec_error(o[0 .. 512], 0, msg, ex);
+    assert(t_jok(o[0 .. 512], e));
+    assert(t_has(o[0 .. 512], e, "\"code\":-32602"));
+    assert(t_has(o[0 .. 512], e, "argument 'name' of t27.runTest must be a string"));
+    assert(t_has(o[0 .. 512], e, "\"id\":9,"));
+}
+
+test ws_exec_missing_argument_is_named {
+    var b : [512]u8 = undefined;
+    var o : [512]u8 = undefined;
+    const w : usize = tr_put_request(b[0 .. 512], 0, 7, "workspace/executeCommand","{\"command\":\"t27.runTest\",\"arguments\":[\"file:///w/a.t27\"]}");
+    const msg : []const u8 = jw_slice(b[0 .. 512], w);
+    const ex : WsExec = ws_exec_check(msg);
+    assert(ex.code == -32602);
+    assert(ex.arg == 1);
+    assert(ex.why == WS_WHY_MISSING);
+    const e : usize = ws_put_exec_error(o[0 .. 512], 0, msg, ex);
+    assert(t_has(o[0 .. 512], e, "argument 'name' of t27.runTest is required"));
+}
+
+test ws_exec_uri_and_number_arguments {
+    var b : [512]u8 = undefined;
+    const a : usize = tr_put_request(b[0 .. 512], 0, 1, "workspace/executeCommand", "{\"command\":\"t27.runTest\",\"arguments\":[\"not a uri\",\"t1\"]}");
+    const ea : WsExec = ws_exec_check(jw_slice(b[0 .. 512], a));
+    assert(ea.code == -32602);
+    assert(ea.arg == 0);
+    const ok : usize = tr_put_request(b[0 .. 512], 0, 1, "workspace/executeCommand", "{\"command\":\"t27.showReferences\",\"arguments\":[\"file:///w/a.t27\",3,4]}");
+    assert(ws_exec_check(jw_slice(b[0 .. 512], ok)).code == 0);
+    const neg : usize = tr_put_request(b[0 .. 512], 0, 1, "workspace/executeCommand", "{\"command\":\"t27.showReferences\",\"arguments\":[\"file:///w/a.t27\",-1,4]}");
+    assert(ws_exec_check(jw_slice(b[0 .. 512], neg)).arg == 1);
+    const frac : usize = tr_put_request(b[0 .. 512], 0, 1, "workspace/executeCommand", "{\"command\":\"t27.showReferences\",\"arguments\":[\"file:///w/a.t27\",3,1.5]}");
+    assert(ws_exec_check(jw_slice(b[0 .. 512], frac)).arg == 2);
+    const exp : usize = tr_put_request(b[0 .. 512], 0, 1, "workspace/executeCommand", "{\"command\":\"t27.showReferences\",\"arguments\":[\"file:///w/a.t27\",1e2,4]}");
+    assert(ws_exec_check(jw_slice(b[0 .. 512], exp)).arg == 1);
+    const few : usize = tr_put_request(b[0 .. 512], 0, 1, "workspace/executeCommand", "{\"command\":\"t27.showReferences\",\"arguments\":[\"file:///w/a.t27\",3]}");
+    const ef : WsExec = ws_exec_check(jw_slice(b[0 .. 512], few));
+    assert(ef.arg == 2);
+    assert(ef.why == WS_WHY_MISSING);
+}
+
+test ws_exec_optional_arguments {
+    var b : [512]u8 = undefined;
+    const a : usize = tr_put_request(b[0 .. 512], 0, 1, "workspace/executeCommand", "{\"command\":\"t27.showGenerated\",\"arguments\":[\"file:///w/a.t27\"]}");
+    assert(ws_exec_check(jw_slice(b[0 .. 512], a)).code == 0);
+    const n : usize = tr_put_request(b[0 .. 512], 0, 1, "workspace/executeCommand", "{\"command\":\"t27.showGenerated\",\"arguments\":[\"file:///w/a.t27\",null]}");
+    assert(ws_exec_check(jw_slice(b[0 .. 512], n)).code == 0);
+    const t : usize = tr_put_request(b[0 .. 512], 0, 1, "workspace/executeCommand", "{\"command\":\"t27.showGenerated\",\"arguments\":[\"file:///w/a.t27\",\"verilog\"]}");
+    assert(ws_exec_check(jw_slice(b[0 .. 512], t)).code == 0);
+    const bad : usize = tr_put_request(b[0 .. 512], 0, 1, "workspace/executeCommand", "{\"command\":\"t27.showGenerated\",\"arguments\":[\"file:///w/a.t27\",5]}");
+    const eb : WsExec = ws_exec_check(jw_slice(b[0 .. 512], bad));
+    assert(eb.code == -32602);
+    assert(eb.arg == 1);
+}
+
+test ws_exec_malformed_params {
+    var b : [512]u8 = undefined;
+    var o : [512]u8 = undefined;
+    const a : usize = tr_put_request(b[0 .. 512], 0, 1, "workspace/executeCommand", "{\"command\":\"t27.runAll\",\"arguments\":\"x\"}");
+    const ea : WsExec = ws_exec_check(jw_slice(b[0 .. 512], a));
+    assert(ea.code == -32602);
+    assert(ea.why == WS_WHY_ARGS);
+    const ma : usize = jw_slice(b[0 .. 512], a).len;
+    const ra : usize = ws_put_exec_error(o[0 .. 512], 0, jw_slice(b[0 .. 512], a), ea);
+    assert(t_has(o[0 .. 512], ra, "arguments must be an array"));
+    assert(ma == a);
+    const c : usize = tr_put_request(b[0 .. 512], 0, 1, "workspace/executeCommand", "{}");
+    const ec : WsExec = ws_exec_check(jw_slice(b[0 .. 512], c));
+    assert(ec.code == -32602);
+    assert(ec.why == WS_WHY_COMMAND);
+    const d : usize = tr_put_request(b[0 .. 512], 0, 1, "workspace/executeCommand", "{\"command\":7}");
+    assert(ws_exec_check(jw_slice(b[0 .. 512], d)).why == WS_WHY_COMMAND);
+    const n : usize = tr_put_notification(b[0 .. 512], 0, "workspace/executeCommand", "{\"command\":\"t27.runAll\"}");
+    const en : WsExec = ws_exec_check(jw_slice(b[0 .. 512], n));
+    assert(en.code == -32600);
+    assert(en.why == WS_WHY_REQUEST);
+}
+
+test ws_apply_edit_request_and_applied_report {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [768]u8 = undefined;
+    var m : [128]u8 = undefined;
+    const edit : []const u8 = "{\"changes\":{\"file:///w/a.t27\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":1}},\"newText\":\"x\"}]}}";
+    const w : usize = ws_build_apply_edit(&s, b[0 .. 768], 0, t_caps_all(), "9", "Fix all", edit);
+    assert(t_jok(b[0 .. 768], w));
+    assert(t_has(b[0 .. 768], w, "{\"jsonrpc\":\"2.0\",\"id\":7500000,\"method\":\"workspace/applyEdit\",\"params\":{\"label\":\"Fix all\",\"edit\":{\"changes\""));
+    assert(ws_apply_state(&s, 0) == WS_AP_PENDING);
+    assert(ws_put_apply_report(&s, 0, b[0 .. 768], 0) == WS_FAIL);
+    const r : usize = tr_put_result(m[0 .. 128], 0, "7500000", "{\"applied\":true}");
+    assert(ws_on_response(&s, jw_slice(m[0 .. 128], r)) == WS_EV_APPLY);
+    assert(s.last_slot == 0);
+    assert(ws_apply_state(&s, 0) == WS_AP_APPLIED);
+    const rep : usize = ws_put_apply_report(&s, 0, b[0 .. 768], 0);
+    assert(std.mem.eql(u8, jw_slice(b[0 .. 768], rep), "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"applied\":true}}"));
+    assert(ws_apply_state(&s, 0) == WS_AP_FREE);
+}
+
+test ws_apply_edit_refused_by_the_client {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [768]u8 = undefined;
+    var m : [256]u8 = undefined;
+    assert(ws_build_apply_edit(&s, b[0 .. 768], 0, t_caps_all(), "\"abc\"", "Organize", "{\"changes\":{}}") != WS_FAIL);
+    const r : usize = tr_put_result(m[0 .. 256], 0, "7500000", "{\"applied\":false,\"failureReason\":\"read-only\",\"failedChange\":2}");
+    assert(ws_on_response(&s, jw_slice(m[0 .. 256], r)) == WS_EV_APPLY);
+    assert(ws_apply_state(&s, 0) == WS_AP_REFUSED);
+    const rep : usize = ws_put_apply_report(&s, 0, b[0 .. 768], 0);
+    assert(std.mem.eql(u8, jw_slice(b[0 .. 768], rep), "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"result\":{\"applied\":false,\"failureReason\":\"read-only\",\"failedChange\":2}}"));
+    assert(t_jok(b[0 .. 768], rep));
+}
+
+test ws_apply_edit_error_response_and_malformed_answer {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [768]u8 = undefined;
+    var m : [256]u8 = undefined;
+    assert(ws_build_apply_edit(&s, b[0 .. 768], 0, t_caps_all(), "4", "A", "{}") != WS_FAIL);
+    assert(ws_build_apply_edit(&s, b[0 .. 768], 0, t_caps_all(), "5", "B", "{}") != WS_FAIL);
+    const e : usize = tr_put_error(m[0 .. 256], 0, "7500000", -32603, "boom");
+    assert(ws_on_response(&s, jw_slice(m[0 .. 256], e)) == WS_EV_APPLY);
+    assert(ws_apply_state(&s, 0) == WS_AP_FAILED);
+    const rep : usize = ws_put_apply_report(&s, 0, b[0 .. 768], 0);
+    assert(std.mem.eql(u8, jw_slice(b[0 .. 768], rep), "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"applied\":false,\"failureReason\":\"boom\"}}"));
+    const m2 : usize = tr_put_result(m[0 .. 256], 0, "7501001", "{}");
+    assert(ws_on_response(&s, jw_slice(m[0 .. 256], m2)) == WS_EV_APPLY);
+    assert(ws_apply_state(&s, 1) == WS_AP_REFUSED);
+    const rep2 : usize = ws_put_apply_report(&s, 1, b[0 .. 768], 0);
+    assert(t_has(b[0 .. 768], rep2, "\"applied\":false,\"failureReason\":\"malformed applyEdit response\""));
+    assert(t_has(b[0 .. 768], rep2, "\"id\":5,"));
+}
+
+test ws_apply_edit_refusals_and_four_slot_limit {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var b : [768]u8 = undefined;
+    var m : [128]u8 = undefined;
+    assert(ws_build_apply_edit(&s, b[0 .. 768], 0, t_caps_none(), "1", "x", "{}") == WS_FAIL);
+    assert(!ws_can_apply(t_caps_none()));
+    assert(ws_can_apply(t_caps_all()));
+    assert(ws_build_apply_edit(&s, b[0 .. 768], 0, t_caps_all(), "1", "x", "{bad") == WS_FAIL);
+    assert(ws_build_apply_edit(&s, b[0 .. 768], 0, t_caps_all(), "1", "x", "[]") == WS_FAIL);
+    assert(ws_build_apply_edit(&s, b[0 .. 768], 0, t_caps_all(), "abc", "x", "{}") == WS_FAIL);
+    assert(s.seq == 0);
+    const w0 : usize = ws_build_apply_edit(&s, b[0 .. 768], 0, t_caps_all(), "1", "x", "{}");
+    assert(t_has(b[0 .. 768], w0, "\"id\":7500000,"));
+    const w1 : usize = ws_build_apply_edit(&s, b[0 .. 768], 0, t_caps_all(), "2", "x", "{}");
+    assert(t_has(b[0 .. 768], w1, "\"id\":7501001,"));
+    const w2 : usize = ws_build_apply_edit(&s, b[0 .. 768], 0, t_caps_all(), "3", "x", "{}");
+    assert(t_has(b[0 .. 768], w2, "\"id\":7502002,"));
+    const w3 : usize = ws_build_apply_edit(&s, b[0 .. 768], 0, t_caps_all(), "4", "x", "{}");
+    assert(t_has(b[0 .. 768], w3, "\"id\":7503003,"));
+    assert(ws_build_apply_edit(&s, b[0 .. 768], 0, t_caps_all(), "5", "x", "{}") == WS_FAIL);
+    const r : usize = tr_put_result(m[0 .. 128], 0, "7501001", "{\"applied\":true}");
+    assert(ws_on_response(&s, jw_slice(m[0 .. 128], r)) == WS_EV_APPLY);
+    assert(s.last_slot == 1);
+    assert(ws_put_apply_report(&s, 1, b[0 .. 768], 0) != WS_FAIL);
+    const w4 : usize = ws_build_apply_edit(&s, b[0 .. 768], 0, t_caps_all(), "6", "x", "{}");
+    assert(t_has(b[0 .. 768], w4, "\"id\":7501004,"));
+    ws_apply_release(&s, 0);
+    assert(ws_apply_state(&s, 0) == WS_AP_FREE);
+    assert(ws_apply_state(&s, 9) == WS_AP_FREE);
+}
+
+test ws_apply_edit_answer_for_a_free_slot_is_ignored {
+    var s : WorkspaceState = undefined;
+    workspace_reset(&s);
+    var m : [128]u8 = undefined;
+    const r : usize = tr_put_result(m[0 .. 128], 0, "7502002", "{\"applied\":true}");
+    assert(ws_on_response(&s, jw_slice(m[0 .. 128], r)) == WS_EV_NONE);
+    assert(ws_apply_state(&s, 2) == WS_AP_FREE);
+    var o : [32]u8 = undefined;
+    assert(ws_put_apply_report(&s, 2, o[0 .. 32], 0) == WS_FAIL);
+    assert(ws_put_apply_report(&s, 7, o[0 .. 32], 0) == WS_FAIL);
+}
+
+test ws_request_ids_round_trip {
+    assert(ws_id_make(5, 3, 1234) == 7503234);
+    assert(ws_id_kind(7503234) == 5);
+    assert(ws_id_slot(7503234) == 3);
+    assert(ws_id_make(1, 0, 0) == 7100000);
+    assert(ws_id_kind(ws_id_make(WS_RQ_REGISTER, 0, 1999)) == WS_RQ_REGISTER);
+    assert(ws_owns_id(7200000));
+    assert(!ws_owns_id(12));
+    assert(!ws_owns_id(6999999));
+    assert(!ws_owns_id(8000000));
+    assert(ws_id_kind(0 - 7500000) == 0);
+}
