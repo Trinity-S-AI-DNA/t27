@@ -1,0 +1,2460 @@
+// SPDX-License-Identifier: Apache-2.0
+; LspDiagnostics -- publishing diagnostics for the T27 language server (L08, epic #12209).
+; Turns the rows of an analysis Snapshot into the three wire shapes of the protocol: the push
+; notification textDocument/publishDiagnostics, the pull report of textDocument/diagnostic, and the
+; workspace report of workspace/diagnostic (previousResultIds, partial results), plus the
+; workspace/diagnostic/refresh request, result ids, debouncing and the version rules.
+; Every function is pure over caller-owned storage: rows live in a DiagRows the caller declares as a
+; local var, the debounce table is a DiagState, output goes to a caller buffer through the transport
+; writers (jw_ok says whether it all fitted). Nothing here owns a module-level var.
+; Rows are copied out of the Snapshot with their own message pool, so the writers never need the
+; Snapshot or the document text again.
+; Findings come from the compiler path unchanged (same code, same message). The hints the server adds
+; itself (unused import or item, unreachable code, deprecated use) carry source t27-ls, code 3001..3004
+; and are produced only for a client that advertises the matching DiagnosticTag.
+
+module LspDiagnostics;
+
+use lsp::analysis::Snapshot;
+use lsp::analysis::CancelToken;
+use lsp::analysis::cancel_token_init;
+use lsp::analysis::snapshot_build;
+use lsp::analysis::ingest_compiler_line;
+use lsp::analysis::snapshot_status;
+use lsp::analysis::snapshot_version;
+use lsp::analysis::snapshot_uri;
+use lsp::analysis::is_current;
+use lsp::analysis::source_name;
+use lsp::analysis::token_count;
+use lsp::analysis::token_kind;
+use lsp::analysis::token_text;
+use lsp::analysis::token_range;
+use lsp::analysis::token_match;
+use lsp::analysis::item_count;
+use lsp::analysis::item_kind;
+use lsp::analysis::item_flags;
+use lsp::analysis::item_depth;
+use lsp::analysis::item_parent;
+use lsp::analysis::item_name;
+use lsp::analysis::item_name_range;
+use lsp::analysis::use_count;
+use lsp::analysis::use_name;
+use lsp::analysis::use_range;
+use lsp::analysis::diag_count;
+use lsp::analysis::diag_dropped;
+use lsp::analysis::diag_code;
+use lsp::analysis::diag_lsp_severity;
+use lsp::analysis::diag_source_id;
+use lsp::analysis::diag_message;
+use lsp::analysis::diag_range;
+use lsp::analysis::diag_rule;
+use lsp::analysis::diag_has_related;
+use lsp::analysis::diag_related_range;
+use lsp::analysis::diag_related_message;
+use lsp::analysis::NONE;
+use lsp::analysis::COL_EOL;
+use lsp::analysis::ST_OK;
+use lsp::analysis::ST_CANCELLED;
+use lsp::analysis::ST_TRUNCATED;
+use lsp::analysis::K_IDENT;
+use lsp::analysis::K_KEYWORD;
+use lsp::analysis::K_COMMENT;
+use lsp::analysis::K_LBRACE;
+use lsp::analysis::K_RBRACE;
+use lsp::analysis::K_LPAREN;
+use lsp::analysis::K_RPAREN;
+use lsp::analysis::K_LBRACKET;
+use lsp::analysis::K_RBRACKET;
+use lsp::analysis::K_SEMI;
+use lsp::analysis::I_FN;
+use lsp::analysis::I_CONST;
+use lsp::analysis::I_VAR;
+use lsp::analysis::I_STRUCT;
+use lsp::analysis::I_ENUM;
+use lsp::analysis::IF_PUB;
+use lsp::analysis::SRC_LEX;
+use lsp::analysis::SRC_PARSE;
+use lsp::analysis::SRC_TYPE;
+use lsp::analysis::SRC_LINT;
+use lsp::analysis::SRC_COMPILER;
+use lsp::analysis::RULE_NO_TEST;
+use lsp::analysis::D_UNTERM_LITERAL;
+use lsp::analysis::D_UNTERM_COMMENT;
+use lsp::analysis::D_UNKNOWN_CHAR;
+use lsp::analysis::D_UNCLOSED;
+use lsp::analysis::D_MISMATCH;
+use lsp::analysis::D_STRAY_CLOSER;
+use lsp::analysis::D_DECL_IN_BLOCK;
+use lsp::analysis::D_NO_BODY;
+use lsp::analysis::D_STRAY_SEMI;
+use lsp::analysis::D_DANGLING_PUB;
+use lsp::analysis::D_NO_MODULE;
+use lsp::analysis::D_USE_NO_SEMI;
+use lsp::analysis::D_TRUNCATED;
+use lsp::analysis::D_SEMI_IN_PARENS;
+use lsp::analysis::D_COMPILER;
+use lsp::analysis::D_TYPE;
+use lsp::analysis::D_LINT;
+use lsp::schema::Range;
+use lsp::schema::range_create;
+use lsp::transport::jw_byte;
+use lsp::transport::jw_str;
+use lsp::transport::jw_string;
+use lsp::transport::jw_uint;
+use lsp::transport::jw_int;
+use lsp::transport::jw_null;
+use lsp::transport::jw_ok;
+use lsp::transport::jw_slice;
+use lsp::transport::tr_id_raw;
+use lsp::transport::tr_param;
+use lsp::transport::tr_str_is;
+use lsp::transport::tr_put_request;
+use lsp::transport::tr_json_ok;
+use lsp::transport::TR_SERVER_CANCELLED;
+use lsp::transport::tr_code_text;
+use widgets::json_scan::NO_SPAN;
+use widgets::json_scan::J_OBJECT;
+use widgets::json_scan::J_ARRAY;
+use widgets::json_scan::J_STRING;
+use widgets::json_scan::J_NUMBER;
+use widgets::json_scan::root;
+use widgets::json_scan::kind;
+use widgets::json_scan::obj_get;
+use widgets::json_scan::arr_len;
+use widgets::json_scan::arr_at;
+use widgets::json_scan::is_true;
+use widgets::json_scan::is_null;
+use widgets::json_scan::num_i64;
+use widgets::json_scan::span_lo;
+use widgets::json_scan::span_hi;
+
+// ============================================================================
+// Constants
+// ============================================================================
+
+/// Rows one DiagRows holds: the 256 of a Snapshot plus the hints this module adds.
+pub const DGN_MAX : u32 = 320;
+/// Bytes of message text one DiagRows holds (the Snapshot pool is 16384, the related texts and the
+/// hints come on top).
+pub const DGN_POOL : u32 = 24576;
+/// Documents the debounce table tracks at once.
+pub const DGN_SLOTS : u32 = 64;
+
+/// What a client advertises for one surface (bits of DiagCaps.push and DiagCaps.pull).
+pub const DGN_CB_RELATED : u32 = 1;
+pub const DGN_CB_TAG_UNNEC : u32 = 2;
+pub const DGN_CB_TAG_DEPR : u32 = 4;
+pub const DGN_CB_CODE_DESC : u32 = 8;
+pub const DGN_CB_DATA : u32 = 16;
+pub const DGN_CB_VERSION : u32 = 32;
+pub const DGN_CB_MARKUP : u32 = 64;
+pub const DGN_CB_ALL : u32 = 127;
+
+/// DiagnosticTag values of the protocol.
+pub const DGN_TAG_UNNEC : u8 = 1;
+pub const DGN_TAG_DEPR : u8 = 2;
+
+/// Hints the server derives itself. Source id 6 is not in the analysis table.
+pub const DGN_C_UNUSED_USE : u32 = 3001;
+pub const DGN_C_UNUSED_ITEM : u32 = 3002;
+pub const DGN_C_UNREACHABLE : u32 = 3003;
+pub const DGN_C_DEPRECATED : u32 = 3004;
+pub const DGN_SRC_DERIVED : u8 = 6;
+
+/// Outcome of dgn_collect and dgn_pull_status.
+pub const DGN_OK : u32 = 0;
+pub const DGN_NOT_READY : u32 = 1;
+pub const DGN_RETRIGGER : u32 = 2;
+
+/// Verdict of dgn_decide.
+pub const DGN_PUBLISH : u32 = 0;
+pub const DGN_WAIT : u32 = 1;
+pub const DGN_STALE : u32 = 2;
+
+/// Quiet time after the last edit before a push goes out, in milliseconds.
+pub const DGN_DEBOUNCE_MS : u32 = 150;
+
+/// Where a rule page is meant to live; the slug of dgn_slug is appended.
+pub const DGN_HREF : []const u8 = "https://t27.ai/diagnostics/";
+/// DiagnosticOptions.identifier of the pull provider.
+pub const DGN_IDENTIFIER : []const u8 = "t27";
+
+// ============================================================================
+// Client capabilities
+// ============================================================================
+
+/// What the client said at initialize. push and pull are bit sets (DGN_CB_*) for
+/// textDocument.publishDiagnostics and textDocument.diagnostic; markup is read per surface.
+pub const DiagCaps = struct {
+    push : u32,
+    pull : u32,
+    has_push : bool,
+    has_pull : bool,
+    related_docs : bool,
+    refresh : bool,
+};
+
+pub fn dgn_caps_none() -> DiagCaps {
+    return DiagCaps{ .push = 0, .pull = 0, .has_push = false, .has_pull = false, .related_docs = false, .refresh = false };
+}
+
+fn dgn_flag(msg: []const u8, sp: i64, key: []const u8) -> bool {
+    return is_true(msg, obj_get(msg, sp, key));
+}
+
+/// The bits of one capability object (publishDiagnostics or diagnostic). Anything that is not the
+/// documented shape gives no bit.
+pub fn dgn_bits_of(msg: []const u8, sp: i64) -> u32 {
+    if (kind(msg, sp) != J_OBJECT) { return 0; }
+    var b : u32 = 0;
+    if (dgn_flag(msg, sp, "relatedInformation")) { b = b | DGN_CB_RELATED; }
+    if (dgn_flag(msg, sp, "codeDescriptionSupport")) { b = b | DGN_CB_CODE_DESC; }
+    if (dgn_flag(msg, sp, "dataSupport")) { b = b | DGN_CB_DATA; }
+    if (dgn_flag(msg, sp, "versionSupport")) { b = b | DGN_CB_VERSION; }
+    if (dgn_flag(msg, sp, "markupMessageSupport")) { b = b | DGN_CB_MARKUP; }
+    const vs : i64 = obj_get(msg, obj_get(msg, sp, "tagSupport"), "valueSet");
+    const n : u32 = arr_len(msg, vs);
+    var i : u32 = 0;
+    while (i < n) {
+        const el : i64 = arr_at(msg, vs, i);
+        if (kind(msg, el) == J_NUMBER) {
+            const v : i64 = num_i64(msg, el);
+            if (v == 1) { b = b | DGN_CB_TAG_UNNEC; }
+            if (v == 2) { b = b | DGN_CB_TAG_DEPR; }
+        }
+        i += 1;
+    }
+    return b;
+}
+
+/// Capabilities from the `capabilities` object (a span of msg).
+pub fn dgn_caps_from_caps(msg: []const u8, cap_sp: i64) -> DiagCaps {
+    const td : i64 = obj_get(msg, cap_sp, "textDocument");
+    const push_sp : i64 = obj_get(msg, td, "publishDiagnostics");
+    const pull_sp : i64 = obj_get(msg, td, "diagnostic");
+    const wd : i64 = obj_get(msg, obj_get(msg, cap_sp, "workspace"), "diagnostics");
+    return DiagCaps{
+        .push = dgn_bits_of(msg, push_sp),
+        .pull = dgn_bits_of(msg, pull_sp),
+        .has_push = kind(msg, push_sp) == J_OBJECT,
+        .has_pull = kind(msg, pull_sp) == J_OBJECT,
+        .related_docs = dgn_flag(msg, pull_sp, "relatedDocumentSupport"),
+        .refresh = dgn_flag(msg, wd, "refreshSupport"),
+    };
+}
+
+/// Capabilities from a whole initialize request.
+pub fn dgn_caps_from_msg(msg: []const u8) -> DiagCaps {
+    return dgn_caps_from_caps(msg, tr_param(msg, "capabilities"));
+}
+
+// ============================================================================
+// Rows
+// ============================================================================
+
+/// The diagnostics of one document in wire form: copies of what the Snapshot holds (severity already
+/// in wire numbering) and of the hints added here, with their own message pool.
+pub const DiagRows = struct {
+    n : u32,
+    dropped : u32,
+    pool_len : u32,
+    version : i64,
+    uri_id : u32,
+    code : [DGN_MAX]u32,
+    sev : [DGN_MAX]u8,
+    src : [DGN_MAX]u8,
+    tags : [DGN_MAX]u8,
+    sl : [DGN_MAX]u32,
+    sc : [DGN_MAX]u32,
+    el : [DGN_MAX]u32,
+    ec : [DGN_MAX]u32,
+    hrel : [DGN_MAX]u8,
+    rsl : [DGN_MAX]u32,
+    rsc : [DGN_MAX]u32,
+    rel : [DGN_MAX]u32,
+    rec : [DGN_MAX]u32,
+    rule : [DGN_MAX]u32,
+    moff : [DGN_MAX]u32,
+    mlen : [DGN_MAX]u32,
+    roff : [DGN_MAX]u32,
+    rlen : [DGN_MAX]u32,
+    pool : [DGN_POOL]u8,
+};
+
+pub fn dgn_rows_init(r: *DiagRows, uri_id: u32, version: i64) -> void {
+    r.n = 0;
+    r.dropped = 0;
+    r.pool_len = 0;
+    r.version = version;
+    r.uri_id = uri_id;
+}
+
+/// Message text of row i.
+pub fn dgn_msg(r: *const DiagRows, i: u32) -> []const u8 {
+    return r.pool[r.moff[i] .. r.moff[i] + r.mlen[i]];
+}
+
+/// Text of the related entry of row i (empty when the row has none).
+pub fn dgn_rmsg(r: *const DiagRows, i: u32) -> []const u8 {
+    return r.pool[r.roff[i] .. r.roff[i] + r.rlen[i]];
+}
+
+fn dgn_pool_put(r: *DiagRows, str: []const u8) -> void {
+    var i : usize = 0;
+    var w : u32 = r.pool_len;
+    while (i < str.len) {
+        r.pool[w] = str[i];
+        w += 1;
+        i += 1;
+    }
+    r.pool_len = w;
+}
+
+/// Push a row without a related entry. The caller has checked that there is room.
+fn dgn_row_set(r: *DiagRows, code: u32, sev: u32, src: u8, rg: Range, rule: u32, moff: u32, mlen: u32) -> void {
+    const i : u32 = r.n;
+    r.code[i] = code;
+    r.sev[i] = @as(u8, @intCast(sev));
+    r.src[i] = src;
+    r.tags[i] = 0;
+    r.sl[i] = @as(u32, @intCast(rg.start.line));
+    r.sc[i] = @as(u32, @intCast(rg.start.character));
+    r.el[i] = @as(u32, @intCast(rg.end.line));
+    r.ec[i] = @as(u32, @intCast(rg.end.character));
+    r.hrel[i] = 0;
+    r.rsl[i] = 0;
+    r.rsc[i] = 0;
+    r.rel[i] = 0;
+    r.rec[i] = 0;
+    r.rule[i] = rule;
+    r.moff[i] = moff;
+    r.mlen[i] = mlen;
+    r.roff[i] = moff;
+    r.rlen[i] = 0;
+    r.n = i + 1;
+}
+
+/// Attach the related entry (range and text already in the pool) to the row pushed last.
+fn dgn_row_related(r: *DiagRows, rrg: Range, roff: u32, rlen: u32) -> void {
+    const i : u32 = r.n - 1;
+    r.hrel[i] = 1;
+    r.rsl[i] = @as(u32, @intCast(rrg.start.line));
+    r.rsc[i] = @as(u32, @intCast(rrg.start.character));
+    r.rel[i] = @as(u32, @intCast(rrg.end.line));
+    r.rec[i] = @as(u32, @intCast(rrg.end.character));
+    r.roff[i] = roff;
+    r.rlen[i] = rlen;
+}
+
+/// Copy row k of the Snapshot (document order) into the rows.
+fn dgn_take(r: *DiagRows, s: *const Snapshot, text: []const u8, k: u32) -> void {
+    const msg : []const u8 = diag_message(s, k);
+    const has : bool = diag_has_related(s, k);
+    var rmsg : []const u8 = "";
+    var rrg : Range = diag_range(s, k);
+    if (has) {
+        rmsg = diag_related_message(s, k);
+        rrg = diag_related_range(s, text, k);
+    }
+    const ml : u32 = (msg.len as u32);
+    const rl : u32 = (rmsg.len as u32);
+    if (r.n >= DGN_MAX or r.pool_len + ml + rl > DGN_POOL) {
+        r.dropped += 1;
+        return;
+    }
+    const mo : u32 = r.pool_len;
+    dgn_pool_put(r, msg);
+    const ro : u32 = r.pool_len;
+    dgn_pool_put(r, rmsg);
+    dgn_row_set(r, diag_code(s, k), diag_lsp_severity(s, k), diag_source_id(s, k), diag_range(s, k), diag_rule(s, k), mo, ml);
+    if (has) { dgn_row_related(r, rrg, ro, rl); }
+}
+
+/// A hint of the server: wire severity 4, source t27-ls, message pre + name + suf.
+fn dgn_add_hint(r: *DiagRows, code: u32, tags: u8, rg: Range, pre: []const u8, name: []const u8, suf: []const u8) -> void {
+    const need : u32 = (pre.len as u32) + (name.len as u32) + (suf.len as u32);
+    if (r.n >= DGN_MAX or r.pool_len + need > DGN_POOL) {
+        r.dropped += 1;
+        return;
+    }
+    const o : u32 = r.pool_len;
+    dgn_pool_put(r, pre);
+    dgn_pool_put(r, name);
+    dgn_pool_put(r, suf);
+    dgn_row_set(r, code, 4, DGN_SRC_DERIVED, rg, 0, o, need);
+    r.tags[r.n - 1] = tags;
+}
+
+/// Source name of a row as it goes on the wire: the compiler path (type check, lint, compiler) is one
+/// source, t27c; the structural rows keep their analysis names; derived hints are t27-ls.
+pub fn dgn_source_text(src: u8) -> []const u8 {
+    if (src == DGN_SRC_DERIVED) { return "t27-ls"; }
+    if (src == SRC_TYPE or src == SRC_LINT or src == SRC_COMPILER) { return "t27c"; }
+    return source_name(src);
+}
+
+/// Last path segment of the rule page of a code ("" when the code has no page).
+pub fn dgn_slug(code: u32, rule: u32) -> []const u8 {
+    if (code == D_UNTERM_LITERAL) { return "unterminated-literal"; }
+    if (code == D_UNTERM_COMMENT) { return "unterminated-comment"; }
+    if (code == D_UNKNOWN_CHAR) { return "unknown-char"; }
+    if (code == D_UNCLOSED) { return "unclosed"; }
+    if (code == D_MISMATCH) { return "mismatch"; }
+    if (code == D_STRAY_CLOSER) { return "stray-closer"; }
+    if (code == D_DECL_IN_BLOCK) { return "decl-in-block"; }
+    if (code == D_NO_BODY) { return "fn-without-body"; }
+    if (code == D_STRAY_SEMI) { return "stray-semicolon"; }
+    if (code == D_DANGLING_PUB) { return "dangling-pub"; }
+    if (code == D_NO_MODULE) { return "no-module"; }
+    if (code == D_USE_NO_SEMI) { return "use-without-semicolon"; }
+    if (code == D_TRUNCATED) { return "truncated"; }
+    if (code == D_SEMI_IN_PARENS) { return "semicolon-in-parens"; }
+    if (code == D_COMPILER) { return "compiler-error"; }
+    if (code == D_TYPE) { return "type-error"; }
+    if (code == D_LINT and rule == RULE_NO_TEST) { return "lint-no-test"; }
+    if (code == D_LINT) { return "lint"; }
+    if (code == DGN_C_UNUSED_USE) { return "unused-import"; }
+    if (code == DGN_C_UNUSED_ITEM) { return "unused-item"; }
+    if (code == DGN_C_UNREACHABLE) { return "unreachable-code"; }
+    if (code == DGN_C_DEPRECATED) { return "deprecated-use"; }
+    return "";
+}
+
+/// What a code action can do for a row ("" when the server knows no fix). The word goes into the
+/// `data` member; the code action module reads it back.
+pub fn dgn_fix_slug(code: u32, rule: u32) -> []const u8 {
+    if (code == D_USE_NO_SEMI) { return "add-semicolon"; }
+    if (code == D_STRAY_SEMI) { return "remove-semicolon"; }
+    if (code == D_NO_MODULE) { return "add-module"; }
+    if (code == D_DANGLING_PUB) { return "remove-pub"; }
+    if (code == D_UNCLOSED) { return "close-bracket"; }
+    if (code == D_LINT and rule == RULE_NO_TEST) { return "add-test"; }
+    if (code == DGN_C_UNUSED_USE) { return "remove-use"; }
+    return "";
+}
+
+// ---- hints derived from the token stream ----
+
+fn dgn_tok_eq(s: *const Snapshot, text: []const u8, i: u32, lit: []const u8) -> bool {
+    return std.mem.eql(u8, token_text(s, text, i), lit);
+}
+
+/// Does hay contain needle?
+pub fn dgn_contains(hay: []const u8, needle: []const u8) -> bool {
+    if (needle.len > hay.len) { return false; }
+    var i : usize = 0;
+    while (i + needle.len <= hay.len) {
+        var j : usize = 0;
+        while (j < needle.len and hay[i + j] == needle[j]) {
+            j += 1;
+        }
+        if (j == needle.len) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+/// Is there an identifier token with this text outside the token interval [skip_lo, skip_hi]?
+fn dgn_ident_used(s: *const Snapshot, text: []const u8, name: []const u8, skip_lo: u32, skip_hi: u32) -> bool {
+    const n : u32 = token_count(s);
+    var i : u32 = 0;
+    while (i < n) {
+        if (token_kind(s, i) == K_IDENT and (i < skip_lo or i > skip_hi)) {
+            if (dgn_tok_eq(s, text, i, name)) { return true; }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn dgn_is_open(k: u8) -> bool {
+    return k == K_LBRACE or k == K_LPAREN or k == K_LBRACKET;
+}
+
+fn dgn_is_close(k: u8) -> bool {
+    return k == K_RBRACE or k == K_RPAREN or k == K_RBRACKET;
+}
+
+/// Previous token that is not a comment, NONE at the start.
+fn dgn_prev_sig(s: *const Snapshot, i: u32) -> u32 {
+    var j : u32 = i;
+    while (j > 0) {
+        j -= 1;
+        if (token_kind(s, j) != K_COMMENT) { return j; }
+    }
+    return NONE;
+}
+
+/// Next token that is not a comment, NONE at the end.
+fn dgn_next_sig(s: *const Snapshot, i: u32) -> u32 {
+    const n : u32 = token_count(s);
+    var j : u32 = i + 1;
+    while (j < n) {
+        if (token_kind(s, j) != K_COMMENT) { return j; }
+        j += 1;
+    }
+    return NONE;
+}
+
+/// The `;` that ends the statement starting at token i. NONE when the statement does not end with
+/// one at its own bracket level (a `,` first, a closer first, an unmatched opener).
+fn dgn_stmt_end(s: *const Snapshot, text: []const u8, i: u32) -> u32 {
+    const n : u32 = token_count(s);
+    var j : u32 = i + 1;
+    while (j < n) {
+        const k : u8 = token_kind(s, j);
+        if (k == K_SEMI) { return j; }
+        if (dgn_is_open(k)) {
+            const m : u32 = token_match(s, j);
+            if (m == NONE or m <= j) { return NONE; }
+            j = m + 1;
+        } else if (dgn_is_close(k)) {
+            return NONE;
+        } else {
+            if (dgn_tok_eq(s, text, j, ",")) { return NONE; }
+            j += 1;
+        }
+    }
+    return NONE;
+}
+
+/// Last token before the `}` that closes the block token `from` sits in; NONE when the block does not
+/// close cleanly.
+fn dgn_block_last(s: *const Snapshot, from: u32) -> u32 {
+    const n : u32 = token_count(s);
+    var j : u32 = from;
+    var last : u32 = from;
+    while (j < n) {
+        const k : u8 = token_kind(s, j);
+        if (k == K_RBRACE) { return last; }
+        if (k == K_RPAREN or k == K_RBRACKET) { return NONE; }
+        if (dgn_is_open(k)) {
+            const m : u32 = token_match(s, j);
+            if (m == NONE or m <= j) { return NONE; }
+            last = m;
+            j = m + 1;
+        } else {
+            if (k != K_COMMENT) { last = j; }
+            j += 1;
+        }
+    }
+    return NONE;
+}
+
+fn dgn_stmt_start(k: u8) -> bool {
+    return k == K_LBRACE or k == K_SEMI or k == K_RBRACE;
+}
+
+/// `use` rows whose imported name no identifier mentions outside the use statement itself. A grouped
+/// use (a brace inside the statement) is left alone: its names are not told apart.
+fn dgn_hint_unused_uses(r: *DiagRows, s: *const Snapshot, text: []const u8) -> void {
+    const n : u32 = use_count(s);
+    var u : u32 = 0;
+    while (u < n) {
+        const nm : []const u8 = use_name(s, text, u);
+        const lo : u32 = s.us_first[u];
+        const hi : u32 = s.us_last[u];
+        var grouped : bool = false;
+        var j : u32 = lo;
+        while (j <= hi and j < token_count(s)) {
+            if (token_kind(s, j) == K_LBRACE) { grouped = true; }
+            j += 1;
+        }
+        if (nm.len > 0 and grouped == false and dgn_ident_used(s, text, nm, lo, hi) == false) {
+            dgn_add_hint(r, DGN_C_UNUSED_USE, DGN_TAG_UNNEC, use_range(s, text, u), "'", nm, "' is never used");
+        }
+        u += 1;
+    }
+}
+
+/// Could item i be reported as unused? Private top-level fn, const, var, struct or enum whose name
+/// does not start with an underscore and is not main.
+fn dgn_item_candidate(s: *const Snapshot, text: []const u8, i: u32) -> bool {
+    const k : u8 = item_kind(s, i);
+    if (k != I_FN and k != I_CONST and k != I_VAR and k != I_STRUCT and k != I_ENUM) { return false; }
+    if ((item_flags(s, i) & IF_PUB) != 0) { return false; }
+    if (item_parent(s, i) != NONE or item_depth(s, i) != 0) { return false; }
+    if (s.it_nfirst[i] == NONE) { return false; }
+    const nm : []const u8 = item_name(s, text, i);
+    if (nm.len == 0) { return false; }
+    if (nm[0] == 95) { return false; }
+    if (std.mem.eql(u8, nm, "main")) { return false; }
+    return true;
+}
+
+/// Private top-level items nothing mentions: every identifier token with the same text counts as a
+/// mention, which keeps the rule on the safe side.
+fn dgn_hint_unused_items(r: *DiagRows, s: *const Snapshot, text: []const u8) -> void {
+    const n : u32 = item_count(s);
+    var i : u32 = 0;
+    while (i < n) {
+        if (dgn_item_candidate(s, text, i)) {
+            const nm : []const u8 = item_name(s, text, i);
+            const at : u32 = s.it_nfirst[i];
+            if (dgn_ident_used(s, text, nm, at, at) == false) {
+                dgn_add_hint(r, DGN_C_UNUSED_ITEM, DGN_TAG_UNNEC, item_name_range(s, text, i), "'", nm, "' is never used");
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Statements after a `return` in the same block. Only a return that starts a statement is looked
+/// at (so `if (c) return x;` is not one), and the statement has to end with `;`.
+fn dgn_hint_unreachable(r: *DiagRows, s: *const Snapshot, text: []const u8) -> void {
+    const n : u32 = token_count(s);
+    var i : u32 = 0;
+    while (i < n) {
+        if (token_kind(s, i) == K_KEYWORD and dgn_tok_eq(s, text, i, "return")) {
+            const p : u32 = dgn_prev_sig(s, i);
+            if (p != NONE and dgn_stmt_start(token_kind(s, p))) {
+                const e : u32 = dgn_stmt_end(s, text, i);
+                if (e != NONE) {
+                    const nx : u32 = dgn_next_sig(s, e);
+                    if (nx != NONE and token_kind(s, nx) != K_RBRACE and dgn_tok_eq(s, text, nx, "else") == false) {
+                        const last : u32 = dgn_block_last(s, nx);
+                        if (last != NONE) {
+                            const a : Range = token_range(s, text, nx);
+                            const b : Range = token_range(s, text, last);
+                            const rg : Range = range_create(a.start.line, a.start.character, b.end.line, b.end.character);
+                            dgn_add_hint(r, DGN_C_UNREACHABLE, DGN_TAG_UNNEC, rg, "unreachable code after return", "", "");
+                            i = last;
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Is the doc comment block right before token `first` a deprecation notice (a `///` line that
+/// contains the word)?
+fn dgn_doc_deprecated(s: *const Snapshot, text: []const u8, first: u32) -> bool {
+    var j : u32 = first;
+    while (j > 0) {
+        j -= 1;
+        if (token_kind(s, j) != K_COMMENT) { return false; }
+        const t : []const u8 = token_text(s, text, j);
+        if (t.len >= 3 and t[0] == 47 and t[1] == 47 and t[2] == 47) {
+            if (dgn_contains(t, "deprecated") or dgn_contains(t, "Deprecated")) { return true; }
+        }
+    }
+    return false;
+}
+
+/// Mentions of a top-level item whose doc comment says it is deprecated.
+fn dgn_hint_deprecated(r: *DiagRows, s: *const Snapshot, text: []const u8) -> void {
+    const n : u32 = item_count(s);
+    const nt : u32 = token_count(s);
+    var i : u32 = 0;
+    while (i < n) {
+        if (item_parent(s, i) == NONE and s.it_nfirst[i] != NONE and dgn_doc_deprecated(s, text, s.it_first[i])) {
+            const nm : []const u8 = item_name(s, text, i);
+            var j : u32 = 0;
+            while (j < nt and nm.len > 0) {
+                if (token_kind(s, j) == K_IDENT and (j < s.it_first[i] or j > s.it_last[i])) {
+                    if (dgn_tok_eq(s, text, j, nm)) {
+                        dgn_add_hint(r, DGN_C_DEPRECATED, DGN_TAG_DEPR, token_range(s, text, j), "'", nm, "' is deprecated");
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn dgn_has_structural_error(r: *const DiagRows) -> bool {
+    var i : u32 = 0;
+    while (i < r.n) {
+        if (r.sev[i] == 1 and (r.src[i] == SRC_LEX or r.src[i] == SRC_PARSE)) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+/// Copy the Snapshot's rows into `r` and, for a client that advertises the matching DiagnosticTag
+/// (bits), add the derived hints. DGN_NOT_READY (and no rows) when the Snapshot is cancelled or empty.
+/// The hints run only on a complete Snapshot without a lexer or parser error.
+pub fn dgn_collect(r: *DiagRows, s: *const Snapshot, text: []const u8, bits: u32) -> u32 {
+    dgn_rows_init(r, snapshot_uri(s), snapshot_version(s));
+    const st : u32 = snapshot_status(s);
+    if (st != ST_OK and st != ST_TRUNCATED) { return DGN_NOT_READY; }
+    r.dropped = diag_dropped(s);
+    const n : u32 = diag_count(s);
+    var k : u32 = 0;
+    while (k < n) {
+        dgn_take(r, s, text, k);
+        k += 1;
+    }
+    const tag_bits : u32 = DGN_CB_TAG_UNNEC | DGN_CB_TAG_DEPR;
+    if (st == ST_OK and (bits & tag_bits) != 0 and dgn_has_structural_error(r) == false) {
+        if ((bits & DGN_CB_TAG_UNNEC) != 0) {
+            dgn_hint_unused_uses(r, s, text);
+            dgn_hint_unused_items(r, s, text);
+            dgn_hint_unreachable(r, s, text);
+        }
+        if ((bits & DGN_CB_TAG_DEPR) != 0) {
+            dgn_hint_deprecated(r, s, text);
+        }
+    }
+    return DGN_OK;
+}
+
+// ============================================================================
+// Result ids
+// ============================================================================
+
+fn dgn_mix(h: u64, x: u64) -> u64 {
+    return (h * 131 + x + 1) % 4294967291;
+}
+
+fn dgn_mix_bytes(h0: u64, b: []const u8) -> u64 {
+    var h : u64 = dgn_mix(h0, (b.len as u64));
+    var i : usize = 0;
+    while (i < b.len) {
+        h = dgn_mix(h, (b[i] as u64));
+        i += 1;
+    }
+    return h;
+}
+
+/// Digest of everything a report would carry for these rows and this client: two equal digests mean
+/// the client already holds what we would send. The document version takes part only when `data`
+/// carries it (a fix must not see a stale version).
+pub fn dgn_result_digest(r: *const DiagRows, bits: u32) -> u32 {
+    var h : u64 = 7;
+    h = dgn_mix(h, (bits as u64));
+    h = dgn_mix(h, (r.n as u64));
+    if ((bits & DGN_CB_DATA) != 0) {
+        var v : u64 = 0;
+        if (r.version >= 0) { v = @as(u64, @intCast(r.version)) + 1; }
+        h = dgn_mix(h, v);
+    }
+    var i : u32 = 0;
+    while (i < r.n) {
+        h = dgn_mix(h, (r.code[i] as u64));
+        h = dgn_mix(h, (r.sev[i] as u64));
+        h = dgn_mix(h, (r.src[i] as u64));
+        h = dgn_mix(h, (r.tags[i] as u64));
+        h = dgn_mix(h, (r.sl[i] as u64));
+        h = dgn_mix(h, (r.sc[i] as u64));
+        h = dgn_mix(h, (r.el[i] as u64));
+        h = dgn_mix(h, (r.ec[i] as u64));
+        h = dgn_mix(h, (r.hrel[i] as u64));
+        h = dgn_mix(h, (r.rsl[i] as u64));
+        h = dgn_mix(h, (r.rsc[i] as u64));
+        h = dgn_mix(h, (r.rel[i] as u64));
+        h = dgn_mix(h, (r.rec[i] as u64));
+        h = dgn_mix(h, (r.rule[i] as u64));
+        h = dgn_mix_bytes(h, dgn_msg(r, i));
+        h = dgn_mix_bytes(h, dgn_rmsg(r, i));
+        i += 1;
+    }
+    return @as(u32, @intCast(h));
+}
+
+fn dgn_hex(d: u32) -> u8 {
+    if (d < 10) { return @as(u8, @intCast(48 + d)); }
+    return @as(u8, @intCast(87 + d));
+}
+
+/// The result id of a digest as 12 bytes: "t27-" and eight lower-case hex digits.
+pub fn dgn_id_fill(dst: []u8, digest: u32) -> void {
+    dst[0] = 116;
+    dst[1] = 50;
+    dst[2] = 55;
+    dst[3] = 45;
+    var k : u32 = 0;
+    var div : u32 = 268435456;
+    var rest : u32 = digest;
+    while (k < 8) {
+        const d : u32 = rest / div;
+        dst[4 + k] = dgn_hex(d);
+        rest = rest - d * div;
+        div = div / 16;
+        k += 1;
+    }
+}
+
+/// Is the JSON string at sp the result id of this digest?
+pub fn dgn_id_matches(msg: []const u8, sp: i64, digest: u32) -> bool {
+    if (kind(msg, sp) != J_STRING) { return false; }
+    var b : [12]u8 = undefined;
+    dgn_id_fill(b[0 .. 12], digest);
+    return tr_str_is(msg, sp, b[0 .. 12]);
+}
+
+/// The quoted result id.
+pub fn dgn_put_result_id(dst: []u8, w0: usize, digest: u32) -> usize {
+    var b : [12]u8 = undefined;
+    dgn_id_fill(b[0 .. 12], digest);
+    var w : usize = jw_byte(dst, w0, 34);
+    w = jw_str(dst, w, b[0 .. 12]);
+    return jw_byte(dst, w, 34);
+}
+
+// ============================================================================
+// Writers: one diagnostic, push, pull, workspace
+// ============================================================================
+
+fn dgn_put_range(dst: []u8, w0: usize, sl: u32, sc: u32, el: u32, ec: u32) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"start\":{\"line\":");
+    w = jw_uint(dst, w, (sl as u64));
+    w = jw_str(dst, w, ",\"character\":");
+    w = jw_uint(dst, w, (sc as u64));
+    w = jw_str(dst, w, "},\"end\":{\"line\":");
+    w = jw_uint(dst, w, (el as u64));
+    w = jw_str(dst, w, ",\"character\":");
+    w = jw_uint(dst, w, (ec as u64));
+    return jw_str(dst, w, "}}");
+}
+
+fn dgn_put_tags(dst: []u8, w0: usize, tags: u8, bits: u32) -> usize {
+    const unnec : bool = tags == DGN_TAG_UNNEC and (bits & DGN_CB_TAG_UNNEC) != 0;
+    const depr : bool = tags == DGN_TAG_DEPR and (bits & DGN_CB_TAG_DEPR) != 0;
+    var w : usize = w0;
+    if (unnec) { w = jw_str(dst, w, ",\"tags\":[1]"); }
+    if (depr) { w = jw_str(dst, w, ",\"tags\":[2]"); }
+    return w;
+}
+
+/// One Diagnostic object for row i. `uri` is the document's URI (the location of a related entry);
+/// `bits` is the client's set for the surface being written.
+pub fn dgn_put_diag(dst: []u8, w0: usize, r: *const DiagRows, i: u32, uri: []const u8, bits: u32) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"range\":");
+    w = dgn_put_range(dst, w, r.sl[i], r.sc[i], r.el[i], r.ec[i]);
+    w = jw_str(dst, w, ",\"severity\":");
+    w = jw_uint(dst, w, (r.sev[i] as u64));
+    w = jw_str(dst, w, ",\"code\":");
+    w = jw_uint(dst, w, (r.code[i] as u64));
+    const slug : []const u8 = dgn_slug(r.code[i], r.rule[i]);
+    if ((bits & DGN_CB_CODE_DESC) != 0 and slug.len > 0) {
+        w = jw_str(dst, w, ",\"codeDescription\":{\"href\":\"");
+        w = jw_str(dst, w, DGN_HREF);
+        w = jw_str(dst, w, slug);
+        w = jw_str(dst, w, "\"}");
+    }
+    w = jw_str(dst, w, ",\"source\":");
+    w = jw_string(dst, w, dgn_source_text(r.src[i]));
+    w = jw_str(dst, w, ",\"message\":");
+    if ((bits & DGN_CB_MARKUP) != 0) {
+        w = jw_str(dst, w, "{\"kind\":\"plaintext\",\"value\":");
+        w = jw_string(dst, w, dgn_msg(r, i));
+        w = jw_byte(dst, w, 125);
+    } else {
+        w = jw_string(dst, w, dgn_msg(r, i));
+    }
+    w = dgn_put_tags(dst, w, r.tags[i], bits);
+    if ((bits & DGN_CB_RELATED) != 0 and r.hrel[i] != 0) {
+        w = jw_str(dst, w, ",\"relatedInformation\":[{\"location\":{\"uri\":");
+        w = jw_string(dst, w, uri);
+        w = jw_str(dst, w, ",\"range\":");
+        w = dgn_put_range(dst, w, r.rsl[i], r.rsc[i], r.rel[i], r.rec[i]);
+        w = jw_str(dst, w, "},\"message\":");
+        w = jw_string(dst, w, dgn_rmsg(r, i));
+        w = jw_str(dst, w, "}]");
+    }
+    const fix : []const u8 = dgn_fix_slug(r.code[i], r.rule[i]);
+    if ((bits & DGN_CB_DATA) != 0 and fix.len > 0) {
+        w = jw_str(dst, w, ",\"data\":{\"t27\":1,\"fix\":\"");
+        w = jw_str(dst, w, fix);
+        w = jw_str(dst, w, "\",\"code\":");
+        w = jw_uint(dst, w, (r.code[i] as u64));
+        if (r.version >= 0) {
+            w = jw_str(dst, w, ",\"version\":");
+            w = jw_int(dst, w, r.version);
+        }
+        w = jw_str(dst, w, ",\"at\":{\"line\":");
+        w = jw_uint(dst, w, (r.sl[i] as u64));
+        w = jw_str(dst, w, ",\"character\":");
+        w = jw_uint(dst, w, (r.sc[i] as u64));
+        w = jw_str(dst, w, "}}");
+    }
+    return jw_byte(dst, w, 125);
+}
+
+/// The Diagnostic objects of all rows, comma separated, no brackets.
+pub fn dgn_put_items(dst: []u8, w0: usize, r: *const DiagRows, uri: []const u8, bits: u32) -> usize {
+    var w : usize = w0;
+    var i : u32 = 0;
+    while (i < r.n) {
+        if (i > 0) { w = jw_byte(dst, w, 44); }
+        w = dgn_put_diag(dst, w, r, i, uri, bits);
+        i += 1;
+    }
+    return w;
+}
+
+/// The textDocument/publishDiagnostics notification. The version member goes out only when the client
+/// advertised versionSupport and the version is known (>= 0).
+pub fn dgn_put_publish(dst: []u8, w0: usize, uri: []const u8, r: *const DiagRows, bits: u32, version: i64) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":");
+    w = jw_string(dst, w, uri);
+    if ((bits & DGN_CB_VERSION) != 0 and version >= 0) {
+        w = jw_str(dst, w, ",\"version\":");
+        w = jw_int(dst, w, version);
+    }
+    w = jw_str(dst, w, ",\"diagnostics\":[");
+    w = dgn_put_items(dst, w, r, uri, bits);
+    return jw_str(dst, w, "]}}");
+}
+
+/// The publish that clears a document: empty list, no version (the document is closed).
+pub fn dgn_put_clear(dst: []u8, w0: usize, uri: []const u8) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":");
+    w = jw_string(dst, w, uri);
+    return jw_str(dst, w, ",\"diagnostics\":[]}}");
+}
+
+/// Is the previous result id (the JSON string at prev_sp of msg) the id of these rows?
+pub fn dgn_is_unchanged(r: *const DiagRows, bits: u32, msg: []const u8, prev_sp: i64) -> bool {
+    return dgn_id_matches(msg, prev_sp, dgn_result_digest(r, bits));
+}
+
+fn dgn_put_report_x(dst: []u8, w0: usize, r: *const DiagRows, uri: []const u8, bits: u32, unchanged: bool, ws: bool, version: i64) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"kind\":");
+    if (unchanged) {
+        w = jw_str(dst, w, "\"unchanged\"");
+    } else {
+        w = jw_str(dst, w, "\"full\"");
+    }
+    w = jw_str(dst, w, ",\"resultId\":");
+    w = dgn_put_result_id(dst, w, dgn_result_digest(r, bits));
+    if (unchanged == false) {
+        w = jw_str(dst, w, ",\"items\":[");
+        w = dgn_put_items(dst, w, r, uri, bits);
+        w = jw_byte(dst, w, 93);
+    }
+    if (ws) {
+        w = jw_str(dst, w, ",\"uri\":");
+        w = jw_string(dst, w, uri);
+        w = jw_str(dst, w, ",\"version\":");
+        if (version >= 0) {
+            w = jw_int(dst, w, version);
+        } else {
+            w = jw_null(dst, w);
+        }
+    }
+    return jw_byte(dst, w, 125);
+}
+
+/// The document report of textDocument/diagnostic: full, or unchanged when the request's
+/// previousResultId (prev_sp, a span of msg, NO_SPAN when absent) is the id of these rows.
+pub fn dgn_put_report(dst: []u8, w0: usize, r: *const DiagRows, uri: []const u8, bits: u32, msg: []const u8, prev_sp: i64) -> usize {
+    return dgn_put_report_x(dst, w0, r, uri, bits, dgn_is_unchanged(r, bits, msg, prev_sp), false, -1);
+}
+
+/// Span of params.textDocument.uri of a pull request.
+pub fn dgn_req_uri(msg: []const u8) -> i64 {
+    return obj_get(msg, tr_param(msg, "textDocument"), "uri");
+}
+
+/// Span of params.previousResultId of a pull request (NO_SPAN when absent).
+pub fn dgn_req_prev_id(msg: []const u8) -> i64 {
+    return tr_param(msg, "previousResultId");
+}
+
+/// Is the request addressed to this provider: no identifier, null, or "t27".
+pub fn dgn_identifier_ok(msg: []const u8) -> bool {
+    const sp : i64 = tr_param(msg, "identifier");
+    if (sp == NO_SPAN or is_null(msg, sp)) { return true; }
+    return tr_str_is(msg, sp, DGN_IDENTIFIER);
+}
+
+/// The complete response to a textDocument/diagnostic request msg for the document `uri` whose rows
+/// are r. The id of the request is echoed.
+pub fn dgn_put_pull_response(dst: []u8, w0: usize, msg: []const u8, r: *const DiagRows, uri: []const u8, bits: u32) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"jsonrpc\":\"2.0\",\"id\":");
+    w = jw_str(dst, w, tr_id_raw(msg));
+    w = jw_str(dst, w, ",\"result\":");
+    w = dgn_put_report(dst, w, r, uri, bits, msg, dgn_req_prev_id(msg));
+    return jw_byte(dst, w, 125);
+}
+
+/// The previous result id the request holds for this document (span of the string), NO_SPAN when
+/// params.previousResultIds has no entry for it.
+pub fn dgn_prev_id_for(msg: []const u8, uri: []const u8) -> i64 {
+    const arr : i64 = tr_param(msg, "previousResultIds");
+    const n : u32 = arr_len(msg, arr);
+    var i : u32 = 0;
+    while (i < n) {
+        const e : i64 = arr_at(msg, arr, i);
+        if (tr_str_is(msg, obj_get(msg, e, "uri"), uri)) { return obj_get(msg, e, "value"); }
+        i += 1;
+    }
+    return NO_SPAN;
+}
+
+/// Raw JSON of params.partialResultToken ("" when the request has none).
+pub fn dgn_req_token(msg: []const u8) -> []const u8 {
+    const sp : i64 = tr_param(msg, "partialResultToken");
+    if (sp == NO_SPAN) { return msg[0 .. 0]; }
+    return msg[span_lo(sp) .. span_hi(sp)];
+}
+
+/// Start of the workspace/diagnostic response: everything up to the first item.
+pub fn dgn_ws_open(dst: []u8, w0: usize, id_raw: []const u8) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"jsonrpc\":\"2.0\",\"id\":");
+    w = jw_str(dst, w, id_raw);
+    return jw_str(dst, w, ",\"result\":{\"items\":[");
+}
+
+/// One workspace document report (full, or unchanged when msg's previousResultIds holds the id of
+/// these rows for `uri`); a comma first unless it is the first item. version < 0 is written as null.
+pub fn dgn_ws_item(dst: []u8, w0: usize, first: bool, r: *const DiagRows, uri: []const u8, bits: u32, version: i64, msg: []const u8) -> usize {
+    var w : usize = w0;
+    if (first == false) { w = jw_byte(dst, w, 44); }
+    const unchanged : bool = dgn_is_unchanged(r, bits, msg, dgn_prev_id_for(msg, uri));
+    return dgn_put_report_x(dst, w, r, uri, bits, unchanged, true, version);
+}
+
+/// End of the workspace/diagnostic response.
+pub fn dgn_ws_close(dst: []u8, w0: usize) -> usize {
+    return jw_str(dst, w0, "]}}");
+}
+
+/// Start of a $/progress notification carrying a batch of workspace items (token_raw is the raw JSON
+/// of the request's partialResultToken); items follow, then dgn_ws_partial_close.
+pub fn dgn_ws_partial_open(dst: []u8, w0: usize, token_raw: []const u8) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":");
+    w = jw_str(dst, w, token_raw);
+    return jw_str(dst, w, ",\"value\":{\"items\":[");
+}
+
+pub fn dgn_ws_partial_close(dst: []u8, w0: usize) -> usize {
+    return jw_str(dst, w0, "]}}}");
+}
+
+/// The final response of a workspace/diagnostic request whose items were all streamed.
+pub fn dgn_ws_final_partial(dst: []u8, w0: usize, id_raw: []const u8) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"jsonrpc\":\"2.0\",\"id\":");
+    w = jw_str(dst, w, id_raw);
+    return jw_str(dst, w, ",\"result\":{\"items\":[]}}");
+}
+
+// ---- refresh, provider, retrigger ----
+
+/// The workspace/diagnostic/refresh request (server to client). Nothing is written (w0 comes back)
+/// when the client did not advertise workspace.diagnostics.refreshSupport.
+pub fn dgn_put_refresh(dst: []u8, w0: usize, id: i64, caps: DiagCaps) -> usize {
+    if (caps.refresh == false) { return w0; }
+    return tr_put_request(dst, w0, id, "workspace/diagnostic/refresh", "");
+}
+
+/// The `"diagnosticProvider":{...}` member of the initialize result (no comma). Nothing is written
+/// for a client that cannot pull.
+pub fn dgn_put_provider(dst: []u8, w0: usize, caps: DiagCaps) -> usize {
+    if (caps.has_pull == false) { return w0; }
+    var w : usize = jw_str(dst, w0, "\"diagnosticProvider\":{\"identifier\":");
+    w = jw_string(dst, w, DGN_IDENTIFIER);
+    return jw_str(dst, w, ",\"interFileDependencies\":false,\"workspaceDiagnostics\":true}");
+}
+
+/// DGN_OK when the Snapshot answers `doc_version` of the document, DGN_RETRIGGER when it was
+/// cancelled, is empty or is older than the document: the pull then answers with dgn_put_retrigger.
+pub fn dgn_pull_status(s: *const Snapshot, doc_version: i64) -> u32 {
+    if (is_current(s, doc_version)) { return DGN_OK; }
+    return DGN_RETRIGGER;
+}
+
+/// ServerCancelled with data.retriggerRequest: the client asks again.
+pub fn dgn_put_retrigger(dst: []u8, w0: usize, id_raw: []const u8) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"jsonrpc\":\"2.0\",\"id\":");
+    w = jw_str(dst, w, id_raw);
+    w = jw_str(dst, w, ",\"error\":{\"code\":");
+    w = jw_int(dst, w, (TR_SERVER_CANCELLED as i64));
+    w = jw_str(dst, w, ",\"message\":");
+    w = jw_string(dst, w, tr_code_text(TR_SERVER_CANCELLED));
+    return jw_str(dst, w, ",\"data\":{\"retriggerRequest\":true}}}");
+}
+
+// ============================================================================
+// Debouncing and the version rules
+// ============================================================================
+
+/// Per document: the newest version published, the newest edit seen, when it was seen, and whether
+/// a publish is owed. Time is an argument everywhere; the module has no clock.
+pub const DiagState = struct {
+    window_ms : u32,
+    n : u32,
+    uri : [DGN_SLOTS]u32,
+    pub_version : [DGN_SLOTS]i64,
+    edit_version : [DGN_SLOTS]i64,
+    edit_ms : [DGN_SLOTS]u64,
+    pending : [DGN_SLOTS]u8,
+    immediate : [DGN_SLOTS]u8,
+};
+
+pub fn diag_reset(s: *DiagState) -> void {
+    s.window_ms = DGN_DEBOUNCE_MS;
+    s.n = 0;
+}
+
+pub fn dgn_set_window(s: *DiagState, ms: u32) -> void {
+    s.window_ms = ms;
+}
+
+fn dgn_slot(s: *const DiagState, uri_id: u32) -> u32 {
+    var k : u32 = 0;
+    while (k < s.n) {
+        if (s.uri[k] == uri_id) { return k; }
+        k += 1;
+    }
+    return NONE;
+}
+
+/// An edit (or an open or save when `immediate`: no waiting) of document uri_id at `version`, seen at
+/// now_ms. False when the table is full. An edit older than the newest one seen changes nothing.
+pub fn dgn_note(s: *DiagState, uri_id: u32, version: i64, now_ms: u64, immediate: bool) -> bool {
+    var k : u32 = dgn_slot(s, uri_id);
+    if (k == NONE) {
+        if (s.n >= DGN_SLOTS) { return false; }
+        k = s.n;
+        s.n = k + 1;
+        s.uri[k] = uri_id;
+        s.pub_version[k] = -1;
+        s.edit_version[k] = -1;
+        s.edit_ms[k] = 0;
+        s.pending[k] = 0;
+        s.immediate[k] = 0;
+    }
+    if (version >= s.edit_version[k]) {
+        s.edit_version[k] = version;
+        s.edit_ms[k] = now_ms;
+        s.pending[k] = 1;
+        s.immediate[k] = 0;
+        if (immediate) { s.immediate[k] = 1; }
+    }
+    return true;
+}
+
+/// Is a publish owed for this document?
+pub fn dgn_pending(s: *const DiagState, uri_id: u32) -> bool {
+    const k : u32 = dgn_slot(s, uri_id);
+    return k != NONE and s.pending[k] != 0;
+}
+
+/// Milliseconds still to wait before the owed publish may go out (0: now, or nothing owed).
+pub fn dgn_wait_ms(s: *const DiagState, uri_id: u32, now_ms: u64) -> u32 {
+    const k : u32 = dgn_slot(s, uri_id);
+    if (k == NONE or s.pending[k] == 0 or s.immediate[k] != 0) { return 0; }
+    if (now_ms < s.edit_ms[k]) { return s.window_ms; }
+    const gone : u64 = now_ms - s.edit_ms[k];
+    if (gone >= (s.window_ms as u64)) { return 0; }
+    return s.window_ms - @as(u32, @intCast(gone));
+}
+
+/// May a Snapshot of version snap_version be published now? STALE when the document is closed or
+/// untracked, or the Snapshot is older than what was published or than the newest edit (a newer one
+/// is coming); WAIT while the quiet time after the last edit has not passed; else PUBLISH.
+pub fn dgn_decide(s: *const DiagState, uri_id: u32, snap_version: i64, now_ms: u64) -> u32 {
+    const k : u32 = dgn_slot(s, uri_id);
+    if (k == NONE) { return DGN_STALE; }
+    if (snap_version < s.pub_version[k]) { return DGN_STALE; }
+    if (snap_version < s.edit_version[k]) { return DGN_STALE; }
+    if (dgn_wait_ms(s, uri_id, now_ms) > 0) { return DGN_WAIT; }
+    return DGN_PUBLISH;
+}
+
+/// Record that a publish of `version` went out. The owed publish is settled unless a newer edit came
+/// in meanwhile.
+pub fn dgn_published(s: *DiagState, uri_id: u32, version: i64) -> void {
+    const k : u32 = dgn_slot(s, uri_id);
+    if (k == NONE) { return; }
+    if (version > s.pub_version[k]) { s.pub_version[k] = version; }
+    if (version >= s.edit_version[k]) { s.pending[k] = 0; }
+}
+
+/// The document closed: forget it. True when something was published for it, so the caller sends
+/// the clearing publish (dgn_put_clear).
+pub fn dgn_close(s: *DiagState, uri_id: u32) -> bool {
+    const k : u32 = dgn_slot(s, uri_id);
+    if (k == NONE) { return false; }
+    const had : bool = s.pub_version[k] >= 0;
+    const last : u32 = s.n - 1;
+    s.uri[k] = s.uri[last];
+    s.pub_version[k] = s.pub_version[last];
+    s.edit_version[k] = s.edit_version[last];
+    s.edit_ms[k] = s.edit_ms[last];
+    s.pending[k] = s.pending[last];
+    s.immediate[k] = s.immediate[last];
+    s.n = last;
+    return had;
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+const DGT_URI : []const u8 = "file:///a.t27";
+const DGT_CLEAN : []const u8 = "module S;\n\nconst X = 1;\n";
+const DGT_MISMATCH : []const u8 = "module M;\nfn f() -> u32 { return [1, 2); }\n";
+const DGT_NOBODY : []const u8 = "module S;\n\nfn f(a: u32) -> u32;\n";
+const DGT_UNCLOSED : []const u8 = "module S;\n\nfn f() -> u32 { return 1;\n\nfn g() -> u32 { return 2; }\n";
+const DGT_USE_NOSEMI : []const u8 = "module M;\nuse lsp::schema::Range;\nuse lsp::transport::{jw_byte, jw_str};\nuse a::b\nfn f() -> u32 { return 1; }\n";
+const DGT_NOMODULE : []const u8 = "fn f() -> u32 { return 1; }\n";
+
+fn dgt_snap(s: *Snapshot, text: []const u8) -> u32 {
+    var c : CancelToken = undefined;
+    cancel_token_init(&c, 0);
+    return snapshot_build(s, 7, 3, text, &c);
+}
+
+fn dgt_snap_cancel(s: *Snapshot, text: []const u8, after: u32) -> u32 {
+    var c : CancelToken = undefined;
+    cancel_token_init(&c, after);
+    return snapshot_build(s, 9, 5, text, &c);
+}
+
+/// Index of the first row with this code, NONE when there is none.
+fn dgt_find(r: *const DiagRows, code: u32) -> u32 {
+    var i : u32 = 0;
+    while (i < r.n) {
+        if (r.code[i] == code) { return i; }
+        i += 1;
+    }
+    return NONE;
+}
+
+fn dgt_eq(buf: []u8, w: usize, want: []const u8) -> bool {
+    return jw_ok(buf, w) and std.mem.eql(u8, jw_slice(buf, w), want);
+}
+
+fn dgt_has(buf: []u8, w: usize, needle: []const u8) -> bool {
+    return jw_ok(buf, w) and dgn_contains(jw_slice(buf, w), needle);
+}
+
+/// How many times needle occurs in the written bytes.
+fn dgt_count(buf: []u8, w: usize, needle: []const u8) -> u32 {
+    const hay : []const u8 = jw_slice(buf, w);
+    var n : u32 = 0;
+    var i : usize = 0;
+    while (i + needle.len <= hay.len) {
+        if (std.mem.eql(u8, hay[i .. i + needle.len], needle)) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+fn dgt_count_code(r: *const DiagRows, code: u32) -> u32 {
+    var n : u32 = 0;
+    var i : u32 = 0;
+    while (i < r.n) {
+        if (r.code[i] == code) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+/// Snapshot of `text`, rows collected with `bits`; 99 when the Snapshot is not complete.
+fn dgt_collect_text(r: *DiagRows, s: *Snapshot, text: []const u8, bits: u32) -> u32 {
+    const st : u32 = dgt_snap(s, text);
+    if (st != ST_OK) { return 99; }
+    return dgn_collect(r, s, text, bits);
+}
+
+/// The scenario of the issue: a clean document, one type error on line 5, one lint finding.
+fn dgt_scenario(s: *Snapshot) -> u32 {
+    const st : u32 = dgt_snap(s, DGT_CLEAN);
+    const a : u32 = ingest_compiler_line(s, "  - function 'g' expects 1 args, got 3 at line 5");
+    const b : u32 = ingest_compiler_line(s, "WARN: fn 'g' has no test or invariant");
+    return st * 100 + a * 10 + b;
+}
+
+/// 300 stray closers, one per line: the row table fills and the Snapshot is truncated.
+fn dgt_fill_overflow(buf: []u8) -> u32 {
+    var w : u32 = 0;
+    var k : u32 = 0;
+    while (k < 300) {
+        buf[w] = 125;
+        buf[w + 1] = 10;
+        w += 2;
+        k += 1;
+    }
+    return w;
+}
+
+/// Every row of r is the Snapshot row at the same position: same code, same message.
+fn dgt_same(r: *const DiagRows, s: *const Snapshot) -> bool {
+    if (r.n != diag_count(s)) { return false; }
+    var k : u32 = 0;
+    while (k < r.n) {
+        if (r.code[k] != diag_code(s, k)) { return false; }
+        if (std.mem.eql(u8, dgn_msg(r, k), diag_message(s, k)) == false) { return false; }
+        k += 1;
+    }
+    return true;
+}
+
+const DGT_INIT : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"textDocument\":{\"publishDiagnostics\":{\"relatedInformation\":true,\"versionSupport\":true,\"codeDescriptionSupport\":true,\"dataSupport\":true,\"tagSupport\":{\"valueSet\":[1,2]}},\"diagnostic\":{\"relatedInformation\":true,\"markupMessageSupport\":true,\"relatedDocumentSupport\":true,\"tagSupport\":{\"valueSet\":[1]}}},\"workspace\":{\"diagnostics\":{\"refreshSupport\":true}}}}}";
+
+const DGT_A_DIAG : []const u8 = "{\"range\":{\"start\":{\"line\":1,\"character\":28},\"end\":{\"line\":1,\"character\":29}},\"severity\":1,\"code\":2002,\"codeDescription\":{\"href\":\"https://t27.ai/diagnostics/mismatch\"},\"source\":\"t27-parse\",\"message\":\"Expected RBracket, got RParen (')')\",\"relatedInformation\":[{\"location\":{\"uri\":\"file:///a.t27\",\"range\":{\"start\":{\"line\":1,\"character\":23},\"end\":{\"line\":1,\"character\":24}}},\"message\":\"block opened here\"}]}";
+
+const DGT_PUB_FULL : []const u8 = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///a.t27\",\"version\":3,\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"severity\":2,\"code\":9002,\"codeDescription\":{\"href\":\"https://t27.ai/diagnostics/lint-no-test\"},\"source\":\"t27c\",\"message\":\"fn 'g' has no test or invariant\",\"data\":{\"t27\":1,\"fix\":\"add-test\",\"code\":9002,\"version\":3,\"at\":{\"line\":0,\"character\":0}}},{\"range\":{\"start\":{\"line\":4,\"character\":0},\"end\":{\"line\":4,\"character\":2147483647}},\"severity\":1,\"code\":9001,\"codeDescription\":{\"href\":\"https://t27.ai/diagnostics/type-error\"},\"source\":\"t27c\",\"message\":\"function 'g' expects 1 args, got 3\"}]}}";
+
+const DGT_PUB_PLAIN : []const u8 = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///a.t27\",\"diagnostics\":[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}},\"severity\":2,\"code\":9002,\"source\":\"t27c\",\"message\":\"fn 'g' has no test or invariant\"},{\"range\":{\"start\":{\"line\":4,\"character\":0},\"end\":{\"line\":4,\"character\":2147483647}},\"severity\":1,\"code\":9001,\"source\":\"t27c\",\"message\":\"function 'g' expects 1 args, got 3\"}]}}";
+
+// ---- client capabilities ----
+
+test caps_full_client {
+    const c : DiagCaps = dgn_caps_from_msg(DGT_INIT);
+    assert(c.push == 63);
+    assert(c.pull == 67);
+    assert(c.has_push);
+    assert(c.has_pull);
+    assert(c.related_docs);
+    assert(c.refresh);
+}
+
+test caps_markup_is_read_per_surface {
+    const c : DiagCaps = dgn_caps_from_msg(DGT_INIT);
+    assert((c.push & DGN_CB_MARKUP) == 0);
+    assert((c.pull & DGN_CB_MARKUP) == DGN_CB_MARKUP);
+    const p : DiagCaps = dgn_caps_from_msg("{\"params\":{\"capabilities\":{\"textDocument\":{\"publishDiagnostics\":{\"markupMessageSupport\":true}}}}}");
+    assert(p.push == 64);
+    assert(p.pull == 0);
+    assert(p.has_pull == false);
+}
+
+test caps_empty_client {
+    const e : DiagCaps = dgn_caps_from_msg("{\"params\":{}}");
+    assert(e.push == 0);
+    assert(e.pull == 0);
+    assert(e.has_push == false);
+    assert(e.has_pull == false);
+    assert(e.related_docs == false);
+    assert(e.refresh == false);
+    const n : DiagCaps = dgn_caps_none();
+    assert(n.push == 0 and n.has_pull == false and n.refresh == false);
+}
+
+test caps_junk_shapes_give_nothing {
+    const j : DiagCaps = dgn_caps_from_msg("{\"params\":{\"capabilities\":{\"textDocument\":{\"publishDiagnostics\":{\"relatedInformation\":\"yes\",\"dataSupport\":1,\"tagSupport\":{\"valueSet\":[\"x\",true,7,[1]]}},\"diagnostic\":5}}}}");
+    assert(j.push == 0);
+    assert(j.has_push);
+    assert(j.has_pull == false);
+    assert(j.pull == 0);
+}
+
+test caps_tag_value_sets {
+    const a : DiagCaps = dgn_caps_from_msg("{\"params\":{\"capabilities\":{\"textDocument\":{\"publishDiagnostics\":{\"tagSupport\":{\"valueSet\":[2]}}}}}}");
+    assert(a.push == DGN_CB_TAG_DEPR);
+    const b : DiagCaps = dgn_caps_from_msg("{\"params\":{\"capabilities\":{\"textDocument\":{\"publishDiagnostics\":{\"tagSupport\":{\"valueSet\":[1]}}}}}}");
+    assert(b.push == DGN_CB_TAG_UNNEC);
+    const c : DiagCaps = dgn_caps_from_msg("{\"params\":{\"capabilities\":{\"textDocument\":{\"publishDiagnostics\":{\"tagSupport\":{\"valueSet\":[3]}}}}}}");
+    assert(c.push == 0);
+}
+
+// ---- severity and source mapping ----
+
+test severity_error_and_warning_on_the_wire {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_scenario(&s) == 111);
+    assert(dgn_collect(&r, &s, DGT_CLEAN, 0) == DGN_OK);
+    const t : u32 = dgt_find(&r, 9001);
+    const l : u32 = dgt_find(&r, 9002);
+    assert(t != NONE and l != NONE);
+    assert(r.sev[t] == 1);
+    assert(r.sev[l] == 2);
+}
+
+test severity_hint_on_the_wire {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_NOMODULE, 0) == DGN_OK);
+    const h : u32 = dgt_find(&r, 2008);
+    assert(h != NONE);
+    assert(r.sev[h] == 4);
+}
+
+test severity_information_on_the_wire {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var buf : [700]u8 = undefined;
+    const n : u32 = dgt_fill_overflow(buf[0 .. 700]);
+    assert(dgt_snap(&s, buf[0 .. n]) == ST_TRUNCATED);
+    assert(dgn_collect(&r, &s, buf[0 .. n], 0) == DGN_OK);
+    const t : u32 = dgt_find(&r, 2010);
+    assert(t != NONE);
+    assert(r.sev[t] == 3);
+    assert(dgt_count_code(&r, 2003) > 100);
+}
+
+test source_names_on_the_wire {
+    assert(std.mem.eql(u8, dgn_source_text(SRC_LEX), "t27-lex"));
+    assert(std.mem.eql(u8, dgn_source_text(SRC_PARSE), "t27-parse"));
+    assert(std.mem.eql(u8, dgn_source_text(SRC_TYPE), "t27c"));
+    assert(std.mem.eql(u8, dgn_source_text(SRC_LINT), "t27c"));
+    assert(std.mem.eql(u8, dgn_source_text(SRC_COMPILER), "t27c"));
+    assert(std.mem.eql(u8, dgn_source_text(DGN_SRC_DERIVED), "t27-ls"));
+    assert(std.mem.eql(u8, dgn_source_text(0), "t27"));
+}
+
+test slug_and_fix_tables {
+    assert(std.mem.eql(u8, dgn_slug(2002, 0), "mismatch"));
+    assert(std.mem.eql(u8, dgn_slug(9001, 0), "type-error"));
+    assert(std.mem.eql(u8, dgn_slug(9002, 1), "lint-no-test"));
+    assert(std.mem.eql(u8, dgn_slug(9002, 0), "lint"));
+    assert(std.mem.eql(u8, dgn_slug(3003, 0), "unreachable-code"));
+    assert(dgn_slug(4242, 0).len == 0);
+    assert(std.mem.eql(u8, dgn_fix_slug(2009, 0), "add-semicolon"));
+    assert(std.mem.eql(u8, dgn_fix_slug(9002, 1), "add-test"));
+    assert(dgn_fix_slug(9002, 0).len == 0);
+    assert(dgn_fix_slug(2002, 0).len == 0);
+}
+
+fn dgt_all_slugs() -> bool {
+    var c : u32 = 1001;
+    while (c <= 1003) {
+        if (dgn_slug(c, 0).len == 0) { return false; }
+        c += 1;
+    }
+    c = 2001;
+    while (c <= 2011) {
+        if (dgn_slug(c, 0).len == 0) { return false; }
+        c += 1;
+    }
+    c = 3001;
+    while (c <= 3004) {
+        if (dgn_slug(c, 0).len == 0) { return false; }
+        c += 1;
+    }
+    c = 9000;
+    while (c <= 9002) {
+        if (dgn_slug(c, 0).len == 0) { return false; }
+        c += 1;
+    }
+    return true;
+}
+
+test every_known_code_has_a_rule_page {
+    assert(dgt_all_slugs());
+    assert(dgn_slug(1004, 0).len == 0);
+    assert(dgn_slug(2012, 0).len == 0);
+}
+
+// ---- collecting rows (FR-001, FR-006) ----
+
+test collect_scenario_type_error_and_lint {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_scenario(&s) == 111);
+    assert(dgn_collect(&r, &s, DGT_CLEAN, 0) == DGN_OK);
+    assert(r.n == 2);
+    assert(r.code[0] == 9002);
+    assert(r.code[1] == 9001);
+    assert(r.src[0] == SRC_LINT);
+    assert(r.src[1] == SRC_TYPE);
+    assert(r.sl[1] == 4 and r.sc[1] == 0 and r.el[1] == 4);
+    assert(r.ec[1] == COL_EOL);
+    assert(r.rule[0] == RULE_NO_TEST);
+    assert(std.mem.eql(u8, dgn_msg(&r, 1), "function 'g' expects 1 args, got 3"));
+    assert(std.mem.eql(u8, dgn_msg(&r, 0), "fn 'g' has no test or invariant"));
+    assert(r.version == 3);
+    assert(r.uri_id == 7);
+}
+
+test collect_keeps_compiler_code_and_message {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_scenario(&s) == 111);
+    assert(dgn_collect(&r, &s, DGT_CLEAN, 0) == DGN_OK);
+    assert(dgt_same(&r, &s));
+    assert(dgt_collect_text(&r, &s, DGT_USE_NOSEMI, 0) == DGN_OK);
+    assert(r.n > 0);
+    assert(dgt_same(&r, &s));
+}
+
+test collect_clean_document_has_no_rows {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_CLEAN, 0) == DGN_OK);
+    assert(r.n == 0);
+    assert(r.dropped == 0);
+}
+
+test collect_copies_the_related_entry {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_MISMATCH, 0) == DGN_OK);
+    const i : u32 = dgt_find(&r, 2002);
+    assert(i != NONE);
+    assert(r.sev[i] == 1);
+    assert(r.src[i] == SRC_PARSE);
+    assert(r.sl[i] == 1 and r.sc[i] == 28 and r.el[i] == 1 and r.ec[i] == 29);
+    assert(r.hrel[i] == 1);
+    assert(r.rsl[i] == 1 and r.rsc[i] == 23 and r.rel[i] == 1 and r.rec[i] == 24);
+    assert(std.mem.eql(u8, dgn_rmsg(&r, i), "block opened here"));
+    assert(std.mem.eql(u8, dgn_msg(&r, i), "Expected RBracket, got RParen (')')"));
+}
+
+test collect_row_without_related_entry {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_scenario(&s) == 111);
+    assert(dgn_collect(&r, &s, DGT_CLEAN, 0) == DGN_OK);
+    assert(r.hrel[0] == 0);
+    assert(r.hrel[1] == 0);
+    assert(dgn_rmsg(&r, 0).len == 0);
+}
+
+test collect_cancelled_snapshot_is_not_ready {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_snap_cancel(&s, DGT_MISMATCH, 1) == ST_CANCELLED);
+    assert(dgn_collect(&r, &s, DGT_MISMATCH, 0) == DGN_NOT_READY);
+    assert(r.n == 0);
+    assert(dgt_collect_text(&r, &s, DGT_MISMATCH, 0) == DGN_OK);
+    assert(r.n > 0);
+}
+
+test collect_truncated_snapshot_keeps_its_rows {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var buf : [700]u8 = undefined;
+    const n : u32 = dgt_fill_overflow(buf[0 .. 700]);
+    assert(dgt_snap(&s, buf[0 .. n]) == ST_TRUNCATED);
+    assert(dgn_collect(&r, &s, buf[0 .. n], DGN_CB_TAG_UNNEC | DGN_CB_TAG_DEPR) == DGN_OK);
+    assert(r.n == 250 or r.n == 251);
+    assert(dgt_same(&r, &s));
+    assert(r.dropped == diag_dropped(&s));
+}
+
+// ---- hints derived from the snapshot (FR-003) ----
+
+const DGT_UNUSED_USE : []const u8 = "module M;\nuse lsp::schema::Range;\npub const X = 1;\n";
+const DGT_USED_USE : []const u8 = "module M;\nuse lsp::schema::Range;\npub fn f(r: Range) -> u32 { return 1; }\n";
+const DGT_GROUP_USE : []const u8 = "module M;\nuse lsp::transport::{jw_byte, jw_str};\npub const X = 1;\n";
+const DGT_UNUSED_FN : []const u8 = "module M;\nfn helper() -> u32 { return 1; }\npub fn api() -> u32 { return 2; }\n";
+const DGT_USED_FN : []const u8 = "module M;\nfn helper() -> u32 { return 1; }\npub fn api() -> u32 { return helper(); }\n";
+const DGT_UNREACH : []const u8 = "module M;\npub fn f() -> u32 {\n    return 1;\n    f();\n}\n";
+const DGT_UNREACH2 : []const u8 = "module M;\npub fn f() -> u32 {\n    return 1;\n    f();\n    f();\n}\n";
+const DGT_DEPR : []const u8 = "module M;\n/// deprecated: use g.\npub fn old() -> u32 { return 1; }\npub fn g() -> u32 { return old(); }\n";
+
+test hint_unused_use_is_flagged_and_tagged {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_UNUSED_USE, DGN_CB_TAG_UNNEC) == DGN_OK);
+    assert(r.n == 1);
+    const i : u32 = dgt_find(&r, DGN_C_UNUSED_USE);
+    assert(i != NONE);
+    assert(r.sev[i] == 4);
+    assert(r.src[i] == DGN_SRC_DERIVED);
+    assert(r.tags[i] == DGN_TAG_UNNEC);
+    assert(r.sl[i] == 1 and r.sc[i] == 0 and r.el[i] == 1 and r.ec[i] == 23);
+    assert(std.mem.eql(u8, dgn_msg(&r, i), "'Range' is never used"));
+}
+
+test hint_used_import_is_not_flagged {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_USED_USE, DGN_CB_TAG_UNNEC) == DGN_OK);
+    assert(dgt_count_code(&r, DGN_C_UNUSED_USE) == 0);
+    assert(r.n == 0);
+}
+
+test hint_grouped_use_is_left_alone {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_GROUP_USE, DGN_CB_TAG_UNNEC) == DGN_OK);
+    assert(dgt_count_code(&r, DGN_C_UNUSED_USE) == 0);
+}
+
+test hint_unused_private_fn_is_flagged {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_UNUSED_FN, DGN_CB_TAG_UNNEC) == DGN_OK);
+    assert(r.n == 1);
+    const i : u32 = dgt_find(&r, DGN_C_UNUSED_ITEM);
+    assert(i != NONE);
+    assert(r.tags[i] == DGN_TAG_UNNEC);
+    assert(r.sev[i] == 4);
+    assert(r.src[i] == DGN_SRC_DERIVED);
+    assert(r.sl[i] == 1 and r.sc[i] == 3 and r.el[i] == 1 and r.ec[i] == 9);
+    assert(std.mem.eql(u8, dgn_msg(&r, i), "'helper' is never used"));
+}
+
+test hint_used_private_fn_is_not_flagged {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_USED_FN, DGN_CB_TAG_UNNEC) == DGN_OK);
+    assert(dgt_count_code(&r, DGN_C_UNUSED_ITEM) == 0);
+}
+
+test hint_unused_item_exemptions {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_collect_text(&r, &s, "module M;\nfn _tmp() -> u32 { return 1; }\nfn main() -> u32 { return 2; }\npub fn api() -> u32 { return 3; }\n", DGN_CB_TAG_UNNEC) == DGN_OK);
+    assert(dgt_count_code(&r, DGN_C_UNUSED_ITEM) == 0);
+    assert(dgt_collect_text(&r, &s, "module M;\nconst K : u32 = 1;\npub fn api() -> u32 { return 3; }\n", DGN_CB_TAG_UNNEC) == DGN_OK);
+    assert(dgt_count_code(&r, DGN_C_UNUSED_ITEM) == 1);
+    assert(dgt_collect_text(&r, &s, "module M;\npub const K : u32 = 1;\npub fn api() -> u32 { return 3; }\n", DGN_CB_TAG_UNNEC) == DGN_OK);
+    assert(dgt_count_code(&r, DGN_C_UNUSED_ITEM) == 0);
+}
+
+test hint_unreachable_after_return {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_UNREACH, DGN_CB_TAG_UNNEC) == DGN_OK);
+    assert(r.n == 1);
+    const i : u32 = dgt_find(&r, DGN_C_UNREACHABLE);
+    assert(i != NONE);
+    assert(r.tags[i] == DGN_TAG_UNNEC);
+    assert(r.sev[i] == 4);
+    assert(r.src[i] == DGN_SRC_DERIVED);
+    assert(r.sl[i] == 3 and r.sc[i] == 4 and r.el[i] == 3 and r.ec[i] == 8);
+    assert(std.mem.eql(u8, dgn_msg(&r, i), "unreachable code after return"));
+}
+
+test hint_unreachable_spans_every_dead_statement {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_UNREACH2, DGN_CB_TAG_UNNEC) == DGN_OK);
+    assert(dgt_count_code(&r, DGN_C_UNREACHABLE) == 1);
+    const i : u32 = dgt_find(&r, DGN_C_UNREACHABLE);
+    assert(r.sl[i] == 3 and r.sc[i] == 4 and r.el[i] == 4 and r.ec[i] == 8);
+}
+
+test hint_return_in_nested_block_is_not_unreachable {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_collect_text(&r, &s, "module M;\npub fn f(c: bool) -> u32 {\n    if (c) { return 1; }\n    return 2;\n}\n", DGN_CB_TAG_UNNEC) == DGN_OK);
+    assert(dgt_count_code(&r, DGN_C_UNREACHABLE) == 0);
+    assert(dgt_collect_text(&r, &s, "module M;\npub fn f(c: bool) -> u32 {\n    if (c) return 1;\n    return 2;\n}\n", DGN_CB_TAG_UNNEC) == DGN_OK);
+    assert(dgt_count_code(&r, DGN_C_UNREACHABLE) == 0);
+    assert(dgt_collect_text(&r, &s, "module M;\npub fn f(c: bool) -> u32 {\n    if (c) { return 1; } else { return 2; }\n}\n", DGN_CB_TAG_UNNEC) == DGN_OK);
+    assert(dgt_count_code(&r, DGN_C_UNREACHABLE) == 0);
+}
+
+test hint_deprecated_use_is_flagged_and_tagged {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_DEPR, DGN_CB_TAG_DEPR) == DGN_OK);
+    assert(r.n == 1);
+    const i : u32 = dgt_find(&r, DGN_C_DEPRECATED);
+    assert(i != NONE);
+    assert(r.tags[i] == DGN_TAG_DEPR);
+    assert(r.sev[i] == 4);
+    assert(r.sl[i] == 3 and r.sc[i] == 27 and r.el[i] == 3 and r.ec[i] == 30);
+    assert(std.mem.eql(u8, dgn_msg(&r, i), "'old' is deprecated"));
+}
+
+test hint_plain_comment_is_not_a_deprecation {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_collect_text(&r, &s, "module M;\n// deprecated: use g.\npub fn old() -> u32 { return 1; }\npub fn g() -> u32 { return old(); }\n", DGN_CB_TAG_DEPR) == DGN_OK);
+    assert(dgt_count_code(&r, DGN_C_DEPRECATED) == 0);
+    assert(dgt_collect_text(&r, &s, "module M;\n/// returns one.\npub fn old() -> u32 { return 1; }\npub fn g() -> u32 { return old(); }\n", DGN_CB_TAG_DEPR) == DGN_OK);
+    assert(dgt_count_code(&r, DGN_C_DEPRECATED) == 0);
+}
+
+test hints_need_the_client_tag_bits {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_UNUSED_USE, 0) == DGN_OK);
+    assert(r.n == 0);
+    assert(dgt_collect_text(&r, &s, DGT_UNUSED_USE, DGN_CB_ALL - DGN_CB_TAG_UNNEC - DGN_CB_TAG_DEPR) == DGN_OK);
+    assert(r.n == 0);
+    assert(dgt_collect_text(&r, &s, DGT_UNUSED_USE, DGN_CB_TAG_DEPR) == DGN_OK);
+    assert(r.n == 0);
+    assert(dgt_collect_text(&r, &s, DGT_DEPR, DGN_CB_TAG_UNNEC) == DGN_OK);
+    assert(dgt_count_code(&r, DGN_C_DEPRECATED) == 0);
+}
+
+test hints_are_skipped_on_a_parser_error {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_collect_text(&r, &s, "module M;\nuse lsp::schema::Range;\npub fn f() -> u32 { return [1, 2); }\n", DGN_CB_TAG_UNNEC | DGN_CB_TAG_DEPR) == DGN_OK);
+    assert(dgt_count_code(&r, 2002) >= 1);
+    assert(dgt_count_code(&r, DGN_C_UNUSED_USE) == 0);
+    assert(dgt_count_code(&r, DGN_C_UNUSED_ITEM) == 0);
+    assert(dgt_count_code(&r, DGN_C_UNREACHABLE) == 0);
+    assert(dgt_collect_text(&r, &s, DGT_UNUSED_USE, DGN_CB_TAG_UNNEC) == DGN_OK);
+    assert(dgt_count_code(&r, DGN_C_UNUSED_USE) == 1);
+}
+
+// ---- one diagnostic and push (FR-001, FR-002, FR-004, FR-005 version rule) ----
+
+test diag_json_exact_with_related_and_code_description {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var out : [1024]u8 = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_MISMATCH, 0) == DGN_OK);
+    const i : u32 = dgt_find(&r, 2002);
+    assert(i != NONE);
+    const w : usize = dgn_put_diag(out[0 .. 1024], 0, &r, i, DGT_URI, DGN_CB_RELATED | DGN_CB_CODE_DESC);
+    assert(dgt_eq(out[0 .. 1024], w, DGT_A_DIAG));
+}
+
+test publish_scenario_exact {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var out : [2048]u8 = undefined;
+    assert(dgt_scenario(&s) == 111);
+    assert(dgn_collect(&r, &s, DGT_CLEAN, 0) == DGN_OK);
+    const bits : u32 = DGN_CB_RELATED | DGN_CB_CODE_DESC | DGN_CB_DATA | DGN_CB_VERSION;
+    const w : usize = dgn_put_publish(out[0 .. 2048], 0, DGT_URI, &r, bits, r.version);
+    assert(dgt_eq(out[0 .. 2048], w, DGT_PUB_FULL));
+}
+
+test publish_without_client_support_is_plain {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var out : [2048]u8 = undefined;
+    assert(dgt_scenario(&s) == 111);
+    assert(dgn_collect(&r, &s, DGT_CLEAN, 0) == DGN_OK);
+    const w : usize = dgn_put_publish(out[0 .. 2048], 0, DGT_URI, &r, 0, r.version);
+    assert(dgt_eq(out[0 .. 2048], w, DGT_PUB_PLAIN));
+}
+
+test publish_is_valid_json {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var out : [4096]u8 = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_MISMATCH, DGN_CB_ALL) == DGN_OK);
+    const w : usize = dgn_put_publish(out[0 .. 4096], 0, DGT_URI, &r, DGN_CB_ALL, r.version);
+    assert(jw_ok(out[0 .. 4096], w));
+    assert(tr_json_ok(jw_slice(out[0 .. 4096], w)));
+    assert(dgt_has(out[0 .. 4096], w, "\"relatedInformation\":[{"));
+}
+
+test markup_message_only_with_client_support {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var out : [2048]u8 = undefined;
+    assert(dgt_scenario(&s) == 111);
+    assert(dgn_collect(&r, &s, DGT_CLEAN, 0) == DGN_OK);
+    const a : usize = dgn_put_publish(out[0 .. 2048], 0, DGT_URI, &r, DGN_CB_MARKUP, -1);
+    assert(dgt_count(out[0 .. 2048], a, "\"message\":{\"kind\":\"plaintext\",\"value\":\"") == 2);
+    assert(dgt_has(out[0 .. 2048], a, "\"value\":\"fn 'g' has no test or invariant\"}"));
+    assert(tr_json_ok(jw_slice(out[0 .. 2048], a)));
+    const b : usize = dgn_put_publish(out[0 .. 2048], 0, DGT_URI, &r, 0, -1);
+    assert(dgt_count(out[0 .. 2048], b, "plaintext") == 0);
+    assert(dgt_has(out[0 .. 2048], b, "\"message\":\"fn 'g' has no test or invariant\""));
+}
+
+test related_information_only_with_client_support {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var out : [2048]u8 = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_MISMATCH, 0) == DGN_OK);
+    const a : usize = dgn_put_publish(out[0 .. 2048], 0, DGT_URI, &r, DGN_CB_RELATED, -1);
+    assert(dgt_has(out[0 .. 2048], a, "\"relatedInformation\":[{\"location\":{\"uri\":\"file:///a.t27\""));
+    assert(dgt_has(out[0 .. 2048], a, "\"message\":\"block opened here\"}]"));
+    const b : usize = dgn_put_publish(out[0 .. 2048], 0, DGT_URI, &r, 0, -1);
+    assert(dgt_count(out[0 .. 2048], b, "relatedInformation") == 0);
+    assert(dgt_count(out[0 .. 2048], b, "block opened here") == 0);
+}
+
+test code_description_only_with_client_support {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var out : [2048]u8 = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_MISMATCH, 0) == DGN_OK);
+    const a : usize = dgn_put_publish(out[0 .. 2048], 0, DGT_URI, &r, DGN_CB_CODE_DESC, -1);
+    assert(dgt_has(out[0 .. 2048], a, "\"codeDescription\":{\"href\":\"https://t27.ai/diagnostics/mismatch\"}"));
+    const b : usize = dgn_put_publish(out[0 .. 2048], 0, DGT_URI, &r, 0, -1);
+    assert(dgt_count(out[0 .. 2048], b, "codeDescription") == 0);
+}
+
+test data_carries_the_fix_for_the_code_action_module {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var out : [2048]u8 = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_USE_NOSEMI, 0) == DGN_OK);
+    const i : u32 = dgt_find(&r, 2009);
+    assert(i != NONE);
+    assert(r.sev[i] == 2);
+    const w : usize = dgn_put_diag(out[0 .. 2048], 0, &r, i, DGT_URI, DGN_CB_DATA);
+    assert(dgt_has(out[0 .. 2048], w, "\"data\":{\"t27\":1,\"fix\":\"add-semicolon\",\"code\":2009,\"version\":3,\"at\":{\"line\":3,\"character\":7}}"));
+    assert(tr_json_ok(jw_slice(out[0 .. 2048], w)));
+    const n : usize = dgn_put_diag(out[0 .. 2048], 0, &r, i, DGT_URI, 0);
+    assert(dgt_count(out[0 .. 2048], n, "\"data\"") == 0);
+}
+
+test data_is_absent_when_there_is_no_fix {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var out : [2048]u8 = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_MISMATCH, 0) == DGN_OK);
+    const i : u32 = dgt_find(&r, 2002);
+    const w : usize = dgn_put_diag(out[0 .. 2048], 0, &r, i, DGT_URI, DGN_CB_ALL);
+    assert(dgt_count(out[0 .. 2048], w, "\"data\"") == 0);
+    assert(dgt_collect_text(&r, &s, DGT_NOMODULE, 0) == DGN_OK);
+    const j : u32 = dgt_find(&r, 2008);
+    const v : usize = dgn_put_diag(out[0 .. 2048], 0, &r, j, DGT_URI, DGN_CB_DATA);
+    assert(dgt_has(out[0 .. 2048], v, "\"fix\":\"add-module\""));
+    assert(dgt_has(out[0 .. 2048], v, "\"severity\":4"));
+    assert(dgt_has(out[0 .. 2048], v, "\"source\":\"t27\""));
+}
+
+test tags_follow_the_client_tag_support {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var out : [2048]u8 = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_UNUSED_USE, DGN_CB_TAG_UNNEC) == DGN_OK);
+    const a : usize = dgn_put_publish(out[0 .. 2048], 0, DGT_URI, &r, DGN_CB_TAG_UNNEC, -1);
+    assert(dgt_has(out[0 .. 2048], a, ",\"tags\":[1]"));
+    assert(dgt_has(out[0 .. 2048], a, "\"source\":\"t27-ls\""));
+    assert(dgt_has(out[0 .. 2048], a, "\"severity\":4"));
+    const b : usize = dgn_put_publish(out[0 .. 2048], 0, DGT_URI, &r, DGN_CB_TAG_DEPR, -1);
+    assert(dgt_count(out[0 .. 2048], b, "tags") == 0);
+    assert(dgt_collect_text(&r, &s, DGT_DEPR, DGN_CB_TAG_DEPR) == DGN_OK);
+    const c : usize = dgn_put_publish(out[0 .. 2048], 0, DGT_URI, &r, DGN_CB_TAG_DEPR, -1);
+    assert(dgt_has(out[0 .. 2048], c, ",\"tags\":[2]"));
+    const d : usize = dgn_put_publish(out[0 .. 2048], 0, DGT_URI, &r, DGN_CB_TAG_UNNEC, -1);
+    assert(dgt_count(out[0 .. 2048], d, "tags") == 0);
+}
+
+test publish_version_only_when_advertised_and_known {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var out : [2048]u8 = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_CLEAN, 0) == DGN_OK);
+    const a : usize = dgn_put_publish(out[0 .. 2048], 0, DGT_URI, &r, DGN_CB_VERSION, 3);
+    assert(dgt_eq(out[0 .. 2048], a, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///a.t27\",\"version\":3,\"diagnostics\":[]}}"));
+    const b : usize = dgn_put_publish(out[0 .. 2048], 0, DGT_URI, &r, 0, 3);
+    assert(dgt_eq(out[0 .. 2048], b, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///a.t27\",\"diagnostics\":[]}}"));
+    const c : usize = dgn_put_publish(out[0 .. 2048], 0, DGT_URI, &r, DGN_CB_VERSION, -1);
+    assert(dgt_count(out[0 .. 2048], c, "\"version\"") == 0);
+}
+
+test clear_publish_has_an_empty_list_and_no_version {
+    var out : [512]u8 = undefined;
+    const w : usize = dgn_put_clear(out[0 .. 512], 0, DGT_URI);
+    assert(dgt_eq(out[0 .. 512], w, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///a.t27\",\"diagnostics\":[]}}"));
+    assert(tr_json_ok(jw_slice(out[0 .. 512], w)));
+}
+
+test publish_into_a_small_buffer_reports_overflow {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var out : [64]u8 = undefined;
+    assert(dgt_scenario(&s) == 111);
+    assert(dgn_collect(&r, &s, DGT_CLEAN, 0) == DGN_OK);
+    const w : usize = dgn_put_publish(out[0 .. 64], 0, DGT_URI, &r, DGN_CB_ALL, r.version);
+    assert(w > 64);
+    assert(jw_ok(out[0 .. 64], w) == false);
+}
+
+test message_text_is_escaped {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var out : [1024]u8 = undefined;
+    assert(dgt_scenario(&s) == 111);
+    assert(ingest_compiler_line(&s, "WARN: say \"x\" now") == 1);
+    assert(dgn_collect(&r, &s, DGT_CLEAN, 0) == DGN_OK);
+    assert(r.n == 3);
+    const w : usize = dgn_put_items(out[0 .. 1024], 0, &r, DGT_URI, 0);
+    assert(dgt_has(out[0 .. 1024], w, "say \\\"x\\\" now"));
+    var sb : [1100]u8 = undefined;
+    var k : usize = jw_str(sb[0 .. 1100], 0, "[");
+    k = dgn_put_items(sb[0 .. 1100], k, &r, DGT_URI, 0);
+    k = jw_str(sb[0 .. 1100], k, "]");
+    assert(tr_json_ok(jw_slice(sb[0 .. 1100], k)));
+}
+
+// ---- result ids (FR-002) ----
+
+test digest_is_deterministic_and_depends_on_the_client_bits {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_MISMATCH, 0) == DGN_OK);
+    const a : u32 = dgn_result_digest(&r, 9);
+    assert(dgn_result_digest(&r, 9) == a);
+    assert(dgn_result_digest(&r, 0) != a);
+    assert(dgn_result_digest(&r, 8) != a);
+    assert(dgt_collect_text(&r, &s, DGT_MISMATCH, 0) == DGN_OK);
+    assert(dgn_result_digest(&r, 9) == a);
+}
+
+test digest_follows_the_content_of_every_row {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_MISMATCH, 0) == DGN_OK);
+    const base : u32 = dgn_result_digest(&r, 0);
+    r.sev[0] = 2;
+    assert(dgn_result_digest(&r, 0) != base);
+    r.sev[0] = 1;
+    assert(dgn_result_digest(&r, 0) == base);
+    r.sc[0] = r.sc[0] + 1;
+    assert(dgn_result_digest(&r, 0) != base);
+    r.sc[0] = r.sc[0] - 1;
+    r.pool[r.moff[0]] = 88;
+    assert(dgn_result_digest(&r, 0) != base);
+    r.pool[r.moff[0]] = 69;
+    assert(dgn_result_digest(&r, 0) == base);
+    r.rsc[0] = r.rsc[0] + 1;
+    assert(dgn_result_digest(&r, 0) != base);
+    assert(dgt_collect_text(&r, &s, DGT_CLEAN, 0) == DGN_OK);
+    assert(dgn_result_digest(&r, 0) != base);
+}
+
+test digest_includes_the_version_only_with_data_bit {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_USE_NOSEMI, 0) == DGN_OK);
+    assert(r.version == 3);
+    const plain : u32 = dgn_result_digest(&r, 0);
+    const with_data : u32 = dgn_result_digest(&r, DGN_CB_DATA);
+    r.version = 4;
+    assert(dgn_result_digest(&r, 0) == plain);
+    assert(dgn_result_digest(&r, DGN_CB_DATA) != with_data);
+}
+
+test result_id_hex_fixtures {
+    var b : [12]u8 = undefined;
+    dgn_id_fill(b[0 .. 12], 305441741);
+    assert(std.mem.eql(u8, b[0 .. 12], "t27-1234abcd"));
+    dgn_id_fill(b[0 .. 12], 0);
+    assert(std.mem.eql(u8, b[0 .. 12], "t27-00000000"));
+    dgn_id_fill(b[0 .. 12], 4294967290);
+    assert(std.mem.eql(u8, b[0 .. 12], "t27-fffffffa"));
+}
+
+test result_id_is_written_quoted {
+    var out : [64]u8 = undefined;
+    const w : usize = dgn_put_result_id(out[0 .. 64], 0, 305441741);
+    assert(dgt_eq(out[0 .. 64], w, "\"t27-1234abcd\""));
+    const v : usize = dgn_put_result_id(out[0 .. 64], 3, 0);
+    assert(v == 3 + 14);
+}
+
+test result_id_matching_is_exact {
+    const good : []const u8 = "{\"v\":\"t27-1234abcd\"}";
+    assert(dgn_id_matches(good, obj_get(good, root(good), "v"), 305441741));
+    assert(dgn_id_matches(good, obj_get(good, root(good), "v"), 305441742) == false);
+    const upper : []const u8 = "{\"v\":\"t27-1234ABCD\"}";
+    assert(dgn_id_matches(upper, obj_get(upper, root(upper), "v"), 305441741) == false);
+    const num : []const u8 = "{\"v\":12}";
+    assert(dgn_id_matches(num, obj_get(num, root(num), "v"), 12) == false);
+    const short : []const u8 = "{\"v\":\"t27-1234abc\"}";
+    assert(dgn_id_matches(short, obj_get(short, root(short), "v"), 305441741) == false);
+    assert(dgn_id_matches(good, NO_SPAN, 305441741) == false);
+}
+
+// ---- request fields ----
+
+fn dgt_pull_req(dst: []u8, id_raw: []const u8, prev_raw: []const u8, ident_raw: []const u8) -> usize {
+    var w : usize = jw_str(dst, 0, "{\"jsonrpc\":\"2.0\",\"id\":");
+    w = jw_str(dst, w, id_raw);
+    w = jw_str(dst, w, ",\"method\":\"textDocument/diagnostic\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.t27\"}");
+    if (ident_raw.len > 0) {
+        w = jw_str(dst, w, ",\"identifier\":");
+        w = jw_str(dst, w, ident_raw);
+    }
+    if (prev_raw.len > 0) {
+        w = jw_str(dst, w, ",\"previousResultId\":");
+        w = jw_str(dst, w, prev_raw);
+    }
+    return jw_str(dst, w, "}}");
+}
+
+/// Raw JSON, quotes included, of result.resultId of a response.
+fn dgt_result_id_raw(resp: []const u8) -> []const u8 {
+    const sp : i64 = obj_get(resp, obj_get(resp, root(resp), "result"), "resultId");
+    return resp[span_lo(sp) .. span_hi(sp)];
+}
+
+test request_fields_are_read_from_a_pull_request {
+    var rq : [512]u8 = undefined;
+    const q : usize = dgt_pull_req(rq[0 .. 512], "42", "\"t27-1234abcd\"", "\"t27\"");
+    const msg : []const u8 = jw_slice(rq[0 .. 512], q);
+    assert(tr_json_ok(msg));
+    assert(tr_str_is(msg, dgn_req_uri(msg), DGT_URI));
+    assert(dgn_id_matches(msg, dgn_req_prev_id(msg), 305441741));
+    assert(dgn_id_matches(msg, dgn_req_prev_id(msg), 305441742) == false);
+    assert(dgn_identifier_ok(msg));
+}
+
+test request_without_optional_fields {
+    var rq : [512]u8 = undefined;
+    const q : usize = dgt_pull_req(rq[0 .. 512], "42", "", "");
+    const msg : []const u8 = jw_slice(rq[0 .. 512], q);
+    assert(tr_json_ok(msg));
+    assert(dgn_req_prev_id(msg) == NO_SPAN);
+    assert(dgn_identifier_ok(msg));
+    assert(tr_str_is(msg, dgn_req_uri(msg), DGT_URI));
+}
+
+test identifier_must_be_ours_or_absent {
+    var rq : [512]u8 = undefined;
+    const a : usize = dgt_pull_req(rq[0 .. 512], "1", "", "null");
+    assert(dgn_identifier_ok(jw_slice(rq[0 .. 512], a)));
+    const b : usize = dgt_pull_req(rq[0 .. 512], "1", "", "\"t27\"");
+    assert(dgn_identifier_ok(jw_slice(rq[0 .. 512], b)));
+    const c : usize = dgt_pull_req(rq[0 .. 512], "1", "", "\"other\"");
+    assert(dgn_identifier_ok(jw_slice(rq[0 .. 512], c)) == false);
+    const d : usize = dgt_pull_req(rq[0 .. 512], "1", "", "5");
+    assert(dgn_identifier_ok(jw_slice(rq[0 .. 512], d)) == false);
+    const e : usize = dgt_pull_req(rq[0 .. 512], "1", "", "\"t2\"");
+    assert(dgn_identifier_ok(jw_slice(rq[0 .. 512], e)) == false);
+}
+
+// ---- pull diagnostics (FR-002, scenario b) ----
+
+test pull_returns_full_then_unchanged_with_the_last_result_id {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var rq : [512]u8 = undefined;
+    var rq2 : [512]u8 = undefined;
+    var out : [4096]u8 = undefined;
+    var out2 : [4096]u8 = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_MISMATCH, 67) == DGN_OK);
+    const q : usize = dgt_pull_req(rq[0 .. 512], "42", "", "");
+    const w : usize = dgn_put_pull_response(out[0 .. 4096], 0, jw_slice(rq[0 .. 512], q), &r, DGT_URI, 67);
+    assert(jw_ok(out[0 .. 4096], w));
+    const resp : []const u8 = jw_slice(out[0 .. 4096], w);
+    assert(tr_json_ok(resp));
+    assert(dgt_has(out[0 .. 4096], w, "\"id\":42,\"result\":{\"kind\":\"full\",\"resultId\":\"t27-"));
+    assert(dgt_has(out[0 .. 4096], w, "\"items\":[{\"range\""));
+    assert(dgn_id_matches(resp, obj_get(resp, obj_get(resp, root(resp), "result"), "resultId"), dgn_result_digest(&r, 67)));
+    const q2 : usize = dgt_pull_req(rq2[0 .. 512], "43", dgt_result_id_raw(resp), "");
+    const w2 : usize = dgn_put_pull_response(out2[0 .. 4096], 0, jw_slice(rq2[0 .. 512], q2), &r, DGT_URI, 67);
+    assert(jw_ok(out2[0 .. 4096], w2));
+    assert(tr_json_ok(jw_slice(out2[0 .. 4096], w2)));
+    assert(dgt_has(out2[0 .. 4096], w2, "\"id\":43,\"result\":{\"kind\":\"unchanged\",\"resultId\":\"t27-"));
+    assert(dgt_count(out2[0 .. 4096], w2, "items") == 0);
+    assert(dgt_count(out2[0 .. 4096], w2, "message") == 0);
+    assert(dgn_contains(jw_slice(out2[0 .. 4096], w2), dgt_result_id_raw(resp)));
+}
+
+test pull_unchanged_report_shape {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var rq : [512]u8 = undefined;
+    var idb : [32]u8 = undefined;
+    var out : [512]u8 = undefined;
+    var want : [512]u8 = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_CLEAN, 67) == DGN_OK);
+    const k : usize = dgn_put_result_id(idb[0 .. 32], 0, dgn_result_digest(&r, 67));
+    const q : usize = dgt_pull_req(rq[0 .. 512], "5", jw_slice(idb[0 .. 32], k), "");
+    const msg : []const u8 = jw_slice(rq[0 .. 512], q);
+    const w : usize = dgn_put_report(out[0 .. 512], 0, &r, DGT_URI, 67, msg, dgn_req_prev_id(msg));
+    var e : usize = jw_str(want[0 .. 512], 0, "{\"kind\":\"unchanged\",\"resultId\":");
+    e = jw_str(want[0 .. 512], e, jw_slice(idb[0 .. 32], k));
+    e = jw_str(want[0 .. 512], e, "}");
+    assert(dgt_eq(out[0 .. 512], w, jw_slice(want[0 .. 512], e)));
+}
+
+test pull_full_report_shape_for_a_clean_document {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var idb : [32]u8 = undefined;
+    var out : [512]u8 = undefined;
+    var want : [512]u8 = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_CLEAN, 65) == DGN_OK);
+    assert(r.n == 0);
+    const k : usize = dgn_put_result_id(idb[0 .. 32], 0, dgn_result_digest(&r, 65));
+    const w : usize = dgn_put_report(out[0 .. 512], 0, &r, DGT_URI, 65, "{}", NO_SPAN);
+    var e : usize = jw_str(want[0 .. 512], 0, "{\"kind\":\"full\",\"resultId\":");
+    e = jw_str(want[0 .. 512], e, jw_slice(idb[0 .. 32], k));
+    e = jw_str(want[0 .. 512], e, ",\"items\":[]}");
+    assert(dgt_eq(out[0 .. 512], w, jw_slice(want[0 .. 512], e)));
+}
+
+test pull_full_when_the_document_changed {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var rq : [512]u8 = undefined;
+    var rq2 : [512]u8 = undefined;
+    var out : [4096]u8 = undefined;
+    var out2 : [4096]u8 = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_MISMATCH, 67) == DGN_OK);
+    const q : usize = dgt_pull_req(rq[0 .. 512], "1", "", "");
+    const w : usize = dgn_put_pull_response(out[0 .. 4096], 0, jw_slice(rq[0 .. 512], q), &r, DGT_URI, 67);
+    const resp : []const u8 = jw_slice(out[0 .. 4096], w);
+    const q2 : usize = dgt_pull_req(rq2[0 .. 512], "2", dgt_result_id_raw(resp), "");
+    assert(dgt_collect_text(&r, &s, DGT_UNCLOSED, 67) == DGN_OK);
+    const w2 : usize = dgn_put_pull_response(out2[0 .. 4096], 0, jw_slice(rq2[0 .. 512], q2), &r, DGT_URI, 67);
+    assert(dgt_has(out2[0 .. 4096], w2, "\"kind\":\"full\""));
+    assert(dgt_count(out2[0 .. 4096], w2, "unchanged") == 0);
+    assert(dgt_has(out2[0 .. 4096], w2, "\"code\":2001"));
+    assert(dgn_contains(jw_slice(out2[0 .. 4096], w2), dgt_result_id_raw(resp)) == false);
+}
+
+test pull_full_for_stale_junk_or_foreign_previous_ids {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var rq : [512]u8 = undefined;
+    var out : [4096]u8 = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_MISMATCH, 67) == DGN_OK);
+    const a : usize = dgt_pull_req(rq[0 .. 512], "1", "\"t27-00000000\"", "");
+    const wa : usize = dgn_put_pull_response(out[0 .. 4096], 0, jw_slice(rq[0 .. 512], a), &r, DGT_URI, 67);
+    assert(dgt_has(out[0 .. 4096], wa, "\"kind\":\"full\""));
+    const b : usize = dgt_pull_req(rq[0 .. 512], "1", "5", "");
+    const wb : usize = dgn_put_pull_response(out[0 .. 4096], 0, jw_slice(rq[0 .. 512], b), &r, DGT_URI, 67);
+    assert(dgt_has(out[0 .. 4096], wb, "\"kind\":\"full\""));
+    const c : usize = dgt_pull_req(rq[0 .. 512], "1", "null", "");
+    const wc : usize = dgn_put_pull_response(out[0 .. 4096], 0, jw_slice(rq[0 .. 512], c), &r, DGT_URI, 67);
+    assert(dgt_has(out[0 .. 4096], wc, "\"kind\":\"full\""));
+    assert(dgt_count(out[0 .. 4096], wc, "unchanged") == 0);
+    const d : usize = dgt_pull_req(rq[0 .. 512], "1", "\"\"", "");
+    const wd : usize = dgn_put_pull_response(out[0 .. 4096], 0, jw_slice(rq[0 .. 512], d), &r, DGT_URI, 67);
+    assert(dgt_has(out[0 .. 4096], wd, "\"kind\":\"full\""));
+}
+
+test pull_id_is_tied_to_the_client_bits {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var rq : [512]u8 = undefined;
+    var idb : [32]u8 = undefined;
+    var out : [4096]u8 = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_MISMATCH, 67) == DGN_OK);
+    const k : usize = dgn_put_result_id(idb[0 .. 32], 0, dgn_result_digest(&r, 67));
+    const q : usize = dgt_pull_req(rq[0 .. 512], "1", jw_slice(idb[0 .. 32], k), "");
+    const msg : []const u8 = jw_slice(rq[0 .. 512], q);
+    assert(dgn_is_unchanged(&r, 67, msg, dgn_req_prev_id(msg)));
+    assert(dgn_is_unchanged(&r, 3, msg, dgn_req_prev_id(msg)) == false);
+    const w : usize = dgn_put_pull_response(out[0 .. 4096], 0, msg, &r, DGT_URI, 3);
+    assert(dgt_has(out[0 .. 4096], w, "\"kind\":\"full\""));
+}
+
+test pull_echoes_a_string_id {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var rq : [512]u8 = undefined;
+    var out : [4096]u8 = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_CLEAN, 0) == DGN_OK);
+    const q : usize = dgt_pull_req(rq[0 .. 512], "\"abc\"", "", "");
+    const w : usize = dgn_put_pull_response(out[0 .. 4096], 0, jw_slice(rq[0 .. 512], q), &r, DGT_URI, 0);
+    assert(dgt_has(out[0 .. 4096], w, "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"result\":{\"kind\":\"full\""));
+    assert(tr_json_ok(jw_slice(out[0 .. 4096], w)));
+}
+
+test pull_status_retriggers_stale_or_cancelled_snapshots {
+    var s : Snapshot = undefined;
+    assert(dgt_snap(&s, DGT_CLEAN) == ST_OK);
+    assert(dgn_pull_status(&s, 3) == DGN_OK);
+    assert(dgn_pull_status(&s, 4) == DGN_RETRIGGER);
+    assert(dgt_snap_cancel(&s, DGT_MISMATCH, 1) == ST_CANCELLED);
+    assert(dgn_pull_status(&s, 5) == DGN_RETRIGGER);
+}
+
+test retrigger_is_server_cancelled_with_the_flag {
+    var out : [512]u8 = undefined;
+    const w : usize = dgn_put_retrigger(out[0 .. 512], 0, "42");
+    assert(dgt_eq(out[0 .. 512], w, "{\"jsonrpc\":\"2.0\",\"id\":42,\"error\":{\"code\":-32802,\"message\":\"Server cancelled\",\"data\":{\"retriggerRequest\":true}}}"));
+    assert(tr_json_ok(jw_slice(out[0 .. 512], w)));
+    const v : usize = dgn_put_retrigger(out[0 .. 512], 0, "\"x\"");
+    assert(dgt_has(out[0 .. 512], v, "\"id\":\"x\",\"error\""));
+}
+
+// ---- workspace diagnostics (FR-002, scenario c) ----
+
+fn dgt_ws_req(dst: []u8, id_a_raw: []const u8) -> usize {
+    var w : usize = jw_str(dst, 0, "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"workspace/diagnostic\",\"params\":{\"identifier\":\"t27\",\"previousResultIds\":[{\"uri\":\"file:///a.t27\",\"value\":");
+    w = jw_str(dst, w, id_a_raw);
+    return jw_str(dst, w, "},{\"uri\":\"file:///c.t27\",\"value\":\"t27-00000000\"}],\"partialResultToken\":\"tok1\"}}");
+}
+
+/// One workspace item for `text`, appended at w; the comma is left out right after a '['.
+fn dgt_ws_doc(dst: []u8, w: usize, s: *Snapshot, r: *DiagRows, text: []const u8, uri: []const u8, version: i64, req: []const u8) -> usize {
+    if (dgt_collect_text(r, s, text, 0) != DGN_OK) { return w; }
+    return dgn_ws_item(dst, w, dst[w - 1] == 91, r, uri, 0, version, req);
+}
+
+test workspace_three_documents_three_reports {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var out : [8192]u8 = undefined;
+    const req : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"workspace/diagnostic\",\"params\":{\"previousResultIds\":[]}}";
+    var w : usize = dgn_ws_open(out[0 .. 8192], 0, tr_id_raw(req));
+    w = dgt_ws_doc(out[0 .. 8192], w, &s, &r, DGT_MISMATCH, "file:///a.t27", 3, req);
+    w = dgt_ws_doc(out[0 .. 8192], w, &s, &r, DGT_CLEAN, "file:///b.t27", 4, req);
+    w = dgt_ws_doc(out[0 .. 8192], w, &s, &r, DGT_NOMODULE, "file:///c.t27", -1, req);
+    w = dgn_ws_close(out[0 .. 8192], w);
+    assert(jw_ok(out[0 .. 8192], w));
+    assert(tr_json_ok(jw_slice(out[0 .. 8192], w)));
+    assert(dgt_count(out[0 .. 8192], w, "\"resultId\"") == 3);
+    assert(dgt_count(out[0 .. 8192], w, "\"kind\":\"full\"") == 3);
+    assert(dgt_count(out[0 .. 8192], w, "\"kind\":\"unchanged\"") == 0);
+    assert(dgt_has(out[0 .. 8192], w, "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"items\":[{\"kind\":\"full\",\"resultId\":\"t27-"));
+    assert(dgt_has(out[0 .. 8192], w, "\"uri\":\"file:///a.t27\",\"version\":3}"));
+    assert(dgt_has(out[0 .. 8192], w, "\"uri\":\"file:///b.t27\",\"version\":4}"));
+    assert(dgt_has(out[0 .. 8192], w, "\"uri\":\"file:///c.t27\",\"version\":null}]}}"));
+}
+
+test workspace_honours_previous_result_ids {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var out : [8192]u8 = undefined;
+    var rq : [1024]u8 = undefined;
+    var idb : [32]u8 = undefined;
+    assert(dgt_collect_text(&r, &s, DGT_MISMATCH, 0) == DGN_OK);
+    const k : usize = dgn_put_result_id(idb[0 .. 32], 0, dgn_result_digest(&r, 0));
+    const q : usize = dgt_ws_req(rq[0 .. 1024], jw_slice(idb[0 .. 32], k));
+    const req : []const u8 = jw_slice(rq[0 .. 1024], q);
+    assert(tr_json_ok(req));
+    assert(dgn_id_matches(req, dgn_prev_id_for(req, "file:///a.t27"), dgn_result_digest(&r, 0)));
+    assert(dgn_prev_id_for(req, "file:///b.t27") == NO_SPAN);
+    assert(dgn_prev_id_for(req, "file:///c.t27") != NO_SPAN);
+    var w : usize = dgn_ws_open(out[0 .. 8192], 0, tr_id_raw(req));
+    w = dgt_ws_doc(out[0 .. 8192], w, &s, &r, DGT_MISMATCH, "file:///a.t27", 3, req);
+    w = dgt_ws_doc(out[0 .. 8192], w, &s, &r, DGT_CLEAN, "file:///b.t27", 4, req);
+    w = dgt_ws_doc(out[0 .. 8192], w, &s, &r, DGT_NOMODULE, "file:///c.t27", 5, req);
+    w = dgn_ws_close(out[0 .. 8192], w);
+    assert(tr_json_ok(jw_slice(out[0 .. 8192], w)));
+    assert(dgt_count(out[0 .. 8192], w, "\"kind\":\"unchanged\"") == 1);
+    assert(dgt_count(out[0 .. 8192], w, "\"kind\":\"full\"") == 2);
+    assert(dgt_has(out[0 .. 8192], w, "{\"kind\":\"unchanged\",\"resultId\":\"t27-"));
+    assert(dgt_has(out[0 .. 8192], w, ",\"uri\":\"file:///a.t27\",\"version\":3}"));
+    assert(dgt_count(out[0 .. 8192], w, "\"range\":") == 1);
+    assert(dgt_count(out[0 .. 8192], w, "Expected RBracket") == 0);
+    assert(dgt_has(out[0 .. 8192], w, "\"code\":2008"));
+}
+
+test workspace_partial_results_stream_by_token {
+    var s : Snapshot = undefined;
+    var r : DiagRows = undefined;
+    var out : [8192]u8 = undefined;
+    var out2 : [512]u8 = undefined;
+    var rq : [1024]u8 = undefined;
+    const q : usize = dgt_ws_req(rq[0 .. 1024], "\"t27-00000000\"");
+    const req : []const u8 = jw_slice(rq[0 .. 1024], q);
+    assert(std.mem.eql(u8, dgn_req_token(req), "\"tok1\""));
+    var w : usize = dgn_ws_partial_open(out[0 .. 8192], 0, dgn_req_token(req));
+    w = dgt_ws_doc(out[0 .. 8192], w, &s, &r, DGT_MISMATCH, "file:///a.t27", 3, req);
+    w = dgt_ws_doc(out[0 .. 8192], w, &s, &r, DGT_NOMODULE, "file:///c.t27", 5, req);
+    w = dgn_ws_partial_close(out[0 .. 8192], w);
+    assert(jw_ok(out[0 .. 8192], w));
+    assert(tr_json_ok(jw_slice(out[0 .. 8192], w)));
+    assert(dgt_has(out[0 .. 8192], w, "{\"jsonrpc\":\"2.0\",\"method\":\"$/progress\",\"params\":{\"token\":\"tok1\",\"value\":{\"items\":[{\"kind\":\"full\",\"resultId\":\"t27-"));
+    assert(dgt_count(out[0 .. 8192], w, "\"kind\":\"full\"") == 2);
+    const f : usize = dgn_ws_final_partial(out2[0 .. 512], 0, tr_id_raw(req));
+    assert(dgt_eq(out2[0 .. 512], f, "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"items\":[]}}"));
+    assert(tr_json_ok(jw_slice(out2[0 .. 512], f)));
+}
+
+test workspace_request_without_a_token {
+    const req : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"workspace/diagnostic\",\"params\":{\"previousResultIds\":[]}}";
+    assert(dgn_req_token(req).len == 0);
+    assert(dgn_prev_id_for(req, "file:///a.t27") == NO_SPAN);
+    const num : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"workspace/diagnostic\",\"params\":{\"partialResultToken\":12}}";
+    assert(std.mem.eql(u8, dgn_req_token(num), "12"));
+}
+
+// ---- refresh and capability advertising (FR-002) ----
+
+test refresh_only_when_the_client_supports_it {
+    var out : [256]u8 = undefined;
+    const c : DiagCaps = dgn_caps_from_msg(DGT_INIT);
+    const w : usize = dgn_put_refresh(out[0 .. 256], 0, 5, c);
+    assert(dgt_eq(out[0 .. 256], w, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"workspace/diagnostic/refresh\"}"));
+    assert(tr_json_ok(jw_slice(out[0 .. 256], w)));
+    assert(dgn_put_refresh(out[0 .. 256], 0, 5, dgn_caps_none()) == 0);
+    var c2 : DiagCaps = c;
+    c2.refresh = false;
+    assert(dgn_put_refresh(out[0 .. 256], 9, 5, c2) == 9);
+}
+
+test provider_advertises_pull_with_workspace_diagnostics {
+    var out : [256]u8 = undefined;
+    var wrap : [300]u8 = undefined;
+    const c : DiagCaps = dgn_caps_from_msg(DGT_INIT);
+    const w : usize = dgn_put_provider(out[0 .. 256], 0, c);
+    assert(dgt_eq(out[0 .. 256], w, "\"diagnosticProvider\":{\"identifier\":\"t27\",\"interFileDependencies\":false,\"workspaceDiagnostics\":true}"));
+    var k : usize = jw_str(wrap[0 .. 300], 0, "{");
+    k = jw_str(wrap[0 .. 300], k, jw_slice(out[0 .. 256], w));
+    k = jw_str(wrap[0 .. 300], k, "}");
+    assert(tr_json_ok(jw_slice(wrap[0 .. 300], k)));
+}
+
+test provider_is_absent_for_a_push_only_client {
+    var out : [256]u8 = undefined;
+    const push_only : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"textDocument\":{\"publishDiagnostics\":{\"relatedInformation\":true}}}}}";
+    const c : DiagCaps = dgn_caps_from_msg(push_only);
+    assert(c.has_push);
+    assert(c.has_pull == false);
+    assert(dgn_put_provider(out[0 .. 256], 0, c) == 0);
+    assert(dgn_put_provider(out[0 .. 256], 4, dgn_caps_none()) == 4);
+}
+
+// ---- debounce and the version rules (FR-005) ----
+
+test debounce_default_window_is_150_ms {
+    var st : DiagState = undefined;
+    diag_reset(&st);
+    assert(st.window_ms == 150);
+    assert(st.n == 0);
+    assert(DGN_DEBOUNCE_MS == st.window_ms);
+}
+
+test debounce_waits_out_the_window_then_publishes {
+    var st : DiagState = undefined;
+    diag_reset(&st);
+    assert(dgn_note(&st, 1, 2, 1000, false));
+    assert(dgn_pending(&st, 1));
+    assert(dgn_wait_ms(&st, 1, 1000) == 150);
+    assert(dgn_wait_ms(&st, 1, 1100) == 50);
+    assert(dgn_wait_ms(&st, 1, 1150) == 0);
+    assert(dgn_decide(&st, 1, 2, 1000) == DGN_WAIT);
+    assert(dgn_decide(&st, 1, 2, 1100) == DGN_WAIT);
+    assert(dgn_decide(&st, 1, 2, 1149) == DGN_WAIT);
+    assert(dgn_decide(&st, 1, 2, 1150) == DGN_PUBLISH);
+}
+
+test debounce_a_newer_edit_restarts_the_window {
+    var st : DiagState = undefined;
+    diag_reset(&st);
+    assert(dgn_note(&st, 1, 2, 1000, false));
+    assert(dgn_note(&st, 1, 3, 1100, false));
+    assert(dgn_decide(&st, 1, 3, 1150) == DGN_WAIT);
+    assert(dgn_decide(&st, 1, 3, 1249) == DGN_WAIT);
+    assert(dgn_decide(&st, 1, 3, 1250) == DGN_PUBLISH);
+    assert(dgn_decide(&st, 1, 2, 1250) == DGN_STALE);
+}
+
+test debounce_never_publishes_an_older_version {
+    var st : DiagState = undefined;
+    diag_reset(&st);
+    assert(dgn_note(&st, 1, 5, 0, false));
+    dgn_published(&st, 1, 5);
+    assert(dgn_pending(&st, 1) == false);
+    assert(dgn_decide(&st, 1, 4, 1000) == DGN_STALE);
+    assert(dgn_decide(&st, 1, 5, 1000) == DGN_PUBLISH);
+    assert(dgn_decide(&st, 1, 6, 1000) == DGN_PUBLISH);
+}
+
+test debounce_a_published_version_is_never_lowered {
+    var st : DiagState = undefined;
+    diag_reset(&st);
+    assert(dgn_note(&st, 1, 5, 0, false));
+    dgn_published(&st, 1, 5);
+    dgn_published(&st, 1, 3);
+    assert(dgn_decide(&st, 1, 4, 1000) == DGN_STALE);
+}
+
+test debounce_open_and_save_publish_at_once {
+    var st : DiagState = undefined;
+    diag_reset(&st);
+    assert(dgn_note(&st, 1, 1, 1000, true));
+    assert(dgn_wait_ms(&st, 1, 1000) == 0);
+    assert(dgn_decide(&st, 1, 1, 1000) == DGN_PUBLISH);
+    dgn_published(&st, 1, 1);
+    assert(dgn_note(&st, 1, 2, 1010, false));
+    assert(dgn_decide(&st, 1, 2, 1010) == DGN_WAIT);
+    assert(dgn_decide(&st, 1, 2, 1160) == DGN_PUBLISH);
+}
+
+test debounce_an_older_edit_changes_nothing {
+    var st : DiagState = undefined;
+    diag_reset(&st);
+    assert(dgn_note(&st, 1, 5, 1000, false));
+    assert(dgn_note(&st, 1, 4, 1050, false));
+    assert(dgn_wait_ms(&st, 1, 1100) == 50);
+    assert(dgn_decide(&st, 1, 4, 1200) == DGN_STALE);
+    assert(dgn_decide(&st, 1, 5, 1150) == DGN_PUBLISH);
+}
+
+test debounce_window_is_configurable {
+    var st : DiagState = undefined;
+    diag_reset(&st);
+    dgn_set_window(&st, 400);
+    assert(dgn_note(&st, 1, 1, 0, false));
+    assert(dgn_decide(&st, 1, 1, 399) == DGN_WAIT);
+    assert(dgn_decide(&st, 1, 1, 400) == DGN_PUBLISH);
+    dgn_set_window(&st, 0);
+    assert(dgn_decide(&st, 1, 1, 0) == DGN_PUBLISH);
+}
+
+test debounce_clock_behind_the_edit_waits_the_whole_window {
+    var st : DiagState = undefined;
+    diag_reset(&st);
+    assert(dgn_note(&st, 1, 1, 1000, false));
+    assert(dgn_wait_ms(&st, 1, 500) == 150);
+    assert(dgn_decide(&st, 1, 1, 500) == DGN_WAIT);
+}
+
+test debounce_publish_settles_only_the_edit_it_covered {
+    var st : DiagState = undefined;
+    diag_reset(&st);
+    assert(dgn_note(&st, 1, 3, 0, false));
+    dgn_published(&st, 1, 2);
+    assert(dgn_pending(&st, 1));
+    dgn_published(&st, 1, 3);
+    assert(dgn_pending(&st, 1) == false);
+    assert(dgn_note(&st, 1, 4, 10, false));
+    dgn_published(&st, 1, 3);
+    assert(dgn_pending(&st, 1));
+}
+
+test debounce_untracked_or_closed_documents_are_stale {
+    var st : DiagState = undefined;
+    diag_reset(&st);
+    assert(dgn_pending(&st, 9) == false);
+    assert(dgn_wait_ms(&st, 9, 1000) == 0);
+    assert(dgn_decide(&st, 9, 1, 1000) == DGN_STALE);
+    assert(dgn_note(&st, 9, 1, 0, true));
+    assert(dgn_decide(&st, 9, 1, 0) == DGN_PUBLISH);
+    assert(dgn_close(&st, 9) == false);
+    assert(dgn_decide(&st, 9, 1, 0) == DGN_STALE);
+}
+
+test debounce_close_reports_whether_a_clear_is_owed {
+    var st : DiagState = undefined;
+    diag_reset(&st);
+    assert(dgn_note(&st, 1, 10, 0, false));
+    assert(dgn_note(&st, 2, 20, 0, false));
+    assert(dgn_note(&st, 3, 30, 0, false));
+    dgn_published(&st, 1, 10);
+    dgn_published(&st, 3, 30);
+    assert(dgn_close(&st, 1));
+    assert(st.n == 2);
+    assert(dgn_close(&st, 1) == false);
+    assert(dgn_decide(&st, 1, 10, 1000) == DGN_STALE);
+    assert(dgn_pending(&st, 2));
+    assert(dgn_decide(&st, 2, 20, 1000) == DGN_PUBLISH);
+    assert(dgn_decide(&st, 3, 29, 1000) == DGN_STALE);
+    assert(dgn_decide(&st, 3, 30, 1000) == DGN_PUBLISH);
+    assert(dgn_close(&st, 2) == false);
+    assert(dgn_close(&st, 3));
+    assert(st.n == 0);
+}
+
+test debounce_table_is_bounded {
+    var st : DiagState = undefined;
+    diag_reset(&st);
+    var k : u32 = 0;
+    while (k < 64) {
+        assert(dgn_note(&st, 100 + k, 1, 0, false));
+        k += 1;
+    }
+    assert(st.n == 64);
+    assert(dgn_note(&st, 999, 1, 0, false) == false);
+    assert(dgn_pending(&st, 999) == false);
+    assert(dgn_note(&st, 100, 2, 5, false));
+    assert(st.n == 64);
+    assert(dgn_close(&st, 100) == false);
+    assert(dgn_note(&st, 999, 1, 0, false));
+    assert(st.n == 64);
+}
+
+test debounce_decides_on_the_snapshot_version {
+    var s : Snapshot = undefined;
+    var st : DiagState = undefined;
+    assert(dgt_snap(&s, DGT_CLEAN) == ST_OK);
+    diag_reset(&st);
+    assert(dgn_note(&st, snapshot_uri(&s), 3, 1000, false));
+    assert(dgn_decide(&st, snapshot_uri(&s), snapshot_version(&s), 1100) == DGN_WAIT);
+    assert(dgn_decide(&st, snapshot_uri(&s), snapshot_version(&s), 1150) == DGN_PUBLISH);
+    dgn_published(&st, snapshot_uri(&s), snapshot_version(&s));
+    assert(dgn_note(&st, snapshot_uri(&s), 4, 1200, false));
+    assert(dgn_decide(&st, snapshot_uri(&s), snapshot_version(&s), 1400) == DGN_STALE);
+}
+
+fn dgt_u32(x: u32) -> u32 {
+    return x;
+}
+
+test constants_are_the_documented_values {
+    assert(dgt_u32(DGN_CB_ALL) == 127);
+    assert(dgt_u32(DGN_CB_RELATED) + dgt_u32(DGN_CB_TAG_UNNEC) + dgt_u32(DGN_CB_TAG_DEPR) + dgt_u32(DGN_CB_CODE_DESC) + dgt_u32(DGN_CB_DATA) + dgt_u32(DGN_CB_VERSION) + dgt_u32(DGN_CB_MARKUP) == dgt_u32(DGN_CB_ALL));
+    assert(dgt_u32(DGN_TAG_UNNEC) == 1);
+    assert(dgt_u32(DGN_TAG_DEPR) == 2);
+    assert(dgt_u32(DGN_SRC_DERIVED) == 6);
+    assert(dgn_source_text(DGN_SRC_DERIVED).len == 6);
+}
