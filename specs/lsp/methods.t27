@@ -1,0 +1,1139 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/lsp/methods.t27 -- the method registry of the T27 language server (L02, t27#12212, epic #12209).
+; One table that knows every LSP method: name, direction, kind, protocol version, capability key,
+; owner module and status. The router (L07), the capability builder, the conformance replay (L48) and
+; the generated feature matrix all read THIS table, so a method cannot be advertised without a row and
+; a row cannot exist without a status.
+; --
+; Sources. Rows 0..94 are exactly the 95 methods of the LSP 3.18 metaModel.json (69 requests, 26
+; notifications; 54 requests client to server, 15 server to client; 19 notifications client to server,
+; 5 server to client, 2 both ways). 90 of them are the final LSP 3.17 set (64 requests, 26
+; notifications); 5 are new in 3.18 and are marked since = 18: workspace/foldingRange/refresh,
+; textDocument/inlineCompletion, textDocument/rangesFormatting, workspace/textDocumentContent and
+; workspace/textDocumentContent/refresh.
+;   3.17 spec:  https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/
+;   3.18 spec:  https://microsoft.github.io/language-server-protocol/specifications/lsp/3.18/specification/
+;   3.17 model: https://raw.githubusercontent.com/microsoft/language-server-protocol/gh-pages/_specifications/lsp/3.17/metaModel/metaModel.json
+;   3.18 model: https://raw.githubusercontent.com/microsoft/language-server-protocol/gh-pages/_specifications/lsp/3.18/metaModel/metaModel.json
+; The 3.17 model file already lists three of the 3.18 requests as proposed (67 requests there), so its
+; raw request count is not the 3.17 count; the final 3.17 count is 64.
+; Rows 95..120 are the 26 t27/* extension methods the epic adds (origin O_T27). They are kept apart
+; from the 95 on purpose: count(kind, dir) answers for protocol rows only, so the totals 95, 69 and 26
+; hold whatever extensions are added.
+; --
+; Row fields.
+; - name: the method string as it appears on the wire.
+; - origin: O_LSP (a protocol method) or O_T27 (an extension).
+; - dir: D_C2S, D_S2C or D_BOTH (only $/cancelRequest and $/progress go both ways).
+; - kind: K_REQUEST or K_NOTIFICATION.
+; - since: the 3.x minor version that introduced the method, as the spec text or the metaModel states
+;   it. 0 means untagged: the spec states no version (the method predates the version tags), or, for an
+;   extension, that the number does not apply. Known soft spots: workspace/symbol is stored as 0
+;   (the metaModel text carries extra qualifying words), textDocument/prepareRename as 12.
+; - side and cap: the capability that must be advertised before the method may be used, with the side
+;   that advertises it. C_SERVER: a ServerCapabilities path (for a method the client sends). C_CLIENT: a
+;   ClientCapabilities path (for a method the server sends, plus the two client notifications that
+;   only exist after a dynamic registration). C_NONE with an empty cap: the method is not gated.
+;   Client flags that only refine a payload (publishDiagnostics relatedInformation, showMessage
+;   action items) are not gates and are not listed. One key may belong to several rows (all three
+;   call hierarchy requests share callHierarchyProvider), and one key string can exist on both sides
+;   (workspace.textDocumentContent), so by_capability returns rows and the row's side says which.
+;   Extension methods use the key experimental.t27.<name without the t27/ prefix>: server side for the
+;   requests the client sends, client side for the notifications the server sends.
+; - owner: the module that implements the method, as a path under specs/ without the extension
+;   ("lsp/hover" is specs/lsp/hover.t27 and `use lsp::hover::...`). The owner is named for every row,
+;   whatever its status, so a reader always knows whose job a row is.
+; - handler: the function the owner exports for this method. Empty until the row is implemented.
+; - status: S_PLANNED, S_IMPLEMENTED or S_UNSUPPORTED.
+; - reason: why a method is unsupported. Non-empty exactly when status is S_UNSUPPORTED.
+; --
+; Status today. No handler for any method exists on master (protocol.t27 and server.t27 are
+; skeletons), so no row can honestly be implemented: the count is pinned at IMPLEMENTED_PINNED = 0.
+; The four notebook notifications are S_UNSUPPORTED with a reason, as the issue's second scenario asks:
+; t27 specs are single documents until notebook sync (L29, #12247) lands. Everything else is S_PLANNED
+; and has an owner module that is a sub-issue of the epic. The router answers anything that is not
+; S_IMPLEMENTED the same way as a name that is not in the table: error -32601.
+; --
+; How a row becomes implemented (FR-005). t27 has no reflection, so this module cannot ask a module
+; what it exports. The compiler can: `use lsp::<owner>::<handler>;` fails to build when the owner does
+; not export the handler. So flipping a row takes four edits in one commit: set .handler and
+; .status = S_IMPLEMENTED on the row, add the `use` line below the other imports, raise
+; IMPLEMENTED_PINNED by one, and add the owner's transcript test. The test
+; fr005_implemented_count_is_pinned fails if any of them is missing, and status_ok refuses an
+; implemented row with no owner under lsp/ or no handler name. This is a PARTIAL check by design: it
+; proves the row is complete and the import compiles, not that the handler is right (that is L48).
+; ASCII only (L3). phi^2 + 1/phi^2 = 3 | TRINITY
+
+module LspMethods;
+
+use claw::text::str_eq;
+use claw::text::has_prefix;
+
+/// Where a row comes from.
+pub const O_LSP : u32 = 0;
+pub const O_T27 : u32 = 1;
+
+/// Who sends the message.
+pub const D_C2S : u32 = 0;
+pub const D_S2C : u32 = 1;
+pub const D_BOTH : u32 = 2;
+
+/// Request (has a response) or notification (has none).
+pub const K_REQUEST : u32 = 0;
+pub const K_NOTIFICATION : u32 = 1;
+
+/// Which side advertises the capability that gates the method.
+pub const C_NONE : u32 = 0;
+pub const C_SERVER : u32 = 1;
+pub const C_CLIENT : u32 = 2;
+
+/// Row status.
+pub const S_PLANNED : u32 = 0;
+pub const S_IMPLEMENTED : u32 = 1;
+pub const S_UNSUPPORTED : u32 = 2;
+
+/// Wildcard for count(), count_rows() and the version bounds.
+pub const ANY : u32 = 99;
+
+pub const PROTOCOL_COUNT : u32 = 95;
+pub const EXT_COUNT : u32 = 26;
+pub const ROW_COUNT : u32 = 121;
+
+/// How many rows are S_IMPLEMENTED. Raise it in the same commit that flips a row, together with the
+/// `use` line that proves the owner exports the handler.
+pub const IMPLEMENTED_PINNED : u32 = 0;
+
+/// Why the notebook rows are unsupported.
+pub const R_NOTEBOOK : str = "notebook sync is not built: t27 specs are single documents until L29 (#12247) lands, so notebookDocumentSync must not be advertised";
+
+pub struct Method {
+    name: str,
+    origin: u32,
+    dir: u32,
+    kind: u32,
+    since: u32,
+    side: u32,
+    cap: str,
+    owner: str,
+    handler: str,
+    status: u32,
+    reason: str,
+}
+
+pub const METHODS : [121]Method = [
+    // Base protocol (L01 transport)
+    Method { .name = "$/cancelRequest", .origin = O_LSP, .dir = D_BOTH, .kind = K_NOTIFICATION, .since = 0, .side = C_NONE, .cap = "", .owner = "lsp/transport", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "$/progress", .origin = O_LSP, .dir = D_BOTH, .kind = K_NOTIFICATION, .since = 15, .side = C_NONE, .cap = "", .owner = "lsp/transport", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "$/setTrace", .origin = O_LSP, .dir = D_C2S, .kind = K_NOTIFICATION, .since = 16, .side = C_NONE, .cap = "", .owner = "lsp/transport", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "$/logTrace", .origin = O_LSP, .dir = D_S2C, .kind = K_NOTIFICATION, .since = 16, .side = C_NONE, .cap = "", .owner = "lsp/transport", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Lifecycle and registration (L03 lifecycle)
+    Method { .name = "initialize", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_NONE, .cap = "", .owner = "lsp/lifecycle", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "initialized", .origin = O_LSP, .dir = D_C2S, .kind = K_NOTIFICATION, .since = 0, .side = C_NONE, .cap = "", .owner = "lsp/lifecycle", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "shutdown", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_NONE, .cap = "", .owner = "lsp/lifecycle", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "exit", .origin = O_LSP, .dir = D_C2S, .kind = K_NOTIFICATION, .since = 0, .side = C_NONE, .cap = "", .owner = "lsp/lifecycle", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "client/registerCapability", .origin = O_LSP, .dir = D_S2C, .kind = K_REQUEST, .since = 0, .side = C_NONE, .cap = "", .owner = "lsp/lifecycle", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "client/unregisterCapability", .origin = O_LSP, .dir = D_S2C, .kind = K_REQUEST, .since = 0, .side = C_NONE, .cap = "", .owner = "lsp/lifecycle", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Text document synchronisation (L04 documents)
+    Method { .name = "textDocument/didOpen", .origin = O_LSP, .dir = D_C2S, .kind = K_NOTIFICATION, .since = 0, .side = C_SERVER, .cap = "textDocumentSync.openClose", .owner = "lsp/documents", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/didChange", .origin = O_LSP, .dir = D_C2S, .kind = K_NOTIFICATION, .since = 0, .side = C_SERVER, .cap = "textDocumentSync.change", .owner = "lsp/documents", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/willSave", .origin = O_LSP, .dir = D_C2S, .kind = K_NOTIFICATION, .since = 0, .side = C_SERVER, .cap = "textDocumentSync.willSave", .owner = "lsp/documents", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/willSaveWaitUntil", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "textDocumentSync.willSaveWaitUntil", .owner = "lsp/documents", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/didSave", .origin = O_LSP, .dir = D_C2S, .kind = K_NOTIFICATION, .since = 0, .side = C_SERVER, .cap = "textDocumentSync.save", .owner = "lsp/documents", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/didClose", .origin = O_LSP, .dir = D_C2S, .kind = K_NOTIFICATION, .since = 0, .side = C_SERVER, .cap = "textDocumentSync.openClose", .owner = "lsp/documents", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Notebook document synchronisation (L29 notebook): unsupported until the module lands
+    Method { .name = "notebookDocument/didOpen", .origin = O_LSP, .dir = D_C2S, .kind = K_NOTIFICATION, .since = 17, .side = C_SERVER, .cap = "notebookDocumentSync", .owner = "lsp/notebook", .handler = "", .status = S_UNSUPPORTED, .reason = R_NOTEBOOK },
+    Method { .name = "notebookDocument/didChange", .origin = O_LSP, .dir = D_C2S, .kind = K_NOTIFICATION, .since = 17, .side = C_SERVER, .cap = "notebookDocumentSync", .owner = "lsp/notebook", .handler = "", .status = S_UNSUPPORTED, .reason = R_NOTEBOOK },
+    Method { .name = "notebookDocument/didSave", .origin = O_LSP, .dir = D_C2S, .kind = K_NOTIFICATION, .since = 17, .side = C_SERVER, .cap = "notebookDocumentSync", .owner = "lsp/notebook", .handler = "", .status = S_UNSUPPORTED, .reason = R_NOTEBOOK },
+    Method { .name = "notebookDocument/didClose", .origin = O_LSP, .dir = D_C2S, .kind = K_NOTIFICATION, .since = 17, .side = C_SERVER, .cap = "notebookDocumentSync", .owner = "lsp/notebook", .handler = "", .status = S_UNSUPPORTED, .reason = R_NOTEBOOK },
+    // Navigation (L11 navigation)
+    Method { .name = "textDocument/declaration", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 14, .side = C_SERVER, .cap = "declarationProvider", .owner = "lsp/navigation", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/definition", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "definitionProvider", .owner = "lsp/navigation", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/typeDefinition", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 6, .side = C_SERVER, .cap = "typeDefinitionProvider", .owner = "lsp/navigation", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/implementation", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 6, .side = C_SERVER, .cap = "implementationProvider", .owner = "lsp/navigation", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/references", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "referencesProvider", .owner = "lsp/navigation", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/documentHighlight", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "documentHighlightProvider", .owner = "lsp/navigation", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/moniker", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 16, .side = C_SERVER, .cap = "monikerProvider", .owner = "lsp/navigation", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Symbols (L09 symbols)
+    Method { .name = "textDocument/documentSymbol", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "documentSymbolProvider", .owner = "lsp/symbols", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/symbol", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "workspaceSymbolProvider", .owner = "lsp/symbols", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspaceSymbol/resolve", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 17, .side = C_SERVER, .cap = "workspaceSymbolProvider.resolveProvider", .owner = "lsp/symbols", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Structure: folding, selection, linked editing, links, colour (L17 structure)
+    Method { .name = "textDocument/foldingRange", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 10, .side = C_SERVER, .cap = "foldingRangeProvider", .owner = "lsp/structure", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/foldingRange/refresh", .origin = O_LSP, .dir = D_S2C, .kind = K_REQUEST, .since = 18, .side = C_CLIENT, .cap = "workspace.foldingRange.refreshSupport", .owner = "lsp/structure", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/selectionRange", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 15, .side = C_SERVER, .cap = "selectionRangeProvider", .owner = "lsp/structure", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/linkedEditingRange", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 16, .side = C_SERVER, .cap = "linkedEditingRangeProvider", .owner = "lsp/structure", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/documentLink", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "documentLinkProvider", .owner = "lsp/structure", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "documentLink/resolve", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "documentLinkProvider.resolveProvider", .owner = "lsp/structure", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/documentColor", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 6, .side = C_SERVER, .cap = "colorProvider", .owner = "lsp/structure", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/colorPresentation", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 6, .side = C_SERVER, .cap = "colorProvider", .owner = "lsp/structure", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Hover and signature help (L12 hover)
+    Method { .name = "textDocument/hover", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "hoverProvider", .owner = "lsp/hover", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/signatureHelp", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "signatureHelpProvider", .owner = "lsp/hover", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Completion (L13 completion)
+    Method { .name = "textDocument/completion", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "completionProvider", .owner = "lsp/completion", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "completionItem/resolve", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "completionProvider.resolveProvider", .owner = "lsp/completion", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Rename (L14 rename)
+    Method { .name = "textDocument/rename", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "renameProvider", .owner = "lsp/rename", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/prepareRename", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 12, .side = C_SERVER, .cap = "renameProvider.prepareProvider", .owner = "lsp/rename", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Formatting (L15 formatting)
+    Method { .name = "textDocument/formatting", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "documentFormattingProvider", .owner = "lsp/formatting", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/rangeFormatting", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "documentRangeFormattingProvider", .owner = "lsp/formatting", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/rangesFormatting", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 18, .side = C_SERVER, .cap = "documentRangeFormattingProvider.rangesSupport", .owner = "lsp/formatting", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/onTypeFormatting", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "documentOnTypeFormattingProvider", .owner = "lsp/formatting", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Semantic tokens (L16 semantic_tokens)
+    Method { .name = "textDocument/semanticTokens/full", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 16, .side = C_SERVER, .cap = "semanticTokensProvider", .owner = "lsp/semantic_tokens", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/semanticTokens/full/delta", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 16, .side = C_SERVER, .cap = "semanticTokensProvider.full.delta", .owner = "lsp/semantic_tokens", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/semanticTokens/range", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 16, .side = C_SERVER, .cap = "semanticTokensProvider.range", .owner = "lsp/semantic_tokens", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/semanticTokens/refresh", .origin = O_LSP, .dir = D_S2C, .kind = K_REQUEST, .since = 16, .side = C_CLIENT, .cap = "workspace.semanticTokens.refreshSupport", .owner = "lsp/semantic_tokens", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Inlay hints and inline values (L18 inlay). workspace/inlineValue/refresh is named by no sub-issue;
+    // it is filed with its family here.
+    Method { .name = "textDocument/inlayHint", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 17, .side = C_SERVER, .cap = "inlayHintProvider", .owner = "lsp/inlay", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "inlayHint/resolve", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 17, .side = C_SERVER, .cap = "inlayHintProvider.resolveProvider", .owner = "lsp/inlay", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/inlayHint/refresh", .origin = O_LSP, .dir = D_S2C, .kind = K_REQUEST, .since = 17, .side = C_CLIENT, .cap = "workspace.inlayHint.refreshSupport", .owner = "lsp/inlay", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/inlineValue", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 17, .side = C_SERVER, .cap = "inlineValueProvider", .owner = "lsp/inlay", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/inlineValue/refresh", .origin = O_LSP, .dir = D_S2C, .kind = K_REQUEST, .since = 17, .side = C_CLIENT, .cap = "workspace.inlineValue.refreshSupport", .owner = "lsp/inlay", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Code actions (L19 code_actions)
+    Method { .name = "textDocument/codeAction", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "codeActionProvider", .owner = "lsp/code_actions", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "codeAction/resolve", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 16, .side = C_SERVER, .cap = "codeActionProvider.resolveProvider", .owner = "lsp/code_actions", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Code lens (L22 lens)
+    Method { .name = "textDocument/codeLens", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "codeLensProvider", .owner = "lsp/lens", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "codeLens/resolve", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "codeLensProvider.resolveProvider", .owner = "lsp/lens", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/codeLens/refresh", .origin = O_LSP, .dir = D_S2C, .kind = K_REQUEST, .since = 16, .side = C_CLIENT, .cap = "workspace.codeLens.refreshSupport", .owner = "lsp/lens", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Call and type hierarchies (L24 hierarchy)
+    Method { .name = "textDocument/prepareCallHierarchy", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 16, .side = C_SERVER, .cap = "callHierarchyProvider", .owner = "lsp/hierarchy", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "callHierarchy/incomingCalls", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 16, .side = C_SERVER, .cap = "callHierarchyProvider", .owner = "lsp/hierarchy", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "callHierarchy/outgoingCalls", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 16, .side = C_SERVER, .cap = "callHierarchyProvider", .owner = "lsp/hierarchy", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/prepareTypeHierarchy", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 17, .side = C_SERVER, .cap = "typeHierarchyProvider", .owner = "lsp/hierarchy", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "typeHierarchy/supertypes", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 17, .side = C_SERVER, .cap = "typeHierarchyProvider", .owner = "lsp/hierarchy", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "typeHierarchy/subtypes", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 17, .side = C_SERVER, .cap = "typeHierarchyProvider", .owner = "lsp/hierarchy", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Diagnostics (L08 diagnostics)
+    Method { .name = "textDocument/publishDiagnostics", .origin = O_LSP, .dir = D_S2C, .kind = K_NOTIFICATION, .since = 0, .side = C_NONE, .cap = "", .owner = "lsp/diagnostics", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "textDocument/diagnostic", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 17, .side = C_SERVER, .cap = "diagnosticProvider", .owner = "lsp/diagnostics", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/diagnostic", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 17, .side = C_SERVER, .cap = "diagnosticProvider.workspaceDiagnostics", .owner = "lsp/diagnostics", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/diagnostic/refresh", .origin = O_LSP, .dir = D_S2C, .kind = K_REQUEST, .since = 17, .side = C_CLIENT, .cap = "workspace.diagnostics.refreshSupport", .owner = "lsp/diagnostics", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Workspace (L25 workspace)
+    Method { .name = "workspace/workspaceFolders", .origin = O_LSP, .dir = D_S2C, .kind = K_REQUEST, .since = 6, .side = C_CLIENT, .cap = "workspace.workspaceFolders", .owner = "lsp/workspace", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/configuration", .origin = O_LSP, .dir = D_S2C, .kind = K_REQUEST, .since = 6, .side = C_CLIENT, .cap = "workspace.configuration", .owner = "lsp/workspace", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/didChangeWorkspaceFolders", .origin = O_LSP, .dir = D_C2S, .kind = K_NOTIFICATION, .since = 6, .side = C_SERVER, .cap = "workspace.workspaceFolders.changeNotifications", .owner = "lsp/workspace", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/didChangeConfiguration", .origin = O_LSP, .dir = D_C2S, .kind = K_NOTIFICATION, .since = 0, .side = C_CLIENT, .cap = "workspace.didChangeConfiguration.dynamicRegistration", .owner = "lsp/workspace", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/didChangeWatchedFiles", .origin = O_LSP, .dir = D_C2S, .kind = K_NOTIFICATION, .since = 0, .side = C_CLIENT, .cap = "workspace.didChangeWatchedFiles.dynamicRegistration", .owner = "lsp/workspace", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/executeCommand", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "executeCommandProvider", .owner = "lsp/workspace", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/applyEdit", .origin = O_LSP, .dir = D_S2C, .kind = K_REQUEST, .since = 0, .side = C_CLIENT, .cap = "workspace.applyEdit", .owner = "lsp/workspace", .handler = "", .status = S_PLANNED, .reason = "" },
+    // File operations (L26 file_ops)
+    Method { .name = "workspace/willCreateFiles", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 16, .side = C_SERVER, .cap = "workspace.fileOperations.willCreate", .owner = "lsp/file_ops", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/didCreateFiles", .origin = O_LSP, .dir = D_C2S, .kind = K_NOTIFICATION, .since = 16, .side = C_SERVER, .cap = "workspace.fileOperations.didCreate", .owner = "lsp/file_ops", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/willRenameFiles", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 16, .side = C_SERVER, .cap = "workspace.fileOperations.willRename", .owner = "lsp/file_ops", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/didRenameFiles", .origin = O_LSP, .dir = D_C2S, .kind = K_NOTIFICATION, .since = 16, .side = C_SERVER, .cap = "workspace.fileOperations.didRename", .owner = "lsp/file_ops", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/willDeleteFiles", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 16, .side = C_SERVER, .cap = "workspace.fileOperations.willDelete", .owner = "lsp/file_ops", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/didDeleteFiles", .origin = O_LSP, .dir = D_C2S, .kind = K_NOTIFICATION, .since = 16, .side = C_SERVER, .cap = "workspace.fileOperations.didDelete", .owner = "lsp/file_ops", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Window, progress, telemetry (L27 window)
+    Method { .name = "window/showMessage", .origin = O_LSP, .dir = D_S2C, .kind = K_NOTIFICATION, .since = 0, .side = C_NONE, .cap = "", .owner = "lsp/window", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "window/showMessageRequest", .origin = O_LSP, .dir = D_S2C, .kind = K_REQUEST, .since = 0, .side = C_NONE, .cap = "", .owner = "lsp/window", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "window/logMessage", .origin = O_LSP, .dir = D_S2C, .kind = K_NOTIFICATION, .since = 0, .side = C_NONE, .cap = "", .owner = "lsp/window", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "window/showDocument", .origin = O_LSP, .dir = D_S2C, .kind = K_REQUEST, .since = 16, .side = C_CLIENT, .cap = "window.showDocument.support", .owner = "lsp/window", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "window/workDoneProgress/create", .origin = O_LSP, .dir = D_S2C, .kind = K_REQUEST, .since = 15, .side = C_CLIENT, .cap = "window.workDoneProgress", .owner = "lsp/window", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "window/workDoneProgress/cancel", .origin = O_LSP, .dir = D_C2S, .kind = K_NOTIFICATION, .since = 15, .side = C_NONE, .cap = "", .owner = "lsp/window", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "telemetry/event", .origin = O_LSP, .dir = D_S2C, .kind = K_NOTIFICATION, .since = 0, .side = C_NONE, .cap = "", .owner = "lsp/window", .handler = "", .status = S_PLANNED, .reason = "" },
+    // LSP 3.18 additions that have no older family (L28 lsp318)
+    Method { .name = "textDocument/inlineCompletion", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 18, .side = C_SERVER, .cap = "inlineCompletionProvider", .owner = "lsp/lsp318", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/textDocumentContent", .origin = O_LSP, .dir = D_C2S, .kind = K_REQUEST, .since = 18, .side = C_SERVER, .cap = "workspace.textDocumentContent", .owner = "lsp/lsp318", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "workspace/textDocumentContent/refresh", .origin = O_LSP, .dir = D_S2C, .kind = K_REQUEST, .since = 18, .side = C_CLIENT, .cap = "workspace.textDocumentContent", .owner = "lsp/lsp318", .handler = "", .status = S_PLANNED, .reason = "" },
+    // t27/* extension methods. Server status and progress (L31 status)
+    Method { .name = "t27/serverStatus", .origin = O_T27, .dir = D_S2C, .kind = K_NOTIFICATION, .since = 0, .side = C_CLIENT, .cap = "experimental.t27.serverStatus", .owner = "lsp/status", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "$/t27/memoryUsage", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.memoryUsage", .owner = "lsp/status", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "t27/fileStatus", .origin = O_T27, .dir = D_S2C, .kind = K_NOTIFICATION, .since = 0, .side = C_CLIENT, .cap = "experimental.t27.fileStatus", .owner = "lsp/status", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "t27/fileProgress", .origin = O_T27, .dir = D_S2C, .kind = K_NOTIFICATION, .since = 0, .side = C_CLIENT, .cap = "experimental.t27.fileProgress", .owner = "lsp/status", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Views (L32 views)
+    Method { .name = "t27/viewSyntaxTree", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.viewSyntaxTree", .owner = "lsp/views", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "t27/viewIr", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.viewIr", .owner = "lsp/views", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "t27/viewGenerated", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.viewGenerated", .owner = "lsp/views", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "t27/viewCallGraph", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.viewCallGraph", .owner = "lsp/views", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "t27/viewFileText", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.viewFileText", .owner = "lsp/views", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Edit helpers (L34 edit_helpers)
+    Method { .name = "t27/joinLines", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.joinLines", .owner = "lsp/edit_helpers", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "t27/onEnter", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.onEnter", .owner = "lsp/edit_helpers", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "t27/moveItem", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.moveItem", .owner = "lsp/edit_helpers", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "t27/matchingBrace", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.matchingBrace", .owner = "lsp/edit_helpers", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "t27/ssr", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.ssr", .owner = "lsp/edit_helpers", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "t27/parentModule", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.parentModule", .owner = "lsp/edit_helpers", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Check on save (L35 check)
+    Method { .name = "t27/runCheck", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.runCheck", .owner = "lsp/check", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "t27/clearCheck", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.clearCheck", .owner = "lsp/check", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "t27/cancelCheck", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.cancelCheck", .owner = "lsp/check", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Inactive regions (L38 inactive)
+    Method { .name = "t27/inactiveRegions", .origin = O_T27, .dir = D_S2C, .kind = K_NOTIFICATION, .since = 0, .side = C_CLIENT, .cap = "experimental.t27.inactiveRegions", .owner = "lsp/inactive", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Test explorer (L23 tests)
+    Method { .name = "t27/discoverTests", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.discoverTests", .owner = "lsp/tests", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "t27/testState", .origin = O_T27, .dir = D_S2C, .kind = K_NOTIFICATION, .since = 0, .side = C_CLIENT, .cap = "experimental.t27.testState", .owner = "lsp/tests", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "t27/testsChanged", .origin = O_T27, .dir = D_S2C, .kind = K_NOTIFICATION, .since = 0, .side = C_CLIENT, .cap = "experimental.t27.testsChanged", .owner = "lsp/tests", .handler = "", .status = S_PLANNED, .reason = "" },
+    // Runnables (L22 lens)
+    Method { .name = "t27/runnables", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.runnables", .owner = "lsp/lens", .handler = "", .status = S_PLANNED, .reason = "" },
+    // HDL instances and cones (L44 hdl_hierarchy)
+    Method { .name = "t27/instanceTree", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.instanceTree", .owner = "lsp/hdl_hierarchy", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "t27/drivers", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.drivers", .owner = "lsp/hdl_hierarchy", .handler = "", .status = S_PLANNED, .reason = "" },
+    Method { .name = "t27/loads", .origin = O_T27, .dir = D_C2S, .kind = K_REQUEST, .since = 0, .side = C_SERVER, .cap = "experimental.t27.loads", .owner = "lsp/hdl_hierarchy", .handler = "", .status = S_PLANNED, .reason = "" }
+];
+
+/// Byte equality of two strings. claw::text::str_eq wants both lengths; this passes them. (claw::recipes
+/// has a two-argument str_eq, but importing it beside claw::text collides with text's own str_eq, so
+/// the whole module takes the counted pair from claw::text.)
+fn same(a: str, b: str) -> bool {
+    return str_eq(a, a.len, b, b.len);
+}
+
+/// Index of the row with this exact name, or -1 when the name is not in the table. Names are
+/// compared byte for byte, so "textDocument/Hover" and "textDocument/hover " are not found. The
+/// router turns -1 into error -32601 (MethodNotFound).
+pub fn lookup(name: str) -> i32 {
+    var i : u32 = 0;
+    while (i < ROW_COUNT) {
+        if (same(METHODS[i].name, name)) { return (i) as i32; }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Index of the n-th row (counting from 0, in table order) whose capability key is cap, or -1.
+/// An empty key matches nothing: rows with no gate are not "the rows of the empty capability".
+pub fn nth_by_capability(cap: str, n: u32) -> i32 {
+    if (cap.len == 0) { return -1; }
+    var seen : u32 = 0;
+    var i : u32 = 0;
+    while (i < ROW_COUNT) {
+        if (same(METHODS[i].cap, cap)) {
+            if (seen == n) { return (i) as i32; }
+            seen = seen + 1;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+/// Index of the first row gated by this capability key, or -1.
+pub fn by_capability(cap: str) -> i32 {
+    return nth_by_capability(cap, 0);
+}
+
+/// How many rows share this capability key.
+pub fn capability_rows(cap: str) -> u32 {
+    var n : u32 = 0;
+    while (nth_by_capability(cap, n) >= 0) { n = n + 1; }
+    return n;
+}
+
+/// Is this capability key backed by at least one implemented row? The capability builder advertises a
+/// key only when this is true, so a feature cannot be advertised before its handler exists.
+pub fn served_capability(cap: str) -> bool {
+    if (cap.len == 0) { return false; }
+    var i : u32 = 0;
+    while (i < ROW_COUNT) {
+        if (METHODS[i].status == S_IMPLEMENTED and same(METHODS[i].cap, cap)) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Rows of one origin, kind and direction whose since lies in lo..hi. ANY is a wildcard for kind
+/// and dir, and ANY as hi means no upper bound.
+pub fn count_rows(origin: u32, kind: u32, dir: u32, lo: u32, hi: u32) -> u32 {
+    var n : u32 = 0;
+    var i : u32 = 0;
+    while (i < ROW_COUNT) {
+        let m : Method = METHODS[i];
+        if (m.origin == origin and (kind == ANY or m.kind == kind) and (dir == ANY or m.dir == dir) and m.since >= lo and m.since <= hi) {
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+/// Protocol rows of one kind and direction, every version. count(K_REQUEST, ANY) is 69,
+/// count(K_NOTIFICATION, ANY) is 26 and count(ANY, ANY) is 95.
+pub fn count(kind: u32, dir: u32) -> u32 {
+    return count_rows(O_LSP, kind, dir, 0, ANY);
+}
+
+/// Rows of one origin with one status.
+pub fn count_status(origin: u32, status: u32) -> u32 {
+    var n : u32 = 0;
+    var i : u32 = 0;
+    while (i < ROW_COUNT) {
+        if (METHODS[i].origin == origin and METHODS[i].status == status) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+/// Rows of one origin whose name starts with prefix.
+pub fn count_prefix(origin: u32, prefix: str) -> u32 {
+    var n : u32 = 0;
+    var i : u32 = 0;
+    while (i < ROW_COUNT) {
+        if (METHODS[i].origin == origin and has_prefix(METHODS[i].name, METHODS[i].name.len, prefix, prefix.len)) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+/// Rows owned by one module ("lsp/hover").
+pub fn rows_of_owner(owner: str) -> u32 {
+    var n : u32 = 0;
+    var i : u32 = 0;
+    while (i < ROW_COUNT) {
+        if (same(METHODS[i].owner, owner)) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+/// Pairs of rows that carry the same name. The table is sound only when this is 0.
+pub fn dup_names() -> u32 {
+    var dups : u32 = 0;
+    var i : u32 = 0;
+    while (i < ROW_COUNT) {
+        var j : u32 = i + 1;
+        while (j < ROW_COUNT) {
+            if (same(METHODS[i].name, METHODS[j].name)) { dups = dups + 1; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return dups;
+}
+
+/// Does the router dispatch this row? Only an implemented row is dispatched; a planned or
+/// unsupported row is answered like an unknown name.
+pub fn is_dispatchable(i: u32) -> bool {
+    return METHODS[i].status == S_IMPLEMENTED;
+}
+
+/// Is the row part of the final LSP 3.17 set? Extensions are not.
+pub fn in_317(i: u32) -> bool {
+    return METHODS[i].origin == O_LSP and METHODS[i].since <= 17;
+}
+
+/// An owner is a module under specs/lsp/, written "lsp/<name>".
+pub fn owner_ok(owner: str) -> bool {
+    return owner.len > 4 and has_prefix(owner, owner.len, "lsp/", 4);
+}
+
+/// FR-003 on values. An implemented row names an owner under lsp/ and a handler; an unsupported row
+/// carries a reason; a planned row names its owner. The reason is empty everywhere except on an
+/// unsupported row, so the field never means two things.
+pub fn status_ok(status: u32, owner: str, handler: str, reason: str) -> bool {
+    if (status == S_IMPLEMENTED) { return owner_ok(owner) and handler.len > 0 and reason.len == 0; }
+    if (status == S_UNSUPPORTED) { return owner_ok(owner) and reason.len > 0; }
+    if (status == S_PLANNED) { return owner_ok(owner) and reason.len == 0; }
+    return false;
+}
+
+/// The capability fields agree: no side means no key, a key needs a side, a server never gates a
+/// message it sends, and a message both sides send is never gated.
+pub fn cap_ok(dir: u32, side: u32, cap: str) -> bool {
+    if (side == C_NONE) { return cap.len == 0; }
+    if (cap.len == 0) { return false; }
+    if (dir == D_BOTH) { return false; }
+    if (dir == D_S2C) { return side == C_CLIENT; }
+    return side == C_SERVER or side == C_CLIENT;
+}
+
+/// One row is well formed: known codes, a name, a status the rules accept, a capability the rules
+/// accept, an extension with no protocol version.
+pub fn row_ok(i: u32) -> bool {
+    let m : Method = METHODS[i];
+    if (m.name.len == 0) { return false; }
+    if (m.origin > O_T27 or m.dir > D_BOTH or m.kind > K_NOTIFICATION or m.since > 18) { return false; }
+    if (m.origin == O_T27 and m.since != 0) { return false; }
+    if (m.kind == K_REQUEST and m.dir == D_BOTH) { return false; }
+    if (status_ok(m.status, m.owner, m.handler, m.reason) == false) { return false; }
+    return cap_ok(m.dir, m.side, m.cap);
+}
+
+/// Length of the first dotted segment of a capability key: "workspace.fileOperations.didCreate" gives 9.
+fn cap_root_len(cap: str) -> usize {
+    var k : usize = 0;
+    while (k < cap.len) {
+        if (cap[k] == '.') { return k; }
+        k = k + 1;
+    }
+    return cap.len;
+}
+
+/// Do an extension's name and key end in the same word? "t27/runCheck" and "$/t27/memoryUsage" are
+/// answered by "experimental.t27.runCheck" and "experimental.t27.memoryUsage".
+fn tail_matches(name: str, cap: str) -> bool {
+    if (has_prefix(cap, cap.len, "experimental.t27.", 17) == false) { return false; }
+    var slash : usize = 0;
+    var k : usize = 0;
+    while (k < name.len) {
+        if (name[k] == '/') { slash = k + 1; }
+        k = k + 1;
+    }
+    if (name.len - slash != cap.len - 17) { return false; }
+    var j : usize = 0;
+    while (j < name.len - slash) {
+        if (name[slash + j] != cap[17 + j]) { return false; }
+        j = j + 1;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test data. These lists are the 3.18 spec's own grouping of the 95 methods, in the order of the
+// spec's method list, kept apart from the table so a typo in either one shows up as a lookup that
+// fails or a direction that disagrees.
+// ---------------------------------------------------------------------------------------------
+
+const GOLD_C2S_REQUEST : [54]str = [
+    "initialize", "shutdown", "textDocument/implementation", "textDocument/typeDefinition",
+    "textDocument/documentColor", "textDocument/colorPresentation", "textDocument/foldingRange",
+    "textDocument/declaration", "textDocument/selectionRange", "textDocument/prepareCallHierarchy",
+    "textDocument/semanticTokens/full", "textDocument/semanticTokens/full/delta",
+    "textDocument/semanticTokens/range", "textDocument/linkedEditingRange", "textDocument/moniker",
+    "textDocument/prepareTypeHierarchy", "textDocument/inlineValue", "textDocument/inlayHint",
+    "textDocument/diagnostic", "textDocument/inlineCompletion", "textDocument/willSaveWaitUntil",
+    "textDocument/completion", "textDocument/hover", "textDocument/signatureHelp",
+    "textDocument/definition", "textDocument/references", "textDocument/documentHighlight",
+    "textDocument/documentSymbol", "textDocument/codeAction", "textDocument/codeLens",
+    "textDocument/documentLink", "textDocument/formatting", "textDocument/rangeFormatting",
+    "textDocument/rangesFormatting", "textDocument/onTypeFormatting", "textDocument/rename",
+    "textDocument/prepareRename", "callHierarchy/incomingCalls", "callHierarchy/outgoingCalls",
+    "typeHierarchy/supertypes", "typeHierarchy/subtypes", "inlayHint/resolve",
+    "completionItem/resolve", "codeAction/resolve", "codeLens/resolve", "documentLink/resolve",
+    "workspaceSymbol/resolve", "workspace/willCreateFiles", "workspace/willRenameFiles",
+    "workspace/willDeleteFiles", "workspace/diagnostic", "workspace/textDocumentContent",
+    "workspace/symbol", "workspace/executeCommand"
+];
+
+const GOLD_S2C_REQUEST : [15]str = [
+    "workspace/workspaceFolders", "workspace/configuration", "workspace/foldingRange/refresh",
+    "workspace/semanticTokens/refresh", "workspace/inlineValue/refresh",
+    "workspace/inlayHint/refresh", "workspace/diagnostic/refresh",
+    "workspace/textDocumentContent/refresh", "workspace/codeLens/refresh", "workspace/applyEdit",
+    "window/workDoneProgress/create", "window/showDocument", "window/showMessageRequest",
+    "client/registerCapability", "client/unregisterCapability"
+];
+
+const GOLD_C2S_NOTIFICATION : [19]str = [
+    "workspace/didChangeWorkspaceFolders", "workspace/didCreateFiles", "workspace/didRenameFiles",
+    "workspace/didDeleteFiles", "workspace/didChangeConfiguration", "workspace/didChangeWatchedFiles",
+    "window/workDoneProgress/cancel", "notebookDocument/didOpen", "notebookDocument/didChange",
+    "notebookDocument/didSave", "notebookDocument/didClose", "initialized", "exit",
+    "textDocument/didOpen", "textDocument/didChange", "textDocument/didClose",
+    "textDocument/didSave", "textDocument/willSave", "$/setTrace"
+];
+
+const GOLD_S2C_NOTIFICATION : [5]str = [
+    "window/showMessage", "window/logMessage", "telemetry/event", "textDocument/publishDiagnostics",
+    "$/logTrace"
+];
+
+const GOLD_BOTH_NOTIFICATION : [2]str = ["$/cancelRequest", "$/progress"];
+
+/// The five methods LSP 3.18 added.
+const GOLD_NEW_318 : [5]str = [
+    "workspace/foldingRange/refresh", "textDocument/inlineCompletion",
+    "textDocument/rangesFormatting", "workspace/textDocumentContent",
+    "workspace/textDocumentContent/refresh"
+];
+
+/// Every owner module, with the number of rows it owns, side by side (FR-005 listing).
+const OWNERS : [28]str = [
+    "lsp/transport", "lsp/lifecycle", "lsp/documents", "lsp/notebook", "lsp/navigation",
+    "lsp/symbols", "lsp/structure", "lsp/hover", "lsp/completion", "lsp/rename", "lsp/formatting",
+    "lsp/semantic_tokens", "lsp/inlay", "lsp/code_actions", "lsp/lens", "lsp/hierarchy",
+    "lsp/diagnostics", "lsp/workspace", "lsp/file_ops", "lsp/window", "lsp/lsp318", "lsp/status",
+    "lsp/views", "lsp/edit_helpers", "lsp/check", "lsp/inactive", "lsp/tests", "lsp/hdl_hierarchy"
+];
+const OWNER_ROWS : [28]u32 = [
+    4, 6, 6, 4, 7, 3, 8, 2, 2, 2, 4, 4, 5, 2, 4, 6, 4, 7, 6, 7, 3, 4, 5, 6, 3, 1, 3, 3
+];
+
+/// The first dotted segment of every server-side key must be a ServerCapabilities field.
+const SERVER_ROOTS : [36]str = [
+    "positionEncoding", "textDocumentSync", "notebookDocumentSync", "completionProvider",
+    "hoverProvider", "signatureHelpProvider", "declarationProvider", "definitionProvider",
+    "typeDefinitionProvider", "implementationProvider", "referencesProvider",
+    "documentHighlightProvider", "documentSymbolProvider", "codeActionProvider", "codeLensProvider",
+    "documentLinkProvider", "colorProvider", "documentFormattingProvider",
+    "documentRangeFormattingProvider", "documentOnTypeFormattingProvider", "renameProvider",
+    "foldingRangeProvider", "selectionRangeProvider", "executeCommandProvider",
+    "linkedEditingRangeProvider", "callHierarchyProvider", "semanticTokensProvider",
+    "monikerProvider", "typeHierarchyProvider", "inlineValueProvider", "inlayHintProvider",
+    "diagnosticProvider", "workspaceSymbolProvider", "workspace", "experimental",
+    "inlineCompletionProvider"
+];
+
+/// The first dotted segment of every client-side key must be a ClientCapabilities field.
+const CLIENT_ROOTS : [4]str = ["workspace", "textDocument", "window", "experimental"];
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+test table_is_the_size_it_says {
+    assert ROW_COUNT == 121;
+    assert PROTOCOL_COUNT == 95;
+    assert EXT_COUNT == 26;
+    assert PROTOCOL_COUNT + EXT_COUNT == ROW_COUNT;
+    assert METHODS.len == 121;
+    // Protocol rows come first, extensions after them.
+    var i : u32 = 0;
+    while (i < 95) {
+        assert METHODS[i].origin == O_LSP;
+        i = i + 1;
+    }
+    while (i < 121) {
+        assert METHODS[i].origin == O_T27;
+        i = i + 1;
+    }
+    assert count_rows(O_LSP, ANY, ANY, 0, ANY) == 95;
+    assert count_rows(O_T27, ANY, ANY, 0, ANY) == 26;
+}
+
+test protocol_totals_are_95_69_and_26 {
+    assert count(ANY, ANY) == 95;
+    assert count(K_REQUEST, ANY) == 69;
+    assert count(K_NOTIFICATION, ANY) == 26;
+    assert count(K_REQUEST, ANY) + count(K_NOTIFICATION, ANY) == count(ANY, ANY);
+    // A direction filter alone covers the same 95.
+    assert count(ANY, D_C2S) + count(ANY, D_S2C) + count(ANY, D_BOTH) == 95;
+}
+
+test direction_split_is_54_15_19_5_and_2 {
+    assert count(K_REQUEST, D_C2S) == 54;
+    assert count(K_REQUEST, D_S2C) == 15;
+    assert count(K_REQUEST, D_BOTH) == 0;
+    assert count(K_NOTIFICATION, D_C2S) == 19;
+    assert count(K_NOTIFICATION, D_S2C) == 5;
+    assert count(K_NOTIFICATION, D_BOTH) == 2;
+}
+
+test edition_split_is_90_from_317_and_5_from_318 {
+    // The 90 methods of final 3.17: 64 requests (51 + 13) and 26 notifications.
+    assert count_rows(O_LSP, ANY, ANY, 0, 17) == 90;
+    assert count_rows(O_LSP, K_REQUEST, ANY, 0, 17) == 64;
+    assert count_rows(O_LSP, K_REQUEST, D_C2S, 0, 17) == 51;
+    assert count_rows(O_LSP, K_REQUEST, D_S2C, 0, 17) == 13;
+    assert count_rows(O_LSP, K_NOTIFICATION, ANY, 0, 17) == 26;
+    // The 5 added in 3.18 are all requests: 3 client to server, 2 server to client.
+    assert count_rows(O_LSP, ANY, ANY, 18, 18) == 5;
+    assert count_rows(O_LSP, K_REQUEST, D_C2S, 18, 18) == 3;
+    assert count_rows(O_LSP, K_REQUEST, D_S2C, 18, 18) == 2;
+    assert count_rows(O_LSP, K_NOTIFICATION, ANY, 18, 18) == 0;
+    // in_317 agrees, row by row.
+    var in317 : u32 = 0;
+    var i : u32 = 0;
+    while (i < 121) {
+        if (in_317(i)) { in317 = in317 + 1; }
+        i = i + 1;
+    }
+    assert in317 == 90;
+}
+
+test the_five_new_318_methods_are_marked_and_alone {
+    var k : u32 = 0;
+    while (k < 5) {
+        let at : i32 = lookup(GOLD_NEW_318[k]);
+        assert at >= 0;
+        assert METHODS[at as u32].since == 18;
+        assert METHODS[at as u32].kind == K_REQUEST;
+        assert in_317(at as u32) == false;
+        k = k + 1;
+    }
+    // Nothing else is marked 3.18: the count of since == 18 is exactly these five.
+    assert count_rows(O_LSP, ANY, ANY, 18, 18) == 5;
+    // And two of the five are the server's, the other three the client's.
+    assert METHODS[lookup("workspace/foldingRange/refresh") as u32].dir == D_S2C;
+    assert METHODS[lookup("workspace/textDocumentContent/refresh") as u32].dir == D_S2C;
+    assert METHODS[lookup("textDocument/rangesFormatting") as u32].dir == D_C2S;
+    assert METHODS[lookup("workspace/textDocumentContent") as u32].dir == D_C2S;
+}
+
+test inline_completion_answers_the_issue_scenario {
+    let at : i32 = lookup("textDocument/inlineCompletion");
+    assert at >= 0;
+    let m : Method = METHODS[at as u32];
+    assert m.kind == K_REQUEST;
+    assert m.dir == D_C2S;
+    assert m.since == 18;
+    assert m.side == C_SERVER;
+    assert m.cap == "inlineCompletionProvider";
+    assert m.owner == "lsp/lsp318";
+    assert m.status == S_PLANNED;
+    assert m.origin == O_LSP;
+    // The capability key finds the same row.
+    assert by_capability("inlineCompletionProvider") == at;
+    assert capability_rows("inlineCompletionProvider") == 1;
+}
+
+test a_name_that_is_not_in_the_protocol_is_not_found {
+    assert lookup("") == -1;
+    assert lookup("textDocument/doesNotExist") == -1;
+    // Exact bytes only: case, a missing letter, a trailing space and a bare prefix all miss.
+    assert lookup("textDocument/Hover") == -1;
+    assert lookup("textdocument/hover") == -1;
+    assert lookup("textDocument/hove") == -1;
+    assert lookup("textDocument/hover ") == -1;
+    assert lookup("textDocument/") == -1;
+    assert lookup("textDocument") == -1;
+    assert lookup("$/") == -1;
+    assert lookup("t27/") == -1;
+    assert lookup("workspace/symbols") == -1;
+    // A real name still hits, so the misses above are not a broken lookup.
+    assert lookup("textDocument/hover") >= 0;
+    assert lookup("initialize") == 4;
+}
+
+test every_row_is_found_by_its_own_name_at_its_own_index {
+    var i : u32 = 0;
+    while (i < 121) {
+        assert lookup(METHODS[i].name) == (i) as i32;
+        i = i + 1;
+    }
+}
+
+test no_two_rows_share_a_name {
+    assert dup_names() == 0;
+}
+
+test negative_control_equal_names_would_be_counted {
+    // The duplicate detector rests on str_eq: equal names are equal, near misses are not.
+    assert same(METHODS[0].name, "$/cancelRequest");
+    assert same(METHODS[0].name, METHODS[1].name) == false;
+    assert same("textDocument/hover", "textDocument/hover");
+    assert same("textDocument/hover", "textDocument/hovex") == false;
+    assert same("textDocument/hover", "textDocument/hove") == false;
+    assert same("textDocument/hover", "") == false;
+    // Two rows that differ only in the last word are two names, not one.
+    assert same("workspace/diagnostic", "workspace/diagnostic/refresh") == false;
+    assert same("textDocument/semanticTokens/full", "textDocument/semanticTokens/full/delta") == false;
+}
+
+test the_spec_lists_match_the_table_name_by_name {
+    var a : u32 = 0;
+    while (a < 54) {
+        let at : i32 = lookup(GOLD_C2S_REQUEST[a]);
+        assert at >= 0;
+        assert METHODS[at as u32].dir == D_C2S;
+        assert METHODS[at as u32].kind == K_REQUEST;
+        assert METHODS[at as u32].origin == O_LSP;
+        a = a + 1;
+    }
+    var b : u32 = 0;
+    while (b < 15) {
+        let at : i32 = lookup(GOLD_S2C_REQUEST[b]);
+        assert at >= 0;
+        assert METHODS[at as u32].dir == D_S2C;
+        assert METHODS[at as u32].kind == K_REQUEST;
+        assert METHODS[at as u32].origin == O_LSP;
+        b = b + 1;
+    }
+    var c : u32 = 0;
+    while (c < 19) {
+        let at : i32 = lookup(GOLD_C2S_NOTIFICATION[c]);
+        assert at >= 0;
+        assert METHODS[at as u32].dir == D_C2S;
+        assert METHODS[at as u32].kind == K_NOTIFICATION;
+        assert METHODS[at as u32].origin == O_LSP;
+        c = c + 1;
+    }
+    var d : u32 = 0;
+    while (d < 5) {
+        let at : i32 = lookup(GOLD_S2C_NOTIFICATION[d]);
+        assert at >= 0;
+        assert METHODS[at as u32].dir == D_S2C;
+        assert METHODS[at as u32].kind == K_NOTIFICATION;
+        assert METHODS[at as u32].origin == O_LSP;
+        d = d + 1;
+    }
+    var e : u32 = 0;
+    while (e < 2) {
+        let at : i32 = lookup(GOLD_BOTH_NOTIFICATION[e]);
+        assert at >= 0;
+        assert METHODS[at as u32].dir == D_BOTH;
+        assert METHODS[at as u32].kind == K_NOTIFICATION;
+        assert METHODS[at as u32].origin == O_LSP;
+        e = e + 1;
+    }
+    // 54 + 15 + 19 + 5 + 2 names, each found once, in a table of 95 protocol rows: nothing is left over.
+    assert 54 + 15 + 19 + 5 + 2 == 95;
+}
+
+test names_are_printable_ascii_and_only_four_have_no_slash {
+    var bare : u32 = 0;
+    var i : u32 = 0;
+    while (i < 121) {
+        let name : str = METHODS[i].name;
+        var slash : bool = false;
+        var k : usize = 0;
+        while (k < name.len) {
+            assert name[k] > 32;
+            assert name[k] < 127;
+            if (name[k] == '/') { slash = true; }
+            k = k + 1;
+        }
+        if (slash == false) { bare = bare + 1; }
+        i = i + 1;
+    }
+    // initialize, initialized, shutdown, exit.
+    assert bare == 4;
+    assert METHODS[lookup("initialize") as u32].name.len == 10;
+    assert METHODS[lookup("exit") as u32].name.len == 4;
+}
+
+test namespace_counts_add_up_to_95 {
+    assert count_prefix(O_LSP, "textDocument/") == 41;
+    assert count_prefix(O_LSP, "workspace/") == 23;
+    assert count_prefix(O_LSP, "window/") == 6;
+    assert count_prefix(O_LSP, "client/") == 2;
+    assert count_prefix(O_LSP, "notebookDocument/") == 4;
+    assert count_prefix(O_LSP, "callHierarchy/") == 2;
+    assert count_prefix(O_LSP, "typeHierarchy/") == 2;
+    assert count_prefix(O_LSP, "$/") == 4;
+    assert count_prefix(O_LSP, "telemetry/") == 1;
+    // The six resolve requests that sit under their own feature name.
+    assert count_prefix(O_LSP, "inlayHint/") == 1;
+    assert count_prefix(O_LSP, "completionItem/") == 1;
+    assert count_prefix(O_LSP, "codeAction/") == 1;
+    assert count_prefix(O_LSP, "codeLens/") == 1;
+    assert count_prefix(O_LSP, "documentLink/") == 1;
+    assert count_prefix(O_LSP, "workspaceSymbol/") == 1;
+    // 41 + 23 + 6 + 2 + 4 + 2 + 2 + 4 + 1 + 6 resolve + 4 bare names.
+    assert 41 + 23 + 6 + 2 + 4 + 2 + 2 + 4 + 1 + 6 + 4 == 95;
+}
+
+test notebook_methods_are_unsupported_with_a_reason {
+    var k : u32 = 0;
+    var seen : u32 = 0;
+    while (k < 121) {
+        if (has_prefix(METHODS[k].name, METHODS[k].name.len, "notebookDocument/", 17)) {
+            assert METHODS[k].status == S_UNSUPPORTED;
+            assert METHODS[k].reason.len > 0;
+            assert METHODS[k].owner == "lsp/notebook";
+            assert METHODS[k].cap == "notebookDocumentSync";
+            assert METHODS[k].since == 17;
+            seen = seen + 1;
+        }
+        k = k + 1;
+    }
+    assert seen == 4;
+    assert METHODS[lookup("notebookDocument/didOpen") as u32].reason == R_NOTEBOOK;
+    // The method is a row, never a missing row.
+    assert lookup("notebookDocument/didChange") >= 0;
+    assert lookup("notebookDocument/didSave") >= 0;
+    assert lookup("notebookDocument/didClose") >= 0;
+}
+
+test every_row_has_a_status_and_every_unsupported_row_a_reason {
+    var unsupported : u32 = 0;
+    var i : u32 = 0;
+    while (i < 121) {
+        assert row_ok(i);
+        let m : Method = METHODS[i];
+        assert m.status == S_PLANNED or m.status == S_IMPLEMENTED or m.status == S_UNSUPPORTED;
+        if (m.status == S_UNSUPPORTED) {
+            assert m.reason.len > 0;
+            unsupported = unsupported + 1;
+        } else {
+            assert m.reason.len == 0;
+        }
+        i = i + 1;
+    }
+    assert unsupported == 4;
+    // The split of the 95: nothing implemented yet, four unsupported, the rest planned.
+    assert count_status(O_LSP, S_IMPLEMENTED) == 0;
+    assert count_status(O_LSP, S_UNSUPPORTED) == 4;
+    assert count_status(O_LSP, S_PLANNED) == 91;
+    assert count_status(O_T27, S_PLANNED) == 26;
+    assert count_status(O_T27, S_UNSUPPORTED) == 0;
+}
+
+test status_ok_enforces_fr003_on_values {
+    // Implemented: an owner under lsp/ and a handler, and no reason.
+    assert status_ok(S_IMPLEMENTED, "lsp/hover", "handle_hover", "");
+    assert status_ok(S_IMPLEMENTED, "lsp/hover", "", "") == false;
+    assert status_ok(S_IMPLEMENTED, "", "handle_hover", "") == false;
+    assert status_ok(S_IMPLEMENTED, "hover", "handle_hover", "") == false;
+    assert status_ok(S_IMPLEMENTED, "lsp/", "handle_hover", "") == false;
+    assert status_ok(S_IMPLEMENTED, "t27os/hover", "handle_hover", "") == false;
+    assert status_ok(S_IMPLEMENTED, "lsp/hover", "handle_hover", "stale reason") == false;
+    // Unsupported: a non-empty reason, never a bare unsupported.
+    assert status_ok(S_UNSUPPORTED, "lsp/notebook", "", "no notebook sync yet");
+    assert status_ok(S_UNSUPPORTED, "lsp/notebook", "", "") == false;
+    // Planned: an owner, nothing else.
+    assert status_ok(S_PLANNED, "lsp/hover", "", "");
+    assert status_ok(S_PLANNED, "", "", "") == false;
+    assert status_ok(S_PLANNED, "lsp/hover", "", "a reason on a planned row") == false;
+    // A status that is not one of the three is never ok.
+    assert status_ok(3, "lsp/hover", "handle_hover", "x") == false;
+    assert status_ok(ANY, "lsp/hover", "handle_hover", "") == false;
+}
+
+test fr005_implemented_count_is_pinned {
+    // Nothing implemented: the pin says 0 and the table agrees. Flipping a row without raising the pin
+    // (and adding the `use` line that proves the export) fails here.
+    assert IMPLEMENTED_PINNED == 0;
+    assert count_status(O_LSP, S_IMPLEMENTED) + count_status(O_T27, S_IMPLEMENTED) == IMPLEMENTED_PINNED;
+    // Every implemented row, when there is one, names a handler and an owner under lsp/.
+    var i : u32 = 0;
+    var implemented : u32 = 0;
+    while (i < 121) {
+        if (METHODS[i].status == S_IMPLEMENTED) {
+            assert METHODS[i].handler.len > 0;
+            assert owner_ok(METHODS[i].owner);
+            implemented = implemented + 1;
+        } else {
+            // A handler is named only by an implemented row.
+            assert METHODS[i].handler.len == 0;
+        }
+        i = i + 1;
+    }
+    assert implemented == IMPLEMENTED_PINNED;
+    // The router dispatches nothing yet, and no capability is served.
+    var dispatchable : u32 = 0;
+    i = 0;
+    while (i < 121) {
+        if (is_dispatchable(i)) { dispatchable = dispatchable + 1; }
+        i = i + 1;
+    }
+    assert dispatchable == 0;
+    assert served_capability("hoverProvider") == false;
+    assert served_capability("") == false;
+}
+
+test owners_and_rows_side_by_side {
+    var total : u32 = 0;
+    var k : u32 = 0;
+    while (k < 28) {
+        assert owner_ok(OWNERS[k]);
+        assert rows_of_owner(OWNERS[k]) == OWNER_ROWS[k];
+        assert OWNER_ROWS[k] > 0;
+        total = total + OWNER_ROWS[k];
+        // No owner is listed twice.
+        var j : u32 = k + 1;
+        while (j < 28) {
+            assert same(OWNERS[k], OWNERS[j]) == false;
+            j = j + 1;
+        }
+        k = k + 1;
+    }
+    // Every row's owner is one of the 28: the counts add up to the whole table.
+    assert total == 121;
+    assert rows_of_owner("lsp/hover") == 2;
+    assert rows_of_owner("lsp/nowhere") == 0;
+    assert rows_of_owner("") == 0;
+    // Spot checks across the families.
+    assert METHODS[lookup("textDocument/hover") as u32].owner == "lsp/hover";
+    assert METHODS[lookup("textDocument/signatureHelp") as u32].owner == "lsp/hover";
+    assert METHODS[lookup("workspace/symbol") as u32].owner == "lsp/symbols";
+    assert METHODS[lookup("textDocument/semanticTokens/range") as u32].owner == "lsp/semantic_tokens";
+    assert METHODS[lookup("$/cancelRequest") as u32].owner == "lsp/transport";
+    assert METHODS[lookup("workspace/willRenameFiles") as u32].owner == "lsp/file_ops";
+    assert METHODS[lookup("t27/runnables") as u32].owner == "lsp/lens";
+    assert METHODS[lookup("t27/drivers") as u32].owner == "lsp/hdl_hierarchy";
+}
+
+test capability_fields_agree_with_direction {
+    var gated : u32 = 0;
+    var i : u32 = 0;
+    while (i < 121) {
+        let m : Method = METHODS[i];
+        assert cap_ok(m.dir, m.side, m.cap);
+        if (m.side == C_NONE) {
+            assert m.cap.len == 0;
+        } else {
+            assert m.cap.len > 0;
+            gated = gated + 1;
+        }
+        // The server never gates a message it sends; a two-way message is never gated.
+        if (m.dir == D_S2C) { assert m.side != C_SERVER; }
+        if (m.dir == D_BOTH) { assert m.side == C_NONE; }
+        i = i + 1;
+    }
+    // 16 protocol rows are ungated (next test); the 26 extensions are all gated.
+    assert gated == 121 - 16;
+    // Negative controls on the rule itself.
+    assert cap_ok(D_C2S, C_SERVER, "hoverProvider");
+    assert cap_ok(D_S2C, C_CLIENT, "workspace.applyEdit");
+    assert cap_ok(D_C2S, C_NONE, "");
+    assert cap_ok(D_C2S, C_NONE, "hoverProvider") == false;
+    assert cap_ok(D_C2S, C_SERVER, "") == false;
+    assert cap_ok(D_S2C, C_SERVER, "hoverProvider") == false;
+    assert cap_ok(D_BOTH, C_SERVER, "x") == false;
+    assert cap_ok(D_BOTH, C_CLIENT, "x") == false;
+}
+
+test ungated_protocol_methods_are_the_sixteen_the_spec_leaves_open {
+    // Methods with no capability that gates them: the four $/ messages, the four lifecycle names,
+    // the registration pair, publishDiagnostics, the three window messages the client must always
+    // accept, the progress cancel and telemetry.
+    var open : u32 = 0;
+    var i : u32 = 0;
+    while (i < 95) {
+        if (METHODS[i].side == C_NONE) { open = open + 1; }
+        i = i + 1;
+    }
+    assert open == 16;
+    assert METHODS[lookup("initialize") as u32].side == C_NONE;
+    assert METHODS[lookup("$/cancelRequest") as u32].side == C_NONE;
+    assert METHODS[lookup("client/registerCapability") as u32].side == C_NONE;
+    assert METHODS[lookup("textDocument/publishDiagnostics") as u32].side == C_NONE;
+    assert METHODS[lookup("window/showMessage") as u32].side == C_NONE;
+    assert METHODS[lookup("window/showMessageRequest") as u32].side == C_NONE;
+    assert METHODS[lookup("window/logMessage") as u32].side == C_NONE;
+    assert METHODS[lookup("window/workDoneProgress/cancel") as u32].side == C_NONE;
+    assert METHODS[lookup("telemetry/event") as u32].side == C_NONE;
+    assert METHODS[lookup("textDocument/hover") as u32].side == C_SERVER;
+    assert METHODS[lookup("workspace/applyEdit") as u32].side == C_CLIENT;
+}
+
+test capability_keys_start_at_a_real_capabilities_field {
+    var i : u32 = 0;
+    while (i < 121) {
+        let m : Method = METHODS[i];
+        if (m.side != C_NONE) {
+            let n : usize = cap_root_len(m.cap);
+            var found : bool = false;
+            if (m.side == C_SERVER) {
+                var s : u32 = 0;
+                while (s < 36) {
+                    if (SERVER_ROOTS[s].len == n and has_prefix(m.cap, m.cap.len, SERVER_ROOTS[s], n)) { found = true; }
+                    s = s + 1;
+                }
+            } else {
+                var c : u32 = 0;
+                while (c < 4) {
+                    if (CLIENT_ROOTS[c].len == n and has_prefix(m.cap, m.cap.len, CLIENT_ROOTS[c], n)) { found = true; }
+                    c = c + 1;
+                }
+            }
+            assert found;
+        }
+        i = i + 1;
+    }
+    assert cap_root_len("hoverProvider") == 13;
+    assert cap_root_len("workspace.fileOperations.didCreate") == 9;
+    assert cap_root_len("") == 0;
+}
+
+test by_capability_finds_rows_and_misses_cleanly {
+    assert by_capability("hoverProvider") == lookup("textDocument/hover");
+    assert by_capability("definitionProvider") == lookup("textDocument/definition");
+    assert by_capability("workspace.applyEdit") == lookup("workspace/applyEdit");
+    assert by_capability("window.workDoneProgress") == lookup("window/workDoneProgress/create");
+    assert by_capability("experimental.t27.runCheck") == lookup("t27/runCheck");
+    // Misses: empty, unknown, wrong case, a prefix, a trailing character.
+    assert by_capability("") == -1;
+    assert by_capability("noSuchProvider") == -1;
+    assert by_capability("HoverProvider") == -1;
+    assert by_capability("hover") == -1;
+    assert by_capability("hoverProvider.") == -1;
+    // The empty key must not collect the ungated rows.
+    assert capability_rows("") == 0;
+    assert capability_rows("noSuchProvider") == 0;
+}
+
+test capability_keys_shared_by_several_rows_are_counted {
+    assert capability_rows("hoverProvider") == 1;
+    assert capability_rows("callHierarchyProvider") == 3;
+    assert capability_rows("typeHierarchyProvider") == 3;
+    assert capability_rows("colorProvider") == 2;
+    assert capability_rows("textDocumentSync.openClose") == 2;
+    assert capability_rows("notebookDocumentSync") == 4;
+    assert capability_rows("workspaceSymbolProvider") == 1;
+    assert capability_rows("workspaceSymbolProvider.resolveProvider") == 1;
+    assert capability_rows("semanticTokensProvider") == 1;
+    assert capability_rows("semanticTokensProvider.full.delta") == 1;
+    assert capability_rows("documentRangeFormattingProvider") == 1;
+    assert capability_rows("documentRangeFormattingProvider.rangesSupport") == 1;
+    // One key string on both sides: the server's request and the client's refresh.
+    assert capability_rows("workspace.textDocumentContent") == 2;
+    // nth_by_capability walks them in table order, then runs out.
+    assert nth_by_capability("callHierarchyProvider", 0) == lookup("textDocument/prepareCallHierarchy");
+    assert nth_by_capability("callHierarchyProvider", 1) == lookup("callHierarchy/incomingCalls");
+    assert nth_by_capability("callHierarchyProvider", 2) == lookup("callHierarchy/outgoingCalls");
+    assert nth_by_capability("callHierarchyProvider", 3) == -1;
+    assert nth_by_capability("colorProvider", 1) == lookup("textDocument/colorPresentation");
+    assert nth_by_capability("workspace.textDocumentContent", 0) == lookup("workspace/textDocumentContent");
+    assert nth_by_capability("workspace.textDocumentContent", 1) == lookup("workspace/textDocumentContent/refresh");
+}
+
+test extension_rows_are_26_and_stay_out_of_the_95 {
+    assert count_rows(O_T27, ANY, ANY, 0, ANY) == 26;
+    assert count_rows(O_T27, K_REQUEST, D_C2S, 0, ANY) == 20;
+    assert count_rows(O_T27, K_NOTIFICATION, D_S2C, 0, ANY) == 6;
+    assert count_rows(O_T27, K_REQUEST, D_S2C, 0, ANY) == 0;
+    assert count_rows(O_T27, K_NOTIFICATION, D_C2S, 0, ANY) == 0;
+    assert count_rows(O_T27, ANY, D_BOTH, 0, ANY) == 0;
+    var i : u32 = 95;
+    while (i < 121) {
+        let m : Method = METHODS[i];
+        assert m.origin == O_T27;
+        assert m.since == 0;
+        assert owner_ok(m.owner);
+        assert tail_matches(m.name, m.cap);
+        // c->s extensions are advertised by the server, s->c ones announced by the client.
+        if (m.dir == D_C2S) { assert m.side == C_SERVER; }
+        if (m.dir == D_S2C) { assert m.side == C_CLIENT; }
+        assert has_prefix(m.name, m.name.len, "t27/", 4) or has_prefix(m.name, m.name.len, "$/t27/", 6);
+        i = i + 1;
+    }
+    // The protocol counts did not move.
+    assert count(ANY, ANY) == 95;
+    assert lookup("t27/serverStatus") == 95;
+    assert lookup("t27/ssr") == 95 + 13;
+    assert lookup("t27/runCheck") == 95 + 15;
+    assert lookup("t27/loads") == 120;
+}
+
+test extension_names_and_keys_match_the_sub_issues {
+    assert METHODS[lookup("t27/serverStatus") as u32].owner == "lsp/status";
+    assert METHODS[lookup("t27/serverStatus") as u32].kind == K_NOTIFICATION;
+    assert METHODS[lookup("$/t27/memoryUsage") as u32].kind == K_REQUEST;
+    assert METHODS[lookup("t27/testState") as u32].dir == D_S2C;
+    assert METHODS[lookup("t27/testsChanged") as u32].dir == D_S2C;
+    assert METHODS[lookup("t27/discoverTests") as u32].dir == D_C2S;
+    assert METHODS[lookup("t27/inactiveRegions") as u32].kind == K_NOTIFICATION;
+    assert METHODS[lookup("t27/instanceTree") as u32].cap == "experimental.t27.instanceTree";
+    assert METHODS[lookup("t27/loads") as u32].owner == "lsp/hdl_hierarchy";
+    assert tail_matches("$/t27/memoryUsage", "experimental.t27.memoryUsage");
+    assert tail_matches("t27/runCheck", "experimental.t27.runCheck");
+    assert tail_matches("t27/runCheck", "experimental.t27.runChecks") == false;
+    assert tail_matches("t27/runCheck", "experimental.t27.cancelCheck") == false;
+    assert tail_matches("t27/runCheck", "t27.runCheck") == false;
+    // A protocol name never collides with an extension name.
+    assert lookup("textDocument/runCheck") == -1;
+}
+
+test two_way_messages_are_notifications_only {
+    var both : u32 = 0;
+    var i : u32 = 0;
+    while (i < 121) {
+        if (METHODS[i].dir == D_BOTH) {
+            assert METHODS[i].kind == K_NOTIFICATION;
+            both = both + 1;
+        }
+        i = i + 1;
+    }
+    assert both == 2;
+}
+
+test negative_control_row_ok_refuses_a_broken_row {
+    // The same rules row_ok applies, fed values the table must never hold.
+    assert status_ok(S_UNSUPPORTED, "lsp/x", "", "") == false;
+    assert status_ok(S_IMPLEMENTED, "lsp/x", "", "") == false;
+    assert cap_ok(D_S2C, C_SERVER, "workspace.applyEdit") == false;
+    assert cap_ok(D_C2S, C_NONE, "oops") == false;
+    assert owner_ok("lsp/hover");
+    assert owner_ok("lsp/") == false;
+    assert owner_ok("lsp") == false;
+    assert owner_ok("") == false;
+    assert owner_ok("specs/lsp/hover") == false;
+    // A real row passes the rule that those broken values fail.
+    assert row_ok(0);
+    assert row_ok(94);
+    assert row_ok(95);
+    assert row_ok(120);
+}
