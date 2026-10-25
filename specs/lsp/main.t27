@@ -1,0 +1,2160 @@
+// SPDX-License-Identifier: Apache-2.0
+; t27c lsp: the command line and the read-dispatch-write loop of the T27 language server.
+; Sub-issue L06 (Trinity-S-AI-DNA/t27#12216) of the language-server epic #12209. ASCII only (L3), English only.
+; --
+; COMMAND LINE (FR-004). cli_parse() reads the arguments after `t27c lsp` from one flat byte buffer, each argument
+; followed by a 0 byte (argv_push() writes that layout), and fills a CliOpts. The mode is one of:
+;   CLI_M_SERVE    no flag or --stdio, --socket PORT, --pipe NAME (the transport only says where bytes come from);
+;   CLI_M_CHECK    --check FILE...  analyse each file once and print its diagnostics (FR-003);
+;   CLI_M_VERSION  --version        print `t27-lsp 1.0 (LSP 3.17)`;
+;   CLI_M_HELP     -h, --help       print the usage text;
+;   CLI_M_USAGE    anything else is a usage error: cli_usage_text() names the reason, the exit code is 2.
+; Other flags: --log FILE (or --log=FILE, the last one wins) and --clientProcessId=N (accepted, ignored: editors pass it).
+; Every flag with a value takes it as `--flag=VALUE` or `--flag VALUE`; a missing value, an unknown flag (anything
+; starting with `-`), a second transport, a bad port, --check without files, files without --check, more than 32
+; files and an empty argument are usage errors. A usage error wins over --help and --version. Exit codes: EXIT_OK 0
+; (also --check with no diagnostics), EXIT_DIAGNOSTICS 1 (--check found some; a server that exits without a shutdown),
+; EXIT_USAGE 2.
+; --
+; CHECK (FR-003). chk_one() runs the SAME snapshot builder as the server (analysis.snapshot_build), merges the compiler
+; output of the file (ingest_compiler_output), and writes one line per diagnostic, in document order:
+;   file:line:col: severity: message [code]      (line and col are 1-based, severity error|warning|info|hint)
+; A clean file writes nothing. chk_exit() is 0 when every file was analysed and none had a diagnostic of any
+; severity, else 1 (a cancelled check is not green).
+; --
+; SERVE (FR-001, FR-002). serve_run() is the loop over a chunk of input bytes, as pure functions over caller buffers:
+;   tr_feed (framing) -> tr_route -> lifecycle gate -> handler -> tr_put_frame into `out`.
+; One message at a time. Between messages it polls a CancelToken (the stop request) and checks that `out` still has
+; SV_RESERVE bytes free; when it stops early it says why (STOP_*) and how many input bytes it consumed (sv.pos), and
+; the host calls it again with input[sv.pos ..]. `out` carries LSP frames and nothing else; logs go to a separate
+; buffer (serve_log) that the host writes to stderr or to the --log file. Answered here: the framing and JSON-RPC
+; errors (-32700, -32600), the lifecycle (shutdown null, -32002 and -32600 gates, exit code), $/cancelRequest
+; against the pending-id table, and -32601 for every other request. Method handlers (document sync, symbols,
+; diagnostics, formatting) and the full initialize result (every capability, built by lifecycle's
+; build_initialize_response) belong to the router (L07, #12217): with POLICY_DEFER an ordinary request, and
+; initialize, is entered in the pending table and serve_run() stops with STOP_ROUTE, the host-side router reads
+; serve_route_method(), does its work and answers with serve_reply_result() / serve_reply_error(), which send
+; -32800 instead when the request was cancelled in between, and nothing when it was answered already. With
+; POLICY_NOT_FOUND main answers initialize itself with the minimal result of serve_init_result(): the negotiated
+; position encoding and the server name and version (lifecycle's server_info builder is not imported here: see
+; the report on t27#12343, a slice field `name` clashes with analysis locals).
+; --
+; HOST PRIMITIVES (FR-005). Everything in this file is pure. The process around it needs these nine, none of which a t27
+; spec can express today (no spec reaches argv or a stdout write; gap repro: lsp/gaps/main_host_io.t27 in the lane tree):
+;   H1 argv    the arguments after `t27c lsp`, copied into one buffer in the argv_push() layout;
+;   H2 read    a blocking read of up to N bytes from stdin (or the accepted socket or pipe); 0 bytes is the end;
+;   H3 write   write out[0 .. n] to stdout (or the socket or pipe) and flush; frames only;
+;   H4 log     append serve_log() bytes to stderr, or to the file cli_log_path() names, then serve_log_clear();
+;   H5 file    read a whole file by name (cli_file) into a text buffer, for --check;
+;   H6 check   run the compiler type check of one file and capture its stdout: the text ingest_compiler_output eats;
+;   H7 listen  open the TCP port (--socket) or the named pipe (--pipe) and accept one client; the loop is transport blind;
+;   H8 exit    end the process with cli_exit_code(), chk_exit() or serve_exit_code();
+;   H9 signal  a handler that calls cancel_request() on the token given to serve_run (interrupt, terminate).
+; The host loop is then: read, serve_run(input[done ..]), write out, write log, repeat until STOP_EXIT or end of input.
+; --
+; MEMORY. No allocator: ServeState owns the framing state, the pending-id table (16 slots), a response scratch and a
+; log ring; the body buffer, input chunk and out buffer are the caller's. A Snapshot is about 0.4 MB: chk_one() takes
+; one by pointer. Names are prefixed (cli_, chk_, serve_, sv_, lg_, fr_, argv_) because `use` splices the closure of
+; an imported item and silently drops a name declared twice.
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module LspMain;
+
+use lsp::transport::jw_byte;
+use lsp::transport::jw_str;
+use lsp::transport::jw_ok;
+use lsp::transport::jw_uint;
+use lsp::transport::tr_put_frame;
+use lsp::transport::TR_ST_N;
+use lsp::transport::tr_init;
+use lsp::transport::tr_feed;
+use lsp::transport::tr_event;
+use lsp::transport::tr_body_len;
+use lsp::transport::tr_err_code;
+use lsp::transport::TR_EV_MESSAGE;
+use lsp::transport::TR_EV_ERROR;
+use lsp::transport::tr_route;
+use lsp::transport::TR_RT_REQUEST;
+use lsp::transport::TR_RT_RESPONSE;
+use lsp::transport::TR_RT_REJECT;
+use lsp::transport::TR_RT_CANCEL;
+use lsp::transport::TR_RT_PROGRESS;
+use lsp::transport::TR_RT_SET_TRACE;
+use lsp::transport::TR_RT_LOG_TRACE;
+use lsp::transport::TR_RT_IGNORE;
+use lsp::transport::TR_RT_METHOD_NOT_FOUND;
+use lsp::transport::tr_classify;
+use lsp::transport::tr_kind_error;
+use lsp::transport::tr_id_raw;
+use lsp::transport::tr_msg_id;
+use lsp::transport::tr_code_text;
+use lsp::transport::tr_put_error;
+use lsp::transport::tr_put_result;
+use lsp::transport::tr_json_ok;
+use lsp::transport::tr_cancel;
+use lsp::transport::tr_pend_clear;
+use lsp::transport::tr_pend_count;
+use lsp::transport::tr_pend_add;
+use lsp::transport::tr_pend_finish;
+use lsp::transport::TR_PEND_FULL;
+use lsp::transport::TR_FIN_NONE;
+use lsp::transport::TR_FIN_CANCELLED;
+use lsp::transport::TR_METHOD_NOT_FOUND;
+use lsp::transport::TR_INTERNAL_ERROR;
+use lsp::transport::TR_REQUEST_FAILED;
+use lsp::transport::TR_REQUEST_CANCELLED;
+use lsp::transport::TR_INVALID_REQUEST;
+use lsp::lifecycle::Session;
+use lsp::lifecycle::session_new;
+use lsp::lifecycle::session_step;
+use lsp::lifecycle::event_for;
+use lsp::lifecycle::gate_action;
+use lsp::lifecycle::exit_code;
+use lsp::lifecycle::ACT_ERROR;
+use lsp::lifecycle::ACT_DROP;
+use lsp::lifecycle::ACT_TERMINATE;
+use lsp::lifecycle::EV_INITIALIZE;
+use lsp::lifecycle::EV_INITIALIZED;
+use lsp::lifecycle::EV_SHUTDOWN;
+use lsp::lifecycle::ST_EXITED;
+use lsp::lifecycle::ST_UNINITIALIZED;
+use lsp::lifecycle::ST_INITIALIZING;
+use lsp::lifecycle::ST_RUNNING;
+use lsp::lifecycle::ST_SHUTDOWN;
+use lsp::lifecycle::ClientCaps;
+use lsp::lifecycle::parse_client_caps;
+use lsp::lifecycle::parse_client_caps_text;
+use lsp::lifecycle::choose_encoding;
+use lsp::lifecycle::encoding_name;
+use lsp::lifecycle::build_gate_error;
+use lsp::lifecycle::BUILD_FAIL;
+use lsp::analysis::Snapshot;
+use lsp::analysis::CancelToken;
+use lsp::analysis::cancel_token_init;
+use lsp::analysis::cancel_request;
+use lsp::analysis::snapshot_build;
+use lsp::analysis::diag_count;
+use lsp::analysis::diag_severity;
+use lsp::analysis::diag_code;
+use lsp::analysis::diag_message;
+use lsp::analysis::diag_range;
+use lsp::analysis::ingest_compiler_output;
+use lsp::analysis::SEV_HINT;
+use lsp::analysis::SEV_INFO;
+use lsp::analysis::SEV_WARNING;
+use lsp::analysis::SEV_ERROR;
+use lsp::analysis::ST_CANCELLED;
+use widgets::json_scan::root;
+use widgets::json_scan::obj_get;
+use widgets::json_scan::span_lo;
+use widgets::json_scan::span_hi;
+use widgets::json_scan::NO_SPAN;
+
+// ---------------------------------------------------------------------------------------------
+// Names and constants
+// ---------------------------------------------------------------------------------------------
+
+/// The server name in the initialize result and the --version line.
+pub fn cli_name() -> []const u8 {
+    return "t27-lsp";
+}
+
+/// The server version in the initialize result and the --version line.
+pub fn cli_version() -> []const u8 {
+    return "1.0";
+}
+
+/// The protocol version in the --version line. schema.t27 has this text as LSP_VERSION, declared `[4]u8`, which
+/// the Zig backend cannot compile (gap repro: lsp/gaps/schema_lsp_version_array.t27 in the lane tree), so it is
+/// restated here until that constant is fixed.
+pub fn cli_lsp_version() -> []const u8 {
+    return "3.17";
+}
+
+pub const CLI_M_SERVE : u32 = 0;
+pub const CLI_M_CHECK : u32 = 1;
+pub const CLI_M_VERSION : u32 = 2;
+pub const CLI_M_HELP : u32 = 3;
+pub const CLI_M_USAGE : u32 = 4;
+
+pub const CLI_T_STDIO : u32 = 0;
+pub const CLI_T_SOCKET : u32 = 1;
+pub const CLI_T_PIPE : u32 = 2;
+
+pub const CLI_E_NONE : u32 = 0;
+pub const CLI_E_UNKNOWN : u32 = 1;
+pub const CLI_E_NO_VALUE : u32 = 2;
+pub const CLI_E_BAD_PORT : u32 = 3;
+pub const CLI_E_CONFLICT : u32 = 4;
+pub const CLI_E_NO_FILES : u32 = 5;
+pub const CLI_E_TOO_MANY : u32 = 6;
+pub const CLI_E_POSITIONAL : u32 = 7;
+pub const CLI_E_BAD_VALUE : u32 = 8;
+pub const CLI_E_EMPTY : u32 = 9;
+
+pub const EXIT_OK : u32 = 0;
+pub const EXIT_DIAGNOSTICS : u32 = 1;
+pub const EXIT_USAGE : u32 = 2;
+
+/// The most files one --check run takes.
+pub const OPT_MAX_FILES : usize = 32;
+
+/// "Not this flag" from cli_take, and "no position".
+pub const CLI_NO : usize = 4294967295;
+const CLI_BAD_NUM : u64 = 99999999999;
+
+// ---------------------------------------------------------------------------------------------
+// Command line (FR-004)
+// ---------------------------------------------------------------------------------------------
+
+/// Everything the arguments say. Strings are spans (lo, hi) into the argv buffer.
+pub struct CliOpts {
+    mode : u32,
+    transport : u32,
+    port : u32,
+    t_seen : bool,
+    want_check : bool,
+    want_help : bool,
+    want_version : bool,
+    log_lo : usize,
+    log_hi : usize,
+    pipe_lo : usize,
+    pipe_hi : usize,
+    n_files : usize,
+    file_lo : [32]usize,
+    file_hi : [32]usize,
+    v_lo : usize,
+    v_hi : usize,
+    err : u32,
+    err_at : usize,
+    err_end : usize,
+}
+
+/// Append one argument and its terminating 0 byte; the layout cli_parse() reads.
+pub fn argv_push(dst: []u8, w: usize, arg: []const u8) -> usize {
+    return jw_byte(dst, jw_str(dst, w, arg), 0);
+}
+
+fn cli_arg_end(argv: []const u8, p: usize) -> usize {
+    var e : usize = p;
+    while (e < argv.len and argv[e] != 0) {
+        e = e + 1;
+    }
+    return e;
+}
+
+/// Digits only, one to ten of them; CLI_BAD_NUM otherwise.
+fn cli_num(s: []const u8) -> u64 {
+    if (s.len == 0 or s.len > 10) { return CLI_BAD_NUM; }
+    var v : u64 = 0;
+    var i : usize = 0;
+    while (i < s.len) {
+        const c : u8 = s[i];
+        if (c < 48 or c > 57) { return CLI_BAD_NUM; }
+        v = v * 10 + ((c - 48) as u64);
+        i = i + 1;
+    }
+    return v;
+}
+
+fn cli_has_prefix(argv: []const u8, p: usize, e: usize, pfx: []const u8) -> bool {
+    if (e - p < pfx.len) { return false; }
+    return std.mem.eql(u8, argv[p .. p + pfx.len], pfx);
+}
+
+/// Record the first error: its code and the span of the argument it is about.
+fn cli_note(o: *CliOpts, code: u32, lo: usize, hi: usize) -> void {
+    if (o.err == CLI_E_NONE) {
+        o.err = code;
+        o.err_at = lo;
+        o.err_end = hi;
+    }
+}
+
+/// Record an error and return the position of the next argument.
+fn cli_fail(o: *CliOpts, code: u32, lo: usize, hi: usize) -> usize {
+    cli_note(o, code, lo, hi);
+    return hi + 1;
+}
+
+/// A flag with a value, `--flag=VALUE` or `--flag VALUE`. Returns the position of the next argument and sets
+/// o.v_lo / o.v_hi to the value, or CLI_NO when the argument at (p, e) is not this flag. A missing value, or a
+/// separate one that starts with `-`, is CLI_E_NO_VALUE.
+fn cli_take(argv: []const u8, flag: []const u8, p: usize, e: usize, o: *CliOpts) -> usize {
+    const n : usize = e - p;
+    if (n == flag.len and std.mem.eql(u8, argv[p .. e], flag)) {
+        const q : usize = e + 1;
+        if (q >= argv.len) { return cli_fail(o, CLI_E_NO_VALUE, p, e); }
+        const qe : usize = cli_arg_end(argv, q);
+        if (qe == q or argv[q] == 45) { return cli_fail(o, CLI_E_NO_VALUE, p, e); }
+        o.v_lo = q;
+        o.v_hi = qe;
+        return qe + 1;
+    }
+    if (n > flag.len) {
+        if (std.mem.eql(u8, argv[p .. p + flag.len], flag) and argv[p + flag.len] == 61) {
+            if (n == flag.len + 1) { return cli_fail(o, CLI_E_NO_VALUE, p, e); }
+            o.v_lo = p + flag.len + 1;
+            o.v_hi = e;
+            return e + 1;
+        }
+    }
+    return CLI_NO;
+}
+
+fn cli_set_transport(o: *CliOpts, t: u32, lo: usize, hi: usize) -> void {
+    if (o.t_seen and o.transport != t) {
+        cli_note(o, CLI_E_CONFLICT, lo, hi);
+    }
+    o.t_seen = true;
+    o.transport = t;
+}
+
+/// One argument at p; returns the position of the next one. Stops being useful once o.err is set.
+fn cli_step(argv: []const u8, p: usize, o: *CliOpts) -> usize {
+    const e : usize = cli_arg_end(argv, p);
+    if (e == p) { return cli_fail(o, CLI_E_EMPTY, p, e); }
+    const a : []const u8 = argv[p .. e];
+    if (std.mem.eql(u8, a, "--stdio")) {
+        cli_set_transport(o, CLI_T_STDIO, p, e);
+        return e + 1;
+    }
+    if (std.mem.eql(u8, a, "--check")) {
+        o.want_check = true;
+        return e + 1;
+    }
+    if (std.mem.eql(u8, a, "--version")) {
+        o.want_version = true;
+        return e + 1;
+    }
+    if (std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "-h")) {
+        o.want_help = true;
+        return e + 1;
+    }
+    var nx : usize = cli_take(argv, "--log", p, e, o);
+    if (nx != CLI_NO) {
+        if (o.err == CLI_E_NONE) {
+            o.log_lo = o.v_lo;
+            o.log_hi = o.v_hi;
+        }
+        return nx;
+    }
+    nx = cli_take(argv, "--pipe", p, e, o);
+    if (nx != CLI_NO) {
+        if (o.err == CLI_E_NONE) {
+            o.pipe_lo = o.v_lo;
+            o.pipe_hi = o.v_hi;
+            cli_set_transport(o, CLI_T_PIPE, p, e);
+        }
+        return nx;
+    }
+    nx = cli_take(argv, "--socket", p, e, o);
+    if (nx != CLI_NO) {
+        if (o.err != CLI_E_NONE) { return nx; }
+        const port : u64 = cli_num(argv[o.v_lo .. o.v_hi]);
+        if (port == 0 or port > 65535) { return cli_fail(o, CLI_E_BAD_PORT, o.v_lo, o.v_hi); }
+        o.port = port as u32;
+        cli_set_transport(o, CLI_T_SOCKET, p, e);
+        return nx;
+    }
+    if (cli_has_prefix(argv, p, e, "--clientProcessId=")) {
+        const lo : usize = p + 18;
+        if (cli_num(argv[lo .. e]) == CLI_BAD_NUM) { return cli_fail(o, CLI_E_BAD_VALUE, lo, e); }
+        return e + 1;
+    }
+    if (a[0] == 45) { return cli_fail(o, CLI_E_UNKNOWN, p, e); }
+    if (o.n_files >= OPT_MAX_FILES) { return cli_fail(o, CLI_E_TOO_MANY, p, e); }
+    o.file_lo[o.n_files] = p;
+    o.file_hi[o.n_files] = e;
+    o.n_files = o.n_files + 1;
+    return e + 1;
+}
+
+/// Settle the mode once every argument was read: error, help, version, check, serve.
+fn cli_finish(o: *CliOpts) -> u32 {
+    if (o.err == CLI_E_NONE and o.want_help == false and o.want_version == false) {
+        if (o.want_check) {
+            if (o.t_seen) { cli_note(o, CLI_E_CONFLICT, 0, 0); }
+            else if (o.n_files == 0) { cli_note(o, CLI_E_NO_FILES, 0, 0); }
+        } else if (o.n_files > 0) {
+            cli_note(o, CLI_E_POSITIONAL, o.file_lo[0], o.file_hi[0]);
+        }
+    }
+    if (o.err != CLI_E_NONE) { return CLI_M_USAGE; }
+    if (o.want_help) { return CLI_M_HELP; }
+    if (o.want_version) { return CLI_M_VERSION; }
+    if (o.want_check) { return CLI_M_CHECK; }
+    return CLI_M_SERVE;
+}
+
+/// Read the whole argument buffer into o; returns the mode (CLI_M_*), also stored in o.mode.
+pub fn cli_parse(argv: []const u8, o: *CliOpts) -> u32 {
+    o.mode = CLI_M_SERVE;
+    o.transport = CLI_T_STDIO;
+    o.port = 0;
+    o.t_seen = false;
+    o.want_check = false;
+    o.want_help = false;
+    o.want_version = false;
+    o.log_lo = 0;
+    o.log_hi = 0;
+    o.pipe_lo = 0;
+    o.pipe_hi = 0;
+    o.n_files = 0;
+    o.v_lo = 0;
+    o.v_hi = 0;
+    o.err = CLI_E_NONE;
+    o.err_at = 0;
+    o.err_end = 0;
+    var p : usize = 0;
+    while (p < argv.len and o.err == CLI_E_NONE) {
+        p = cli_step(argv, p, o);
+    }
+    o.mode = cli_finish(o);
+    return o.mode;
+}
+
+/// The i-th file name of --check, in the order given; empty when i is out of range.
+pub fn cli_file(argv: []const u8, o: *const CliOpts, i: usize) -> []const u8 {
+    if (i >= o.n_files) { return argv[0 .. 0]; }
+    return argv[o.file_lo[i] .. o.file_hi[i]];
+}
+
+/// The --log path; empty when the logs go to stderr.
+pub fn cli_log_path(argv: []const u8, o: *const CliOpts) -> []const u8 {
+    return argv[o.log_lo .. o.log_hi];
+}
+
+/// The --pipe name; empty when no pipe was asked for.
+pub fn cli_pipe_name(argv: []const u8, o: *const CliOpts) -> []const u8 {
+    return argv[o.pipe_lo .. o.pipe_hi];
+}
+
+/// The exit code of a run that ended without serving or checking: 2 for a usage error, else 0.
+pub fn cli_exit_code(o: *const CliOpts) -> u32 {
+    if (o.mode == CLI_M_USAGE) { return EXIT_USAGE; }
+    return EXIT_OK;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Texts: version, help, usage error
+// ---------------------------------------------------------------------------------------------
+
+fn cli_ln(dst: []u8, w: usize, s: []const u8) -> usize {
+    return jw_byte(dst, jw_str(dst, w, s), 10);
+}
+
+/// Copy s with every control byte turned into a space, so a file name or a message cannot add lines.
+fn cli_clean(dst: []u8, w0: usize, s: []const u8) -> usize {
+    var w : usize = w0;
+    var i : usize = 0;
+    while (i < s.len) {
+        var b : u8 = s[i];
+        if (b < 32 or b == 127) { b = 32; }
+        w = jw_byte(dst, w, b);
+        i = i + 1;
+    }
+    return w;
+}
+
+/// `t27-lsp 1.0 (LSP 3.17)` and a line feed.
+pub fn cli_version_text(dst: []u8, w0: usize) -> usize {
+    var w : usize = jw_str(dst, w0, cli_name());
+    w = jw_byte(dst, w, 32);
+    w = jw_str(dst, w, cli_version());
+    w = jw_str(dst, w, " (LSP ");
+    w = jw_str(dst, w, cli_lsp_version());
+    w = jw_str(dst, w, ")");
+    return jw_byte(dst, w, 10);
+}
+
+pub fn cli_help_text(dst: []u8, w0: usize) -> usize {
+    var w : usize = cli_ln(dst, w0, "t27c lsp - the T27 language server");
+    w = cli_ln(dst, w, "");
+    w = cli_ln(dst, w, "Usage:");
+    w = cli_ln(dst, w, "  t27c lsp [--stdio | --socket PORT | --pipe NAME] [--log FILE]");
+    w = cli_ln(dst, w, "  t27c lsp --check FILE...");
+    w = cli_ln(dst, w, "  t27c lsp --version | --help");
+    w = cli_ln(dst, w, "");
+    w = cli_ln(dst, w, "Options:");
+    w = cli_ln(dst, w, "  --stdio            serve LSP on stdin and stdout (default)");
+    w = cli_ln(dst, w, "  --socket PORT      serve LSP on a TCP port (1-65535)");
+    w = cli_ln(dst, w, "  --pipe NAME        serve LSP on a named pipe");
+    w = cli_ln(dst, w, "  --log FILE         append server logs to FILE instead of stderr");
+    w = cli_ln(dst, w, "  --check FILE...    print file:line:col: severity: message [code] per diagnostic");
+    w = cli_ln(dst, w, "  --clientProcessId=N  accepted and ignored");
+    w = cli_ln(dst, w, "  --version          print the version and exit");
+    w = cli_ln(dst, w, "  -h, --help         print this help and exit");
+    w = cli_ln(dst, w, "");
+    w = cli_ln(dst, w, "Exit codes:");
+    w = cli_ln(dst, w, "  0  success; with --check, no diagnostics");
+    w = cli_ln(dst, w, "  1  --check found diagnostics; a server that exited without a shutdown");
+    return cli_ln(dst, w, "  2  usage error");
+}
+
+/// What a CLI_E_* code says.
+pub fn cli_err_text(e: u32) -> []const u8 {
+    if (e == CLI_E_UNKNOWN) { return "unknown option"; }
+    if (e == CLI_E_NO_VALUE) { return "missing value for"; }
+    if (e == CLI_E_BAD_PORT) { return "bad port (1-65535)"; }
+    if (e == CLI_E_CONFLICT) { return "conflicting transport option"; }
+    if (e == CLI_E_NO_FILES) { return "--check needs at least one file"; }
+    if (e == CLI_E_TOO_MANY) { return "too many files (at most 32)"; }
+    if (e == CLI_E_POSITIONAL) { return "file argument without --check"; }
+    if (e == CLI_E_BAD_VALUE) { return "bad numeric value"; }
+    if (e == CLI_E_EMPTY) { return "empty argument"; }
+    return "";
+}
+
+/// `t27c lsp: <reason> '<argument>'` and `Try: t27c lsp --help`, for stderr (a usage error is never on stdout).
+pub fn cli_usage_text(dst: []u8, w0: usize, argv: []const u8, o: *const CliOpts) -> usize {
+    var w : usize = jw_str(dst, w0, "t27c lsp: ");
+    w = jw_str(dst, w, cli_err_text(o.err));
+    if (o.err_end > o.err_at) {
+        w = jw_str(dst, w, " '");
+        w = cli_clean(dst, w, argv[o.err_at .. o.err_end]);
+        w = jw_str(dst, w, "'");
+    }
+    w = jw_byte(dst, w, 10);
+    return cli_ln(dst, w, "Try: t27c lsp --help");
+}
+
+// ---------------------------------------------------------------------------------------------
+// --check (FR-003)
+// ---------------------------------------------------------------------------------------------
+
+pub fn chk_sev_name(sev: u8) -> []const u8 {
+    if (sev == SEV_ERROR) { return "error"; }
+    if (sev == SEV_WARNING) { return "warning"; }
+    if (sev == SEV_INFO) { return "info"; }
+    return "hint";
+}
+
+/// `file:line:col: severity: message [code]` and a line feed; line and col are 1-based.
+pub fn chk_line(dst: []u8, w0: usize, file: []const u8, line: u64, col: u64, sev: u8, msg: []const u8, code: u64) -> usize {
+    var w : usize = cli_clean(dst, w0, file);
+    w = jw_byte(dst, w, 58);
+    w = jw_uint(dst, w, line);
+    w = jw_byte(dst, w, 58);
+    w = jw_uint(dst, w, col);
+    w = jw_str(dst, w, ": ");
+    w = jw_str(dst, w, chk_sev_name(sev));
+    w = jw_str(dst, w, ": ");
+    w = cli_clean(dst, w, msg);
+    w = jw_str(dst, w, " [");
+    w = jw_uint(dst, w, code);
+    w = jw_str(dst, w, "]");
+    return jw_byte(dst, w, 10);
+}
+
+/// What a --check run has seen so far: files analysed, diagnostics of every severity, rows merged from compiler
+/// output, builds that were cancelled.
+pub struct ChkTally {
+    files : u32,
+    total : u32,
+    rows : u32,
+    cancelled : u32,
+}
+
+pub fn chk_tally_init(t: *ChkTally) -> void {
+    t.files = 0;
+    t.total = 0;
+    t.rows = 0;
+    t.cancelled = 0;
+}
+
+/// Analyse one file with the server's snapshot builder, merge the compiler output for it (may be empty), and append
+/// one line per diagnostic to dst. A cancelled build writes nothing and is counted in t.cancelled. When the lines do
+/// not fit, the returned offset passes dst.len (jw_ok is false): the caller gives a bigger buffer.
+pub fn chk_one(dst: []u8, w0: usize, file: []const u8, text: []const u8, compiler_out: []const u8, sn: *Snapshot, cancel: *CancelToken, t: *ChkTally) -> usize {
+    t.files = t.files + 1;
+    const st : u32 = snapshot_build(sn, 0, 0, text, cancel);
+    if (st == ST_CANCELLED) {
+        t.cancelled = t.cancelled + 1;
+        return w0;
+    }
+    const added : u32 = ingest_compiler_output(sn, compiler_out);
+    const n : u32 = diag_count(sn);
+    var w : usize = w0;
+    var k : u32 = 0;
+    while (k < n) {
+        const r = diag_range(sn, k);
+        w = chk_line(dst, w, file, (r.start.line as u64) + 1, (r.start.character as u64) + 1, diag_severity(sn, k), diag_message(sn, k), diag_code(sn, k) as u64);
+        k = k + 1;
+    }
+    t.rows = t.rows + added;
+    t.total = t.total + n;
+    return w;
+}
+
+/// The --check exit code: 0 when every file was analysed and none had a diagnostic, else 1.
+pub fn chk_exit(t: *const ChkTally) -> u32 {
+    if (t.cancelled > 0 or t.total > 0) { return EXIT_DIAGNOSTICS; }
+    return EXIT_OK;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Serve: the read-dispatch-write loop (FR-001, FR-002)
+// ---------------------------------------------------------------------------------------------
+
+/// Response scratch, in bytes: one response body is built here before it is framed into `out`.
+pub const SV_RSP : usize = 8192;
+/// The room serve_run() wants in `out` before it handles the next message: SV_RSP plus the frame header.
+pub const SV_RESERVE : usize = 8256;
+/// Pending-id table: 6 u32 words per slot, 16 slots; id text 64 bytes per slot.
+pub const SV_TAB : usize = 96;
+pub const SV_IDS : usize = 1024;
+/// Log ring, in bytes; a line that does not fit is counted in lg_lost, never written into `out`.
+pub const SV_LOG : usize = 2048;
+
+/// POLICY_NOT_FOUND: every ordinary request is answered -32601 here (nothing is registered yet), ordinary
+/// notifications are ignored. POLICY_DEFER: they are handed to the router (see STOP_ROUTE).
+pub const POLICY_NOT_FOUND : u32 = 0;
+pub const POLICY_DEFER : u32 = 1;
+
+/// What serve_step() did with the last message.
+pub const DISP_NONE : u32 = 0;
+pub const DISP_RESPONSE : u32 = 1;
+pub const DISP_REJECTED : u32 = 2;
+pub const DISP_GATE_ERROR : u32 = 3;
+pub const DISP_DROPPED : u32 = 4;
+pub const DISP_INITIALIZE : u32 = 5;
+pub const DISP_INITIALIZED : u32 = 6;
+pub const DISP_SHUTDOWN : u32 = 7;
+pub const DISP_EXIT : u32 = 8;
+pub const DISP_CANCEL : u32 = 9;
+pub const DISP_PROTOCOL : u32 = 10;
+pub const DISP_NOT_FOUND : u32 = 11;
+pub const DISP_IGNORED : u32 = 12;
+pub const DISP_ROUTE : u32 = 13;
+pub const DISP_REFUSED : u32 = 14;
+
+/// Why serve_run() returned.
+pub const STOP_EOF : u32 = 0;
+pub const STOP_EXIT : u32 = 1;
+pub const STOP_CANCEL : u32 = 2;
+pub const STOP_OUT_FULL : u32 = 3;
+pub const STOP_ROUTE : u32 = 4;
+pub const STOP_STUCK : u32 = 5;
+
+pub const LG_INFO : u32 = 0;
+pub const LG_WARN : u32 = 1;
+pub const LG_ERROR : u32 = 2;
+
+/// Everything the loop remembers between two serve_run() calls. Caller-owned (about 11 KB).
+pub struct ServeState {
+    tr : [20]u32,
+    tab : [96]u32,
+    ids : [1024]u8,
+    rsp : [8192]u8,
+    lg : [2048]u8,
+    sess : Session,
+    caps : ClientCaps,
+    policy : u32,
+    disp : u32,
+    route : u32,
+    mlo : usize,
+    mhi : usize,
+    blen : usize,
+    pos : usize,
+    why : u32,
+    nin : u32,
+    nout : u32,
+    nerr : u32,
+    nlost : u32,
+    lgn : usize,
+    lg_lost : u32,
+}
+
+/// Start a connection: framing reset, empty pending table, session before initialize, default client caps.
+pub fn serve_init(sv: *ServeState, policy: u32) -> void {
+    tr_init(sv.tr[0 .. TR_ST_N]);
+    tr_pend_clear(sv.tab[0 .. SV_TAB]);
+    sv.sess = session_new();
+    sv.caps = parse_client_caps_text("{}");
+    sv.policy = policy;
+    sv.disp = DISP_NONE;
+    sv.route = 0;
+    sv.mlo = 0;
+    sv.mhi = 0;
+    sv.blen = 0;
+    sv.pos = 0;
+    sv.why = STOP_EOF;
+    sv.nin = 0;
+    sv.nout = 0;
+    sv.nerr = 0;
+    sv.nlost = 0;
+    sv.lgn = 0;
+    sv.lg_lost = 0;
+}
+
+// ---- logs: never in `out` (FR-002) ----
+
+fn lg_level_name(level: u32) -> []const u8 {
+    if (level == LG_ERROR) { return "error"; }
+    if (level == LG_WARN) { return "warn"; }
+    return "info";
+}
+
+/// `[t27-lsp] level: text: detail` and a line feed; detail is optional and cut at 80 bytes.
+pub fn lg_line(dst: []u8, w0: usize, level: u32, text: []const u8, detail: []const u8) -> usize {
+    var w : usize = jw_byte(dst, w0, 91);
+    w = jw_str(dst, w, cli_name());
+    w = jw_str(dst, w, "] ");
+    w = jw_str(dst, w, lg_level_name(level));
+    w = jw_str(dst, w, ": ");
+    w = cli_clean(dst, w, text);
+    if (detail.len > 0) {
+        w = jw_str(dst, w, ": ");
+        var d : []const u8 = detail;
+        if (d.len > 80) { d = detail[0 .. 80]; }
+        w = cli_clean(dst, w, d);
+    }
+    return jw_byte(dst, w, 10);
+}
+
+fn sv_log(sv: *ServeState, level: u32, text: []const u8, detail: []const u8) -> void {
+    const w : usize = lg_line(sv.lg[0 .. SV_LOG], sv.lgn, level, text, detail);
+    if (jw_ok(sv.lg[0 .. SV_LOG], w)) {
+        sv.lgn = w;
+    } else {
+        sv.lg_lost = sv.lg_lost + 1;
+    }
+}
+
+/// The log lines gathered so far: for stderr or the --log file (host primitive H4).
+pub fn serve_log(sv: *const ServeState) -> []const u8 {
+    return sv.lg[0 .. sv.lgn];
+}
+
+/// Forget the log lines once the host has written them.
+pub fn serve_log_clear(sv: *ServeState) -> void {
+    sv.lgn = 0;
+}
+
+// ---- one response frame ----
+
+/// Frame the response body sv.rsp[0 .. n] into out at w0. A response that failed to build (BUILD_FAIL) or does not
+/// fit the scratch is replaced by -32603. When `out` has no room the frame is dropped whole and counted in nlost:
+/// the offset is returned unchanged, so a half frame never reaches the stream.
+fn sv_emit(sv: *ServeState, n: usize, id_raw: []const u8, out: []u8, w0: usize) -> usize {
+    var len : usize = n;
+    if (n == BUILD_FAIL or n > SV_RSP) {
+        sv.nerr = sv.nerr + 1;
+        sv_log(sv, LG_ERROR, "response could not be built", tr_code_text(TR_INTERNAL_ERROR));
+        len = tr_put_error(sv.rsp[0 .. SV_RSP], 0, id_raw, TR_INTERNAL_ERROR, tr_code_text(TR_INTERNAL_ERROR));
+        if (len > SV_RSP) {
+            len = tr_put_error(sv.rsp[0 .. SV_RSP], 0, "null", TR_INTERNAL_ERROR, tr_code_text(TR_INTERNAL_ERROR));
+        }
+    }
+    const w : usize = tr_put_frame(out, w0, sv.rsp[0 .. len]);
+    if (jw_ok(out, w) == false) {
+        sv.nlost = sv.nlost + 1;
+        sv_log(sv, LG_ERROR, "output buffer full, response dropped", "");
+        return w0;
+    }
+    sv.nout = sv.nout + 1;
+    return w;
+}
+
+fn sv_error(sv: *ServeState, id_raw: []const u8, code: i32, text: []const u8, out: []u8, w0: usize) -> usize {
+    const n : usize = tr_put_error(sv.rsp[0 .. SV_RSP], 0, id_raw, code, text);
+    return sv_emit(sv, n, id_raw, out, w0);
+}
+
+/// Answer a deferred request with a result (raw JSON text). Sends -32800 instead when the request was cancelled
+/// meanwhile, nothing when the id is not pending (answered already), and -32603 when result_raw is not valid JSON.
+/// `msg` is the text of the request: serve_route_msg() right after STOP_ROUTE; a router that answers after another
+/// serve_run() call keeps its own copy, because that call reuses the body buffer. Returns the new end of `out`.
+pub fn serve_reply_result(sv: *ServeState, msg: []const u8, out: []u8, w0: usize, result_raw: []const u8) -> usize {
+    const fin : u32 = tr_pend_finish(sv.tab[0 .. SV_TAB], sv.ids[0 .. SV_IDS], msg, tr_msg_id(msg));
+    if (fin == TR_FIN_NONE) { return w0; }
+    const id_raw : []const u8 = tr_id_raw(msg);
+    if (fin == TR_FIN_CANCELLED) {
+        return sv_error(sv, id_raw, TR_REQUEST_CANCELLED, tr_code_text(TR_REQUEST_CANCELLED), out, w0);
+    }
+    if (tr_json_ok(result_raw) == false) { return sv_emit(sv, BUILD_FAIL, id_raw, out, w0); }
+    const n : usize = tr_put_result(sv.rsp[0 .. SV_RSP], 0, id_raw, result_raw);
+    return sv_emit(sv, n, id_raw, out, w0);
+}
+
+/// Answer a deferred request with an error; the same cancel and answered-once rules as serve_reply_result.
+pub fn serve_reply_error(sv: *ServeState, msg: []const u8, out: []u8, w0: usize, code: i32, text: []const u8) -> usize {
+    const fin : u32 = tr_pend_finish(sv.tab[0 .. SV_TAB], sv.ids[0 .. SV_IDS], msg, tr_msg_id(msg));
+    if (fin == TR_FIN_NONE) { return w0; }
+    const id_raw : []const u8 = tr_id_raw(msg);
+    if (fin == TR_FIN_CANCELLED) {
+        return sv_error(sv, id_raw, TR_REQUEST_CANCELLED, tr_code_text(TR_REQUEST_CANCELLED), out, w0);
+    }
+    return sv_error(sv, id_raw, code, text, out, w0);
+}
+
+// ---- one message ----
+
+/// The initialize result main answers itself under POLICY_NOT_FOUND: the position encoding the client offered
+/// (lifecycle's choose_encoding) and the server name and version. The full result, with every capability, is the
+/// router's under POLICY_DEFER (lifecycle's build_initialize_response).
+pub fn serve_init_result(dst: []u8, w0: usize, caps: ClientCaps) -> usize {
+    var w : usize = jw_str(dst, w0, "{\"capabilities\":{\"positionEncoding\":\"");
+    w = jw_str(dst, w, encoding_name(choose_encoding(caps)));
+    w = jw_str(dst, w, "\"},\"serverInfo\":{\"name\":\"");
+    w = jw_str(dst, w, cli_name());
+    w = jw_str(dst, w, "\",\"version\":\"");
+    w = jw_str(dst, w, cli_version());
+    return jw_str(dst, w, "\"}}");
+}
+
+/// Put a request into the pending table and hand it to the router (DISP_ROUTE); a full table or an unusable id is
+/// answered here (DISP_REFUSED).
+fn sv_defer(sv: *ServeState, msg: []const u8, method: []const u8, id_raw: []const u8, out: []u8, w0: usize) -> usize {
+    const slot : i32 = tr_pend_add(sv.tab[0 .. SV_TAB], sv.ids[0 .. SV_IDS], msg, tr_msg_id(msg));
+    if (slot >= 0) {
+        sv.disp = DISP_ROUTE;
+        return w0;
+    }
+    sv.disp = DISP_REFUSED;
+    if (slot == TR_PEND_FULL) {
+        sv_log(sv, LG_WARN, "pending table full", method);
+        return sv_error(sv, id_raw, TR_REQUEST_FAILED, "too many requests in flight", out, w0);
+    }
+    sv_log(sv, LG_WARN, "request id refused", method);
+    return sv_error(sv, id_raw, TR_INVALID_REQUEST, "request id is duplicate, too long or unusable", out, w0);
+}
+
+/// Handle one decoded body and append zero or more response frames to out at w0; returns the new end. sv.disp
+/// says what happened (DISP_*), sv.route the transport route. Nothing is written to `out` but frames.
+pub fn serve_step(sv: *ServeState, msg: []const u8, out: []u8, w0: usize) -> usize {
+    sv.nin = sv.nin + 1;
+    sv.disp = DISP_NONE;
+    sv.mlo = 0;
+    sv.mhi = 0;
+    const rt : u32 = tr_route(msg);
+    sv.route = rt;
+    const id_raw : []const u8 = tr_id_raw(msg);
+    if (rt == TR_RT_RESPONSE) {
+        sv.disp = DISP_RESPONSE;
+        return w0;
+    }
+    if (rt == TR_RT_REJECT) {
+        sv.disp = DISP_REJECTED;
+        const code : i32 = tr_kind_error(tr_classify(msg));
+        sv_log(sv, LG_WARN, "rejected message", tr_code_text(code));
+        return sv_error(sv, id_raw, code, tr_code_text(code), out, w0);
+    }
+    const root_sp : i64 = root(msg);
+    const m : i64 = obj_get(msg, root_sp, "method");
+    if (m == NO_SPAN or span_hi(m) < span_lo(m) + 2) {
+        sv.disp = DISP_REJECTED;
+        return sv_error(sv, id_raw, TR_INVALID_REQUEST, tr_code_text(TR_INVALID_REQUEST), out, w0);
+    }
+    sv.mlo = span_lo(m) + 1;
+    sv.mhi = span_hi(m) - 1;
+    const method : []const u8 = msg[sv.mlo .. sv.mhi];
+    const is_req : bool = rt == TR_RT_REQUEST or rt == TR_RT_METHOD_NOT_FOUND;
+    const ev : u8 = event_for(method, is_req);
+    const act : u8 = gate_action(sv.sess.state, ev);
+    if (act == ACT_ERROR) {
+        sv.disp = DISP_GATE_ERROR;
+        sv_log(sv, LG_INFO, "request refused by the lifecycle", method);
+        const n : usize = build_gate_error(sv.rsp[0 .. SV_RSP], 0, id_raw, sv.sess.state, ev);
+        return sv_emit(sv, n, id_raw, out, w0);
+    }
+    if (act == ACT_DROP) {
+        sv.disp = DISP_DROPPED;
+        return w0;
+    }
+    sv.sess = session_step(sv.sess, ev);
+    if (act == ACT_TERMINATE) {
+        sv.disp = DISP_EXIT;
+        return w0;
+    }
+    if (ev == EV_INITIALIZE) {
+        sv.disp = DISP_INITIALIZE;
+        sv.caps = parse_client_caps(msg, obj_get(msg, root_sp, "params"));
+        if (sv.policy == POLICY_DEFER) {
+            return sv_defer(sv, msg, method, id_raw, out, w0);
+        }
+        var res : [160]u8 = undefined;
+        const rn : usize = serve_init_result(res[0 .. 160], 0, sv.caps);
+        if (rn > 160) { return sv_emit(sv, BUILD_FAIL, id_raw, out, w0); }
+        const n : usize = tr_put_result(sv.rsp[0 .. SV_RSP], 0, id_raw, res[0 .. rn]);
+        return sv_emit(sv, n, id_raw, out, w0);
+    }
+    if (ev == EV_INITIALIZED) {
+        sv.disp = DISP_INITIALIZED;
+        return w0;
+    }
+    if (ev == EV_SHUTDOWN) {
+        sv.disp = DISP_SHUTDOWN;
+        const n : usize = tr_put_result(sv.rsp[0 .. SV_RSP], 0, id_raw, "null");
+        return sv_emit(sv, n, id_raw, out, w0);
+    }
+    if (rt == TR_RT_CANCEL) {
+        sv.disp = DISP_CANCEL;
+        if (tr_cancel(sv.tab[0 .. SV_TAB], sv.ids[0 .. SV_IDS], msg) == false) {
+            sv_log(sv, LG_INFO, "cancel for a request that is not pending", "");
+        }
+        return w0;
+    }
+    if (rt == TR_RT_PROGRESS or rt == TR_RT_SET_TRACE or rt == TR_RT_LOG_TRACE or rt == TR_RT_IGNORE) {
+        sv.disp = DISP_PROTOCOL;
+        return w0;
+    }
+    if (rt == TR_RT_METHOD_NOT_FOUND) {
+        sv.disp = DISP_NOT_FOUND;
+        return sv_error(sv, id_raw, TR_METHOD_NOT_FOUND, tr_code_text(TR_METHOD_NOT_FOUND), out, w0);
+    }
+    if (rt == TR_RT_REQUEST) {
+        if (sv.policy == POLICY_DEFER) {
+            return sv_defer(sv, msg, method, id_raw, out, w0);
+        }
+        sv.disp = DISP_NOT_FOUND;
+        sv_log(sv, LG_INFO, "method not found", method);
+        return sv_error(sv, id_raw, TR_METHOD_NOT_FOUND, tr_code_text(TR_METHOD_NOT_FOUND), out, w0);
+    }
+    if (sv.policy == POLICY_DEFER) {
+        sv.disp = DISP_ROUTE;
+        return w0;
+    }
+    sv.disp = DISP_IGNORED;
+    return w0;
+}
+
+/// The method name of the message serve_step() last handled (for the router after STOP_ROUTE).
+pub fn serve_route_method(sv: *const ServeState, body: []const u8) -> []const u8 {
+    return body[sv.mlo .. sv.mhi];
+}
+
+/// The body of the message serve_step() last handled, as framing left it in the caller's body buffer.
+pub fn serve_route_msg(sv: *const ServeState, body: []const u8) -> []const u8 {
+    return body[0 .. sv.blen];
+}
+
+/// The process exit code if `exit` came now: 0 after an accepted shutdown, else 1.
+pub fn serve_exit_code(sv: *const ServeState) -> u32 {
+    return exit_code(sv.sess) as u32;
+}
+
+/// One stop-request check between two messages: true when the loop must return.
+fn serve_poll(c: *CancelToken) -> bool {
+    if (c.cancelled == false) {
+        c.polls = c.polls + 1;
+        if (c.cancel_after != 0 and c.polls >= c.cancel_after) { c.cancelled = true; }
+    }
+    return c.cancelled;
+}
+
+/// Serve one chunk of input: frame it, handle each message in order, append the response frames to out[0 ..] and
+/// return their length. Needs out.len >= SV_RESERVE; `body` is the framing buffer (one message at a time, longer
+/// frames are answered -32600 and skipped). Between messages it stops when `stop` was raised (STOP_CANCEL), when out
+/// has less than SV_RESERVE free (STOP_OUT_FULL), after `exit` (STOP_EXIT), and when the router has a message to
+/// handle (STOP_ROUTE). sv.pos is the number of input bytes consumed; the framing state is kept, so a chunk that
+/// ends inside a frame is fine, and the host calls again with input[sv.pos ..] after any early stop but STOP_EXIT.
+pub fn serve_run(sv: *ServeState, body: []u8, input: []const u8, out: []u8, stop: *CancelToken) -> usize {
+    sv.pos = 0;
+    sv.why = STOP_EOF;
+    var w : usize = 0;
+    var go : bool = true;
+    while (go and sv.pos < input.len) {
+        if (sv.sess.state == ST_EXITED) {
+            sv.why = STOP_EXIT;
+            go = false;
+        } else if (out.len < w + SV_RESERVE) {
+            sv.why = STOP_OUT_FULL;
+            go = false;
+        } else if (serve_poll(stop)) {
+            sv.why = STOP_CANCEL;
+            go = false;
+        } else {
+            const from : usize = sv.pos;
+            const next : usize = tr_feed(sv.tr[0 .. TR_ST_N], body, input, from);
+            sv.pos = next;
+            const ev : u32 = tr_event(sv.tr[0 .. TR_ST_N]);
+            if (ev == TR_EV_MESSAGE) {
+                sv.blen = tr_body_len(sv.tr[0 .. TR_ST_N]);
+                w = serve_step(sv, body[0 .. sv.blen], out, w);
+                if (sv.disp == DISP_ROUTE) {
+                    sv.why = STOP_ROUTE;
+                    go = false;
+                }
+            } else if (ev == TR_EV_ERROR) {
+                const code : i32 = tr_err_code(sv.tr[0 .. TR_ST_N]);
+                sv.nerr = sv.nerr + 1;
+                sv_log(sv, LG_WARN, "framing error", tr_code_text(code));
+                w = sv_error(sv, "null", code, tr_code_text(code), out, w);
+            }
+            if (next <= from) {
+                sv.why = STOP_STUCK;
+                go = false;
+            }
+        }
+    }
+    if (sv.why == STOP_EOF and sv.sess.state == ST_EXITED) { sv.why = STOP_EXIT; }
+    return w;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Frame checker: is a buffer nothing but LSP frames? (FR-002)
+// ---------------------------------------------------------------------------------------------
+
+/// "Not a frame" from fr_scan, and "no span" in a FrSpan.
+pub const FR_BAD : u32 = 4294967295;
+pub const FR_NO : usize = 4294967295;
+
+pub struct FrSpan {
+    lo : usize,
+    hi : usize,
+}
+
+/// The body span of the frame that starts at p: `Content-Length: N`, CR LF CR LF, then N bytes that are valid JSON.
+/// hi == FR_NO when what starts at p is not such a frame.
+pub fn fr_at(buf: []const u8, p: usize) -> FrSpan {
+    const bad : FrSpan = FrSpan{ .lo = FR_NO, .hi = FR_NO };
+    if (p + 16 > buf.len) { return bad; }
+    if (std.mem.eql(u8, buf[p .. p + 16], "Content-Length: ") == false) { return bad; }
+    var q : usize = p + 16;
+    var n : usize = 0;
+    var digits : usize = 0;
+    while (q < buf.len and digits < 9 and buf[q] >= 48 and buf[q] <= 57) {
+        n = n * 10 + ((buf[q] - 48) as usize);
+        q = q + 1;
+        digits = digits + 1;
+    }
+    if (digits == 0 or q + 4 > buf.len) { return bad; }
+    if (std.mem.eql(u8, buf[q .. q + 4], "\x0d\x0a\x0d\x0a") == false) { return bad; }
+    q = q + 4;
+    if (q + n > buf.len) { return bad; }
+    if (tr_json_ok(buf[q .. q + n]) == false) { return bad; }
+    return FrSpan{ .lo = q, .hi = q + n };
+}
+
+/// The number of frames in buf when all of it is frames, else FR_BAD (any other byte, a cut frame, a body that is
+/// not JSON). An empty buffer is 0 frames.
+pub fn fr_scan(buf: []const u8) -> u32 {
+    var p : usize = 0;
+    var k : u32 = 0;
+    while (p < buf.len) {
+        const s : FrSpan = fr_at(buf, p);
+        if (s.hi == FR_NO) { return FR_BAD; }
+        k = k + 1;
+        p = s.hi;
+    }
+    return k;
+}
+
+/// The body of the k-th frame (0-based); empty when there is none.
+pub fn fr_body(buf: []const u8, k: u32) -> []const u8 {
+    var p : usize = 0;
+    var i : u32 = 0;
+    while (p < buf.len) {
+        const s : FrSpan = fr_at(buf, p);
+        if (s.hi == FR_NO) { return buf[0 .. 0]; }
+        if (i == k) { return buf[s.lo .. s.hi]; }
+        i = i + 1;
+        p = s.hi;
+    }
+    return buf[0 .. 0];
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test helpers
+// ---------------------------------------------------------------------------------------------
+
+fn tx_has(hay: []const u8, needle: []const u8) -> bool {
+    if (needle.len > hay.len) { return false; }
+    const last : usize = hay.len - needle.len;
+    var i : usize = 0;
+    while (i <= last) {
+        if (std.mem.eql(u8, hay[i .. i + needle.len], needle)) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn tx_same(a: []const u8, b: []const u8) -> bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn tx_init_body() -> []const u8 {
+    return "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}";
+}
+
+fn tx_inited_body() -> []const u8 {
+    return "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}";
+}
+
+fn tx_shutdown_body() -> []const u8 {
+    return "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}";
+}
+
+fn tx_exit_body() -> []const u8 {
+    return "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}";
+}
+
+fn tx_clean_src() -> []const u8 {
+    return "module M;\x0aconst X = 1;\x0a";
+}
+
+fn tx_bad_src() -> []const u8 {
+    return "module M;\x0afn f() -> u32 {\x0a    const s = \"abc;\x0a    return 1;\x0a}\x0a";
+}
+
+fn tx_bad_line() -> []const u8 {
+    return "a.t27:3:15: error: unterminated string literal opened at line 3:15 [1001]\x0a";
+}
+
+/// A request body with a numeric id, built into dst; returns its length.
+fn tx_req_body(dst: []u8, id: u64, method: []const u8) -> usize {
+    var n : usize = jw_str(dst, 0, "{\"jsonrpc\":\"2.0\",\"id\":");
+    n = jw_uint(dst, n, id);
+    n = jw_str(dst, n, ",\"method\":\"");
+    n = jw_str(dst, n, method);
+    return jw_str(dst, n, "\",\"params\":{}}");
+}
+
+/// The same request as one frame appended to dst.
+fn tx_put_req(dst: []u8, w0: usize, id: u64, method: []const u8) -> usize {
+    var b : [200]u8 = undefined;
+    const n : usize = tx_req_body(b[0 .. 200], id, method);
+    return tr_put_frame(dst, w0, b[0 .. n]);
+}
+
+fn tx_cancel_body() -> []const u8 {
+    return "{\"jsonrpc\":\"2.0\",\"method\":\"$/cancelRequest\",\"params\":{\"id\":4}}";
+}
+
+/// initialize, initialized, shutdown, exit as four frames.
+fn tx_four(dst: []u8) -> usize {
+    var w : usize = tr_put_frame(dst, 0, tx_init_body());
+    w = tr_put_frame(dst, w, tx_inited_body());
+    w = tr_put_frame(dst, w, tx_shutdown_body());
+    return tr_put_frame(dst, w, tx_exit_body());
+}
+
+/// initialize and initialized: a session in the running state.
+fn tx_start(dst: []u8) -> usize {
+    const w : usize = tr_put_frame(dst, 0, tx_init_body());
+    return tr_put_frame(dst, w, tx_inited_body());
+}
+
+/// Parse one argument; the caller reads the non-span fields of o.
+fn tx_p1(a: []const u8, o: *CliOpts) -> u32 {
+    var av : [256]u8 = undefined;
+    const w : usize = argv_push(av[0 .. 256], 0, a);
+    return cli_parse(av[0 .. w], o);
+}
+
+fn tx_p2(a: []const u8, b: []const u8, o: *CliOpts) -> u32 {
+    var av : [256]u8 = undefined;
+    var w : usize = argv_push(av[0 .. 256], 0, a);
+    w = argv_push(av[0 .. 256], w, b);
+    return cli_parse(av[0 .. w], o);
+}
+
+fn tx_p3(a: []const u8, b: []const u8, c: []const u8, o: *CliOpts) -> u32 {
+    var av : [256]u8 = undefined;
+    var w : usize = argv_push(av[0 .. 256], 0, a);
+    w = argv_push(av[0 .. 256], w, b);
+    w = argv_push(av[0 .. 256], w, c);
+    return cli_parse(av[0 .. w], o);
+}
+
+/// Run a whole input through serve_run with a never-cancelled token and a roomy out; returns the out length.
+fn tx_serve(sv: *ServeState, body: []u8, inp: []const u8, out: []u8) -> usize {
+    var stop : CancelToken = undefined;
+    cancel_token_init(&stop, 0);
+    return serve_run(sv, body, inp, out, &stop);
+}
+
+/// A session in the running state that then defers: initialize and initialized are served by main itself
+/// (POLICY_NOT_FOUND, one response frame written to out[0 ..]), then the policy is switched to POLICY_DEFER, so the
+/// test input holds only what comes after. Returns the out length.
+fn tx_defer_boot(sv: *ServeState, body: []u8, out: []u8) -> usize {
+    var inp : [512]u8 = undefined;
+    const n : usize = tx_start(inp[0 .. 512]);
+    serve_init(sv, POLICY_NOT_FOUND);
+    const w : usize = tx_serve(sv, body, inp[0 .. n], out);
+    sv.policy = POLICY_DEFER;
+    return w;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests: command line (FR-004)
+// ---------------------------------------------------------------------------------------------
+
+test cli_default_is_serve_on_stdio {
+    var av : [8]u8 = undefined;
+    var o : CliOpts = undefined;
+    assert(cli_parse(av[0 .. 0], &o) == CLI_M_SERVE);
+    assert(o.transport == CLI_T_STDIO);
+    assert(o.err == CLI_E_NONE);
+    assert(o.n_files == 0);
+    assert(cli_exit_code(&o) == EXIT_OK);
+    assert(cli_log_path(av[0 .. 0], &o).len == 0);
+}
+
+test cli_explicit_stdio_and_client_process_id {
+    var o : CliOpts = undefined;
+    assert(tx_p1("--stdio", &o) == CLI_M_SERVE);
+    assert(o.transport == CLI_T_STDIO);
+    assert(o.t_seen);
+    assert(tx_p2("--stdio", "--clientProcessId=4242", &o) == CLI_M_SERVE);
+    assert(o.err == CLI_E_NONE);
+    assert(tx_p1("--clientProcessId=abc", &o) == CLI_M_USAGE);
+    assert(o.err == CLI_E_BAD_VALUE);
+    assert(tx_p1("--clientProcessId=", &o) == CLI_M_USAGE);
+    assert(o.err == CLI_E_BAD_VALUE);
+}
+
+test cli_check_collects_files_in_order {
+    var av : [128]u8 = undefined;
+    var o : CliOpts = undefined;
+    var w : usize = argv_push(av[0 .. 128], 0, "--check");
+    w = argv_push(av[0 .. 128], w, "a.t27");
+    w = argv_push(av[0 .. 128], w, "dir/b.t27");
+    assert(cli_parse(av[0 .. w], &o) == CLI_M_CHECK);
+    assert(o.n_files == 2);
+    assert(tx_same(cli_file(av[0 .. w], &o, 0), "a.t27"));
+    assert(tx_same(cli_file(av[0 .. w], &o, 1), "dir/b.t27"));
+    assert(cli_file(av[0 .. w], &o, 2).len == 0);
+    assert(cli_exit_code(&o) == EXIT_OK);
+}
+
+test cli_files_may_come_before_check {
+    var av : [128]u8 = undefined;
+    var o : CliOpts = undefined;
+    var w : usize = argv_push(av[0 .. 128], 0, "x.t27");
+    w = argv_push(av[0 .. 128], w, "--check");
+    w = argv_push(av[0 .. 128], w, "y.t27");
+    assert(cli_parse(av[0 .. w], &o) == CLI_M_CHECK);
+    assert(o.n_files == 2);
+    assert(tx_same(cli_file(av[0 .. w], &o, 0), "x.t27"));
+    assert(tx_same(cli_file(av[0 .. w], &o, 1), "y.t27"));
+}
+
+test cli_log_takes_both_forms_and_the_last_wins {
+    var av : [128]u8 = undefined;
+    var o : CliOpts = undefined;
+    var w : usize = argv_push(av[0 .. 128], 0, "--log");
+    w = argv_push(av[0 .. 128], w, "one.log");
+    assert(cli_parse(av[0 .. w], &o) == CLI_M_SERVE);
+    assert(tx_same(cli_log_path(av[0 .. w], &o), "one.log"));
+    w = argv_push(av[0 .. 128], w, "--log=two.log");
+    assert(cli_parse(av[0 .. w], &o) == CLI_M_SERVE);
+    assert(tx_same(cli_log_path(av[0 .. w], &o), "two.log"));
+    assert(o.n_files == 0);
+}
+
+test cli_version_and_help_modes {
+    var o : CliOpts = undefined;
+    assert(tx_p1("--version", &o) == CLI_M_VERSION);
+    assert(cli_exit_code(&o) == EXIT_OK);
+    assert(tx_p1("--help", &o) == CLI_M_HELP);
+    assert(tx_p1("-h", &o) == CLI_M_HELP);
+    assert(cli_exit_code(&o) == EXIT_OK);
+    assert(tx_p2("--version", "--help", &o) == CLI_M_HELP);
+}
+
+test cli_unknown_flag_is_exit_2 {
+    var o : CliOpts = undefined;
+    assert(tx_p1("--bogus", &o) == CLI_M_USAGE);
+    assert(o.err == CLI_E_UNKNOWN);
+    assert(cli_exit_code(&o) == EXIT_USAGE);
+    assert(tx_p1("-x", &o) == CLI_M_USAGE);
+    assert(cli_exit_code(&o) == 2);
+    assert(tx_p1("--stdio", &o) == CLI_M_SERVE);
+    assert(cli_exit_code(&o) == 0);
+}
+
+test cli_usage_error_beats_help_and_version {
+    var o : CliOpts = undefined;
+    assert(tx_p2("--help", "--bogus", &o) == CLI_M_USAGE);
+    assert(cli_exit_code(&o) == EXIT_USAGE);
+    assert(tx_p2("--bogus", "--version", &o) == CLI_M_USAGE);
+    assert(o.err == CLI_E_UNKNOWN);
+}
+
+test cli_missing_values_are_usage_errors {
+    var o : CliOpts = undefined;
+    assert(tx_p1("--log", &o) == CLI_M_USAGE);
+    assert(o.err == CLI_E_NO_VALUE);
+    assert(tx_p2("--log", "--check", &o) == CLI_M_USAGE);
+    assert(o.err == CLI_E_NO_VALUE);
+    assert(tx_p1("--log=", &o) == CLI_M_USAGE);
+    assert(o.err == CLI_E_NO_VALUE);
+    assert(tx_p1("--socket", &o) == CLI_M_USAGE);
+    assert(o.err == CLI_E_NO_VALUE);
+    assert(tx_p1("--pipe", &o) == CLI_M_USAGE);
+    assert(o.err == CLI_E_NO_VALUE);
+}
+
+test cli_socket_port_is_validated {
+    var o : CliOpts = undefined;
+    assert(tx_p2("--socket", "8080", &o) == CLI_M_SERVE);
+    assert(o.transport == CLI_T_SOCKET);
+    assert(o.port == 8080);
+    assert(tx_p1("--socket=65535", &o) == CLI_M_SERVE);
+    assert(o.port == 65535);
+    assert(tx_p1("--socket=0", &o) == CLI_M_USAGE);
+    assert(o.err == CLI_E_BAD_PORT);
+    assert(tx_p1("--socket=65536", &o) == CLI_M_USAGE);
+    assert(o.err == CLI_E_BAD_PORT);
+    assert(tx_p1("--socket=80x", &o) == CLI_M_USAGE);
+    assert(o.err == CLI_E_BAD_PORT);
+}
+
+test cli_pipe_name_is_kept {
+    var av : [64]u8 = undefined;
+    var o : CliOpts = undefined;
+    const w : usize = argv_push(av[0 .. 64], 0, "--pipe=lsp-main");
+    assert(cli_parse(av[0 .. w], &o) == CLI_M_SERVE);
+    assert(o.transport == CLI_T_PIPE);
+    assert(tx_same(cli_pipe_name(av[0 .. w], &o), "lsp-main"));
+}
+
+test cli_transport_conflicts {
+    var o : CliOpts = undefined;
+    assert(tx_p3("--stdio", "--socket", "1", &o) == CLI_M_USAGE);
+    assert(o.err == CLI_E_CONFLICT);
+    assert(tx_p2("--stdio", "--pipe=p", &o) == CLI_M_USAGE);
+    assert(o.err == CLI_E_CONFLICT);
+    assert(tx_p3("--check", "--stdio", "a.t27", &o) == CLI_M_USAGE);
+    assert(o.err == CLI_E_CONFLICT);
+    assert(tx_p2("--socket=5", "--socket=6", &o) == CLI_M_SERVE);
+    assert(o.port == 6);
+}
+
+test cli_check_and_positional_rules {
+    var o : CliOpts = undefined;
+    assert(tx_p1("--check", &o) == CLI_M_USAGE);
+    assert(o.err == CLI_E_NO_FILES);
+    assert(tx_p1("a.t27", &o) == CLI_M_USAGE);
+    assert(o.err == CLI_E_POSITIONAL);
+    assert(tx_p2("--check", "a.t27", &o) == CLI_M_CHECK);
+    assert(o.err == CLI_E_NONE);
+}
+
+test cli_file_count_is_capped_at_32 {
+    var av : [256]u8 = undefined;
+    var o : CliOpts = undefined;
+    var w : usize = argv_push(av[0 .. 256], 0, "--check");
+    var k : u32 = 0;
+    while (k < 32) {
+        w = argv_push(av[0 .. 256], w, "f");
+        k = k + 1;
+    }
+    assert(cli_parse(av[0 .. w], &o) == CLI_M_CHECK);
+    assert(o.n_files == OPT_MAX_FILES);
+    w = argv_push(av[0 .. 256], w, "g");
+    assert(cli_parse(av[0 .. w], &o) == CLI_M_USAGE);
+    assert(o.err == CLI_E_TOO_MANY);
+}
+
+test cli_empty_argument_is_refused {
+    var av : [8]u8 = undefined;
+    var o : CliOpts = undefined;
+    const w : usize = argv_push(av[0 .. 8], 0, "");
+    assert(w == 1);
+    assert(cli_parse(av[0 .. w], &o) == CLI_M_USAGE);
+    assert(o.err == CLI_E_EMPTY);
+}
+
+test cli_texts_are_exact {
+    var buf : [1024]u8 = undefined;
+    var av : [64]u8 = undefined;
+    var o : CliOpts = undefined;
+    var w : usize = cli_version_text(buf[0 .. 1024], 0);
+    assert(tx_same(buf[0 .. w], "t27-lsp 1.0 (LSP 3.17)\x0a"));
+    w = cli_help_text(buf[0 .. 1024], 0);
+    assert(jw_ok(buf[0 .. 1024], w));
+    assert(tx_has(buf[0 .. w], "--check"));
+    assert(tx_has(buf[0 .. w], "Exit codes:"));
+    assert(tx_has(buf[0 .. w], "--stdio"));
+    const n : usize = argv_push(av[0 .. 64], 0, "--bogus");
+    assert(cli_parse(av[0 .. n], &o) == CLI_M_USAGE);
+    w = cli_usage_text(buf[0 .. 1024], 0, av[0 .. n], &o);
+    assert(tx_same(buf[0 .. w], "t27c lsp: unknown option '--bogus'\x0aTry: t27c lsp --help\x0a"));
+    var tiny : [8]u8 = undefined;
+    w = cli_version_text(tiny[0 .. 8], 0);
+    assert(jw_ok(tiny[0 .. 8], w) == false);
+}
+
+test cli_usage_text_cleans_control_bytes {
+    var av : [64]u8 = undefined;
+    var buf : [256]u8 = undefined;
+    var o : CliOpts = undefined;
+    const n : usize = argv_push(av[0 .. 64], 0, "--b\x0a\x09x");
+    assert(cli_parse(av[0 .. n], &o) == CLI_M_USAGE);
+    const w : usize = cli_usage_text(buf[0 .. 256], 0, av[0 .. n], &o);
+    assert(tx_same(buf[0 .. w], "t27c lsp: unknown option '--b  x'\x0aTry: t27c lsp --help\x0a"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests: --check (FR-003)
+// ---------------------------------------------------------------------------------------------
+
+test check_clean_file_is_silent_and_exit_0 {
+    var sn : Snapshot = undefined;
+    var c : CancelToken = undefined;
+    var t : ChkTally = undefined;
+    var out : [1024]u8 = undefined;
+    cancel_token_init(&c, 0);
+    chk_tally_init(&t);
+    const w : usize = chk_one(out[0 .. 1024], 0, "a.t27", tx_clean_src(), "", &sn, &c, &t);
+    assert(w == 0);
+    assert(t.files == 1);
+    assert(t.total == 0);
+    assert(chk_exit(&t) == EXIT_OK);
+}
+
+test check_syntax_error_prints_one_line_and_exit_1 {
+    var sn : Snapshot = undefined;
+    var c : CancelToken = undefined;
+    var t : ChkTally = undefined;
+    var out : [1024]u8 = undefined;
+    cancel_token_init(&c, 0);
+    chk_tally_init(&t);
+    const w : usize = chk_one(out[0 .. 1024], 0, "a.t27", tx_bad_src(), "", &sn, &c, &t);
+    assert(tx_same(out[0 .. w], tx_bad_line()));
+    assert(t.total == 1);
+    assert(chk_exit(&t) == EXIT_DIAGNOSTICS);
+}
+
+test check_merges_compiler_type_rows {
+    var sn : Snapshot = undefined;
+    var c : CancelToken = undefined;
+    var t : ChkTally = undefined;
+    var out : [1024]u8 = undefined;
+    cancel_token_init(&c, 0);
+    chk_tally_init(&t);
+    const w : usize = chk_one(out[0 .. 1024], 0, "a.t27", tx_clean_src(), "  - function 'g' expects 1 args, got 3 at line 5\x0a", &sn, &c, &t);
+    assert(t.rows == 1);
+    assert(t.total == 1);
+    assert(tx_has(out[0 .. w], "a.t27:5:1: error: "));
+    assert(tx_has(out[0 .. w], "[9001]\x0a"));
+    assert(chk_exit(&t) == 1);
+}
+
+test check_several_files_share_one_exit_code {
+    var sn : Snapshot = undefined;
+    var c : CancelToken = undefined;
+    var t : ChkTally = undefined;
+    var out : [2048]u8 = undefined;
+    cancel_token_init(&c, 0);
+    chk_tally_init(&t);
+    var w : usize = chk_one(out[0 .. 2048], 0, "ok.t27", tx_clean_src(), "", &sn, &c, &t);
+    assert(chk_exit(&t) == EXIT_OK);
+    w = chk_one(out[0 .. 2048], w, "a.t27", tx_bad_src(), "", &sn, &c, &t);
+    assert(t.files == 2);
+    assert(t.total == 1);
+    assert(tx_same(out[0 .. w], tx_bad_line()));
+    assert(chk_exit(&t) == EXIT_DIAGNOSTICS);
+    w = chk_one(out[0 .. 2048], w, "ok2.t27", tx_clean_src(), "", &sn, &c, &t);
+    assert(t.files == 3);
+    assert(chk_exit(&t) == EXIT_DIAGNOSTICS);
+}
+
+test check_cancelled_build_writes_nothing_and_is_not_green {
+    var sn : Snapshot = undefined;
+    var c : CancelToken = undefined;
+    var t : ChkTally = undefined;
+    var out : [256]u8 = undefined;
+    cancel_token_init(&c, 1);
+    chk_tally_init(&t);
+    const w : usize = chk_one(out[0 .. 256], 0, "a.t27", tx_bad_src(), "", &sn, &c, &t);
+    assert(w == 0);
+    assert(t.cancelled == 1);
+    assert(t.files == 1);
+    assert(chk_exit(&t) == EXIT_DIAGNOSTICS);
+}
+
+test check_line_format_and_severity_names {
+    var out : [256]u8 = undefined;
+    const w : usize = chk_line(out[0 .. 256], 0, "f.t27", 7, 3, SEV_WARNING, "msg", 42);
+    assert(tx_same(out[0 .. w], "f.t27:7:3: warning: msg [42]\x0a"));
+    assert(tx_same(chk_sev_name(SEV_ERROR), "error"));
+    assert(tx_same(chk_sev_name(SEV_WARNING), "warning"));
+    assert(tx_same(chk_sev_name(SEV_INFO), "info"));
+    assert(tx_same(chk_sev_name(SEV_HINT), "hint"));
+}
+
+test check_line_cannot_be_split_by_control_bytes {
+    var out : [256]u8 = undefined;
+    const w : usize = chk_line(out[0 .. 256], 0, "a\x0ab.t27", 1, 1, SEV_ERROR, "x\x09y", 1);
+    assert(tx_same(out[0 .. w], "a b.t27:1:1: error: x y [1]\x0a"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests: the loop (FR-001, FR-002)
+// ---------------------------------------------------------------------------------------------
+
+test serve_four_message_transcript {
+    var inp : [1024]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    const n : usize = tx_four(inp[0 .. 1024]);
+    serve_init(&sv, POLICY_NOT_FOUND);
+    const w : usize = tx_serve(&sv, body[0 .. 2048], inp[0 .. n], out[0 .. 32768]);
+    assert(fr_scan(out[0 .. w]) == 2);
+    assert(sv.why == STOP_EXIT);
+    assert(serve_exit_code(&sv) == 0);
+    assert(sv.pos == n);
+    assert(sv.nin == 4);
+    assert(tx_has(fr_body(out[0 .. w], 0), "\"id\":1"));
+    assert(tx_has(fr_body(out[0 .. w], 0), "capabilities"));
+    assert(tx_has(fr_body(out[0 .. w], 1), "\"id\":2"));
+    assert(tx_has(fr_body(out[0 .. w], 1), "\"result\":null"));
+}
+
+test serve_stops_at_exit_and_serves_nothing_after {
+    var inp : [1024]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    const n4 : usize = tx_four(inp[0 .. 1024]);
+    const n5 : usize = tx_put_req(inp[0 .. 1024], n4, 9, "textDocument/hover");
+    serve_init(&sv, POLICY_NOT_FOUND);
+    const w : usize = tx_serve(&sv, body[0 .. 2048], inp[0 .. n5], out[0 .. 32768]);
+    assert(fr_scan(out[0 .. w]) == 2);
+    assert(sv.why == STOP_EXIT);
+    assert(sv.pos == n4);
+    assert(sv.pos < n5);
+    assert(sv.sess.state == ST_EXITED);
+}
+
+test serve_exit_without_shutdown_is_code_1 {
+    var inp : [1024]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    const w0 : usize = tx_start(inp[0 .. 1024]);
+    const n : usize = tr_put_frame(inp[0 .. 1024], w0, tx_exit_body());
+    serve_init(&sv, POLICY_NOT_FOUND);
+    const w : usize = tx_serve(&sv, body[0 .. 2048], inp[0 .. n], out[0 .. 32768]);
+    assert(fr_scan(out[0 .. w]) == 1);
+    assert(sv.why == STOP_EXIT);
+    assert(serve_exit_code(&sv) == 1);
+}
+
+test serve_request_before_initialize_is_32002 {
+    var inp : [1024]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    var w : usize = tr_put_frame(inp[0 .. 1024], 0, tx_shutdown_body());
+    const n : usize = tx_put_req(inp[0 .. 1024], w, 3, "textDocument/hover");
+    serve_init(&sv, POLICY_NOT_FOUND);
+    w = tx_serve(&sv, body[0 .. 2048], inp[0 .. n], out[0 .. 32768]);
+    assert(fr_scan(out[0 .. w]) == 2);
+    assert(tx_has(fr_body(out[0 .. w], 0), "-32002"));
+    assert(tx_has(fr_body(out[0 .. w], 0), "\"id\":2"));
+    assert(tx_has(fr_body(out[0 .. w], 1), "-32002"));
+    assert(tx_has(fr_body(out[0 .. w], 1), "\"id\":3"));
+    assert(sv.sess.state == ST_UNINITIALIZED);
+    assert(sv.disp == DISP_GATE_ERROR);
+}
+
+test serve_same_request_after_initialize_is_not_gated {
+    var inp : [1024]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    const w0 : usize = tx_start(inp[0 .. 1024]);
+    const n : usize = tx_put_req(inp[0 .. 1024], w0, 3, "textDocument/hover");
+    serve_init(&sv, POLICY_NOT_FOUND);
+    const w : usize = tx_serve(&sv, body[0 .. 2048], inp[0 .. n], out[0 .. 32768]);
+    assert(fr_scan(out[0 .. w]) == 2);
+    assert(tx_has(fr_body(out[0 .. w], 1), "-32601"));
+    assert(tx_has(fr_body(out[0 .. w], 1), "-32002") == false);
+    assert(sv.sess.state == ST_RUNNING);
+    assert(sv.disp == DISP_NOT_FOUND);
+}
+
+test serve_request_after_shutdown_is_32600 {
+    var inp : [1024]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    var w : usize = tx_start(inp[0 .. 1024]);
+    w = tr_put_frame(inp[0 .. 1024], w, tx_shutdown_body());
+    const n : usize = tx_put_req(inp[0 .. 1024], w, 3, "textDocument/hover");
+    serve_init(&sv, POLICY_NOT_FOUND);
+    w = tx_serve(&sv, body[0 .. 2048], inp[0 .. n], out[0 .. 32768]);
+    assert(fr_scan(out[0 .. w]) == 3);
+    assert(tx_has(fr_body(out[0 .. w], 2), "-32600"));
+    assert(tx_has(fr_body(out[0 .. w], 2), "\"id\":3"));
+    assert(sv.sess.state == ST_SHUTDOWN);
+    assert(serve_exit_code(&sv) == 0);
+}
+
+test serve_second_initialize_is_32600 {
+    var inp : [1024]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    const w0 : usize = tr_put_frame(inp[0 .. 1024], 0, tx_init_body());
+    const n : usize = tr_put_frame(inp[0 .. 1024], w0, tx_init_body());
+    serve_init(&sv, POLICY_NOT_FOUND);
+    const w : usize = tx_serve(&sv, body[0 .. 2048], inp[0 .. n], out[0 .. 32768]);
+    assert(fr_scan(out[0 .. w]) == 2);
+    assert(tx_has(fr_body(out[0 .. w], 0), "capabilities"));
+    assert(tx_has(fr_body(out[0 .. w], 1), "-32600"));
+    assert(sv.disp == DISP_GATE_ERROR);
+}
+
+test serve_notifications_before_initialize_are_dropped {
+    var inp : [1024]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    const w0 : usize = tr_put_frame(inp[0 .. 1024], 0, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{}}");
+    const n : usize = tr_put_frame(inp[0 .. 1024], w0, tx_init_body());
+    serve_init(&sv, POLICY_NOT_FOUND);
+    const w : usize = tx_serve(&sv, body[0 .. 2048], inp[0 .. n], out[0 .. 32768]);
+    assert(sv.nin == 2);
+    assert(fr_scan(out[0 .. w]) == 1);
+    assert(tx_has(fr_body(out[0 .. w], 0), "capabilities"));
+}
+
+test serve_malformed_json_is_answered_and_the_next_frame_served {
+    var inp : [1024]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    var w : usize = jw_str(inp[0 .. 1024], 0, "Content-Length: 5\x0d\x0a\x0d\x0a{bad}");
+    w = tr_put_frame(inp[0 .. 1024], w, tx_init_body());
+    const n : usize = tr_put_frame(inp[0 .. 1024], w, tx_shutdown_body());
+    serve_init(&sv, POLICY_NOT_FOUND);
+    w = tx_serve(&sv, body[0 .. 2048], inp[0 .. n], out[0 .. 32768]);
+    assert(fr_scan(out[0 .. w]) == 3);
+    assert(tx_has(fr_body(out[0 .. w], 0), "-32700"));
+    assert(tx_has(fr_body(out[0 .. w], 0), "\"id\":null"));
+    assert(tx_has(fr_body(out[0 .. w], 1), "capabilities"));
+    assert(tx_has(fr_body(out[0 .. w], 2), "\"result\":null"));
+    assert(sv.pos == n);
+}
+
+test serve_framing_errors_are_answered_and_the_loop_resyncs {
+    var inp : [1024]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    var w : usize = jw_str(inp[0 .. 1024], 0, "Content-Length: abc\x0d\x0a\x0d\x0a");
+    var n : usize = tr_put_frame(inp[0 .. 1024], w, tx_init_body());
+    serve_init(&sv, POLICY_NOT_FOUND);
+    w = tx_serve(&sv, body[0 .. 2048], inp[0 .. n], out[0 .. 32768]);
+    assert(fr_scan(out[0 .. w]) == 2);
+    assert(tx_has(fr_body(out[0 .. w], 0), "-32700"));
+    assert(tx_has(fr_body(out[0 .. w], 1), "capabilities"));
+    w = jw_str(inp[0 .. 1024], 0, "X-Foo: 1\x0d\x0a\x0d\x0a");
+    n = tr_put_frame(inp[0 .. 1024], w, tx_init_body());
+    serve_init(&sv, POLICY_NOT_FOUND);
+    w = tx_serve(&sv, body[0 .. 2048], inp[0 .. n], out[0 .. 32768]);
+    assert(fr_scan(out[0 .. w]) == 2);
+    assert(tx_has(fr_body(out[0 .. w], 0), "-32700"));
+    assert(tx_has(fr_body(out[0 .. w], 1), "capabilities"));
+}
+
+test serve_oversized_frame_is_32600_and_skipped {
+    var inp : [1024]u8 = undefined;
+    var body : [64]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    const w0 : usize = tr_put_frame(inp[0 .. 1024], 0, tx_init_body());
+    const n : usize = tr_put_frame(inp[0 .. 1024], w0, tx_exit_body());
+    serve_init(&sv, POLICY_NOT_FOUND);
+    const w : usize = tx_serve(&sv, body[0 .. 64], inp[0 .. n], out[0 .. 32768]);
+    assert(fr_scan(out[0 .. w]) == 1);
+    assert(tx_has(fr_body(out[0 .. w], 0), "-32600"));
+    assert(sv.why == STOP_EXIT);
+    assert(serve_exit_code(&sv) == 1);
+}
+
+test serve_unknown_methods_get_32601_or_silence {
+    var inp : [2048]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    var w : usize = tx_start(inp[0 .. 2048]);
+    w = tx_put_req(inp[0 .. 2048], w, 7, "workspace/foo");
+    w = tr_put_frame(inp[0 .. 2048], w, "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/bar\"}");
+    w = tx_put_req(inp[0 .. 2048], w, 8, "$/foo");
+    w = tr_put_frame(inp[0 .. 2048], w, tx_cancel_body());
+    const n : usize = tr_put_frame(inp[0 .. 2048], w, "{\"jsonrpc\":\"2.0\",\"method\":\"$/setTrace\",\"params\":{\"value\":\"off\"}}");
+    serve_init(&sv, POLICY_NOT_FOUND);
+    w = tx_serve(&sv, body[0 .. 2048], inp[0 .. n], out[0 .. 32768]);
+    assert(sv.nin == 7);
+    assert(fr_scan(out[0 .. w]) == 3);
+    assert(tx_has(fr_body(out[0 .. w], 1), "-32601"));
+    assert(tx_has(fr_body(out[0 .. w], 1), "\"id\":7"));
+    assert(tx_has(fr_body(out[0 .. w], 2), "-32601"));
+    assert(tx_has(fr_body(out[0 .. w], 2), "\"id\":8"));
+}
+
+test serve_batch_invalid_and_client_response {
+    var inp : [1024]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    var w : usize = tr_put_frame(inp[0 .. 1024], 0, "[]");
+    w = tr_put_frame(inp[0 .. 1024], w, "{\"jsonrpc\":\"2.0\"}");
+    const n : usize = tr_put_frame(inp[0 .. 1024], w, "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":null}");
+    serve_init(&sv, POLICY_NOT_FOUND);
+    w = tx_serve(&sv, body[0 .. 2048], inp[0 .. n], out[0 .. 32768]);
+    assert(sv.nin == 3);
+    assert(fr_scan(out[0 .. w]) == 2);
+    assert(tx_has(fr_body(out[0 .. w], 0), "-32600"));
+    assert(tx_has(fr_body(out[0 .. w], 1), "-32600"));
+    assert(sv.disp == DISP_RESPONSE);
+}
+
+test serve_defer_hands_the_request_to_the_router {
+    var inp : [2048]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var rq : [200]u8 = undefined;
+    var sv : ServeState = undefined;
+    const w : usize = tx_put_req(inp[0 .. 2048], 0, 4, "textDocument/hover");
+    const n : usize = tr_put_frame(inp[0 .. 2048], w, tx_shutdown_body());
+    const rn : usize = tx_req_body(rq[0 .. 200], 4, "textDocument/hover");
+    const o0 : usize = tx_defer_boot(&sv, body[0 .. 2048], out[0 .. 32768]);
+    assert(fr_scan(out[0 .. o0]) == 1);
+    const o1 : usize = o0 + tx_serve(&sv, body[0 .. 2048], inp[0 .. n], out[o0 .. 32768]);
+    assert(o1 == o0);
+    assert(sv.why == STOP_ROUTE);
+    assert(sv.disp == DISP_ROUTE);
+    assert(tx_same(serve_route_method(&sv, body[0 .. 2048]), "textDocument/hover"));
+    assert(tx_same(serve_route_msg(&sv, body[0 .. 2048]), rq[0 .. rn]));
+    assert(fr_scan(out[0 .. o1]) == 1);
+    assert(tr_pend_count(sv.tab[0 .. SV_TAB]) == 1);
+    const done : usize = sv.pos;
+    const o2 : usize = serve_reply_result(&sv, rq[0 .. rn], out[0 .. 32768], o1, "null");
+    assert(fr_scan(out[0 .. o2]) == 2);
+    assert(tx_has(fr_body(out[0 .. o2], 1), "\"id\":4"));
+    assert(tx_has(fr_body(out[0 .. o2], 1), "\"result\":null"));
+    assert(tr_pend_count(sv.tab[0 .. SV_TAB]) == 0);
+    const o3 : usize = serve_reply_result(&sv, rq[0 .. rn], out[0 .. 32768], o2, "null");
+    assert(o3 == o2);
+    const o4 : usize = tx_serve(&sv, body[0 .. 2048], inp[done .. n], out[o2 .. 32768]);
+    assert(sv.why == STOP_EOF);
+    assert(fr_scan(out[0 .. o2 + o4]) == 3);
+}
+
+test serve_defer_error_reply_and_notifications {
+    var inp : [2048]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var rq : [200]u8 = undefined;
+    var sv : ServeState = undefined;
+    const w : usize = tx_put_req(inp[0 .. 2048], 0, 6, "textDocument/hover");
+    const rn : usize = tx_req_body(rq[0 .. 200], 6, "textDocument/hover");
+    const o0 : usize = tx_defer_boot(&sv, body[0 .. 2048], out[0 .. 32768]);
+    const o1 : usize = o0 + tx_serve(&sv, body[0 .. 2048], inp[0 .. w], out[o0 .. 32768]);
+    assert(sv.why == STOP_ROUTE);
+    const o2 : usize = serve_reply_error(&sv, rq[0 .. rn], out[0 .. 32768], o1, TR_REQUEST_FAILED, "nope");
+    assert(fr_scan(out[0 .. o2]) == 2);
+    assert(tx_has(fr_body(out[0 .. o2], 1), "-32803"));
+    assert(tx_has(fr_body(out[0 .. o2], 1), "\"id\":6"));
+    const o3 : usize = serve_reply_error(&sv, rq[0 .. rn], out[0 .. 32768], o2, TR_REQUEST_FAILED, "again");
+    assert(o3 == o2);
+    var inp2 : [256]u8 = undefined;
+    const n2 : usize = tr_put_frame(inp2[0 .. 256], 0, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{}}");
+    const o4 : usize = tx_serve(&sv, body[0 .. 2048], inp2[0 .. n2], out[o3 .. 32768]);
+    assert(o4 == 0);
+    assert(sv.why == STOP_ROUTE);
+    assert(tx_same(serve_route_method(&sv, body[0 .. 2048]), "textDocument/didOpen"));
+    assert(tr_pend_count(sv.tab[0 .. SV_TAB]) == 0);
+}
+
+test serve_defer_duplicate_id_is_refused {
+    var inp : [2048]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    const w : usize = tx_put_req(inp[0 .. 2048], 0, 4, "textDocument/hover");
+    const n : usize = tx_put_req(inp[0 .. 2048], w, 4, "textDocument/hover");
+    const o0 : usize = tx_defer_boot(&sv, body[0 .. 2048], out[0 .. 32768]);
+    const o1 : usize = o0 + tx_serve(&sv, body[0 .. 2048], inp[0 .. n], out[o0 .. 32768]);
+    assert(sv.why == STOP_ROUTE);
+    const done : usize = sv.pos;
+    const o2 : usize = tx_serve(&sv, body[0 .. 2048], inp[done .. n], out[o1 .. 32768]);
+    assert(sv.disp == DISP_REFUSED);
+    assert(fr_scan(out[0 .. o1 + o2]) == 2);
+    assert(tx_has(fr_body(out[0 .. o1 + o2], 1), "-32600"));
+    assert(tr_pend_count(sv.tab[0 .. SV_TAB]) == 1);
+}
+
+test serve_defer_table_full_is_32803 {
+    var inp : [4096]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    var w : usize = 0;
+    var id : u64 = 100;
+    while (id < 117) {
+        w = tx_put_req(inp[0 .. 4096], w, id, "textDocument/hover");
+        id = id + 1;
+    }
+    var done : usize = 0;
+    var ow : usize = tx_defer_boot(&sv, body[0 .. 2048], out[0 .. 32768]);
+    var runs : u32 = 0;
+    while (done < w and runs < 40) {
+        const m : usize = tx_serve(&sv, body[0 .. 2048], inp[done .. w], out[ow .. 32768]);
+        ow = ow + m;
+        done = done + sv.pos;
+        runs = runs + 1;
+    }
+    assert(done == w);
+    assert(runs == 17);
+    assert(tr_pend_count(sv.tab[0 .. SV_TAB]) == 16);
+    assert(fr_scan(out[0 .. ow]) == 2);
+    assert(tx_has(fr_body(out[0 .. ow], 1), "-32803"));
+    assert(tx_has(fr_body(out[0 .. ow], 1), "\"id\":116"));
+    assert(sv.disp == DISP_REFUSED);
+}
+
+test serve_cancel_request_turns_the_late_reply_into_32800 {
+    var inp : [2048]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var rq : [200]u8 = undefined;
+    var sv : ServeState = undefined;
+    const w : usize = tx_put_req(inp[0 .. 2048], 0, 4, "textDocument/hover");
+    const n : usize = tr_put_frame(inp[0 .. 2048], w, tx_cancel_body());
+    const rn : usize = tx_req_body(rq[0 .. 200], 4, "textDocument/hover");
+    const o0 : usize = tx_defer_boot(&sv, body[0 .. 2048], out[0 .. 32768]);
+    const o1 : usize = o0 + tx_serve(&sv, body[0 .. 2048], inp[0 .. n], out[o0 .. 32768]);
+    assert(sv.why == STOP_ROUTE);
+    const done : usize = sv.pos;
+    const o2 : usize = tx_serve(&sv, body[0 .. 2048], inp[done .. n], out[o1 .. 32768]);
+    assert(o2 == 0);
+    assert(sv.disp == DISP_CANCEL);
+    assert(tr_pend_count(sv.tab[0 .. SV_TAB]) == 1);
+    const o3 : usize = serve_reply_result(&sv, rq[0 .. rn], out[0 .. 32768], o1, "null");
+    assert(fr_scan(out[0 .. o3]) == 2);
+    assert(tx_has(fr_body(out[0 .. o3], 1), "-32800"));
+    assert(tx_has(fr_body(out[0 .. o3], 1), "\"id\":4"));
+    assert(tx_has(fr_body(out[0 .. o3], 1), "\"result\"") == false);
+    assert(tr_pend_count(sv.tab[0 .. SV_TAB]) == 0);
+}
+
+test serve_stop_token_stops_between_messages {
+    var inp : [1024]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    var stop : CancelToken = undefined;
+    const w1 : usize = tr_put_frame(inp[0 .. 1024], 0, tx_init_body());
+    const w2 : usize = tr_put_frame(inp[0 .. 1024], w1, tx_inited_body());
+    const w3 : usize = tr_put_frame(inp[0 .. 1024], w2, tx_shutdown_body());
+    const w4 : usize = tr_put_frame(inp[0 .. 1024], w3, tx_exit_body());
+    serve_init(&sv, POLICY_NOT_FOUND);
+    cancel_token_init(&stop, 3);
+    const o1 : usize = serve_run(&sv, body[0 .. 2048], inp[0 .. w4], out[0 .. 32768], &stop);
+    assert(sv.why == STOP_CANCEL);
+    assert(sv.pos == w2);
+    assert(fr_scan(out[0 .. o1]) == 1);
+    cancel_token_init(&stop, 0);
+    const o2 : usize = serve_run(&sv, body[0 .. 2048], inp[w2 .. w4], out[o1 .. 32768], &stop);
+    assert(sv.why == STOP_EXIT);
+    assert(fr_scan(out[0 .. o1 + o2]) == 2);
+    assert(serve_exit_code(&sv) == 0);
+}
+
+test serve_raised_stop_token_serves_nothing {
+    var inp : [1024]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    var stop : CancelToken = undefined;
+    const n : usize = tx_four(inp[0 .. 1024]);
+    serve_init(&sv, POLICY_NOT_FOUND);
+    cancel_token_init(&stop, 0);
+    cancel_request(&stop);
+    const w : usize = serve_run(&sv, body[0 .. 2048], inp[0 .. n], out[0 .. 32768], &stop);
+    assert(w == 0);
+    assert(sv.why == STOP_CANCEL);
+    assert(sv.pos == 0);
+    assert(sv.nin == 0);
+}
+
+test serve_out_buffer_pressure_stops_before_reading {
+    var inp : [1024]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var small : [4096]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    const n : usize = tx_four(inp[0 .. 1024]);
+    serve_init(&sv, POLICY_NOT_FOUND);
+    const w : usize = tx_serve(&sv, body[0 .. 2048], inp[0 .. n], small[0 .. 4096]);
+    assert(w == 0);
+    assert(sv.why == STOP_OUT_FULL);
+    assert(sv.pos == 0);
+    assert(sv.nin == 0);
+    const w2 : usize = tx_serve(&sv, body[0 .. 2048], inp[0 .. n], out[0 .. 32768]);
+    assert(fr_scan(out[0 .. w2]) == 2);
+    assert(sv.why == STOP_EXIT);
+}
+
+test serve_out_buffer_pressure_mid_stream_then_resume {
+    var inp : [1024]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var small : [8356]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    const f1 : usize = tr_put_frame(inp[0 .. 1024], 0, tx_init_body());
+    const f2 : usize = tr_put_frame(inp[0 .. 1024], f1, tx_inited_body());
+    const f3 : usize = tr_put_frame(inp[0 .. 1024], f2, tx_shutdown_body());
+    const n : usize = tr_put_frame(inp[0 .. 1024], f3, tx_exit_body());
+    serve_init(&sv, POLICY_NOT_FOUND);
+    const w1 : usize = tx_serve(&sv, body[0 .. 2048], inp[0 .. n], small[0 .. 8356]);
+    assert(sv.why == STOP_OUT_FULL);
+    assert(sv.pos == f1);
+    assert(fr_scan(small[0 .. w1]) == 1);
+    const w2 : usize = tx_serve(&sv, body[0 .. 2048], inp[f1 .. n], out[0 .. 32768]);
+    assert(sv.why == STOP_EXIT);
+    assert(fr_scan(out[0 .. w2]) == 1);
+    assert(serve_exit_code(&sv) == 0);
+}
+
+test serve_input_may_end_inside_a_frame {
+    var inp : [512]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    const n : usize = tr_put_frame(inp[0 .. 512], 0, tx_init_body());
+    serve_init(&sv, POLICY_NOT_FOUND);
+    const o1 : usize = tx_serve(&sv, body[0 .. 2048], inp[0 .. 40], out[0 .. 32768]);
+    assert(o1 == 0);
+    assert(sv.why == STOP_EOF);
+    assert(sv.pos == 40);
+    assert(sv.nin == 0);
+    const o2 : usize = tx_serve(&sv, body[0 .. 2048], inp[40 .. n], out[0 .. 32768]);
+    assert(fr_scan(out[0 .. o2]) == 1);
+    assert(sv.nin == 1);
+}
+
+test serve_empty_input_is_end_of_input {
+    var body : [64]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var none : [4]u8 = undefined;
+    var sv : ServeState = undefined;
+    serve_init(&sv, POLICY_NOT_FOUND);
+    const w : usize = tx_serve(&sv, body[0 .. 64], none[0 .. 0], out[0 .. 32768]);
+    assert(w == 0);
+    assert(sv.why == STOP_EOF);
+    assert(sv.pos == 0);
+}
+
+test serve_logs_never_enter_out {
+    var inp : [2048]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    var w : usize = tx_start(inp[0 .. 2048]);
+    w = tx_put_req(inp[0 .. 2048], w, 7, "textDocument/hover");
+    w = jw_str(inp[0 .. 2048], w, "Content-Length: 5\x0d\x0a\x0d\x0a{bad}");
+    serve_init(&sv, POLICY_NOT_FOUND);
+    const o : usize = tx_serve(&sv, body[0 .. 2048], inp[0 .. w], out[0 .. 32768]);
+    assert(fr_scan(out[0 .. o]) == 3);
+    assert(tx_has(out[0 .. o], "[t27-lsp]") == false);
+    const lg : []const u8 = serve_log(&sv);
+    assert(lg.len > 0);
+    assert(tx_has(lg, "[t27-lsp] info: method not found: textDocument/hover\x0a"));
+    assert(tx_has(lg, "[t27-lsp] warn: rejected message: "));
+    assert(fr_scan(lg) == FR_BAD);
+    serve_log_clear(&sv);
+    assert(serve_log(&sv).len == 0);
+}
+
+test serve_log_ring_drops_whole_lines_when_full {
+    var sv : ServeState = undefined;
+    serve_init(&sv, POLICY_NOT_FOUND);
+    var k : u32 = 0;
+    while (k < 130) {
+        sv_log(&sv, LG_INFO, "x", "");
+        k = k + 1;
+    }
+    assert(sv.lgn == 2034);
+    assert(sv.lg_lost == 17);
+    assert(serve_log(&sv).len == 2034);
+    serve_log_clear(&sv);
+    sv_log(&sv, LG_INFO, "x", "");
+    assert(sv.lgn == 18);
+}
+
+test serve_log_line_format {
+    var buf : [256]u8 = undefined;
+    var d : [100]u8 = undefined;
+    var i : usize = 0;
+    while (i < 100) {
+        d[i] = 120;
+        i = i + 1;
+    }
+    var w : usize = lg_line(buf[0 .. 256], 0, LG_WARN, "a\x0ab", "x");
+    assert(tx_same(buf[0 .. w], "[t27-lsp] warn: a b: x\x0a"));
+    w = lg_line(buf[0 .. 256], 0, LG_ERROR, "boom", "");
+    assert(tx_same(buf[0 .. w], "[t27-lsp] error: boom\x0a"));
+    w = lg_line(buf[0 .. 256], 0, LG_INFO, "t", d[0 .. 100]);
+    assert(w == 100);
+}
+
+test serve_failed_response_becomes_32603 {
+    var out : [1024]u8 = undefined;
+    var sv : ServeState = undefined;
+    serve_init(&sv, POLICY_NOT_FOUND);
+    const w : usize = sv_emit(&sv, BUILD_FAIL, "7", out[0 .. 1024], 0);
+    assert(fr_scan(out[0 .. w]) == 1);
+    assert(tx_has(fr_body(out[0 .. w], 0), "-32603"));
+    assert(tx_has(fr_body(out[0 .. w], 0), "\"id\":7"));
+    assert(sv.nerr == 1);
+    assert(sv.nout == 1);
+}
+
+test serve_frame_that_does_not_fit_is_dropped_whole {
+    var tiny : [16]u8 = undefined;
+    var sv : ServeState = undefined;
+    serve_init(&sv, POLICY_NOT_FOUND);
+    const w : usize = sv_emit(&sv, BUILD_FAIL, "7", tiny[0 .. 16], 0);
+    assert(w == 0);
+    assert(sv.nlost == 1);
+    assert(sv.nout == 0);
+    assert(tx_has(serve_log(&sv), "output buffer full"));
+}
+
+test serve_reply_with_invalid_json_result_is_32603 {
+    var out : [1024]u8 = undefined;
+    var rq : [200]u8 = undefined;
+    var sv : ServeState = undefined;
+    serve_init(&sv, POLICY_DEFER);
+    const rn : usize = tx_req_body(rq[0 .. 200], 5, "textDocument/hover");
+    const slot : i32 = tr_pend_add(sv.tab[0 .. SV_TAB], sv.ids[0 .. SV_IDS], rq[0 .. rn], tr_msg_id(rq[0 .. rn]));
+    assert(slot >= 0);
+    const w : usize = serve_reply_result(&sv, rq[0 .. rn], out[0 .. 1024], 0, "{bad");
+    assert(fr_scan(out[0 .. w]) == 1);
+    assert(tx_has(fr_body(out[0 .. w], 0), "-32603"));
+    assert(tx_has(fr_body(out[0 .. w], 0), "\"id\":5"));
+    assert(tr_pend_count(sv.tab[0 .. SV_TAB]) == 0);
+}
+
+test serve_initialize_result_negotiates_the_encoding {
+    var inp : [512]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    const caps8 : []const u8 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\",\"utf-16\"]}}}}";
+    const n : usize = tr_put_frame(inp[0 .. 512], 0, caps8);
+    serve_init(&sv, POLICY_NOT_FOUND);
+    const w : usize = tx_serve(&sv, body[0 .. 2048], inp[0 .. n], out[0 .. 32768]);
+    assert(fr_scan(out[0 .. w]) == 1);
+    assert(tx_has(fr_body(out[0 .. w], 0), "\"positionEncoding\":\"utf-8\""));
+    assert(tx_has(fr_body(out[0 .. w], 0), "\"name\":\"t27-lsp\""));
+    assert(tx_has(fr_body(out[0 .. w], 0), "\"id\":1"));
+    assert(tx_has(fr_body(out[0 .. w], 0), "-32603") == false);
+    assert(sv.nerr == 0);
+    const n2 : usize = tr_put_frame(inp[0 .. 512], 0, tx_init_body());
+    serve_init(&sv, POLICY_NOT_FOUND);
+    const w2 : usize = tx_serve(&sv, body[0 .. 2048], inp[0 .. n2], out[0 .. 32768]);
+    assert(fr_scan(out[0 .. w2]) == 1);
+    assert(tx_has(fr_body(out[0 .. w2], 0), "\"positionEncoding\":\"utf-16\""));
+    assert(tx_has(fr_body(out[0 .. w2], 0), "\"positionEncoding\":\"utf-8\"") == false);
+}
+
+test serve_init_result_is_valid_json_with_a_known_shape {
+    var buf : [200]u8 = undefined;
+    var tiny : [20]u8 = undefined;
+    const caps : ClientCaps = parse_client_caps_text("{}");
+    const w : usize = serve_init_result(buf[0 .. 200], 0, caps);
+    assert(tr_json_ok(buf[0 .. w]));
+    assert(w < 160);
+    assert(tx_same(buf[0 .. w], "{\"capabilities\":{\"positionEncoding\":\"utf-16\"},\"serverInfo\":{\"name\":\"t27-lsp\",\"version\":\"1.0\"}}"));
+    const w2 : usize = serve_init_result(tiny[0 .. 20], 0, caps);
+    assert(jw_ok(tiny[0 .. 20], w2) == false);
+}
+
+test serve_defer_hands_initialize_to_the_router {
+    var inp : [512]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var rq : [200]u8 = undefined;
+    var sv : ServeState = undefined;
+    const n : usize = tr_put_frame(inp[0 .. 512], 0, tx_init_body());
+    serve_init(&sv, POLICY_DEFER);
+    const w : usize = tx_serve(&sv, body[0 .. 2048], inp[0 .. n], out[0 .. 32768]);
+    assert(w == 0);
+    assert(sv.why == STOP_ROUTE);
+    assert(sv.disp == DISP_ROUTE);
+    assert(sv.sess.state == ST_INITIALIZING);
+    assert(tx_same(serve_route_method(&sv, body[0 .. 2048]), "initialize"));
+    assert(tr_pend_count(sv.tab[0 .. SV_TAB]) == 1);
+    const rn : usize = tx_req_body(rq[0 .. 200], 1, "initialize");
+    const w2 : usize = serve_reply_result(&sv, rq[0 .. rn], out[0 .. 32768], 0, "{\"capabilities\":{}}");
+    assert(fr_scan(out[0 .. w2]) == 1);
+    assert(tx_has(fr_body(out[0 .. w2], 0), "\"id\":1"));
+    assert(tx_has(fr_body(out[0 .. w2], 0), "\"capabilities\""));
+    assert(tr_pend_count(sv.tab[0 .. SV_TAB]) == 0);
+}
+
+test serve_initialize_without_params_is_served {
+    var inp : [512]u8 = undefined;
+    var body : [2048]u8 = undefined;
+    var out : [32768]u8 = undefined;
+    var sv : ServeState = undefined;
+    const n : usize = tr_put_frame(inp[0 .. 512], 0, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}");
+    serve_init(&sv, POLICY_NOT_FOUND);
+    const w : usize = tx_serve(&sv, body[0 .. 2048], inp[0 .. n], out[0 .. 32768]);
+    assert(fr_scan(out[0 .. w]) == 1);
+    assert(tx_has(fr_body(out[0 .. w], 0), "\"result\""));
+    assert(sv.sess.state == ST_INITIALIZING);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests: the frame checker, and the constants
+// ---------------------------------------------------------------------------------------------
+
+test frame_checker_accepts_frames_and_rejects_everything_else {
+    var buf : [512]u8 = undefined;
+    var w : usize = tr_put_frame(buf[0 .. 512], 0, tx_init_body());
+    assert(fr_scan(buf[0 .. w]) == 1);
+    assert(fr_scan(buf[0 .. 0]) == 0);
+    assert(fr_scan(buf[0 .. w - 1]) == FR_BAD);
+    const w2 : usize = tr_put_frame(buf[0 .. 512], w, tx_exit_body());
+    assert(fr_scan(buf[0 .. w2]) == 2);
+    assert(tx_same(fr_body(buf[0 .. w2], 1), tx_exit_body()));
+    assert(fr_body(buf[0 .. w2], 2).len == 0);
+    buf[w2] = 120;
+    assert(fr_scan(buf[0 .. w2 + 1]) == FR_BAD);
+}
+
+test frame_checker_refuses_non_json_bodies_and_other_text {
+    var buf : [128]u8 = undefined;
+    var w : usize = tr_put_frame(buf[0 .. 128], 0, "{bad}");
+    assert(fr_scan(buf[0 .. w]) == FR_BAD);
+    w = jw_str(buf[0 .. 128], 0, "hello\x0a");
+    assert(fr_scan(buf[0 .. w]) == FR_BAD);
+    w = jw_str(buf[0 .. 128], 0, "content-length: 2\x0d\x0a\x0d\x0a{}");
+    assert(fr_scan(buf[0 .. w]) == FR_BAD);
+    w = jw_str(buf[0 .. 128], 0, "Content-Length: 2\x0a\x0a{}");
+    assert(fr_scan(buf[0 .. w]) == FR_BAD);
+    w = jw_str(buf[0 .. 128], 0, "Content-Length: 2\x0d\x0a\x0d\x0a{}");
+    assert(fr_scan(buf[0 .. w]) == 1);
+}
+
+fn tx_sizes_agree(sv: *const ServeState) -> bool {
+    return sv.tab.len == SV_TAB and sv.ids.len == SV_IDS and sv.rsp.len == SV_RSP and sv.lg.len == SV_LOG and sv.tr.len == TR_ST_N;
+}
+
+fn tx_reserve_covers_a_response() -> bool {
+    return SV_RESERVE >= SV_RSP + 64;
+}
+
+test serve_state_sizes_agree_with_the_constants {
+    var sv : ServeState = undefined;
+    serve_init(&sv, POLICY_NOT_FOUND);
+    assert(tx_sizes_agree(&sv));
+    assert(tx_reserve_covers_a_response());
+    assert(sv.sess.state == ST_UNINITIALIZED);
+    assert(sv.nin == 0);
+    assert(sv.nout == 0);
+}
