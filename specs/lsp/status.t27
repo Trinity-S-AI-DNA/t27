@@ -1,0 +1,1993 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/lsp/status.t27 -- server status, memory and per-file progress of the T27 language server. Epic
+; Trinity-S-AI-DNA/t27#12209, issue #12251 (L31). Prior art: rust-analyzer experimental/serverStatus
+; (health, quiescent, message), clangd $/memoryUsage (a tree of named byte counts) and textDocument/clangd.fileStatus,
+; Lean fileProgress ($/lean/fileProgress with the ranges still being processed).
+; Every function is pure over caller-owned storage; t27c has no allocator and a module-level `var` is not spliced
+; through `use`, so the whole state of the module is the `Sts` record of slices below (or the ready-made
+; `StsStore` + `sts_bind`). The module MEASURES NOTHING: other modules count jobs, report sizes and tell the
+; number of files; this file only keeps the numbers, decides what changed, and writes the messages.
+; --
+; THE OUTPUT RULE (as window.t27): a put_* function writes ONE message body (JSON, not framed: the caller frames
+; it with tr_put_frame) into `out` at `at` and returns the new cursor. A returned cursor equal to `at` means
+; NOTHING was produced; sts_why() then says why (STS_WHY_*: no capability, unchanged, no room, bad argument,
+; nothing to report, not a memory request, refused). A message that does not fit is never half-sent: the cursor
+; stays and nothing is committed, so the same content is offered again on the next call.
+; --
+; SHAPES (FR-005; methods.t27 already lists the four methods as extensions, owner lsp/status, so this header is
+; their documentation). Notifications are server-to-client, requests client-to-server.
+;   t27/serverStatus (notification): {"health":"ok"|"warning"|"error","quiescent":BOOL,"message":STR}
+;   $/t27/memoryUsage (request, no params; $/memoryUsage is accepted as an alias): the result is a tree
+;     {"name":N,"bytes":TOTAL,"self":OWN,"children":[...]} where TOTAL = OWN + the TOTALs of the children.
+;   t27/fileProgress (notification): {"textDocument":{"uri":U,"version":V},"ranges":[RANGE...]} with RANGE the LSP
+;     {"start":{"line","character"},"end":{...}}; the ranges are what is STILL PENDING, [] when the file is done.
+;   t27/fileStatus (notification): {"textDocument":{"uri":U},"status":"ok"|"failed","passed":N,"failed":M}.
+;     "ok" means at least one test ran and none failed; "failed" is everything else (a file whose run found no
+;     test is not shown as ok). Nothing is sent before a run has finished.
+; --
+; SERVER STATUS (FR-001, FR-002). health is "error" while a fatal text is set (sts_set_fatal), else "warning"
+; while skipped > 0 (sts_set_skipped: specs left out because they did not parse), else "ok". quiescent is true
+; EXACTLY when no analysis, index or test job is running: the host brackets every job with sts_job_start and
+; sts_job_end (counted per kind, an end without a start changes nothing and returns false). The message, in
+; this order: the fatal text; "N spec(s) skipped: parse error"; "starting" (before sts_set_up); "indexing D/T"
+; ("indexing" when T is 0) while an index job runs; "analysing N file(s)"; "testing N file(s)"; when idle
+; "<kind> done" for the kind that finished last ("analysis done", "indexing done", "tests done") or "ready".
+; sts_put_server_status sends only on CHANGE: a message equal (health, quiescent, message bytes) to the last one
+; SENT is never produced again, however often it is asked.
+; --
+; CAPABILITIES (FR-004). The custom notifications and the request go to a client that announced
+; capabilities.experimental.t27 in initialize: true, a number or an object without our keys opts in to all four;
+; an object naming serverStatus, memoryUsage, fileStatus or fileProgress opts in to exactly the ones that are
+; true; absent, false and null opt in to nothing. sts_caps_parse(initialize_params_text) returns the mask,
+; sts_set_caps stores it (and forgets what was sent). A client with mask 0 gets 0 custom notifications from every
+; put function (the negative control), and a $/t27/memoryUsage request gets -32601 like any unknown method.
+; --
+; MEMORY (FR-003). A tree of counters registered by other modules: sts_mem_register(parent, name) returns a slot
+; (idempotent for the same parent and name; slot 0 is the root "server"), sts_mem_set(slot, bytes) sets the own
+; bytes. The totals are summed on demand. sts_mem_check() tells whether every node that has children is made of
+; them: its own bytes are at most 1 percent of its total, so the children sum to the parent within 1 percent.
+; Limits: 64 slots, depth 8 below the root, names up to 24 bytes, one value up to 1e17 bytes.
+; --
+; PROGRESS AND FILE STATUS (FR-004). A file row is opened by uri id (the id the documents module gives), then
+; sts_file_begin(version, lines) makes the whole file pending, sts_file_advance(line) moves the start of the
+; first pending range down the file, sts_file_set_pending takes up to 4 explicit ranges (4 numbers each:
+; start line, start character, end line, end character), sts_file_done empties the list. Tests: sts_file_tests_begin
+; then sts_file_tests_end(passed, failed). The put functions compare with a copy of what they sent last, so a
+; repeated call is silent and a changed range, version or count is sent. The uri text is an argument of the put.
+; --
+; THE FEED LINE (for the T27 OS bridge specs/t27os/lsp_bridge.t27), no terminator:
+;   S|<state>|<errors>|<warnings>|<files>|<rss_mb>|<message>      e.g.  S|ready|3|2|14|88|indexing done
+; state: starting | error | indexing | busy | ready. A number the host has not given is shown as - (never 0).
+; sts_recount() takes files, errors and warnings from the file rows (errors and warnings stay - unless every
+; open row has had sts_file_diag); sts_set_rss_mb takes the resident size the host read. The message is the
+; status message with every control byte and | turned into a space, every byte above 126 into ?, cut at 80
+; bytes. The feed does not depend on the capability mask: it is the host's own channel.
+; --
+; STORAGE: with F file rows and M memory slots the caller owns st = 22 u32 (STS_S_N), txt = 224 bytes (STS_X_N),
+; fil = 49F u32 (STS_FR), mem = 4M u32 (STS_MR), mb = 2M u64 (STS_MB), nam = 24M bytes (STS_NAME_CAP); M is
+; at most 64. Build the record with a struct literal Sts{ .sts_st = ... } or bind a StsStore (64 files, 64
+; slots) with sts_bind(&store), then sts_init(x); sts_ok(x) checks the sizes and every function is a no-op or
+; returns a failure value on a record that fails it.
+; HONEST SCOPE: no transport loop, no dispatch, no clock and no measuring (the router and the host wire this
+; file); a client that does not announce the capability is never sent anything custom.
+; ASCII only (L3), English only (LANG-EN).
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module LspStatus;
+
+use lsp::transport::jw_byte;
+use lsp::transport::jw_str;
+use lsp::transport::jw_ok;
+use lsp::transport::jw_slice;
+use lsp::transport::jw_string;
+use lsp::transport::jw_uint;
+use lsp::transport::jw_bool;
+use lsp::transport::tr_classify;
+use lsp::transport::tr_id_raw;
+use lsp::transport::tr_str_is;
+use lsp::transport::tr_json_ok;
+use lsp::transport::tr_pend_clear;
+use lsp::transport::tr_put_error;
+use lsp::transport::tr_code_text;
+use lsp::transport::TR_K_REQUEST;
+use lsp::transport::TR_METHOD_NOT_FOUND;
+use widgets::json_scan::root;
+use widgets::json_scan::kind;
+use widgets::json_scan::obj_get;
+use widgets::json_scan::is_true;
+use widgets::json_scan::NO_SPAN;
+use widgets::json_scan::J_OBJECT;
+use widgets::json_scan::J_FALSE;
+use widgets::json_scan::J_NULL;
+
+// ---- health, feed states, job kinds, capabilities, reasons ----
+
+pub const STS_H_OK : u32 = 0;
+pub const STS_H_WARNING : u32 = 1;
+pub const STS_H_ERROR : u32 = 2;
+
+pub const STS_ST_STARTING : u32 = 0;
+pub const STS_ST_ERROR : u32 = 1;
+pub const STS_ST_INDEXING : u32 = 2;
+pub const STS_ST_BUSY : u32 = 3;
+pub const STS_ST_READY : u32 = 4;
+
+pub const STS_J_ANALYSIS : u32 = 0;
+pub const STS_J_INDEX : u32 = 1;
+pub const STS_J_TEST : u32 = 2;
+pub const STS_J_N : u32 = 3;
+
+pub const STS_CAP_STATUS : u32 = 1;
+pub const STS_CAP_MEMORY : u32 = 2;
+pub const STS_CAP_FILE_STATUS : u32 = 4;
+pub const STS_CAP_FILE_PROGRESS : u32 = 8;
+pub const STS_CAP_ALL : u32 = 15;
+
+pub const STS_WHY_NONE : u32 = 0;
+pub const STS_WHY_SENT : u32 = 1;
+pub const STS_WHY_NO_CAP : u32 = 2;
+pub const STS_WHY_UNCHANGED : u32 = 3;
+pub const STS_WHY_FULL : u32 = 4;
+pub const STS_WHY_BAD_ARG : u32 = 5;
+pub const STS_WHY_NOTHING : u32 = 6;
+pub const STS_WHY_NOT_MINE : u32 = 7;
+pub const STS_WHY_REFUSED : u32 = 8;
+
+pub const STS_FT_NONE : u32 = 0;
+pub const STS_FT_RUNNING : u32 = 1;
+pub const STS_FT_OK : u32 = 2;
+pub const STS_FT_FAILED : u32 = 3;
+
+// ---- limits and layout ----
+
+/// What a number the host has not given reads as; the feed shows it as -.
+pub const STS_NOT_MEASURED : u32 = 4294967295;
+pub const STS_FATAL_CAP : usize = 96;
+pub const STS_MSG_CAP : usize = 128;
+pub const STS_FEED_MSG_CAP : usize = 80;
+pub const STS_MEM_MAX : usize = 64;
+pub const STS_MEM_DEPTH : u32 = 8;
+pub const STS_NAME_CAP : usize = 24;
+pub const STS_BYTES_MAX : u64 = 100000000000000000;
+pub const STS_RANGES : usize = 4;
+pub const STS_RW : usize = 4;
+
+// settings (st)
+pub const STS_S_UP : usize = 0;
+pub const STS_S_CAPS : usize = 1;
+pub const STS_S_JOBS : usize = 2;
+pub const STS_S_IDX_DONE : usize = 5;
+pub const STS_S_IDX_TOTAL : usize = 6;
+pub const STS_S_LAST : usize = 7;
+pub const STS_S_SKIPPED : usize = 8;
+pub const STS_S_FATAL : usize = 9;
+pub const STS_S_SV : usize = 10;
+pub const STS_S_SHEALTH : usize = 11;
+pub const STS_S_SQUIET : usize = 12;
+pub const STS_S_SMLEN : usize = 13;
+pub const STS_S_WHY : usize = 14;
+pub const STS_S_SENT : usize = 15;
+pub const STS_S_REPLIES : usize = 16;
+pub const STS_S_ERRS : usize = 17;
+pub const STS_S_WARNS : usize = 18;
+pub const STS_S_FILES : usize = 19;
+pub const STS_S_RSS : usize = 20;
+pub const STS_S_MEMN : usize = 21;
+pub const STS_S_N : usize = 22;
+
+// text (txt): the fatal text, then the copy of the last status message sent
+pub const STS_X_FATAL : usize = 0;
+pub const STS_X_SENT : usize = 96;
+pub const STS_X_N : usize = 224;
+
+// one file row (fil)
+pub const STS_F_USED : usize = 0;
+pub const STS_F_URI : usize = 1;
+pub const STS_F_VER : usize = 2;
+pub const STS_F_PN : usize = 3;
+pub const STS_F_PR : usize = 4;
+pub const STS_F_SV : usize = 20;
+pub const STS_F_SVER : usize = 21;
+pub const STS_F_SPN : usize = 22;
+pub const STS_F_SPR : usize = 23;
+pub const STS_F_TS : usize = 39;
+pub const STS_F_TP : usize = 40;
+pub const STS_F_TF : usize = 41;
+pub const STS_F_STV : usize = 42;
+pub const STS_F_STS : usize = 43;
+pub const STS_F_STP : usize = 44;
+pub const STS_F_STF : usize = 45;
+pub const STS_F_ERR : usize = 46;
+pub const STS_F_WRN : usize = 47;
+pub const STS_F_DK : usize = 48;
+pub const STS_FR : usize = 49;
+
+// one memory slot: mem has STS_MR u32 (used, parent, name length, depth), mb has STS_MB u64 (own, total)
+pub const STS_M_USED : usize = 0;
+pub const STS_M_PARENT : usize = 1;
+pub const STS_M_NLEN : usize = 2;
+pub const STS_M_DEPTH : usize = 3;
+pub const STS_MR : usize = 4;
+pub const STS_MB : usize = 2;
+
+// the ready-made storage: 64 file rows, 64 memory slots
+pub const STS_DEF_FILES : usize = 64;
+pub const STS_DEF_FIL : usize = 3136;
+pub const STS_DEF_MEM : usize = 256;
+pub const STS_DEF_MB : usize = 128;
+pub const STS_DEF_NAM : usize = 1536;
+
+pub struct Sts {
+    sts_st: []u32,
+    sts_txt: []u8,
+    sts_fil: []u32,
+    sts_mem: []u32,
+    sts_mb: []u64,
+    sts_nam: []u8,
+}
+
+pub struct StsStore {
+    ds_st : [STS_S_N]u32,
+    ds_txt : [STS_X_N]u8,
+    ds_fil : [STS_DEF_FIL]u32,
+    ds_mem : [STS_DEF_MEM]u32,
+    ds_mb : [STS_DEF_MB]u64,
+    ds_nam : [STS_DEF_NAM]u8,
+}
+
+/// The record over a StsStore the caller owns (a module-level var of the root module, or a local).
+pub fn sts_bind(s: *StsStore) -> Sts {
+    return Sts{ .sts_st = s.ds_st[0 .. s.ds_st.len], .sts_txt = s.ds_txt[0 .. s.ds_txt.len], .sts_fil = s.ds_fil[0 .. s.ds_fil.len], .sts_mem = s.ds_mem[0 .. s.ds_mem.len], .sts_mb = s.ds_mb[0 .. s.ds_mb.len], .sts_nam = s.ds_nam[0 .. s.ds_nam.len] };
+}
+
+fn sts_file_slots(x: Sts) -> usize {
+    return x.sts_fil.len / STS_FR;
+}
+
+fn sts_mem_slots(x: Sts) -> usize {
+    var n : usize = x.sts_mem.len / STS_MR;
+    const b : usize = x.sts_mb.len / STS_MB;
+    if (b < n) { n = b; }
+    const c : usize = x.sts_nam.len / STS_NAME_CAP;
+    if (c < n) { n = c; }
+    if (n > STS_MEM_MAX) { n = STS_MEM_MAX; }
+    return n;
+}
+
+/// Do the six arrays hold the settings, the texts, one file row and the root plus one memory slot?
+pub fn sts_ok(x: Sts) -> bool {
+    if (x.sts_st.len < STS_S_N) { return false; }
+    if (x.sts_txt.len < STS_X_N) { return false; }
+    if (sts_file_slots(x) < 1) { return false; }
+    if (sts_mem_slots(x) < 2) { return false; }
+    return true;
+}
+
+/// How many file rows the record holds.
+pub fn sts_file_capacity(x: Sts) -> u32 {
+    if (sts_ok(x) == false) { return 0; }
+    return (sts_file_slots(x) as u32);
+}
+
+/// How many memory slots the record holds (the root included).
+pub fn sts_mem_capacity(x: Sts) -> u32 {
+    if (sts_ok(x) == false) { return 0; }
+    return (sts_mem_slots(x) as u32);
+}
+
+fn sts_clear_bytes(a: []u8) -> void {
+    var i : usize = 0;
+    while (i < a.len) {
+        a[i] = 0;
+        i += 1;
+    }
+}
+
+fn sts_clear_words(a: []u64) -> void {
+    var i : usize = 0;
+    while (i < a.len) {
+        a[i] = 0;
+        i += 1;
+    }
+}
+
+/// Empty everything: no jobs, no capability, not up, nothing sent, counts not measured, a tree holding only
+/// the root "server".
+pub fn sts_init(x: Sts) -> void {
+    if (sts_ok(x) == false) { return; }
+    tr_pend_clear(x.sts_st);
+    tr_pend_clear(x.sts_fil);
+    tr_pend_clear(x.sts_mem);
+    sts_clear_bytes(x.sts_txt);
+    sts_clear_bytes(x.sts_nam);
+    sts_clear_words(x.sts_mb);
+    x.sts_st[STS_S_ERRS] = STS_NOT_MEASURED;
+    x.sts_st[STS_S_WARNS] = STS_NOT_MEASURED;
+    x.sts_st[STS_S_FILES] = STS_NOT_MEASURED;
+    x.sts_st[STS_S_RSS] = STS_NOT_MEASURED;
+    x.sts_mem[STS_M_USED] = 1;
+    sts_name_set(x, 0, "server");
+    x.sts_st[STS_S_MEMN] = 1;
+}
+
+fn sts_say(x: Sts, why: u32) -> void {
+    x.sts_st[STS_S_WHY] = why;
+}
+
+/// Why the last put or request call produced what it did (STS_WHY_*).
+pub fn sts_why(x: Sts) -> u32 {
+    if (sts_ok(x) == false) { return STS_WHY_BAD_ARG; }
+    return x.sts_st[STS_S_WHY];
+}
+
+/// How many custom notifications were produced (serverStatus, fileProgress, fileStatus): 0 for a client
+/// that did not opt in.
+pub fn sts_sent_count(x: Sts) -> u32 {
+    if (sts_ok(x) == false) { return 0; }
+    return x.sts_st[STS_S_SENT];
+}
+
+/// How many $/t27/memoryUsage requests were answered with a tree.
+pub fn sts_replies(x: Sts) -> u32 {
+    if (sts_ok(x) == false) { return 0; }
+    return x.sts_st[STS_S_REPLIES];
+}
+
+// ---- names ----
+
+pub fn sts_health_name(h: u32) -> []const u8 {
+    if (h == STS_H_OK) { return "ok"; }
+    if (h == STS_H_WARNING) { return "warning"; }
+    if (h == STS_H_ERROR) { return "error"; }
+    return "";
+}
+
+pub fn sts_state_name(s: u32) -> []const u8 {
+    if (s == STS_ST_STARTING) { return "starting"; }
+    if (s == STS_ST_ERROR) { return "error"; }
+    if (s == STS_ST_INDEXING) { return "indexing"; }
+    if (s == STS_ST_BUSY) { return "busy"; }
+    if (s == STS_ST_READY) { return "ready"; }
+    return "";
+}
+
+pub fn sts_ft_name(s: u32) -> []const u8 {
+    if (s == STS_FT_NONE) { return "none"; }
+    if (s == STS_FT_RUNNING) { return "running"; }
+    if (s == STS_FT_OK) { return "ok"; }
+    if (s == STS_FT_FAILED) { return "failed"; }
+    return "";
+}
+
+// ---- settings ----
+
+/// The server finished starting (initialize answered): the message stops saying "starting".
+pub fn sts_set_up(x: Sts, up: bool) -> void {
+    if (sts_ok(x) == false) { return; }
+    x.sts_st[STS_S_UP] = 0;
+    if (up) { x.sts_st[STS_S_UP] = 1; }
+}
+
+/// How many specs were left out because they did not parse; 0 clears the warning.
+pub fn sts_set_skipped(x: Sts, n: u32) -> void {
+    if (sts_ok(x) == false) { return; }
+    x.sts_st[STS_S_SKIPPED] = n;
+}
+
+/// A fatal text (cut at 96 bytes) makes health "error" and is the message; the empty text clears it.
+pub fn sts_set_fatal(x: Sts, text: []const u8) -> void {
+    if (sts_ok(x) == false) { return; }
+    var n : usize = text.len;
+    if (n > STS_FATAL_CAP) { n = STS_FATAL_CAP; }
+    var i : usize = 0;
+    while (i < n) {
+        x.sts_txt[STS_X_FATAL + i] = text[i];
+        i += 1;
+    }
+    x.sts_st[STS_S_FATAL] = (n as u32);
+}
+
+/// Forget what was sent: the next put of each kind sends its content again (a new connection).
+pub fn sts_forget_sent(x: Sts) -> void {
+    if (sts_ok(x) == false) { return; }
+    x.sts_st[STS_S_SV] = 0;
+    const n : usize = sts_file_slots(x);
+    var s : usize = 0;
+    while (s < n) {
+        x.sts_fil[s * STS_FR + STS_F_SV] = 0;
+        x.sts_fil[s * STS_FR + STS_F_STV] = 0;
+        s += 1;
+    }
+}
+
+/// Store the capability mask (STS_CAP_* bits) and forget what was sent.
+pub fn sts_set_caps(x: Sts, mask: u32) -> void {
+    if (sts_ok(x) == false) { return; }
+    x.sts_st[STS_S_CAPS] = mask & STS_CAP_ALL;
+    sts_forget_sent(x);
+}
+
+pub fn sts_caps(x: Sts) -> u32 {
+    if (sts_ok(x) == false) { return 0; }
+    return x.sts_st[STS_S_CAPS];
+}
+
+fn sts_has_cap(x: Sts, bit: u32) -> bool {
+    return (x.sts_st[STS_S_CAPS] & bit) != 0;
+}
+
+/// The mask the initialize params text opts in to: capabilities.experimental.t27 absent, false or null is 0;
+/// true, a number or an object naming none of the four keys is all four; an object naming any of them is the
+/// ones that are true. Text that is not JSON is 0.
+pub fn sts_caps_parse(params: []const u8) -> u32 {
+    if (tr_json_ok(params) == false) { return 0; }
+    const caps : i64 = obj_get(params, root(params), "capabilities");
+    const t : i64 = obj_get(params, obj_get(params, caps, "experimental"), "t27");
+    if (t == NO_SPAN) { return 0; }
+    const k : u8 = kind(params, t);
+    if (k == J_FALSE or k == J_NULL) { return 0; }
+    if (k != J_OBJECT) { return STS_CAP_ALL; }
+    var m : u32 = 0;
+    var named : bool = false;
+    const a : i64 = obj_get(params, t, "serverStatus");
+    const b : i64 = obj_get(params, t, "memoryUsage");
+    const c : i64 = obj_get(params, t, "fileStatus");
+    const d : i64 = obj_get(params, t, "fileProgress");
+    if (a != NO_SPAN) {
+        named = true;
+        if (is_true(params, a)) { m = m | STS_CAP_STATUS; }
+    }
+    if (b != NO_SPAN) {
+        named = true;
+        if (is_true(params, b)) { m = m | STS_CAP_MEMORY; }
+    }
+    if (c != NO_SPAN) {
+        named = true;
+        if (is_true(params, c)) { m = m | STS_CAP_FILE_STATUS; }
+    }
+    if (d != NO_SPAN) {
+        named = true;
+        if (is_true(params, d)) { m = m | STS_CAP_FILE_PROGRESS; }
+    }
+    if (named == false) { return STS_CAP_ALL; }
+    return m;
+}
+
+// ---- jobs and quiescence (FR-002) ----
+
+/// One more job of this kind is running. False (nothing changed) for a kind that is not one.
+pub fn sts_job_start(x: Sts, k: u32) -> bool {
+    if (sts_ok(x) == false) { return false; }
+    if (k >= STS_J_N) { return false; }
+    const i : usize = STS_S_JOBS + (k as usize);
+    if (x.sts_st[i] == 4294967295) { return false; }
+    x.sts_st[i] = x.sts_st[i] + 1;
+    return true;
+}
+
+/// One job of this kind ended. False (nothing changed) when none of that kind was running. When the last job
+/// of a kind ends it becomes the "done" kind of the idle message; an index job's progress is forgotten.
+pub fn sts_job_end(x: Sts, k: u32) -> bool {
+    if (sts_ok(x) == false) { return false; }
+    if (k >= STS_J_N) { return false; }
+    const i : usize = STS_S_JOBS + (k as usize);
+    if (x.sts_st[i] == 0) { return false; }
+    x.sts_st[i] = x.sts_st[i] - 1;
+    if (x.sts_st[i] == 0) {
+        x.sts_st[STS_S_LAST] = k + 1;
+        if (k == STS_J_INDEX) {
+            x.sts_st[STS_S_IDX_DONE] = 0;
+            x.sts_st[STS_S_IDX_TOTAL] = 0;
+        }
+    }
+    return true;
+}
+
+pub fn sts_jobs_running(x: Sts, k: u32) -> u32 {
+    if (sts_ok(x) == false) { return 0; }
+    if (k >= STS_J_N) { return 0; }
+    return x.sts_st[STS_S_JOBS + (k as usize)];
+}
+
+/// True exactly when no analysis, index or test job is running.
+pub fn sts_quiescent(x: Sts) -> bool {
+    if (sts_ok(x) == false) { return true; }
+    const total : u64 = (x.sts_st[STS_S_JOBS] as u64) + (x.sts_st[STS_S_JOBS + 1] as u64) + (x.sts_st[STS_S_JOBS + 2] as u64);
+    return total == 0;
+}
+
+/// How far the index job is: done of total units (the count is clamped to the total once a total is known).
+pub fn sts_index_progress(x: Sts, done: u32, total: u32) -> void {
+    if (sts_ok(x) == false) { return; }
+    var d : u32 = done;
+    if (total > 0 and d > total) { d = total; }
+    x.sts_st[STS_S_IDX_DONE] = d;
+    x.sts_st[STS_S_IDX_TOTAL] = total;
+}
+
+pub fn sts_health(x: Sts) -> u32 {
+    if (sts_ok(x) == false) { return STS_H_ERROR; }
+    if (x.sts_st[STS_S_FATAL] > 0) { return STS_H_ERROR; }
+    if (x.sts_st[STS_S_SKIPPED] > 0) { return STS_H_WARNING; }
+    return STS_H_OK;
+}
+
+/// The feed state word number (STS_ST_*).
+pub fn sts_state(x: Sts) -> u32 {
+    if (sts_ok(x) == false) { return STS_ST_STARTING; }
+    if (x.sts_st[STS_S_FATAL] > 0) { return STS_ST_ERROR; }
+    if (x.sts_st[STS_S_UP] == 0) { return STS_ST_STARTING; }
+    if (sts_jobs_running(x, STS_J_INDEX) > 0) { return STS_ST_INDEXING; }
+    if (sts_quiescent(x) == false) { return STS_ST_BUSY; }
+    return STS_ST_READY;
+}
+
+fn sts_put_files(dst: []u8, w0: usize, n: u32) -> usize {
+    const w : usize = jw_uint(dst, w0, (n as u64));
+    if (n == 1) { return jw_str(dst, w, " file"); }
+    return jw_str(dst, w, " files");
+}
+
+/// The status message at w0 (the cursor after it comes back; bytes past the end of dst are dropped).
+pub fn sts_message(x: Sts, dst: []u8, w0: usize) -> usize {
+    if (sts_ok(x) == false) { return w0; }
+    var w : usize = w0;
+    const fl : usize = (x.sts_st[STS_S_FATAL] as usize);
+    if (fl > 0) { return jw_str(dst, w, x.sts_txt[STS_X_FATAL .. STS_X_FATAL + fl]); }
+    const sk : u32 = x.sts_st[STS_S_SKIPPED];
+    if (sk > 0) {
+        w = jw_uint(dst, w, (sk as u64));
+        if (sk == 1) {
+            w = jw_str(dst, w, " spec");
+        } else {
+            w = jw_str(dst, w, " specs");
+        }
+        return jw_str(dst, w, " skipped: parse error");
+    }
+    if (x.sts_st[STS_S_UP] == 0) { return jw_str(dst, w, "starting"); }
+    if (sts_jobs_running(x, STS_J_INDEX) > 0) {
+        w = jw_str(dst, w, "indexing");
+        const tot : u32 = x.sts_st[STS_S_IDX_TOTAL];
+        if (tot > 0) {
+            w = jw_byte(dst, w, 32);
+            w = jw_uint(dst, w, (x.sts_st[STS_S_IDX_DONE] as u64));
+            w = jw_byte(dst, w, 47);
+            w = jw_uint(dst, w, (tot as u64));
+        }
+        return w;
+    }
+    const ja : u32 = sts_jobs_running(x, STS_J_ANALYSIS);
+    if (ja > 0) { return sts_put_files(dst, jw_str(dst, w, "analysing "), ja); }
+    const jt : u32 = sts_jobs_running(x, STS_J_TEST);
+    if (jt > 0) { return sts_put_files(dst, jw_str(dst, w, "testing "), jt); }
+    const last : u32 = x.sts_st[STS_S_LAST];
+    if (last == STS_J_ANALYSIS + 1) { return jw_str(dst, w, "analysis done"); }
+    if (last == STS_J_INDEX + 1) { return jw_str(dst, w, "indexing done"); }
+    if (last == STS_J_TEST + 1) { return jw_str(dst, w, "tests done"); }
+    return jw_str(dst, w, "ready");
+}
+
+fn sts_msg_len(x: Sts, dst: []u8) -> usize {
+    const w : usize = sts_message(x, dst, 0);
+    if (w > dst.len) { return dst.len; }
+    return w;
+}
+
+// ---- t27/serverStatus (FR-001) ----
+
+fn sts_open(out: []u8, w0: usize, method: []const u8) -> usize {
+    const w : usize = jw_str(out, w0, "{\"jsonrpc\":\"2.0\",\"method\":");
+    return jw_str(out, jw_string(out, w, method), ",\"params\":");
+}
+
+fn sts_status_same(x: Sts, h: u32, q: u32, msg: []const u8) -> bool {
+    if (x.sts_st[STS_S_SV] == 0) { return false; }
+    if (x.sts_st[STS_S_SHEALTH] != h) { return false; }
+    if (x.sts_st[STS_S_SQUIET] != q) { return false; }
+    const ml : usize = (x.sts_st[STS_S_SMLEN] as usize);
+    if (ml != msg.len) { return false; }
+    return std.mem.eql(u8, x.sts_txt[STS_X_SENT .. STS_X_SENT + ml], msg);
+}
+
+/// t27/serverStatus, only when the client opted in, only when health, quiescent or the message differ from the
+/// last one SENT, and only when it fits (then the sent copy is updated and the sent count grows).
+pub fn sts_put_server_status(out: []u8, at: usize, x: Sts) -> usize {
+    if (sts_ok(x) == false) { return at; }
+    if (sts_has_cap(x, STS_CAP_STATUS) == false) {
+        sts_say(x, STS_WHY_NO_CAP);
+        return at;
+    }
+    var mb : [STS_MSG_CAP]u8 = undefined;
+    const n : usize = sts_msg_len(x, mb[0 .. STS_MSG_CAP]);
+    const h : u32 = sts_health(x);
+    var q : u32 = 0;
+    if (sts_quiescent(x)) { q = 1; }
+    if (sts_status_same(x, h, q, mb[0 .. n])) {
+        sts_say(x, STS_WHY_UNCHANGED);
+        return at;
+    }
+    var w : usize = sts_open(out, at, "t27/serverStatus");
+    w = jw_str(out, w, "{\"health\":");
+    w = jw_string(out, w, sts_health_name(h));
+    w = jw_str(out, w, ",\"quiescent\":");
+    w = jw_bool(out, w, q == 1);
+    w = jw_str(out, w, ",\"message\":");
+    w = jw_string(out, w, mb[0 .. n]);
+    w = jw_str(out, w, "}}");
+    if (jw_ok(out, w) == false) {
+        sts_say(x, STS_WHY_FULL);
+        return at;
+    }
+    var i : usize = 0;
+    while (i < n) {
+        x.sts_txt[STS_X_SENT + i] = mb[i];
+        i += 1;
+    }
+    x.sts_st[STS_S_SMLEN] = (n as u32);
+    x.sts_st[STS_S_SHEALTH] = h;
+    x.sts_st[STS_S_SQUIET] = q;
+    x.sts_st[STS_S_SV] = 1;
+    x.sts_st[STS_S_SENT] = x.sts_st[STS_S_SENT] + 1;
+    sts_say(x, STS_WHY_SENT);
+    return w;
+}
+
+// ---- counts and the feed line ----
+
+fn sts_clamp32(v: u64) -> u32 {
+    if (v >= 4294967295) { return 4294967294; }
+    return (v as u32);
+}
+
+/// The counts the feed shows. A value of STS_NOT_MEASURED stays "not measured".
+pub fn sts_set_counts(x: Sts, errors: u32, warnings: u32, files: u32) -> void {
+    if (sts_ok(x) == false) { return; }
+    x.sts_st[STS_S_ERRS] = errors;
+    x.sts_st[STS_S_WARNS] = warnings;
+    x.sts_st[STS_S_FILES] = files;
+}
+
+/// The resident size in MB, as the host read it; STS_NOT_MEASURED when it could not.
+pub fn sts_set_rss_mb(x: Sts, mb: u32) -> void {
+    if (sts_ok(x) == false) { return; }
+    x.sts_st[STS_S_RSS] = mb;
+}
+
+/// files = open rows; errors and warnings = the sums over the rows, but only when EVERY open row has had
+/// sts_file_diag (otherwise they stay not measured, never a made-up 0).
+pub fn sts_recount(x: Sts) -> void {
+    if (sts_ok(x) == false) { return; }
+    const n : usize = sts_file_slots(x);
+    var files : u64 = 0;
+    var errs : u64 = 0;
+    var warns : u64 = 0;
+    var known : bool = true;
+    var s : usize = 0;
+    while (s < n) {
+        const b : usize = s * STS_FR;
+        if (x.sts_fil[b + STS_F_USED] == 1) {
+            files = files + 1;
+            if (x.sts_fil[b + STS_F_DK] == 1) {
+                errs = errs + (x.sts_fil[b + STS_F_ERR] as u64);
+                warns = warns + (x.sts_fil[b + STS_F_WRN] as u64);
+            } else {
+                known = false;
+            }
+        }
+        s += 1;
+    }
+    x.sts_st[STS_S_FILES] = sts_clamp32(files);
+    x.sts_st[STS_S_ERRS] = STS_NOT_MEASURED;
+    x.sts_st[STS_S_WARNS] = STS_NOT_MEASURED;
+    if (known) {
+        x.sts_st[STS_S_ERRS] = sts_clamp32(errs);
+        x.sts_st[STS_S_WARNS] = sts_clamp32(warns);
+    }
+}
+
+fn sts_put_col(out: []u8, w0: usize, v: u32) -> usize {
+    const w : usize = jw_byte(out, w0, 124);
+    if (v == STS_NOT_MEASURED) { return jw_byte(out, w, 45); }
+    return jw_uint(out, w, (v as u64));
+}
+
+fn sts_feed_byte(c: u8) -> u8 {
+    if (c < 32 or c == 124) { return 32; }
+    if (c > 126) { return 63; }
+    return c;
+}
+
+/// S|<state>|<errors>|<warnings>|<files>|<rss_mb>|<message>, no terminator. Not gated by the capability mask.
+pub fn sts_put_feed(out: []u8, at: usize, x: Sts) -> usize {
+    if (sts_ok(x) == false) { return at; }
+    var mb : [STS_MSG_CAP]u8 = undefined;
+    const n : usize = sts_msg_len(x, mb[0 .. STS_MSG_CAP]);
+    var w : usize = jw_str(out, at, "S|");
+    w = jw_str(out, w, sts_state_name(sts_state(x)));
+    w = sts_put_col(out, w, x.sts_st[STS_S_ERRS]);
+    w = sts_put_col(out, w, x.sts_st[STS_S_WARNS]);
+    w = sts_put_col(out, w, x.sts_st[STS_S_FILES]);
+    w = sts_put_col(out, w, x.sts_st[STS_S_RSS]);
+    w = jw_byte(out, w, 124);
+    var i : usize = 0;
+    while (i < n and i < STS_FEED_MSG_CAP) {
+        w = jw_byte(out, w, sts_feed_byte(mb[i]));
+        i += 1;
+    }
+    if (jw_ok(out, w) == false) {
+        sts_say(x, STS_WHY_FULL);
+        return at;
+    }
+    sts_say(x, STS_WHY_SENT);
+    return w;
+}
+
+// ---- the file table ----
+
+fn sts_file_clear(x: Sts, slot: usize) -> void {
+    const b : usize = slot * STS_FR;
+    var k : usize = 0;
+    while (k < STS_FR) {
+        x.sts_fil[b + k] = 0;
+        k += 1;
+    }
+}
+
+fn sts_file_live(x: Sts, slot: i32) -> bool {
+    if (slot < 0) { return false; }
+    const s : usize = (slot as usize);
+    if (s >= sts_file_slots(x)) { return false; }
+    return x.sts_fil[s * STS_FR + STS_F_USED] == 1;
+}
+
+fn sts_clamp_ver(v: i64) -> u32 {
+    if (v < 0) { return 0; }
+    if (v > 4294967295) { return 4294967295; }
+    return (v as u32);
+}
+
+/// The row of this uri id, opened empty when there is none; -1 when the table is full.
+pub fn sts_file_open(x: Sts, uri_id: u32) -> i32 {
+    if (sts_ok(x) == false) { return -1; }
+    const n : usize = sts_file_slots(x);
+    var spare : i32 = -1;
+    var s : usize = 0;
+    while (s < n) {
+        const b : usize = s * STS_FR;
+        if (x.sts_fil[b + STS_F_USED] == 1) {
+            if (x.sts_fil[b + STS_F_URI] == uri_id) { return (s as i32); }
+        } else if (spare < 0) {
+            spare = (s as i32);
+        }
+        s += 1;
+    }
+    if (spare < 0) { return -1; }
+    sts_file_clear(x, (spare as usize));
+    x.sts_fil[(spare as usize) * STS_FR + STS_F_USED] = 1;
+    x.sts_fil[(spare as usize) * STS_FR + STS_F_URI] = uri_id;
+    return spare;
+}
+
+/// The row of this uri id, -1 when it is not open.
+pub fn sts_file_find(x: Sts, uri_id: u32) -> i32 {
+    if (sts_ok(x) == false) { return -1; }
+    const n : usize = sts_file_slots(x);
+    var s : usize = 0;
+    while (s < n) {
+        const b : usize = s * STS_FR;
+        if (x.sts_fil[b + STS_F_USED] == 1 and x.sts_fil[b + STS_F_URI] == uri_id) { return (s as i32); }
+        s += 1;
+    }
+    return -1;
+}
+
+/// Free the row (its progress, test result and counts are gone). False for a row that is not open.
+pub fn sts_file_close(x: Sts, slot: i32) -> bool {
+    if (sts_ok(x) == false) { return false; }
+    if (sts_file_live(x, slot) == false) { return false; }
+    sts_file_clear(x, (slot as usize));
+    return true;
+}
+
+/// How many rows are open.
+pub fn sts_file_count(x: Sts) -> u32 {
+    if (sts_ok(x) == false) { return 0; }
+    const n : usize = sts_file_slots(x);
+    var c : u32 = 0;
+    var s : usize = 0;
+    while (s < n) {
+        if (x.sts_fil[s * STS_FR + STS_F_USED] == 1) { c += 1; }
+        s += 1;
+    }
+    return c;
+}
+
+/// A new version of the document is being analysed: the whole file, lines 0 .. line_count, is pending.
+pub fn sts_file_begin(x: Sts, slot: i32, version: i64, line_count: u32) -> bool {
+    if (sts_ok(x) == false) { return false; }
+    if (sts_file_live(x, slot) == false) { return false; }
+    const b : usize = (slot as usize) * STS_FR;
+    x.sts_fil[b + STS_F_VER] = sts_clamp_ver(version);
+    x.sts_fil[b + STS_F_PN] = 1;
+    x.sts_fil[b + STS_F_PR] = 0;
+    x.sts_fil[b + STS_F_PR + 1] = 0;
+    x.sts_fil[b + STS_F_PR + 2] = line_count;
+    x.sts_fil[b + STS_F_PR + 3] = 0;
+    return true;
+}
+
+/// Analysis has got to this line: the first pending range now starts there (it never moves back); at or past
+/// its end line the range is finished and removed.
+pub fn sts_file_advance(x: Sts, slot: i32, line: u32) -> bool {
+    if (sts_ok(x) == false) { return false; }
+    if (sts_file_live(x, slot) == false) { return false; }
+    const b : usize = (slot as usize) * STS_FR;
+    if (x.sts_fil[b + STS_F_PN] == 0) { return true; }
+    if (line >= x.sts_fil[b + STS_F_PR + 2]) {
+        sts_file_shift(x, b);
+        return true;
+    }
+    if (line > x.sts_fil[b + STS_F_PR]) {
+        x.sts_fil[b + STS_F_PR] = line;
+        x.sts_fil[b + STS_F_PR + 1] = 0;
+    }
+    return true;
+}
+
+fn sts_file_shift(x: Sts, b: usize) -> void {
+    const n : usize = (x.sts_fil[b + STS_F_PN] as usize);
+    var k : usize = 0;
+    while (k + STS_RW < n * STS_RW) {
+        x.sts_fil[b + STS_F_PR + k] = x.sts_fil[b + STS_F_PR + k + STS_RW];
+        k += 1;
+    }
+    x.sts_fil[b + STS_F_PN] = (n as u32) - 1;
+}
+
+/// Set the pending ranges explicitly: 4 numbers each (start line, start character, end line, end character),
+/// the first 4 ranges kept. Returns how many were kept.
+pub fn sts_file_set_pending(x: Sts, slot: i32, ranges: []const u32) -> u32 {
+    if (sts_ok(x) == false) { return 0; }
+    if (sts_file_live(x, slot) == false) { return 0; }
+    const b : usize = (slot as usize) * STS_FR;
+    var n : usize = ranges.len / STS_RW;
+    if (n > STS_RANGES) { n = STS_RANGES; }
+    var k : usize = 0;
+    while (k < n * STS_RW) {
+        x.sts_fil[b + STS_F_PR + k] = ranges[k];
+        k += 1;
+    }
+    x.sts_fil[b + STS_F_PN] = (n as u32);
+    return (n as u32);
+}
+
+/// Nothing is pending any more.
+pub fn sts_file_done(x: Sts, slot: i32) -> bool {
+    if (sts_ok(x) == false) { return false; }
+    if (sts_file_live(x, slot) == false) { return false; }
+    x.sts_fil[(slot as usize) * STS_FR + STS_F_PN] = 0;
+    return true;
+}
+
+pub fn sts_file_pending(x: Sts, slot: i32) -> u32 {
+    if (sts_ok(x) == false) { return 0; }
+    if (sts_file_live(x, slot) == false) { return 0; }
+    return x.sts_fil[(slot as usize) * STS_FR + STS_F_PN];
+}
+
+/// The diagnostics counts of the file (from the analysis snapshot: errors and warnings).
+pub fn sts_file_diag(x: Sts, slot: i32, errors: u32, warnings: u32) -> bool {
+    if (sts_ok(x) == false) { return false; }
+    if (sts_file_live(x, slot) == false) { return false; }
+    const b : usize = (slot as usize) * STS_FR;
+    x.sts_fil[b + STS_F_ERR] = errors;
+    x.sts_fil[b + STS_F_WRN] = warnings;
+    x.sts_fil[b + STS_F_DK] = 1;
+    return true;
+}
+
+/// A test run of the file started (nothing is sent while it runs).
+pub fn sts_file_tests_begin(x: Sts, slot: i32) -> bool {
+    if (sts_ok(x) == false) { return false; }
+    if (sts_file_live(x, slot) == false) { return false; }
+    x.sts_fil[(slot as usize) * STS_FR + STS_F_TS] = STS_FT_RUNNING;
+    return true;
+}
+
+/// The run finished: "ok" when at least one test ran and none failed, "failed" otherwise.
+pub fn sts_file_tests_end(x: Sts, slot: i32, passed: u32, failed: u32) -> bool {
+    if (sts_ok(x) == false) { return false; }
+    if (sts_file_live(x, slot) == false) { return false; }
+    const b : usize = (slot as usize) * STS_FR;
+    x.sts_fil[b + STS_F_TP] = passed;
+    x.sts_fil[b + STS_F_TF] = failed;
+    x.sts_fil[b + STS_F_TS] = STS_FT_FAILED;
+    if (failed == 0 and passed > 0) { x.sts_fil[b + STS_F_TS] = STS_FT_OK; }
+    return true;
+}
+
+pub fn sts_file_test_status(x: Sts, slot: i32) -> u32 {
+    if (sts_ok(x) == false) { return STS_FT_NONE; }
+    if (sts_file_live(x, slot) == false) { return STS_FT_NONE; }
+    return x.sts_fil[(slot as usize) * STS_FR + STS_F_TS];
+}
+
+// ---- t27/fileProgress and t27/fileStatus (FR-004) ----
+
+/// {"start":{"line":L,"character":C},"end":{"line":L,"character":C}} from the four numbers of row at o.
+fn sts_put_row_range(out: []u8, w0: usize, row: []const u32, o: usize) -> usize {
+    var w : usize = jw_str(out, w0, "{\"start\":{\"line\":");
+    w = jw_uint(out, w, (row[o] as u64));
+    w = jw_str(out, w, ",\"character\":");
+    w = jw_uint(out, w, (row[o + 1] as u64));
+    w = jw_str(out, w, "},\"end\":{\"line\":");
+    w = jw_uint(out, w, (row[o + 2] as u64));
+    w = jw_str(out, w, ",\"character\":");
+    w = jw_uint(out, w, (row[o + 3] as u64));
+    return jw_str(out, w, "}}");
+}
+
+fn sts_progress_same(x: Sts, b: usize) -> bool {
+    if (x.sts_fil[b + STS_F_SV] == 0) { return false; }
+    if (x.sts_fil[b + STS_F_SVER] != x.sts_fil[b + STS_F_VER]) { return false; }
+    const n : u32 = x.sts_fil[b + STS_F_PN];
+    if (x.sts_fil[b + STS_F_SPN] != n) { return false; }
+    var k : usize = 0;
+    while (k < (n as usize) * STS_RW) {
+        if (x.sts_fil[b + STS_F_PR + k] != x.sts_fil[b + STS_F_SPR + k]) { return false; }
+        k += 1;
+    }
+    return true;
+}
+
+/// t27/fileProgress for the row, when the client opted in and the version or the pending ranges differ from
+/// what was last sent for it (the first call always sends). Done is "ranges":[].
+pub fn sts_put_file_progress(out: []u8, at: usize, x: Sts, slot: i32, uri: []const u8) -> usize {
+    if (sts_ok(x) == false) { return at; }
+    if (sts_has_cap(x, STS_CAP_FILE_PROGRESS) == false) {
+        sts_say(x, STS_WHY_NO_CAP);
+        return at;
+    }
+    if (sts_file_live(x, slot) == false) {
+        sts_say(x, STS_WHY_BAD_ARG);
+        return at;
+    }
+    const b : usize = (slot as usize) * STS_FR;
+    if (sts_progress_same(x, b)) {
+        sts_say(x, STS_WHY_UNCHANGED);
+        return at;
+    }
+    const n : usize = (x.sts_fil[b + STS_F_PN] as usize);
+    var w : usize = sts_open(out, at, "t27/fileProgress");
+    w = jw_str(out, w, "{\"textDocument\":{\"uri\":");
+    w = jw_string(out, w, uri);
+    w = jw_str(out, w, ",\"version\":");
+    w = jw_uint(out, w, (x.sts_fil[b + STS_F_VER] as u64));
+    w = jw_str(out, w, "},\"ranges\":[");
+    var k : usize = 0;
+    while (k < n) {
+        if (k > 0) { w = jw_byte(out, w, 44); }
+        w = sts_put_row_range(out, w, x.sts_fil, b + STS_F_PR + k * STS_RW);
+        k += 1;
+    }
+    w = jw_str(out, w, "]}}");
+    if (jw_ok(out, w) == false) {
+        sts_say(x, STS_WHY_FULL);
+        return at;
+    }
+    x.sts_fil[b + STS_F_SV] = 1;
+    x.sts_fil[b + STS_F_SVER] = x.sts_fil[b + STS_F_VER];
+    x.sts_fil[b + STS_F_SPN] = (n as u32);
+    var c : usize = 0;
+    while (c < n * STS_RW) {
+        x.sts_fil[b + STS_F_SPR + c] = x.sts_fil[b + STS_F_PR + c];
+        c += 1;
+    }
+    x.sts_st[STS_S_SENT] = x.sts_st[STS_S_SENT] + 1;
+    sts_say(x, STS_WHY_SENT);
+    return w;
+}
+
+/// t27/fileStatus for the row once a test run has finished, when the client opted in and the status or a
+/// count differ from what was last sent for it.
+pub fn sts_put_file_status(out: []u8, at: usize, x: Sts, slot: i32, uri: []const u8) -> usize {
+    if (sts_ok(x) == false) { return at; }
+    if (sts_has_cap(x, STS_CAP_FILE_STATUS) == false) {
+        sts_say(x, STS_WHY_NO_CAP);
+        return at;
+    }
+    if (sts_file_live(x, slot) == false) {
+        sts_say(x, STS_WHY_BAD_ARG);
+        return at;
+    }
+    const b : usize = (slot as usize) * STS_FR;
+    const ts : u32 = x.sts_fil[b + STS_F_TS];
+    if (ts != STS_FT_OK and ts != STS_FT_FAILED) {
+        sts_say(x, STS_WHY_NOTHING);
+        return at;
+    }
+    const tp : u32 = x.sts_fil[b + STS_F_TP];
+    const tf : u32 = x.sts_fil[b + STS_F_TF];
+    if (x.sts_fil[b + STS_F_STV] == 1 and x.sts_fil[b + STS_F_STS] == ts and x.sts_fil[b + STS_F_STP] == tp and x.sts_fil[b + STS_F_STF] == tf) {
+        sts_say(x, STS_WHY_UNCHANGED);
+        return at;
+    }
+    var w : usize = sts_open(out, at, "t27/fileStatus");
+    w = jw_str(out, w, "{\"textDocument\":{\"uri\":");
+    w = jw_string(out, w, uri);
+    w = jw_str(out, w, "},\"status\":");
+    w = jw_string(out, w, sts_ft_name(ts));
+    w = jw_str(out, w, ",\"passed\":");
+    w = jw_uint(out, w, (tp as u64));
+    w = jw_str(out, w, ",\"failed\":");
+    w = jw_uint(out, w, (tf as u64));
+    w = jw_str(out, w, "}}");
+    if (jw_ok(out, w) == false) {
+        sts_say(x, STS_WHY_FULL);
+        return at;
+    }
+    x.sts_fil[b + STS_F_STV] = 1;
+    x.sts_fil[b + STS_F_STS] = ts;
+    x.sts_fil[b + STS_F_STP] = tp;
+    x.sts_fil[b + STS_F_STF] = tf;
+    x.sts_st[STS_S_SENT] = x.sts_st[STS_S_SENT] + 1;
+    sts_say(x, STS_WHY_SENT);
+    return w;
+}
+
+// ---- the memory tree (FR-003) ----
+
+fn sts_name_set(x: Sts, slot: usize, name: []const u8) -> void {
+    const o : usize = slot * STS_NAME_CAP;
+    var i : usize = 0;
+    while (i < name.len) {
+        x.sts_nam[o + i] = name[i];
+        i += 1;
+    }
+    x.sts_mem[slot * STS_MR + STS_M_NLEN] = (name.len as u32);
+}
+
+fn sts_name_of(x: Sts, slot: usize) -> []const u8 {
+    const o : usize = slot * STS_NAME_CAP;
+    const l : usize = (x.sts_mem[slot * STS_MR + STS_M_NLEN] as usize);
+    return x.sts_nam[o .. o + l];
+}
+
+fn sts_mem_live(x: Sts, slot: i32) -> bool {
+    if (slot < 0) { return false; }
+    return (slot as usize) < (x.sts_st[STS_S_MEMN] as usize);
+}
+
+/// How many slots are registered (the root included).
+pub fn sts_mem_count(x: Sts) -> u32 {
+    if (sts_ok(x) == false) { return 0; }
+    return x.sts_st[STS_S_MEMN];
+}
+
+/// The name of a slot; empty for a slot that does not exist.
+pub fn sts_mem_name(x: Sts, slot: i32) -> []const u8 {
+    if (sts_ok(x) == false) { return ""; }
+    if (sts_mem_live(x, slot) == false) { return ""; }
+    return sts_name_of(x, (slot as usize));
+}
+
+/// The slot named `name` under `parent`; -1 when there is none.
+pub fn sts_mem_find(x: Sts, parent: i32, name: []const u8) -> i32 {
+    if (sts_ok(x) == false) { return -1; }
+    if (sts_mem_live(x, parent) == false) { return -1; }
+    const n : usize = (x.sts_st[STS_S_MEMN] as usize);
+    const p : u32 = (parent as u32);
+    var k : usize = 1;
+    while (k < n) {
+        if (x.sts_mem[k * STS_MR + STS_M_PARENT] == p) {
+            if (std.mem.eql(u8, sts_name_of(x, k), name)) { return (k as i32); }
+        }
+        k += 1;
+    }
+    return -1;
+}
+
+/// Register a counter named `name` (1 to 24 bytes) under `parent` and return its slot; the same parent and name
+/// give the same slot. -1 for an unknown parent, a bad name, a tree deeper than 8 below the root or a full table.
+pub fn sts_mem_register(x: Sts, parent: i32, name: []const u8) -> i32 {
+    if (sts_ok(x) == false) { return -1; }
+    if (name.len == 0 or name.len > STS_NAME_CAP) { return -1; }
+    if (sts_mem_live(x, parent) == false) { return -1; }
+    const found : i32 = sts_mem_find(x, parent, name);
+    if (found >= 0) { return found; }
+    const n : usize = (x.sts_st[STS_S_MEMN] as usize);
+    const p : usize = (parent as usize);
+    const depth : u32 = x.sts_mem[p * STS_MR + STS_M_DEPTH] + 1;
+    if (depth > STS_MEM_DEPTH) { return -1; }
+    if (n >= sts_mem_slots(x)) { return -1; }
+    x.sts_mem[n * STS_MR + STS_M_USED] = 1;
+    x.sts_mem[n * STS_MR + STS_M_PARENT] = (p as u32);
+    x.sts_mem[n * STS_MR + STS_M_DEPTH] = depth;
+    sts_name_set(x, n, name);
+    x.sts_mb[n * STS_MB] = 0;
+    x.sts_mb[n * STS_MB + 1] = 0;
+    x.sts_st[STS_S_MEMN] = (n as u32) + 1;
+    return (n as i32);
+}
+
+/// Set the OWN bytes of a slot (the owner module reports its counter here; values above 1e17 are clamped).
+pub fn sts_mem_set(x: Sts, slot: i32, bytes: u64) -> bool {
+    if (sts_ok(x) == false) { return false; }
+    if (sts_mem_live(x, slot) == false) { return false; }
+    var v : u64 = bytes;
+    if (v > STS_BYTES_MAX) { v = STS_BYTES_MAX; }
+    x.sts_mb[(slot as usize) * STS_MB] = v;
+    return true;
+}
+
+/// The own bytes of a slot.
+pub fn sts_mem_self(x: Sts, slot: i32) -> u64 {
+    if (sts_ok(x) == false) { return 0; }
+    if (sts_mem_live(x, slot) == false) { return 0; }
+    return x.sts_mb[(slot as usize) * STS_MB];
+}
+
+/// Totals from the leaves up: a child always has a higher slot than its parent, so one backwards pass is enough.
+fn sts_mem_sum(x: Sts) -> void {
+    const n : usize = (x.sts_st[STS_S_MEMN] as usize);
+    var i : usize = 0;
+    while (i < n) {
+        x.sts_mb[i * STS_MB + 1] = x.sts_mb[i * STS_MB];
+        i += 1;
+    }
+    var j : usize = n;
+    while (j > 1) {
+        j = j - 1;
+        const p : usize = (x.sts_mem[j * STS_MR + STS_M_PARENT] as usize);
+        x.sts_mb[p * STS_MB + 1] = x.sts_mb[p * STS_MB + 1] + x.sts_mb[j * STS_MB + 1];
+    }
+}
+
+/// The total of a slot: its own bytes plus the totals of its children.
+pub fn sts_mem_total(x: Sts, slot: i32) -> u64 {
+    if (sts_ok(x) == false) { return 0; }
+    if (sts_mem_live(x, slot) == false) { return 0; }
+    sts_mem_sum(x);
+    return x.sts_mb[(slot as usize) * STS_MB + 1];
+}
+
+fn sts_mem_has_child(x: Sts, slot: usize, n: usize) -> bool {
+    var k : usize = slot + 1;
+    while (k < n) {
+        if (x.sts_mem[k * STS_MR + STS_M_PARENT] == (slot as u32)) { return true; }
+        k += 1;
+    }
+    return false;
+}
+
+/// -1 when every node that has children is made of them (own bytes at most 1 percent of its total, i.e. the
+/// children sum to the parent within 1 percent); otherwise the first slot that is not. -2 for a bad record.
+pub fn sts_mem_check(x: Sts) -> i32 {
+    if (sts_ok(x) == false) { return -2; }
+    sts_mem_sum(x);
+    const n : usize = (x.sts_st[STS_S_MEMN] as usize);
+    var i : usize = 0;
+    while (i < n) {
+        if (sts_mem_has_child(x, i, n)) {
+            if (x.sts_mb[i * STS_MB] > x.sts_mb[i * STS_MB + 1] / 100) { return (i as i32); }
+        }
+        i += 1;
+    }
+    return -1;
+}
+
+fn sts_put_node_head(out: []u8, w0: usize, x: Sts, slot: usize) -> usize {
+    var w : usize = jw_str(out, w0, "{\"name\":");
+    w = jw_string(out, w, sts_name_of(x, slot));
+    w = jw_str(out, w, ",\"bytes\":");
+    w = jw_uint(out, w, x.sts_mb[slot * STS_MB + 1]);
+    w = jw_str(out, w, ",\"self\":");
+    w = jw_uint(out, w, x.sts_mb[slot * STS_MB]);
+    return jw_str(out, w, ",\"children\":[");
+}
+
+/// The tree as JSON, depth first, without recursion (an explicit stack of the 9 levels the depth limit allows).
+fn sts_put_tree(out: []u8, w0: usize, x: Sts) -> usize {
+    sts_mem_sum(x);
+    const n : usize = (x.sts_st[STS_S_MEMN] as usize);
+    var lv_slot : [12]u32 = undefined;
+    var lv_scan : [12]u32 = undefined;
+    var lv_kids : [12]u32 = undefined;
+    var w : usize = sts_put_node_head(out, w0, x, 0);
+    lv_slot[0] = 0;
+    lv_scan[0] = 1;
+    lv_kids[0] = 0;
+    var sp : usize = 1;
+    while (sp > 0) {
+        const top : usize = sp - 1;
+        var k : usize = (lv_scan[top] as usize);
+        var found : bool = false;
+        while (k < n and found == false) {
+            if (x.sts_mem[k * STS_MR + STS_M_PARENT] == lv_slot[top]) {
+                found = true;
+            } else {
+                k += 1;
+            }
+        }
+        if (found and sp < 12) {
+            lv_scan[top] = (k as u32) + 1;
+            if (lv_kids[top] > 0) { w = jw_byte(out, w, 44); }
+            lv_kids[top] = lv_kids[top] + 1;
+            w = sts_put_node_head(out, w, x, k);
+            lv_slot[sp] = (k as u32);
+            lv_scan[sp] = (k as u32) + 1;
+            lv_kids[sp] = 0;
+            sp = sp + 1;
+        } else {
+            w = jw_str(out, w, "]}");
+            sp = sp - 1;
+        }
+    }
+    return w;
+}
+
+/// The answer to a memory request with this raw id: the tree as the result, or -32601 when the client did not
+/// opt in. Nothing is measured here: the tree holds what the owners set.
+pub fn sts_put_memory_reply(out: []u8, at: usize, x: Sts, id_raw: []const u8) -> usize {
+    if (sts_ok(x) == false) { return at; }
+    if (sts_has_cap(x, STS_CAP_MEMORY) == false) {
+        const e : usize = tr_put_error(out, at, id_raw, TR_METHOD_NOT_FOUND, tr_code_text(TR_METHOD_NOT_FOUND));
+        if (jw_ok(out, e) == false) {
+            sts_say(x, STS_WHY_FULL);
+            return at;
+        }
+        sts_say(x, STS_WHY_REFUSED);
+        return e;
+    }
+    var w : usize = jw_str(out, at, "{\"jsonrpc\":\"2.0\",\"id\":");
+    w = jw_str(out, w, id_raw);
+    w = jw_str(out, w, ",\"result\":");
+    w = sts_put_tree(out, w, x);
+    w = jw_byte(out, w, 125);
+    if (jw_ok(out, w) == false) {
+        sts_say(x, STS_WHY_FULL);
+        return at;
+    }
+    x.sts_st[STS_S_REPLIES] = x.sts_st[STS_S_REPLIES] + 1;
+    sts_say(x, STS_WHY_SENT);
+    return w;
+}
+
+/// Is this message a request for $/t27/memoryUsage (or its alias $/memoryUsage)?
+pub fn sts_is_memory_request(msg: []const u8) -> bool {
+    if (tr_classify(msg) != TR_K_REQUEST) { return false; }
+    const m : i64 = obj_get(msg, root(msg), "method");
+    if (tr_str_is(msg, m, "$/t27/memoryUsage")) { return true; }
+    return tr_str_is(msg, m, "$/memoryUsage");
+}
+
+/// Route one incoming message: a memory request is answered through sts_put_memory_reply; anything else
+/// produces nothing (the cursor stays at `at`, STS_WHY_NOT_MINE).
+pub fn sts_on_memory_request(out: []u8, at: usize, x: Sts, msg: []const u8) -> usize {
+    if (sts_ok(x) == false) { return at; }
+    if (sts_is_memory_request(msg) == false) {
+        sts_say(x, STS_WHY_NOT_MINE);
+        return at;
+    }
+    return sts_put_memory_reply(out, at, x, tr_id_raw(msg));
+}
+
+// ---- tests ----
+
+/// The first index of needle in out[0 .. n], -1 when it is not there.
+fn stt_pos(out: []u8, n: usize, needle: []const u8) -> i32 {
+    const hay : []const u8 = jw_slice(out, n);
+    var i : usize = 0;
+    while (i + needle.len <= hay.len) {
+        if (std.mem.eql(u8, hay[i .. i + needle.len], needle)) { return (i as i32); }
+        i += 1;
+    }
+    return -1;
+}
+
+/// Is out[0 .. n] exactly `expect`?
+fn stt_is(out: []u8, n: usize, expect: []const u8) -> bool {
+    return std.mem.eql(u8, jw_slice(out, n), expect);
+}
+
+/// Initialise the record, mark the server up and store the capability mask.
+fn stt_up(x: Sts, mask: u32) -> void {
+    sts_init(x);
+    sts_set_up(x, true);
+    sts_set_caps(x, mask);
+}
+
+/// The message text of the record, written into out; its length.
+fn stt_say(x: Sts, out: []u8) -> usize {
+    return sts_message(x, out, 0);
+}
+
+test sts_storage_checks_and_a_fresh_record {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    assert(sts_ok(x));
+    sts_init(x);
+    assert(sts_file_capacity(x) == 64);
+    assert(sts_mem_capacity(x) == 64);
+    assert(sts_mem_count(x) == 1);
+    assert(std.mem.eql(u8, sts_mem_name(x, 0), "server"));
+    assert(sts_quiescent(x));
+    assert(sts_health(x) == STS_H_OK);
+    assert(sts_state(x) == STS_ST_STARTING);
+    assert(sts_caps(x) == 0);
+    assert(sts_sent_count(x) == 0);
+    var t_st : [3]u32 = undefined;
+    var t_txt : [8]u8 = undefined;
+    var t_fil : [10]u32 = undefined;
+    var t_mem : [4]u32 = undefined;
+    var t_mb : [2]u64 = undefined;
+    var t_nam : [24]u8 = undefined;
+    const bad : Sts = Sts{ .sts_st = t_st[0 .. 3], .sts_txt = t_txt[0 .. 8], .sts_fil = t_fil[0 .. 10], .sts_mem = t_mem[0 .. 4], .sts_mb = t_mb[0 .. 2], .sts_nam = t_nam[0 .. 24] };
+    assert(sts_ok(bad) == false);
+    sts_init(bad);
+    assert(sts_job_start(bad, STS_J_INDEX) == false);
+    assert(sts_file_open(bad, 1) == -1);
+    assert(sts_mem_register(bad, 0, "a") == -1);
+    assert(sts_mem_check(bad) == -2);
+    assert(sts_file_capacity(bad) == 0);
+    var b : [64]u8 = undefined;
+    assert(sts_put_server_status(b[0 .. 64], 5, bad) == 5);
+    assert(sts_put_feed(b[0 .. 64], 7, bad) == 7);
+    assert(sts_why(bad) == STS_WHY_BAD_ARG);
+}
+
+test sts_health_is_error_over_warning_over_ok {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_ALL);
+    assert(sts_health(x) == STS_H_OK);
+    sts_set_skipped(x, 2);
+    assert(sts_health(x) == STS_H_WARNING);
+    sts_set_fatal(x, "boom");
+    assert(sts_health(x) == STS_H_ERROR);
+    sts_set_fatal(x, "");
+    assert(sts_health(x) == STS_H_WARNING);
+    sts_set_skipped(x, 0);
+    assert(sts_health(x) == STS_H_OK);
+    assert(std.mem.eql(u8, sts_health_name(STS_H_OK), "ok"));
+    assert(std.mem.eql(u8, sts_health_name(STS_H_WARNING), "warning"));
+    assert(std.mem.eql(u8, sts_health_name(STS_H_ERROR), "error"));
+    assert(sts_health_name(9).len == 0);
+}
+
+test sts_server_status_while_indexing_then_quiescent {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_ALL);
+    var b : [2048]u8 = undefined;
+    const o : []u8 = b[0 .. 2048];
+    assert(sts_job_start(x, STS_J_INDEX));
+    sts_index_progress(x, 41, 230);
+    const w : usize = sts_put_server_status(o, 0, x);
+    assert(stt_is(o, w, "{\"jsonrpc\":\"2.0\",\"method\":\"t27/serverStatus\",\"params\":{\"health\":\"ok\",\"quiescent\":false,\"message\":\"indexing 41/230\"}}"));
+    assert(sts_why(x) == STS_WHY_SENT);
+    assert(sts_sent_count(x) == 1);
+    assert(sts_job_end(x, STS_J_INDEX));
+    const w2 : usize = sts_put_server_status(o, 0, x);
+    assert(stt_is(o, w2, "{\"jsonrpc\":\"2.0\",\"method\":\"t27/serverStatus\",\"params\":{\"health\":\"ok\",\"quiescent\":true,\"message\":\"indexing done\"}}"));
+    assert(sts_sent_count(x) == 2);
+}
+
+test sts_server_status_is_never_sent_twice_in_a_row {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_ALL);
+    var b : [2048]u8 = undefined;
+    const o : []u8 = b[0 .. 2048];
+    assert(sts_job_start(x, STS_J_INDEX));
+    sts_index_progress(x, 41, 230);
+    const w : usize = sts_put_server_status(o, 0, x);
+    assert(w > 0);
+    assert(sts_put_server_status(o, 9, x) == 9);
+    assert(sts_why(x) == STS_WHY_UNCHANGED);
+    assert(sts_put_server_status(o, 9, x) == 9);
+    assert(sts_sent_count(x) == 1);
+    sts_index_progress(x, 42, 230);
+    assert(sts_put_server_status(o, 0, x) > 0);
+    sts_index_progress(x, 41, 230);
+    assert(sts_put_server_status(o, 0, x) > 0);
+    assert(sts_sent_count(x) == 3);
+    assert(sts_put_server_status(o, 4, x) == 4);
+    assert(sts_sent_count(x) == 3);
+}
+
+test sts_quiescent_is_true_exactly_when_no_job_runs {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_ALL);
+    assert(sts_quiescent(x));
+    assert(sts_job_start(x, STS_J_ANALYSIS));
+    assert(sts_quiescent(x) == false);
+    assert(sts_job_start(x, STS_J_INDEX));
+    assert(sts_job_end(x, STS_J_ANALYSIS));
+    assert(sts_quiescent(x) == false);
+    assert(sts_job_end(x, STS_J_INDEX));
+    assert(sts_quiescent(x));
+    assert(sts_job_start(x, STS_J_TEST));
+    assert(sts_quiescent(x) == false);
+    assert(sts_job_end(x, STS_J_TEST));
+    assert(sts_quiescent(x));
+    assert(sts_job_start(x, STS_J_ANALYSIS));
+    assert(sts_job_start(x, STS_J_ANALYSIS));
+    assert(sts_jobs_running(x, STS_J_ANALYSIS) == 2);
+    assert(sts_job_end(x, STS_J_ANALYSIS));
+    assert(sts_quiescent(x) == false);
+    assert(sts_job_end(x, STS_J_ANALYSIS));
+    assert(sts_quiescent(x));
+    assert(sts_job_end(x, STS_J_ANALYSIS) == false);
+    assert(sts_jobs_running(x, STS_J_ANALYSIS) == 0);
+    assert(sts_quiescent(x));
+    assert(sts_job_start(x, STS_J_N) == false);
+    assert(sts_job_end(x, 9) == false);
+    assert(sts_quiescent(x));
+}
+
+test sts_message_follows_one_order_of_precedence {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    sts_init(x);
+    var b : [256]u8 = undefined;
+    const o : []u8 = b[0 .. 256];
+    assert(stt_is(o, stt_say(x, o), "starting"));
+    sts_set_up(x, true);
+    assert(stt_is(o, stt_say(x, o), "ready"));
+    assert(sts_job_start(x, STS_J_TEST));
+    assert(stt_is(o, stt_say(x, o), "testing 1 file"));
+    assert(sts_job_start(x, STS_J_TEST));
+    assert(stt_is(o, stt_say(x, o), "testing 2 files"));
+    assert(sts_job_start(x, STS_J_ANALYSIS));
+    assert(stt_is(o, stt_say(x, o), "analysing 1 file"));
+    assert(sts_job_start(x, STS_J_INDEX));
+    sts_index_progress(x, 3, 10);
+    assert(stt_is(o, stt_say(x, o), "indexing 3/10"));
+    sts_index_progress(x, 0, 0);
+    assert(stt_is(o, stt_say(x, o), "indexing"));
+    sts_index_progress(x, 15, 10);
+    assert(stt_is(o, stt_say(x, o), "indexing 10/10"));
+    sts_set_skipped(x, 1);
+    assert(stt_is(o, stt_say(x, o), "1 spec skipped: parse error"));
+    sts_set_skipped(x, 2);
+    assert(stt_is(o, stt_say(x, o), "2 specs skipped: parse error"));
+    sts_set_fatal(x, "disk full");
+    assert(stt_is(o, stt_say(x, o), "disk full"));
+    sts_set_fatal(x, "");
+    sts_set_skipped(x, 0);
+    assert(sts_job_end(x, STS_J_INDEX));
+    assert(stt_is(o, stt_say(x, o), "analysing 1 file"));
+    assert(sts_job_end(x, STS_J_ANALYSIS));
+    assert(stt_is(o, stt_say(x, o), "testing 2 files"));
+    assert(sts_job_end(x, STS_J_TEST));
+    assert(sts_job_end(x, STS_J_TEST));
+    assert(stt_is(o, stt_say(x, o), "tests done"));
+    assert(sts_job_start(x, STS_J_ANALYSIS));
+    assert(sts_job_end(x, STS_J_ANALYSIS));
+    assert(stt_is(o, stt_say(x, o), "analysis done"));
+}
+
+test sts_a_skipped_spec_makes_the_warning_message {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_ALL);
+    var b : [2048]u8 = undefined;
+    const o : []u8 = b[0 .. 2048];
+    sts_set_skipped(x, 1);
+    const w : usize = sts_put_server_status(o, 0, x);
+    assert(stt_is(o, w, "{\"jsonrpc\":\"2.0\",\"method\":\"t27/serverStatus\",\"params\":{\"health\":\"warning\",\"quiescent\":true,\"message\":\"1 spec skipped: parse error\"}}"));
+    sts_set_skipped(x, 0);
+    const w2 : usize = sts_put_server_status(o, 0, x);
+    assert(stt_pos(o, w2, "\"health\":\"ok\"") > 0);
+    assert(stt_pos(o, w2, "\"message\":\"ready\"") > 0);
+}
+
+test sts_a_fatal_text_is_error_escaped_and_cut {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_ALL);
+    var b : [2048]u8 = undefined;
+    const o : []u8 = b[0 .. 2048];
+    sts_set_fatal(x, "bad \"x\" file");
+    const w : usize = sts_put_server_status(o, 0, x);
+    assert(stt_pos(o, w, "\"health\":\"error\"") > 0);
+    assert(stt_pos(o, w, "\"message\":\"bad \\\"x\\\" file\"") > 0);
+    var long : [100]u8 = undefined;
+    var i : usize = 0;
+    while (i < 100) {
+        long[i] = 120;
+        i += 1;
+    }
+    sts_set_fatal(x, long[0 .. 100]);
+    assert(stt_say(x, o) == 96);
+    sts_set_fatal(x, "");
+    assert(sts_health(x) == STS_H_OK);
+}
+
+test sts_a_full_buffer_sends_nothing_and_commits_nothing {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_ALL);
+    var small : [20]u8 = undefined;
+    assert(sts_put_server_status(small[0 .. 20], 3, x) == 3);
+    assert(sts_why(x) == STS_WHY_FULL);
+    assert(sts_sent_count(x) == 0);
+    var b : [2048]u8 = undefined;
+    const o : []u8 = b[0 .. 2048];
+    const w : usize = sts_put_server_status(o, 0, x);
+    assert(w > 0);
+    assert(sts_why(x) == STS_WHY_SENT);
+    assert(sts_sent_count(x) == 1);
+    assert(sts_put_feed(small[0 .. 20], 0, x) == 0);
+    assert(sts_why(x) == STS_WHY_FULL);
+}
+
+test sts_the_capability_mask_is_read_from_initialize {
+    assert(sts_caps_parse("{\"capabilities\":{}}") == 0);
+    assert(sts_caps_parse("{\"capabilities\":{\"experimental\":{}}}") == 0);
+    assert(sts_caps_parse("{\"capabilities\":{\"experimental\":{\"t27\":false}}}") == 0);
+    assert(sts_caps_parse("{\"capabilities\":{\"experimental\":{\"t27\":null}}}") == 0);
+    assert(sts_caps_parse("{\"capabilities\":{\"experimental\":{\"t27\":true}}}") == STS_CAP_ALL);
+    assert(sts_caps_parse("{\"capabilities\":{\"experimental\":{\"t27\":1}}}") == STS_CAP_ALL);
+    assert(sts_caps_parse("{\"capabilities\":{\"experimental\":{\"t27\":{}}}}") == STS_CAP_ALL);
+    assert(sts_caps_parse("{\"capabilities\":{\"experimental\":{\"t27\":{\"other\":1}}}}") == STS_CAP_ALL);
+    assert(sts_caps_parse("{\"capabilities\":{\"experimental\":{\"t27\":{\"serverStatus\":true}}}}") == STS_CAP_STATUS);
+    assert(sts_caps_parse("{\"capabilities\":{\"experimental\":{\"t27\":{\"serverStatus\":true,\"fileStatus\":true}}}}") == 5);
+    assert(sts_caps_parse("{\"capabilities\":{\"experimental\":{\"t27\":{\"memoryUsage\":false}}}}") == 0);
+    assert(sts_caps_parse("{\"capabilities\":{\"experimental\":{\"t27\":{\"fileProgress\":true,\"memoryUsage\":true,\"fileStatus\":false}}}}") == 10);
+    assert(sts_caps_parse("{not json") == 0);
+    assert(sts_caps_parse("") == 0);
+    assert(sts_caps_parse("[1,2]") == 0);
+}
+
+test sts_a_client_without_the_capability_gets_nothing_custom {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, 0);
+    var b : [2048]u8 = undefined;
+    const o : []u8 = b[0 .. 2048];
+    assert(sts_job_start(x, STS_J_INDEX));
+    sts_index_progress(x, 4, 9);
+    assert(sts_put_server_status(o, 7, x) == 7);
+    assert(sts_why(x) == STS_WHY_NO_CAP);
+    const f : i32 = sts_file_open(x, 1);
+    assert(f == 0);
+    assert(sts_file_begin(x, f, 1, 50));
+    assert(sts_put_file_progress(o, 7, x, f, "file:///a.t27") == 7);
+    assert(sts_why(x) == STS_WHY_NO_CAP);
+    assert(sts_file_tests_end(x, f, 3, 0));
+    assert(sts_put_file_status(o, 7, x, f, "file:///a.t27") == 7);
+    assert(sts_why(x) == STS_WHY_NO_CAP);
+    assert(sts_sent_count(x) == 0);
+    const r : usize = sts_on_memory_request(o, 0, x, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"$/t27/memoryUsage\"}");
+    assert(stt_is(o, r, "{\"jsonrpc\":\"2.0\",\"id\":9,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"));
+    assert(sts_why(x) == STS_WHY_REFUSED);
+    assert(sts_replies(x) == 0);
+    assert(sts_sent_count(x) == 0);
+    const fd : usize = sts_put_feed(o, 0, x);
+    assert(stt_is(o, fd, "S|indexing|-|-|-|-|indexing 4/9"));
+}
+
+test sts_each_notification_has_its_own_capability_bit {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_FILE_STATUS);
+    var b : [2048]u8 = undefined;
+    const o : []u8 = b[0 .. 2048];
+    const f : i32 = sts_file_open(x, 5);
+    assert(sts_file_begin(x, f, 2, 10));
+    assert(sts_file_tests_end(x, f, 1, 0));
+    assert(sts_put_server_status(o, 0, x) == 0);
+    assert(sts_why(x) == STS_WHY_NO_CAP);
+    assert(sts_put_file_progress(o, 0, x, f, "file:///b.t27") == 0);
+    assert(sts_why(x) == STS_WHY_NO_CAP);
+    assert(sts_put_file_status(o, 0, x, f, "file:///b.t27") > 0);
+    assert(sts_why(x) == STS_WHY_SENT);
+    assert(sts_sent_count(x) == 1);
+    sts_set_caps(x, STS_CAP_STATUS + STS_CAP_FILE_PROGRESS);
+    assert(sts_put_server_status(o, 0, x) > 0);
+    assert(sts_put_file_progress(o, 0, x, f, "file:///b.t27") > 0);
+    assert(sts_put_file_status(o, 0, x, f, "file:///b.t27") == 0);
+    assert(sts_why(x) == STS_WHY_NO_CAP);
+}
+
+test sts_setting_the_caps_again_makes_the_next_put_send {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_ALL);
+    var b : [2048]u8 = undefined;
+    const o : []u8 = b[0 .. 2048];
+    assert(sts_put_server_status(o, 0, x) > 0);
+    assert(sts_put_server_status(o, 0, x) == 0);
+    sts_set_caps(x, STS_CAP_ALL);
+    assert(sts_put_server_status(o, 0, x) > 0);
+    assert(sts_put_server_status(o, 0, x) == 0);
+    sts_forget_sent(x);
+    assert(sts_put_server_status(o, 0, x) > 0);
+    assert(sts_sent_count(x) == 3);
+}
+
+test sts_file_rows_open_find_close_and_fill_up {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_ALL);
+    assert(sts_file_open(x, 10) == 0);
+    assert(sts_file_open(x, 11) == 1);
+    assert(sts_file_open(x, 10) == 0);
+    assert(sts_file_find(x, 11) == 1);
+    assert(sts_file_find(x, 99) == -1);
+    assert(sts_file_count(x) == 2);
+    assert(sts_file_close(x, 0));
+    assert(sts_file_close(x, 0) == false);
+    assert(sts_file_find(x, 10) == -1);
+    assert(sts_file_open(x, 12) == 0);
+    var i : u32 = 100;
+    while (i < 162) {
+        assert(sts_file_open(x, i) >= 0);
+        i += 1;
+    }
+    assert(sts_file_count(x) == 64);
+    assert(sts_file_open(x, 5000) == -1);
+    assert(sts_file_close(x, 64) == false);
+    assert(sts_file_close(x, -1) == false);
+    assert(sts_file_begin(x, 99, 1, 1) == false);
+    assert(sts_file_tests_end(x, -3, 1, 1) == false);
+}
+
+test sts_file_progress_walks_down_the_file_and_ends_empty {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_ALL);
+    var b : [2048]u8 = undefined;
+    const o : []u8 = b[0 .. 2048];
+    const f : i32 = sts_file_open(x, 7);
+    assert(sts_file_begin(x, f, 3, 120));
+    assert(sts_file_pending(x, f) == 1);
+    const w : usize = sts_put_file_progress(o, 0, x, f, "file:///a.t27");
+    assert(stt_is(o, w, "{\"jsonrpc\":\"2.0\",\"method\":\"t27/fileProgress\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.t27\",\"version\":3},\"ranges\":[{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":120,\"character\":0}}]}}"));
+    assert(sts_put_file_progress(o, 5, x, f, "file:///a.t27") == 5);
+    assert(sts_why(x) == STS_WHY_UNCHANGED);
+    assert(sts_file_advance(x, f, 60));
+    const w2 : usize = sts_put_file_progress(o, 0, x, f, "file:///a.t27");
+    assert(stt_pos(o, w2, "\"ranges\":[{\"start\":{\"line\":60,\"character\":0},\"end\":{\"line\":120,\"character\":0}}]}}") > 0);
+    assert(sts_file_advance(x, f, 30));
+    assert(sts_put_file_progress(o, 5, x, f, "file:///a.t27") == 5);
+    assert(sts_file_advance(x, f, 120));
+    assert(sts_file_pending(x, f) == 0);
+    const w3 : usize = sts_put_file_progress(o, 0, x, f, "file:///a.t27");
+    assert(stt_pos(o, w3, "\"ranges\":[]}}") > 0);
+    assert(sts_put_file_progress(o, 5, x, f, "file:///a.t27") == 5);
+    assert(sts_sent_count(x) == 3);
+}
+
+test sts_file_progress_sends_again_for_a_new_version {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_FILE_PROGRESS);
+    var b : [2048]u8 = undefined;
+    const o : []u8 = b[0 .. 2048];
+    const f : i32 = sts_file_open(x, 7);
+    assert(sts_file_begin(x, f, 1, 40));
+    assert(sts_put_file_progress(o, 0, x, f, "file:///a.t27") > 0);
+    assert(sts_file_done(x, f));
+    assert(sts_put_file_progress(o, 0, x, f, "file:///a.t27") > 0);
+    assert(sts_put_file_progress(o, 0, x, f, "file:///a.t27") == 0);
+    assert(sts_file_begin(x, f, 2, 40));
+    assert(sts_file_done(x, f));
+    const w : usize = sts_put_file_progress(o, 0, x, f, "file:///a.t27");
+    assert(stt_pos(o, w, "\"version\":2") > 0);
+    assert(stt_pos(o, w, "\"ranges\":[]") > 0);
+    assert(sts_file_begin(x, f, -5, 40));
+    const w2 : usize = sts_put_file_progress(o, 0, x, f, "file:///a.t27");
+    assert(stt_pos(o, w2, "\"version\":0") > 0);
+    assert(sts_put_file_progress(o, 0, x, 3, "file:///zz.t27") == 0);
+    assert(sts_why(x) == STS_WHY_BAD_ARG);
+}
+
+test sts_file_progress_carries_several_pending_ranges {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_FILE_PROGRESS);
+    var b : [2048]u8 = undefined;
+    const o : []u8 = b[0 .. 2048];
+    const f : i32 = sts_file_open(x, 9);
+    assert(sts_file_begin(x, f, 4, 100));
+    var r : [20]u32 = undefined;
+    var i : usize = 0;
+    while (i < 20) {
+        r[i] = (i as u32);
+        i += 1;
+    }
+    r[0] = 1;
+    r[1] = 0;
+    r[2] = 5;
+    r[3] = 0;
+    r[4] = 10;
+    r[5] = 2;
+    r[6] = 12;
+    r[7] = 0;
+    assert(sts_file_set_pending(x, f, r[0 .. 8]) == 2);
+    const w : usize = sts_put_file_progress(o, 0, x, f, "file:///c.t27");
+    assert(stt_pos(o, w, "\"ranges\":[{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":5,\"character\":0}},{\"start\":{\"line\":10,\"character\":2},\"end\":{\"line\":12,\"character\":0}}]}}") > 0);
+    assert(sts_file_set_pending(x, f, r[0 .. 20]) == 4);
+    assert(sts_file_pending(x, f) == 4);
+    assert(sts_file_set_pending(x, f, r[0 .. 7]) == 1);
+    assert(sts_file_set_pending(x, f, r[0 .. 3]) == 0);
+    assert(sts_file_pending(x, f) == 0);
+}
+
+test sts_file_status_is_ok_or_failed_with_counts {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_FILE_STATUS);
+    var b : [2048]u8 = undefined;
+    const o : []u8 = b[0 .. 2048];
+    const f : i32 = sts_file_open(x, 3);
+    assert(sts_put_file_status(o, 4, x, f, "file:///t.t27") == 4);
+    assert(sts_why(x) == STS_WHY_NOTHING);
+    assert(sts_file_tests_begin(x, f));
+    assert(sts_file_test_status(x, f) == STS_FT_RUNNING);
+    assert(sts_put_file_status(o, 4, x, f, "file:///t.t27") == 4);
+    assert(sts_why(x) == STS_WHY_NOTHING);
+    assert(sts_file_tests_end(x, f, 12, 0));
+    const w : usize = sts_put_file_status(o, 0, x, f, "file:///t.t27");
+    assert(stt_is(o, w, "{\"jsonrpc\":\"2.0\",\"method\":\"t27/fileStatus\",\"params\":{\"textDocument\":{\"uri\":\"file:///t.t27\"},\"status\":\"ok\",\"passed\":12,\"failed\":0}}"));
+    assert(sts_put_file_status(o, 4, x, f, "file:///t.t27") == 4);
+    assert(sts_why(x) == STS_WHY_UNCHANGED);
+    assert(sts_file_tests_end(x, f, 11, 1));
+    const w2 : usize = sts_put_file_status(o, 0, x, f, "file:///t.t27");
+    assert(stt_pos(o, w2, "\"status\":\"failed\",\"passed\":11,\"failed\":1}}") > 0);
+    assert(sts_file_tests_end(x, f, 0, 0));
+    assert(sts_file_test_status(x, f) == STS_FT_FAILED);
+    const w3 : usize = sts_put_file_status(o, 0, x, f, "file:///t.t27");
+    assert(stt_pos(o, w3, "\"status\":\"failed\",\"passed\":0,\"failed\":0}}") > 0);
+    assert(std.mem.eql(u8, sts_ft_name(STS_FT_OK), "ok"));
+}
+
+test sts_the_memory_tree_is_the_registered_counters {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_ALL);
+    var b : [2048]u8 = undefined;
+    const o : []u8 = b[0 .. 2048];
+    const d : i32 = sts_mem_register(x, 0, "documents");
+    const s : i32 = sts_mem_register(x, 0, "snapshots");
+    const i : i32 = sts_mem_register(x, 0, "index");
+    const c : i32 = sts_mem_register(x, 0, "caches");
+    const t : i32 = sts_mem_register(x, c, "tokens");
+    assert(d == 1 and s == 2 and i == 3 and c == 4 and t == 5);
+    assert(sts_mem_count(x) == 6);
+    const empty : usize = sts_on_memory_request(o, 0, x, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$/t27/memoryUsage\"}");
+    assert(stt_is(o, empty, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"name\":\"server\",\"bytes\":0,\"self\":0,\"children\":[{\"name\":\"documents\",\"bytes\":0,\"self\":0,\"children\":[]},{\"name\":\"snapshots\",\"bytes\":0,\"self\":0,\"children\":[]},{\"name\":\"index\",\"bytes\":0,\"self\":0,\"children\":[]},{\"name\":\"caches\",\"bytes\":0,\"self\":0,\"children\":[{\"name\":\"tokens\",\"bytes\":0,\"self\":0,\"children\":[]}]}]}}"));
+    assert(sts_mem_set(x, d, 1000));
+    assert(sts_mem_set(x, s, 5000));
+    assert(sts_mem_set(x, i, 3000));
+    assert(sts_mem_set(x, t, 900));
+    const w : usize = sts_on_memory_request(o, 0, x, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$/t27/memoryUsage\"}");
+    assert(stt_is(o, w, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"name\":\"server\",\"bytes\":9900,\"self\":0,\"children\":[{\"name\":\"documents\",\"bytes\":1000,\"self\":1000,\"children\":[]},{\"name\":\"snapshots\",\"bytes\":5000,\"self\":5000,\"children\":[]},{\"name\":\"index\",\"bytes\":3000,\"self\":3000,\"children\":[]},{\"name\":\"caches\",\"bytes\":900,\"self\":0,\"children\":[{\"name\":\"tokens\",\"bytes\":900,\"self\":900,\"children\":[]}]}]}}"));
+    assert(sts_replies(x) == 2);
+    assert(sts_why(x) == STS_WHY_SENT);
+}
+
+test sts_the_children_sum_to_the_parent_within_one_percent {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_ALL);
+    const d : i32 = sts_mem_register(x, 0, "documents");
+    const s : i32 = sts_mem_register(x, 0, "snapshots");
+    const i : i32 = sts_mem_register(x, 0, "index");
+    const c : i32 = sts_mem_register(x, 0, "caches");
+    const t : i32 = sts_mem_register(x, c, "tokens");
+    assert(sts_mem_set(x, d, 1000));
+    assert(sts_mem_set(x, s, 5000));
+    assert(sts_mem_set(x, i, 3000));
+    assert(sts_mem_set(x, t, 900));
+    assert(sts_mem_total(x, 0) == 9900);
+    assert(sts_mem_total(x, 0) == sts_mem_total(x, d) + sts_mem_total(x, s) + sts_mem_total(x, i) + sts_mem_total(x, c));
+    assert(sts_mem_total(x, c) == 900);
+    assert(sts_mem_check(x) == -1);
+    assert(sts_mem_set(x, c, 200));
+    assert(sts_mem_total(x, c) == 1100);
+    assert(sts_mem_check(x) == c);
+    assert(sts_mem_set(x, c, 0));
+    assert(sts_mem_check(x) == -1);
+    assert(sts_mem_set(x, 0, 100));
+    assert(sts_mem_check(x) == -1);
+    assert(sts_mem_set(x, 0, 101));
+    assert(sts_mem_check(x) == 0);
+    assert(sts_mem_set(x, 0, 0));
+    assert(sts_mem_set(x, t, 200000000000000000));
+    assert(sts_mem_self(x, t) == 100000000000000000);
+    assert(sts_mem_check(x) == -1);
+}
+
+test sts_registering_a_counter_twice_gives_the_same_slot {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_ALL);
+    const d : i32 = sts_mem_register(x, 0, "documents");
+    assert(d == 1);
+    assert(sts_mem_register(x, 0, "documents") == 1);
+    assert(sts_mem_count(x) == 2);
+    const e : i32 = sts_mem_register(x, d, "documents");
+    assert(e == 2);
+    assert(sts_mem_find(x, d, "documents") == 2);
+    assert(sts_mem_find(x, 0, "documents") == 1);
+    assert(sts_mem_find(x, 0, "nothing") == -1);
+    assert(std.mem.eql(u8, sts_mem_name(x, e), "documents"));
+    assert(sts_mem_name(x, 7).len == 0);
+    assert(sts_mem_register(x, 77, "a") == -1);
+    assert(sts_mem_register(x, -1, "a") == -1);
+    assert(sts_mem_register(x, 0, "") == -1);
+    assert(sts_mem_register(x, 0, "abcdefghijklmnopqrstuvwxy") == -1);
+    assert(sts_mem_register(x, 0, "abcdefghijklmnopqrstuvwx") == 3);
+    assert(sts_mem_set(x, 9, 5) == false);
+    assert(sts_mem_set(x, -1, 5) == false);
+    assert(sts_mem_self(x, 9) == 0);
+}
+
+test sts_the_tree_has_limits_on_depth_and_slots {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_ALL);
+    const l1 : i32 = sts_mem_register(x, 0, "l1");
+    const l2 : i32 = sts_mem_register(x, l1, "l2");
+    const l3 : i32 = sts_mem_register(x, l2, "l3");
+    const l4 : i32 = sts_mem_register(x, l3, "l4");
+    const l5 : i32 = sts_mem_register(x, l4, "l5");
+    const l6 : i32 = sts_mem_register(x, l5, "l6");
+    const l7 : i32 = sts_mem_register(x, l6, "l7");
+    const l8 : i32 = sts_mem_register(x, l7, "l8");
+    assert(l8 == 8);
+    assert(sts_mem_register(x, l8, "l9") == -1);
+    assert(sts_mem_set(x, l8, 77));
+    assert(sts_mem_total(x, 0) == 77);
+    var b : [2048]u8 = undefined;
+    const o : []u8 = b[0 .. 2048];
+    const w : usize = sts_put_memory_reply(o, 0, x, "7");
+    assert(stt_pos(o, w, "{\"name\":\"l8\",\"bytes\":77,\"self\":77,\"children\":[]}]}]}]}]}]}]}]}]}}") > 0);
+    var small : StsStore = undefined;
+    const y : Sts = Sts{ .sts_st = small.ds_st[0 .. small.ds_st.len], .sts_txt = small.ds_txt[0 .. small.ds_txt.len], .sts_fil = small.ds_fil[0 .. small.ds_fil.len], .sts_mem = small.ds_mem[0 .. 16], .sts_mb = small.ds_mb[0 .. 8], .sts_nam = small.ds_nam[0 .. 96] };
+    stt_up(y, STS_CAP_ALL);
+    assert(sts_mem_capacity(y) == 4);
+    assert(sts_mem_register(y, 0, "a") == 1);
+    assert(sts_mem_register(y, 0, "b") == 2);
+    assert(sts_mem_register(y, 0, "c") == 3);
+    assert(sts_mem_register(y, 0, "d") == -1);
+    assert(sts_mem_register(y, 0, "c") == 3);
+}
+
+test sts_memory_requests_are_told_from_other_messages {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_MEMORY);
+    var b : [2048]u8 = undefined;
+    const o : []u8 = b[0 .. 2048];
+    const tree : []const u8 = "\"result\":{\"name\":\"server\",\"bytes\":0,\"self\":0,\"children\":[]}}";
+    const w : usize = sts_on_memory_request(o, 0, x, "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"$/t27/memoryUsage\"}");
+    assert(stt_is(o, w, "{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"result\":{\"name\":\"server\",\"bytes\":0,\"self\":0,\"children\":[]}}"));
+    const w2 : usize = sts_on_memory_request(o, 0, x, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"$/memoryUsage\"}");
+    assert(stt_pos(o, w2, "\"id\":4,") > 0);
+    assert(stt_pos(o, w2, tree) > 0);
+    assert(sts_replies(x) == 2);
+    assert(sts_on_memory_request(o, 6, x, "{\"jsonrpc\":\"2.0\",\"method\":\"$/t27/memoryUsage\"}") == 6);
+    assert(sts_why(x) == STS_WHY_NOT_MINE);
+    assert(sts_on_memory_request(o, 6, x, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/hover\"}") == 6);
+    assert(sts_on_memory_request(o, 6, x, "{not json") == 6);
+    assert(sts_replies(x) == 2);
+    assert(sts_is_memory_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$/t27/memoryUsage\"}"));
+    assert(sts_is_memory_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$/t27/memory\"}") == false);
+    var small : [40]u8 = undefined;
+    assert(sts_on_memory_request(small[0 .. 40], 2, x, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$/memoryUsage\"}") == 2);
+    assert(sts_why(x) == STS_WHY_FULL);
+    assert(sts_replies(x) == 2);
+}
+
+test sts_the_feed_line_has_the_documented_fields {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_ALL);
+    var b : [256]u8 = undefined;
+    const o : []u8 = b[0 .. 256];
+    assert(sts_job_start(x, STS_J_INDEX));
+    assert(sts_job_end(x, STS_J_INDEX));
+    sts_set_counts(x, 3, 2, 14);
+    sts_set_rss_mb(x, 88);
+    assert(stt_is(o, sts_put_feed(o, 0, x), "S|ready|3|2|14|88|indexing done"));
+    assert(sts_why(x) == STS_WHY_SENT);
+    sts_set_counts(x, 0, 0, 0);
+    sts_set_rss_mb(x, STS_NOT_MEASURED);
+    assert(stt_is(o, sts_put_feed(o, 0, x), "S|ready|0|0|0|-|indexing done"));
+    assert(sts_put_feed(o, 3, x) > 3);
+    assert(sts_sent_count(x) == 0);
+}
+
+test sts_the_feed_shows_not_measured_as_a_dash_and_each_state {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    sts_init(x);
+    var b : [256]u8 = undefined;
+    const o : []u8 = b[0 .. 256];
+    assert(stt_is(o, sts_put_feed(o, 0, x), "S|starting|-|-|-|-|starting"));
+    sts_set_up(x, true);
+    assert(stt_is(o, sts_put_feed(o, 0, x), "S|ready|-|-|-|-|ready"));
+    assert(sts_job_start(x, STS_J_ANALYSIS));
+    assert(sts_state(x) == STS_ST_BUSY);
+    assert(stt_is(o, sts_put_feed(o, 0, x), "S|busy|-|-|-|-|analysing 1 file"));
+    assert(sts_job_start(x, STS_J_INDEX));
+    sts_index_progress(x, 5, 9);
+    assert(sts_state(x) == STS_ST_INDEXING);
+    assert(stt_is(o, sts_put_feed(o, 0, x), "S|indexing|-|-|-|-|indexing 5/9"));
+    sts_set_fatal(x, "disk full");
+    assert(sts_state(x) == STS_ST_ERROR);
+    assert(stt_is(o, sts_put_feed(o, 0, x), "S|error|-|-|-|-|disk full"));
+    assert(std.mem.eql(u8, sts_state_name(STS_ST_READY), "ready"));
+    assert(sts_state_name(9).len == 0);
+}
+
+test sts_the_feed_message_is_cleaned_and_cut {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_ALL);
+    var b : [256]u8 = undefined;
+    const o : []u8 = b[0 .. 256];
+    sts_set_fatal(x, "a|b\x01c");
+    assert(stt_is(o, sts_put_feed(o, 0, x), "S|error|-|-|-|-|a b c"));
+    sts_set_fatal(x, "caf\xc3\xa9");
+    assert(stt_is(o, sts_put_feed(o, 0, x), "S|error|-|-|-|-|caf??"));
+    var long : [90]u8 = undefined;
+    var i : usize = 0;
+    while (i < 90) {
+        long[i] = 120;
+        i += 1;
+    }
+    sts_set_fatal(x, long[0 .. 90]);
+    assert(sts_put_feed(o, 0, x) == 16 + 80);
+    assert(stt_say(x, o) == 90);
+    assert(sts_feed_byte(124) == 32);
+    assert(sts_feed_byte(10) == 32);
+    assert(sts_feed_byte(65) == 65);
+    assert(sts_feed_byte(127) == 63);
+}
+
+test sts_recount_takes_the_counts_from_the_file_rows {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_ALL);
+    var b : [256]u8 = undefined;
+    const o : []u8 = b[0 .. 256];
+    sts_recount(x);
+    assert(stt_is(o, sts_put_feed(o, 0, x), "S|ready|0|0|0|-|ready"));
+    const f0 : i32 = sts_file_open(x, 1);
+    const f1 : i32 = sts_file_open(x, 2);
+    const f2 : i32 = sts_file_open(x, 3);
+    assert(sts_file_diag(x, f0, 1, 2));
+    assert(sts_file_diag(x, f1, 0, 1));
+    sts_recount(x);
+    assert(stt_is(o, sts_put_feed(o, 0, x), "S|ready|-|-|3|-|ready"));
+    assert(sts_file_diag(x, f2, 2, 0));
+    sts_recount(x);
+    assert(stt_is(o, sts_put_feed(o, 0, x), "S|ready|3|3|3|-|ready"));
+    assert(sts_file_close(x, f1));
+    sts_recount(x);
+    assert(stt_is(o, sts_put_feed(o, 0, x), "S|ready|3|2|2|-|ready"));
+    assert(sts_file_diag(x, 40, 1, 1) == false);
+}
+
+test sts_an_index_job_forgets_its_progress_when_it_ends {
+    var store : StsStore = undefined;
+    const x : Sts = sts_bind(&store);
+    stt_up(x, STS_CAP_ALL);
+    var b : [256]u8 = undefined;
+    const o : []u8 = b[0 .. 256];
+    assert(sts_job_start(x, STS_J_INDEX));
+    sts_index_progress(x, 229, 230);
+    assert(stt_is(o, stt_say(x, o), "indexing 229/230"));
+    assert(sts_job_end(x, STS_J_INDEX));
+    assert(sts_job_start(x, STS_J_INDEX));
+    assert(stt_is(o, stt_say(x, o), "indexing"));
+    assert(sts_job_end(x, STS_J_INDEX));
+    assert(stt_is(o, stt_say(x, o), "indexing done"));
+}
