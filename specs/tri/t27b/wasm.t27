@@ -3392,3 +3392,300 @@ test comparison_body_pins_lt_through_the_rows {
 // The plan: the adapter assigns local indices nparams.. and the walk stays
 // index-agnostic (var_idx passes through). If the adapter cannot, the fix is
 // a new node field, not a walk change.
+
+// -- Floor 12: MEMORY + DATA SEGMENTS (#12148 stateful floor 1 of 5). The --
+// -- wasm32 module grows a linear memory and the constant tables that live --
+// -- in it: the memory section (id 5, limits min-form), the data section    --
+// -- (id 11, active segments on memory 0), the memory export entry (kind   --
+// -- 0x02 -- the page must READ the memory, so it must be exported), and   --
+// -- the stateful composer compose_module_mem that inserts them between    --
+// -- the function and export sections (wasm requires section ids in       --
+// -- ascending order: 1 type, 3 func, 5 memory, 7 export, 10 code, 11     --
+// -- data). The stateless compose_module is NOT TOUCHED: the 117-byte     --
+// -- trio keeps its bytes by construction, and floor 7's capstone test    --
+// -- keeps proving it. Passive segments and the DataCount section (id 12) --
+// -- are NOT CLAIMED: this floor pins the MVP active form only.           --
+
+/// The memory section id and the data section id (the section table above
+/// extends; wasm names them 5 and 11).
+pub const SEC_MEMORY : u8 = 5;
+pub const SEC_DATA : u8 = 11;
+
+/// One wasm page: 64 KiB, the only granularity a memory declares.
+pub const PAGE_BYTES : u32 = 65536;
+
+/// Export kinds: a function entry (floor 4's export_entry writes this) and a
+/// memory entry (this floor's memory export).
+pub const EXPORT_KIND_FUNC : u8 = 0x00;
+pub const EXPORT_KIND_MEM : u8 = 0x02;
+
+/// The pages a byte count needs: ceil(bytes / PAGE_BYTES), so the mount's
+/// memory always covers the layout plane it carries (live_struct_glue's
+/// MEM_CAP 143,692 needs 3 pages; live_graph_export's LOG end 211,276
+/// needs 4). Zero bytes still needs no page: the caller refuses, not this.
+pub fn pages_for_bytes(bytes: u32) -> u32 {
+    return (bytes + PAGE_BYTES - 1) / PAGE_BYTES;
+}
+
+/// Memory limits, min-only form: the flags byte 0x00, then the uleb minimum
+/// page count. A zero-page memory writes nothing (at unchanged) -- a module
+/// that declares no room has nothing to serve; the max form (flags 0x01) is
+/// NOT CLAIMED by this floor.
+pub fn mem_limits_min(out: []u8, at: usize, min_pages: u32) -> usize {
+    if (min_pages == 0) { return at; }
+    out[at] = 0x00;
+    return uleb(out, at + 1, min_pages as u64);
+}
+
+/// The memory-section body over ONE memory: the vector count 1, then the
+/// min-form limits. One memory is the whole claim; a multi-memory module is
+/// not lowered by this law.
+pub fn memory_body(out: []u8, at: usize, min_pages: u32) -> usize {
+    if (min_pages == 0) { return at; }
+    var n : usize = vec_prefix(out, at, 1);
+    return mem_limits_min(out, n, min_pages);
+}
+
+/// One active data segment on memory 0: the flags byte 0x00 (active, memidx
+/// 0 -- the MVP form), the offset expression `i32.const offset end`, the
+/// uleb byte count, then the bytes themselves. An empty segment writes
+/// nothing (at unchanged): a table with no bytes is not a table.
+pub fn data_entry(out: []u8, at: usize, offset: i32, bytes: []const u8) -> usize {
+    if (bytes.len == 0) { return at; }
+    out[at] = 0x00;
+    var n : usize = i32_const(out, at + 1, offset);
+    n = end(out, n);
+    n = uleb(out, n, bytes.len as u64);
+    var i : usize = 0;
+    while (i < bytes.len) {
+        out[n] = bytes[i];
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+/// The data section: section(SEC_DATA, vec_prefix(count) + entries_joined),
+/// framed in place like the code section -- the entries are PRE-JOINED in
+/// the caller's own area (NOT the compose scratch: the data bytes must
+/// survive until the last section is framed), each already a data_entry.
+pub fn data_section(out: []u8, at: usize, count: u32, entries_joined: []const u8) -> usize {
+    if (count == 0) { return at; }
+    var body_len : u64 = (uleb_len(count as u64) + entries_joined.len) as u64;
+    var hl : usize = uleb_len(body_len);
+    out[at] = SEC_DATA;
+    var k : usize = uleb(out, at + 1, body_len);
+    var n : usize = vec_prefix(out, at + 1 + hl, count);
+    var i : usize = 0;
+    while (i < entries_joined.len) {
+        out[n] = entries_joined[i];
+        n = n + 1;
+        i = i + 1;
+    }
+    return n;
+}
+
+/// One export entry of any kind: the uleb name length, the name bytes, the
+/// kind byte, the uleb index -- export_entry's shape with the kind general
+/// (floor 4's fn entry writes kind 0x00; the memory export writes 0x02).
+pub fn export_entry_kind(out: []u8, at: usize, name: []const u8, kind: u8, index: u32) -> usize {
+    var n : usize = uleb(out, at, name.len as u64);
+    var i : usize = 0;
+    while (i < name.len) {
+        out[n] = name[i];
+        n = n + 1;
+        i = i + 1;
+    }
+    out[n] = kind;
+    return uleb(out, n + 1, index as u64);
+}
+
+/// The stateful export body: every fn under its name at its index, then the
+/// ONE memory at index 0 under mem_name -- k + 1 entries, the memory last.
+pub fn export_body_mem(out: []u8, names: []const u8, descs: []const u8, bodies: []const u8, mem_name: []const u8) -> usize {
+    if (!descs_ok(names, descs, bodies)) { return 0; }
+    var k : usize = desc_count(descs);
+    var n : usize = vec_prefix(out, 0, (k + 1) as u32);
+    var i : usize = 0;
+    while (i < k) {
+        var a : usize = desc_name_off(descs, i) as usize;
+        var b : usize = a + desc_name_len(descs, i) as usize;
+        n = export_entry_kind(out, n, names[a..b], EXPORT_KIND_FUNC, i as u32);
+        i = i + 1;
+    }
+    return export_entry_kind(out, n, mem_name, EXPORT_KIND_MEM, 0);
+}
+
+/// The stateful composer: compose_module's five sections with the memory
+/// section inserted after the function section, the memory exported beside
+/// the fns, and the data section framed after the code section -- section
+/// ids stay ascending (1, 3, 5, 7, 10, 11). min_pages 0 refuses (write
+/// nothing, return 0): a stateless module composes through compose_module,
+/// whose bytes this floor does not move. data_count 0 is a legal memory-only
+/// module (no data section); data_joined lives in the CALLER'S area, never
+/// the scratch, which the composer reuses per section.
+pub fn compose_module_mem(out: []u8, names: []const u8, descs: []const u8, bodies: []const u8, min_pages: u32, mem_name: []const u8, data_count: u32, data_joined: []const u8, scratch: []u8) -> usize {
+    if (!descs_ok(names, descs, bodies)) { return 0; }
+    var k : usize = desc_count(descs);
+    if ((k == 0) or (min_pages == 0)) { return 0; }
+    if (data_count == 0 and data_joined.len != 0) { return 0; }
+    var n : usize = module_preamble(out, 0);
+    var sn : usize = type_body(scratch, names, descs, bodies);
+    n = section(out, n, SEC_TYPE, scratch[0..sn]);
+    sn = func_body(scratch, names, descs, bodies);
+    n = section(out, n, SEC_FUNC, scratch[0..sn]);
+    sn = memory_body(scratch, 0, min_pages);
+    n = section(out, n, SEC_MEMORY, scratch[0..sn]);
+    sn = export_body_mem(scratch, names, descs, bodies, mem_name);
+    n = section(out, n, SEC_EXPORT, scratch[0..sn]);
+    sn = code_entries(scratch, names, descs, bodies);
+    n = code_section(out, n, k as u32, scratch[0..sn]);
+    if (data_count != 0) {
+        n = data_section(out, n, data_count, data_joined);
+    }
+    return n;
+}
+
+test mem_limits_pin_the_min_form {
+    var b : [8]u8 = undefined;
+    // one page: flags 0x00, uleb 1
+    assert mem_limits_min(b[0..8], 0, 1) == 2 and b[0] == 0x00 and b[1] == 0x01;
+    // three pages: MEM_CAP 143,692 rounds to 3
+    assert mem_limits_min(b[0..8], 0, 3) == 2 and b[1] == 0x03;
+    // 128 pages: the uleb is two bytes, 0x80 0x01
+    assert mem_limits_min(b[0..8], 0, 128) == 3 and b[1] == 0x80 and b[2] == 0x01;
+    // zero pages refuses: nothing written, offset unchanged
+    assert mem_limits_min(b[0..8], 0, 0) == 0;
+    // the memory-section body over one memory: vec 1, flags 0, min 3
+    assert memory_body(b[0..8], 0, 3) == 3 and b[0] == 0x01 and b[1] == 0x00 and b[2] == 0x03;
+    assert memory_body(b[0..8], 0, 0) == 0;
+}
+
+test pages_for_bytes_rounds_up_to_whole_pages {
+    // one byte and exactly one page: 1; one byte past the page: 2
+    assert pages_for_bytes(1) == 1;
+    assert pages_for_bytes(65536) == 1;
+    assert pages_for_bytes(65537) == 2;
+    // the layout plane's own numbers: the contract's cap and the gx card's end
+    assert pages_for_bytes(143692) == 3;
+    assert pages_for_bytes(211276) == 4;
+}
+
+test data_entry_pins_the_active_form {
+    var b : [16]u8 = undefined;
+    // offset 4, "abc": flags 00, i32.const 4 (41 04), end 0B, len 03, bytes
+    var n : usize = data_entry(b[0..16], 0, 4, "abc");
+    assert n == 8;
+    assert b[0] == 0x00 and b[1] == 0x41 and b[2] == 0x04 and b[3] == 0x0B;
+    assert b[4] == 0x03 and b[5] == 'a' and b[6] == 'b' and b[7] == 'c';
+    // a negative offset crosses signed: sleb(-8) is one byte 0x78
+    n = data_entry(b[0..16], 0, -8, "ab");
+    assert n == 7 and b[1] == 0x41 and b[2] == 0x78 and b[3] == 0x0B and b[4] == 0x02;
+    // empty bytes refuse: nothing written
+    assert data_entry(b[0..16], 0, 4, "") == 0;
+    // a 196-byte table at offset 0: uleb(196) is two bytes C4 01, 6 + 196
+    var big : [196]u8 = undefined;
+    var i : usize = 0;
+    while (i < 196) { big[i] = 0x41; i = i + 1; }
+    var big_out : [208]u8 = undefined;
+    n = data_entry(big_out[0..208], 0, 0, big[0..196]);
+    assert n == 202 and big_out[0] == 0x00 and big_out[1] == 0x41 and big_out[2] == 0x00;
+    assert big_out[3] == 0x0B and big_out[4] == 0xC4 and big_out[5] == 0x01;
+}
+
+test export_entry_kind_pins_the_memory_export {
+    var b : [16]u8 = undefined;
+    // "mem", kind memory 0x02, index 0: 03 6D 65 6D 02 00
+    var n : usize = export_entry_kind(b[0..16], 0, "mem", EXPORT_KIND_MEM, 0);
+    assert n == 6;
+    assert b[0] == 0x03 and b[1] == 'm' and b[2] == 'e' and b[3] == 'm';
+    assert b[4] == 0x02 and b[5] == 0x00;
+    // kind func 0x00 writes exactly floor 4's export_entry bytes: same shape
+    // in a separate buffer, compared byte against byte
+    var c : [8]u8 = undefined;
+    var e : [8]u8 = undefined;
+    var m : usize = export_entry_kind(c[0..8], 0, "mem", EXPORT_KIND_FUNC, 0);
+    assert m == 6 and c[4] == 0x00 and c[5] == 0x00;
+    m = export_entry(e[0..8], 0, "mem", 0);
+    assert m == 6;
+    var j : usize = 0;
+    while (j < 6) {
+        assert c[j] == e[j];
+        j = j + 1;
+    }
+}
+
+test compose_module_mem_pins_the_stateful_leaf {
+    // `pub fn answer() -> u32 { return 42; }` beside one page of memory
+    // carrying "abc" at offset 4, the memory exported as "mem" -- 61 bytes,
+    // every section boundary pinned. Section ids stay ascending:
+    // 1 type, 3 func, 5 memory, 7 export, 10 code, 11 data.
+    var names : [6]u8 = undefined;
+    var nn : usize = put_bytes(names[0..6], 0, "answer");
+    assert nn == 6;
+    var bodies : [3]u8 = undefined;
+    bodies[0] = 0x41; bodies[1] = 0x2A; bodies[2] = 0x0B;
+    var d : [24]u8 = undefined;
+    var w : usize = desc_put(d[0..24], 0, 0, 6, 0, VT_I32, 0, 3);
+    assert w == 24;
+    // the data entry lives in its OWN area, never the compose scratch
+    var dj : [16]u8 = undefined;
+    var djl : usize = data_entry(dj[0..16], 0, 4, "abc");
+    assert djl == 8;
+    var out : [80]u8 = undefined;
+    var scratch : [64]u8 = undefined;
+    const n : usize = compose_module_mem(out[0..80], names[0..6], d[0..24], bodies[0..3], 1, "mem", 1, dj[0..djl], scratch[0..64]);
+    assert n == 61;
+    //BISECT-MARK
+    // the six section ids at their boundaries
+assert out[8] == SEC_TYPE and out[15] == SEC_FUNC and out[19] == SEC_MEMORY;
+assert out[24] == SEC_EXPORT and out[42] == SEC_CODE and out[50] == SEC_DATA;
+    // the memory body: vec 1, flags 0x00, min 1 page
+assert out[21] == 0x01 and out[22] == 0x00 and out[23] == 0x01;
+    // the export body: TWO entries -- answer (kind func, index 0) then mem
+assert out[26] == 0x02;
+assert out[27] == 0x06 and out[28] == 'a' and out[34] == EXPORT_KIND_FUNC and out[35] == 0x00;
+assert out[36] == 0x03 and out[37] == 'm' and out[38] == 'e' and out[39] == 'm';
+assert out[40] == EXPORT_KIND_MEM and out[41] == 0x00;
+    // the code entry: size 4, locals 0, i32.const 42, end
+assert out[44] == 0x01 and out[45] == 0x04 and out[46] == 0x00;
+assert out[47] == 0x41 and out[48] == 0x2A and out[49] == 0x0B;
+    // the data entry: vec 1, flags 00, i32.const 4, end, len 3, "abc"
+assert out[52] == 0x01 and out[53] == 0x00 and out[54] == 0x41 and out[55] == 0x04;
+assert out[56] == 0x0B and out[57] == 0x03 and out[58] == 'a' and out[59] == 'b' and out[60] == 'c';
+    // THE A/B/A, IN THE SAME TEST: the stateless composer over the SAME
+    // descriptor set is the 39-byte answer module -- the memory floor did
+    // not move one byte of the stateless path. The stateless export
+    // section lands at 19 (no memory section between func and export);
+    // the stateful one at 24, five bytes later, exactly the memory
+    // section's width.
+    var out2 : [48]u8 = undefined;
+    const n2 : usize = compose_module(out2[0..48], names[0..6], d[0..24], bodies[0..3], scratch[0..64]);
+    assert n2 == 39 and out2[8] == SEC_TYPE and out2[15] == SEC_FUNC;
+    assert out2[19] == SEC_EXPORT;
+}
+
+test compose_module_mem_fails_closed {
+    var names : [6]u8 = undefined;
+    put_bytes(names[0..6], 0, "answer");
+    var bodies : [3]u8 = undefined;
+    bodies[0] = 0x41; bodies[1] = 0x2A; bodies[2] = 0x0B;
+    var d : [24]u8 = undefined;
+    desc_put(d[0..24], 0, 0, 6, 0, VT_I32, 0, 3);
+    var dj : [16]u8 = undefined;
+    var djl : usize = data_entry(dj[0..16], 0, 4, "abc");
+    var out : [80]u8 = undefined;
+    var scratch : [64]u8 = undefined;
+    // zero pages: the stateless module owns that path
+    assert compose_module_mem(out[0..80], names[0..6], d[0..24], bodies[0..3], 0, "mem", 1, dj[0..djl], scratch[0..64]) == 0;
+    // off-law descriptors: a name run past the names blob
+    var bad : [24]u8 = undefined;
+    desc_put(bad[0..24], 0, 0, 7, 0, VT_I32, 0, 3);
+    assert compose_module_mem(out[0..80], names[0..6], bad[0..24], bodies[0..3], 1, "mem", 1, dj[0..djl], scratch[0..64]) == 0;
+    // data bytes with no data count
+    assert compose_module_mem(out[0..80], names[0..6], d[0..24], bodies[0..3], 1, "mem", 0, dj[0..djl], scratch[0..64]) == 0;
+    // data_count 0 with NO bytes is the legal memory-only module: 50 bytes,
+    // six sections become five, the last is the code section
+    const n : usize = compose_module_mem(out[0..80], names[0..6], d[0..24], bodies[0..3], 1, "mem", 0, dj[0..0], scratch[0..64]);
+    assert n == 50 and out[42] == SEC_CODE and out[49] == 0x0B;
+}
