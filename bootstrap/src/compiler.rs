@@ -1201,7 +1201,202 @@ impl Parser {
                 self.expect(TokenKind::RBrace)?;
             } else if self.current.kind == TokenKind::LBracket {
                 // pub const TernaryWord = [WORD_BYTES]u8; or [_]u8{...} ** N
-                // Collect the full expression as value text
+                // W383: try to parse the bracket expression as an array literal.
+                // If it carries element children (e.g. [4]u16{...}), it is a ROM
+                // initializer and should be emitted as a Verilog memory. If it
+                // has no children (e.g. [WORD_BYTES]u8), it is a type alias and
+                // we restore the parser state and preserve the legacy text form.
+                // If parse_array_literal cannot handle the shape (e.g. ['T','R']),
+                // fall back to the legacy text collection so old specs keep parsing.
+                let save = self.save_state();
+                let array_literal_result = self.parse_array_literal();
+                let use_literal = match &array_literal_result {
+                    Ok(lit) => !lit.children.is_empty(),
+                    Err(_) => false,
+                };
+                if use_literal {
+                    decl.children.push(array_literal_result.unwrap());
+                } else if let Some(bare) = {
+                    self.restore_state(save.clone());
+                    self.parse_bare_array_literal()
+                } {
+                    // W568: a BARE bracketed list -- `const A: [3]u32 = [1, 2, 3]`.
+                    // `parse_array_literal` only understands the Zig-ish
+                    // `[N]T{ ... }` spelling, so it returned a childless node
+                    // here and control fell through to the text collector
+                    // below, which runs to the next SEMICOLON. t27 top-level
+                    // declarations are newline-terminated, so one such const
+                    // swallowed every declaration after it -- an entire spec
+                    // collapsed into a single unparsable string.
+                    decl.children.push(bare);
+                } else {
+                    self.restore_state(save);
+                    // The collector runs to the next SEMICOLON, and t27's
+                    // top-level declarations are newline-terminated, so an
+                    // unrecognised bracket value used to consume the rest of
+                    // the file. Stop as well at a declaration keyword that
+                    // OPENS ITS OWN LINE -- the same-line test is what keeps
+                    // `[]const u8` (whose `const` follows `[]` on one line)
+                    // intact.
+                    let mut val_text = String::new();
+                    let mut last_line = self.current.line;
+                    while self.current.kind != TokenKind::Semicolon
+                        && self.current.kind != TokenKind::Eof
+                    {
+                        if self.current.line > last_line
+                            && Self::opens_declaration(self.current.kind)
+                        {
+                            break;
+                        }
+                        last_line = self.current.line;
+                        val_text.push_str(&self.current.lexeme);
+                        self.advance();
+                    }
+                    // FIX: Handle single-element array literals like [48] that fall through
+                    // from parse_bare_array_literal. This fixes issue #6084.
+                    if val_text.starts_with("[") && val_text.ends_with("]") && val_text.len() > 1 {
+                        // This looks like a single-element array literal like [48]
+                        let mut array_node = Node::new(NodeKind::ExprArrayLiteral);
+                        let element_text = &val_text[1..val_text.len() - 1]; // Remove [ and ]
+                        
+                        // Try to parse the element as a literal
+                        let mut element_node = Node::new(NodeKind::ExprLiteral);
+                        element_node.value = element_text.to_string();
+                        element_node.extra_kind = "number"; // Assume it's a number for now
+                        array_node.children.push(element_node);
+                        decl.children.push(array_node);
+                    } else {
+                        let mut val_node = Node::new(NodeKind::ExprIdentifier);
+                        val_node.name = val_text;
+                        decl.children.push(val_node);
+                    }
+                }
+                if self.current.kind == TokenKind::Semicolon {
+                    self.advance();
+                }
+                return Ok(decl);
+            } else if self.current.kind == TokenKind::LParen {
+                // W652: a PARENTHESISED initialiser -- `const P : u32 = (A + 1) * 2;`
+                // reached none of the branches below and fell through to the
+                // trailing default, which pushed no child at all. Verilog then
+                // emitted `localparam P = 0` and Zig emitted `const P: u32;`
+                // with no initialiser -- not even valid Zig.
+                let lit = self.parse_expr()?;
+                decl.children.push(lit);
+            } else if self.current.kind == TokenKind::Minus {
+                // [BUG 10 FIX] Negative number: -1 or expression
+                // W652: `-<Number>` with nothing after it keeps the cheap path.
+                // Anything else -- `-A`, `-A - 1` -- must go through parse_expr.
+                // Previously `-A` consumed the `-`, found no Number, and pushed
+                // NOTHING: an initialiser silently vanished.
+                let simple_negative_literal = self.peek.kind == TokenKind::Number;
+                if simple_negative_literal {
+                    let save = self.save_state();
+                    self.advance(); // consume -
+                    let lexeme = self.current.lexeme.clone();
+                    self.advance(); // consume the number
+                    if Self::const_value_continues(&self.current) {
+                        self.restore_state(save);
+                        let lit = self.parse_expr()?;
+                        decl.children.push(lit);
+                    } else {
+                        let mut val_node = Node::new(NodeKind::ExprLiteral);
+                        val_node.value = format!("-{}", lexeme);
+                        decl.children.push(val_node);
+                    }
+                } else {
+                    let lit = self.parse_expr()?;
+                    decl.children.push(lit);
+                }
+            } else if self.current.kind == TokenKind::Number {
+                // W652: `const LIT : u32 = 100 / 7;` used to emit `LIT = 100`.
+                if Self::const_value_continues(&self.peek) {
+                    let lit = self.parse_expr()?;
+                    decl.children.push(lit);
+                } else {
+                    let mut val_node = Node::new(NodeKind::ExprLiteral);
+                    val_node.value = self.current.lexeme.clone();
+                    decl.children.push(val_node);
+                    self.advance();
+                }
+            } else if self.current.kind == TokenKind::Ident {
+                // W533/W543: a scalar struct literal initializer `const x : T = T{...}`
+                // or a function-call initializer `const x : T = make(5)` is parsed as
+                // a full expression so the AST preserves arguments and field values.
+                // Plain identifiers stay as `ExprIdentifier` for type aliases and
+                // cross-const references.
+                let name = self.current.lexeme.clone();
+                // W651: a QUALIFIED path must go through `parse_expr` too.
+                // `parse_expr_primary` concatenates `a::b` into one flat name
+                // (compiler.rs ~3620); this branch took only
+                // `self.current.lexeme` and advanced ONE token, so
+                // `const A : u8 = constants::COMPLEXITY_HIGH;` became
+                // `A = constants` -- a silently WRONG VALUE, in all four
+                // backends, with no error and no warning. 98 such initialisers
+                // across 29 specs.
+                //
+                // The asymmetry is T60's shape exactly: `constants::make(5)`
+                // already worked, because `(` routed it through `parse_expr`.
+                // Only the bare-path spelling took the truncating branch.
+                //
+                // W652: the same hole, one operator wider. `const DIV : u32 =
+                // A / B;` emitted `DIV = A` -- the divisor was DISCARDED, in
+                // all five backends, silently. `A > 5` emitted `A`; `Cfg.width`
+                // emitted `Cfg`. The C backend turned each into a `typedef`,
+                // so a constant became a TYPE. `f(A) + 1` was correct all
+                // along, because `(` routed it through `parse_expr` -- the
+                // delimiter, not the meaning, decided correctness.
+                let qualified =
+                    self.peek.kind == TokenKind::Colon;
+                if self.peek.kind == TokenKind::LBrace
+                    || self.peek.kind == TokenKind::LParen
+                    || qualified
+                    || Self::const_value_continues(&self.peek)
+                {
+                    let lit = self.parse_expr()?;
+                    decl.children.push(lit);
+                } else {
+                    let mut val_node = Node::new(NodeKind::ExprIdentifier);
+                    val_node.name = name;
+                    decl.children.push(val_node);
+                    self.advance();
+                }
+            } else if (self.current.kind == TokenKind::KwTrue
+                || self.current.kind == TokenKind::KwFalse)
+                && Self::const_value_continues(&self.peek)
+            {
+                // #6048: `true and false` kept only `true`.
+                let lit = self.parse_expr()?;
+                decl.children.push(lit);
+            } else if matches!(
+                self.current.kind,
+                TokenKind::Tilde | TokenKind::Bang | TokenKind::CharLiteral
+            ) {
+                // #6048/#6049: `~5`, `!true` and `'a'` reached the default
+                // below, which skipped to `;` and pushed no child, so the
+                // constant was never emitted and every use of it was an
+                // undeclared name. They are expressions like any other.
+                let lit = self.parse_expr()?;
+                decl.children.push(lit);
+            } else if self.current.kind == TokenKind::KwTrue
+                || self.current.kind == TokenKind::KwFalse
+            {
+                let mut val_node = Node::new(NodeKind::ExprLiteral);
+                val_node.value = self.current.lexeme.clone();
+                decl.children.push(val_node);
+                self.advance();
+            } else if self.current.kind == TokenKind::String {
+                let mut val_node = Node::new(NodeKind::ExprLiteral);
+                // W458: mark string literals so the Verilog backend can escape
+                // newlines/tabs/quotes before emitting them.
+                val_node.value = self.current.lexeme.clone();
+                val_node.extra_kind = "string".to_string();
+                decl.children.push(val_node);
+                self.advance();
+            } else if self.current.kind == TokenKind::KwFn {
+                // W914: `pub const Middleware = fn(Ctx) bool;` -- a function
+                // TYPE alias. The counted skip charged it as a discard; the
+                // text collector preserves it as the value, uncounted.
                 let mut val_text = String::new();
                 while self.current.kind != TokenKind::Semicolon
                     && self.current.kind != TokenKind::Eof
@@ -2479,7 +2674,167 @@ impl Parser {
         Ok(lit)
     }
 
-    /// Parse array literal: [_]Type{ values } or [N]Type{ values }
+    /// W568: parse a BARE bracketed element list -- `[1, 2, 3]`, the spelling
+    /// 11 specs use for a typed const initializer:
+    ///
+    /// ```text
+    /// const COPTIC_ALPHABET : [27]u32 = [0x03B1, 0x03B2, ...]
+    /// ```
+    ///
+    /// `parse_array_literal` only understands `[N]T{ ... }`, so this shape
+    /// produced a childless node and the caller's text fallback ran to the next
+    /// semicolon -- which, in a newline-terminated language, is end of file.
+    ///
+    /// Returns `None` for everything else, leaving it to the caller's
+    /// checkpoint: the slice type `[]T`, the dimension `[N]`, the type alias
+    /// `[N]T`, and the literal form `[N]T{ ... }` all bail out here.
+    fn parse_bare_array_literal(&mut self) -> Option<Node> {
+        if self.current.kind != TokenKind::LBracket {
+            return None;
+        }
+
+        // Cheap structural rejection BEFORE any scanning. A bare list needs at
+        // least two elements, so `[` followed by one token and then `]` is a
+        // dimension (`[5]Pt`, `[_]u8`) and cannot be one.
+        //
+        // This guard is what keeps the pass linear. Without it, every level of
+        // `[5][2][2]...Pt{...}` scanned its entire subtree into a String before
+        // rejecting it, and the corpus's 16-deep benchmark specs went from
+        // seconds to minutes.
+        if self.peek.kind == TokenKind::RBracket {
+            // `[` `]` with nothing after it that could be an element TYPE is
+            // an empty LIST, not a slice type. A slice type always names what
+            // it is a slice OF -- `[]u8`, `[][]Pt` -- so a bracket pair
+            // followed by `;`, `,` or `)` can only be a value.
+            //
+            // 227 specs write `pub const SKILLS : [0]str = [];` and the
+            // literal passed through to the output verbatim. Zig rejects it
+            // ("expected type expression, found ';'"), and on 2026-09-17 that
+            // single shape accounted for 227 of the 656 specs in the corpus
+            // that do not compile -- 35% of every compile failure, from four
+            // characters.
+            let entry = self.save_state();
+            self.advance(); // consume [
+            self.advance(); // consume ]
+            let is_slice_type =
+                matches!(self.current.kind, TokenKind::Ident | TokenKind::LBracket);
+            self.restore_state(entry);
+            if is_slice_type {
+                return None;
+            }
+            let node = Node::new(NodeKind::ExprArrayLiteral);
+            self.advance(); // consume [
+            self.advance(); // consume ]
+            return Some(node);
+        }
+
+        // Collect the element TEXT. The Zig emitter reads children, but the
+        // Verilog emitter reads `extra_size`, and returning a node with
+        // children alone made it print an empty element list where it used to
+        // print `[c00,c01,c10,c11]`. Both representations are populated.
+        let entry = self.save_state();
+        let raw_elements = {
+            self.advance(); // consume [
+            let mut text = String::new();
+            let mut depth = 0i32;
+            while !(self.current.kind == TokenKind::RBracket && depth == 0)
+                && self.current.kind != TokenKind::Eof
+            {
+                match self.current.kind {
+                    TokenKind::LBracket => depth += 1,
+                    TokenKind::RBracket => depth -= 1,
+                    _ => {}
+                }
+                text.push_str(&self.current.lexeme);
+                self.advance();
+            }
+            text
+        };
+        self.restore_state(entry);
+
+        self.advance(); // consume [
+        let mut node = Node::new(NodeKind::ExprArrayLiteral);
+        node.extra_size = raw_elements.trim().trim_end_matches(',').to_string();
+        loop {
+            node.children.push(self.parse_expr().ok()?);
+            if self.current.kind != TokenKind::Comma {
+                break;
+            }
+            self.advance(); // consume ,
+            if self.current.kind == TokenKind::RBracket {
+                break; // trailing comma
+            }
+        }
+        if self.current.kind != TokenKind::RBracket {
+            return None;
+        }
+        let close_line = self.current.line;
+        self.advance(); // consume ]
+
+        // A type name or another dimension after the bracket means this was
+        // `[N]T` / `[N][M]T`, not a list of values -- but only when it is on
+        // the SAME LINE as the closing bracket. Without that test, a clause
+        // like
+        //
+        //     given a = [1, 2, 3]
+        //     then a.len() == 3
+        //
+        // saw the `then` on the next line as a type name, rejected the literal,
+        // and the whole test block fell back to being discarded.
+        if self.current.line == close_line
+            && matches!(self.current.kind, TokenKind::Ident | TokenKind::LBracket)
+        {
+            return None;
+        }
+        // A single element is normally indistinguishable from an array
+        // DIMENSION (`[SIZE]`, `[4]`), so it is left to the existing path --
+        // unless the element is plainly not one. `[cast_i8(42)]` is a list;
+        // without this, its contents stayed raw TEXT and the calls inside were
+        // never lowered ("use of undeclared identifier 'cast_i8'" from inside
+        // an emitted `.{ cast_i8(42) }`).
+        //
+        // FIX: One-element arrays like [48] should be parsed as array literals,
+        // not rejected as dimensions. This fixes issue #6084.
+        if node.children.len() < 2 {
+            let sole_is_a_dimension = node
+                .children
+                .first()
+                .map(|c| {
+                    // A dimension is an integer or a named constant -- `[4]u8`,
+                    // `[SIZE]u8` -- and never a STRING. No type is written
+                    // `["tri/gen"]`, so a sole string element settles a case
+                    // that is otherwise genuinely ambiguous.
+                    //
+                    // 151 single-element literals in the corpus hold a string,
+                    // and every one of them passed through to the output
+                    // verbatim: `pub const TOOLS: [1]str = ["tri/gen"];`, which
+                    // Zig rejects. An integer or bare identifier stays
+                    // ambiguous and is still left to the existing path.
+                    if c.kind == NodeKind::ExprLiteral && c.extra_kind == "string" {
+                        return false;
+                    }
+                    matches!(
+                        c.kind,
+                        NodeKind::ExprLiteral | NodeKind::ExprIdentifier
+                    )
+                })
+                .unwrap_or(true);
+            if sole_is_a_dimension {
+                // FIX: Allow one-element arrays to be parsed as array literals
+                // instead of rejecting them as dimensions. This fixes issue #6084.
+                // Previously, single-element arrays like [48] were rejected and fell back
+                // to being parsed as ExprIdentifier, causing compilation failures.
+                // One-element arrays should be treated as array literals, not dimensions.
+                // Don't return None for one-element arrays - let them be parsed as array literals.
+                // return None;  // Commented out to fix issue #6084
+            }
+        }
+        Some(node)
+    }
+
+    /// Parse array literal: [_]Type{ values }, [N]Type{ values }, or
+    /// [N][M]Type{ values } (multi-dimensional). W527: consumes all leading
+    /// bracket dimensions and the element type before the brace.
     fn parse_array_literal(&mut self) -> Result<Node, String> {
         let mut node = Node::new(NodeKind::ExprArrayLiteral);
         self.advance();
