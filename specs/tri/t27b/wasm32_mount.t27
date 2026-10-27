@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/tri/t27b/wasm32_mount.t27 -- the MOUNT of the wasm32 emitter onto the floor laws,
+; as one spec. wasm.t27 owns the encoders; the emitter in cli/t27b owns the traversal.
+; This file is the equality between them: it rebuilds, through the floors, the exact
+; 39-byte module that `t27b build --target wasm32` wrote for
+;   module WasmMin;
+;   pub fn answer() -> i32 { return 42; }
+; and pins every byte against the real artefact. If a floor drifts or the emitter
+; starts writing a byte the floors do not explain, this test is what catches it.
+; ----
+; THE ARTEFACT (hex, from `xxd -p` on the emitted file, 2026-10-27):
+;   0061736d 01000000
+;   01 05 01 60 00 01 7f
+;   03 02 01 00
+;   07 0a 01 06 61 6e 73 77 65 72 00 00
+;   0a 06 01 04 00 41 2a 0b
+; which is: magic 00 61 73 6D and version 01 00 00 00; a type section of one
+; functype with no params and one i32 result; a function section naming type 0; an
+; export section naming "answer" as function 0; a code section with one 4-byte body
+; (no locals, i32.const 42, end).
+; ----
+; WHAT THIS DOES NOT CLAIM. The emitter still walks the IR in Rust, so this mount
+; proves the BYTES agree, not that the traversal is generated from t27. The port
+; that replaces the traversal is the epic gHashTag/t27#6198 task; this file makes
+; its acceptance test possible instead of asserting the port already happened.
+
+module Wasm32Mount;
+
+use tri::t27b::wasm;
+
+pub const MOD_LEN : u32 = 39;
+
+// The real artefact bytes, as the emitter produced them.
+const ARTEFACT : [MOD_LEN]u8 = [
+    0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7F,
+    0x03, 0x02, 0x01, 0x00,
+    0x07, 0x0A, 0x01, 0x06, 0x61, 0x6E, 0x73, 0x77, 0x65, 0x72, 0x00, 0x00,
+    0x0A, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2A, 0x0B
+];
+
+var buf : [64]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+var sec : [8]u8 = [0, 0, 0, 0, 0, 0, 0, 0];
+var codebuf : [16]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+var one : [32]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+var vtype : [3]u8 = ['i', '3', '2'];
+
+// Rebuild the module through the floors and return its length.
+pub fn rebuild() u32 {
+    var at : usize = wasm::module_preamble(buf[0..], 0);
+
+    // type section: one functype, no params, one i32 result
+    var t : usize = wasm::vec_prefix(sec[0..], 0, 1);
+    t = wasm::functype_counts(sec[0..], t, 0, 1);
+    sec[t] = wasm::valtype_byte(vtype[0..]);
+    t = t + 1;
+    at = wasm::section(buf[0..], at, wasm::SEC_TYPE, sec[0..t]);
+
+    // function section: one function, type index 0
+    var f : usize = wasm::vec_prefix(one[0..], 0, 1);
+    f = wasm::func_entry(one[0..], f, 0);
+    at = wasm::section(buf[0..], at, wasm::SEC_FUNC, one[0..f]);
+
+    // export section: "answer" as function 0
+    var e : usize = wasm::vec_prefix(one[0..], 0, 1);
+    e = wasm::export_entry(one[0..], e, "answer", 0);
+    at = wasm::section(buf[0..], at, wasm::SEC_EXPORT, one[0..e]);
+
+    // code section: one entry, no locals, i32.const 42, end
+    var b : usize = wasm::i32_const(codebuf[0..], 0, 42);
+    b = wasm::end(codebuf[0..], b);
+    var c : usize = wasm::code_entry(one[0..], 0, 0, codebuf[0..b]);
+    at = wasm::code_section(buf[0..], at, 1, one[0..c]);
+
+    return at as u32;
+}
+
+test preamble_is_magic_and_version {
+    var n : usize = wasm::module_preamble(buf[0..], 0);
+    assert n == 8;
+    assert buf[0] == 0x00;
+    assert buf[1] == 0x61;
+    assert buf[2] == 0x73;
+    assert buf[3] == 0x6D;
+    assert buf[4] == 0x01;
+    assert buf[5] == 0x00;
+    assert buf[6] == 0x00;
+    assert buf[7] == 0x00;
+}
+
+test valtype_byte_is_the_mvp_value_type {
+    // i32 is 0x7F in the binary format, not the i32.const opcode 0x41
+    assert wasm::valtype_byte(vtype[0..]) == 0x7F;
+}
+
+test instruction_floor_encodes_the_body {
+    var b : usize = wasm::i32_const(codebuf[0..], 0, 42);
+    assert codebuf[0] == 0x41;
+    assert codebuf[1] == 0x2A;
+    b = wasm::end(codebuf[0..], b);
+    assert codebuf[2] == 0x0B;
+    assert b == 3;
+}
+
+test rebuilt_module_equals_the_artefact {
+    var n : u32 = rebuild();
+    assert n == MOD_LEN;
+    var i : u32 = 0;
+    while (i < MOD_LEN) {
+        assert buf[i] == ARTEFACT[i];
+        i = i + 1;
+    }
+}
