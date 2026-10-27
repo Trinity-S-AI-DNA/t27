@@ -62,6 +62,19 @@ pub const OP_I32_LOAD16_S : u8 = 0x2E;
 pub const OP_I32_STORE : u8 = 0x36;
 pub const OP_I32_STORE8 : u8 = 0x3A;
 pub const OP_I32_STORE16 : u8 = 0x3B;
+pub const OP_I64_LOAD : u8 = 0x29;
+pub const OP_I64_LOAD8_U : u8 = 0x30;
+pub const OP_I64_LOAD8_S : u8 = 0x31;
+pub const OP_I64_LOAD16_U : u8 = 0x32;
+pub const OP_I64_LOAD16_S : u8 = 0x33;
+pub const OP_I64_LOAD32_U : u8 = 0x34;
+pub const OP_I64_LOAD32_S : u8 = 0x35;
+pub const OP_I64_CONST : u8 = 0x42;
+pub const OP_I64_STORE : u8 = 0x37;
+pub const OP_I64_STORE8 : u8 = 0x3C;
+pub const OP_I64_STORE16 : u8 = 0x3D;
+pub const OP_I64_STORE32 : u8 = 0x3E;
+pub const OP_I32_WRAP_I64 : u8 = 0xA7;
 pub const OP_I32_ADD : u8 = 0x6A;
 pub const OP_I32_SUB : u8 = 0x6B;
 
@@ -93,7 +106,8 @@ pub const ID_STORE8_MASK : u32 = 6;
 pub const ID_LOAD16_LE : u32 = 7;
 pub const ID_OFFSET_LOAD : u32 = 8;
 pub const ID_FILL16 : u32 = 9;
-pub const PROGS : u32 = 10;
+pub const ID_I64_ROUNDTRIP : u32 = 10;
+pub const PROGS : u32 = 11;
 
 pub const STACK_MAX : u32 = 32;
 pub const LOCALS_MAX : u32 = 8;
@@ -117,6 +131,9 @@ pub var code : [CODE_MAX]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 pub var label_kind : [LABEL_MAX]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 pub var label_pc : [LABEL_MAX]u32 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 pub var label_height : [LABEL_MAX]u32 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+pub var stack64 : [STACK_MAX]u64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+pub var sp64 : u32 = 0;
 pub var mem : [MEM_MAX]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                              0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
                              0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -332,6 +349,85 @@ pub fn do_br(depth : u32) u8 {
 // Linear memory access: effective address = immediate offset + the operand on
 // the stack. Little-endian, as the WebAssembly memory model defines it. A byte
 // outside [0, mem_n) stops the run with ERR_MEM instead of reading garbage.
+pub fn push64(v : u64) u32 {
+    if (sp64 >= STACK_MAX) {
+        err = ERR_STACK;
+        return 0;
+    }
+    stack64[sp64] = v;
+    sp64 = sp64 + 1;
+    return 0;
+}
+
+pub fn pop64() u64 {
+    if (sp64 == 0) {
+        err = ERR_STACK;
+        return 0;
+    }
+    sp64 = sp64 - 1;
+    return stack64[sp64];
+}
+
+// Signed LEB128 for i64.const.
+pub fn read_sleb64() u64 {
+    var result : u64 = 0;
+    var shift : u32 = 0;
+    var byte : u8 = 0;
+    var n : u32 = 0;
+    while (n < 10) {
+        if (pc >= code_len) {
+            err = ERR_PROG;
+            return 0;
+        }
+        byte = code[pc];
+        pc = pc + 1;
+        result = result | (((byte & 0x7F) as u64) << shift);
+        shift = shift + 7;
+        if ((byte & 0x80) == 0) {
+            if (shift < 64 && (byte & 0x40) != 0) {
+                result = result | (~0 as u64) << shift;
+            }
+            return result;
+        }
+        n = n + 1;
+    }
+    err = ERR_PROG;
+    return 0;
+}
+
+// Read up to 8 bytes little-endian, zero-extended to 64 bits.
+pub fn mem_read64(addr : u32, off : u32, width : u32) u64 {
+    var v : u64 = 0;
+    var i : u32 = 0;
+    while (i < width) {
+        v = v | ((mem_byte(addr, off + i) as u64) << (8 * i));
+        i = i + 1;
+    }
+    return v;
+}
+
+pub fn mem_write64(addr : u32, off : u32, v : u64, width : u32) u8 {
+    var i : u32 = 0;
+    while (i < width) {
+        mem_put(addr, off + i, ((v >> (8 * i)) & 0xFF) as u8);
+        i = i + 1;
+    }
+    return 1;
+}
+
+// Sign-extend a loaded value of `width` bytes to the full i64 pattern.
+pub fn sign_extend64(v : u64, width : u32) u64 {
+    if (width == 8) {
+        return v;
+    }
+    var bits : u32 = 8 * width;
+    var top : u64 = 1 << (bits - 1);
+    if ((v & top) == 0) {
+        return v;
+    }
+    return v | (~0 as u64) << bits;
+}
+
 pub fn mem_byte(addr : u32, off : u32) u8 {
     var ea : u64 = (addr as u64) + (off as u64);
     if (ea >= (mem_n as u64)) {
@@ -395,6 +491,7 @@ pub fn program_len(prog : u32) u32 {
     if (prog == ID_LOAD16_LE) { return 14; }
     if (prog == ID_OFFSET_LOAD) { return 13; }
     if (prog == ID_FILL16) { return 37; }
+    if (prog == ID_I64_ROUNDTRIP) { return 22; }
     return 0;
 }
 
@@ -420,6 +517,7 @@ pub fn load(prog : u32, a : u32, b : u32) u8 {
     sp = 0;
     pc = 0;
     label_n = 0;
+    sp64 = 0;
     fill_at = 0;
     code_len = program_len(prog);
     if (code_len == 0) {
@@ -551,6 +649,15 @@ pub fn load(prog : u32, a : u32, b : u32) u8 {
         put(OP_END);
         put(OP_END);
         put(OP_LOCAL_GET); put(2);
+        put(OP_END);
+    }
+    if (prog == ID_I64_ROUNDTRIP) {
+        put(OP_I32_CONST); put(0);
+        put(OP_I64_CONST); put(0x88); put(0xEF); put(0x99); put(0xAB); put(0xC5); put(0xE8); put(0x8C); put(0x91); put(0x11);
+        put(OP_I64_STORE); put(0); put(0);
+        put(OP_I32_CONST); put(0);
+        put(OP_I64_LOAD); put(0); put(0);
+        put(OP_I32_WRAP_I64);
         put(OP_END);
     }
     if (fill_at != code_len) {
@@ -744,6 +851,96 @@ pub fn exec() u32 {
             cond = pop();
             x = pop();
             mem_write(x, y, cond, 2);
+            matched = 1;
+        }
+        if (op == OP_I64_CONST) {
+            push64(read_sleb64());
+            matched = 1;
+        }
+        if (op == OP_I32_WRAP_I64) {
+            var v64 : u64 = pop64();
+            push(wrap32(v64));
+            matched = 1;
+        }
+        if (op == OP_I64_LOAD) {
+            idx = read_sleb();
+            y = read_sleb();
+            x = pop();
+            push64(mem_read64(x, y, 8));
+            matched = 1;
+        }
+        if (op == OP_I64_LOAD8_U) {
+            idx = read_sleb();
+            y = read_sleb();
+            x = pop();
+            push64(mem_read64(x, y, 1));
+            matched = 1;
+        }
+        if (op == OP_I64_LOAD8_S) {
+            idx = read_sleb();
+            y = read_sleb();
+            x = pop();
+            push64(sign_extend64(mem_read64(x, y, 1), 1));
+            matched = 1;
+        }
+        if (op == OP_I64_LOAD16_U) {
+            idx = read_sleb();
+            y = read_sleb();
+            x = pop();
+            push64(mem_read64(x, y, 2));
+            matched = 1;
+        }
+        if (op == OP_I64_LOAD16_S) {
+            idx = read_sleb();
+            y = read_sleb();
+            x = pop();
+            push64(sign_extend64(mem_read64(x, y, 2), 2));
+            matched = 1;
+        }
+        if (op == OP_I64_LOAD32_U) {
+            idx = read_sleb();
+            y = read_sleb();
+            x = pop();
+            push64(mem_read64(x, y, 4));
+            matched = 1;
+        }
+        if (op == OP_I64_LOAD32_S) {
+            idx = read_sleb();
+            y = read_sleb();
+            x = pop();
+            push64(sign_extend64(mem_read64(x, y, 4), 4));
+            matched = 1;
+        }
+        if (op == OP_I64_STORE) {
+            idx = read_sleb();
+            y = read_sleb();
+            var val : u64 = pop64();
+            x = pop();
+            mem_write64(x, y, val, 8);
+            matched = 1;
+        }
+        if (op == OP_I64_STORE8) {
+            idx = read_sleb();
+            y = read_sleb();
+            var val8 : u64 = pop64();
+            x = pop();
+            mem_write64(x, y, val8, 1);
+            matched = 1;
+        }
+        if (op == OP_I64_STORE16) {
+            idx = read_sleb();
+            y = read_sleb();
+            var val16 : u64 = pop64();
+            x = pop();
+            mem_write64(x, y, val16, 2);
+            matched = 1;
+        }
+        if (op == OP_I64_STORE32) {
+            idx = read_sleb();
+            y = read_sleb();
+            var val32 : u64 = pop64();
+            x = pop();
+            mem_write64(x, y, val32, 4);
             matched = 1;
         }
         if (matched == 0) {
@@ -943,4 +1140,35 @@ test fill16_writes_a_row_through_a_loop {
         i = i + 1;
     }
     assert mem_at(16) == 0;
+}
+
+test i64_roundtrip_then_wrap {
+    // i64.const 0x1122334455667788, store 8 bytes, load, i32.wrap_i64: the
+    // wrapped value is the low 32 bits, 0x55667788.
+    assert run_prog(ID_I64_ROUNDTRIP, 0, 0) == 0x55667788;
+    assert last_err() == ERR_NONE;
+    // the store really wrote little-endian bytes into memory
+    assert mem_at(0) == 0x88;
+    assert mem_at(1) == 0x77;
+    assert mem_at(7) == 0x11;
+}
+
+test i64_narrow_loads_and_sign_extension {
+    assert sign_extend64(0x80, 1) == 0xFFFFFFFFFFFFFF80;
+    assert sign_extend64(0x7F, 1) == 0x7F;
+    assert sign_extend64(0x8000, 2) == 0xFFFFFFFFFFFF8000;
+    assert sign_extend64(0x1234, 2) == 0x1234;
+    assert sign_extend64(0x80000000, 4) == 0xFFFFFFFF80000000;
+    assert sign_extend64(0x12345678, 4) == 0x12345678;
+    assert sign_extend64(0x1234567890ABCDEF, 8) == 0x1234567890ABCDEF;
+}
+
+test i64_memory_is_little_endian {
+    // write 0x0102030405060708 and read every byte back through mem_at
+    var v : u64 = 0x0102030405060708;
+    assert mem_write64(64, 0, v, 8) == 1;
+    assert mem_at(64) == 0x08;
+    assert mem_at(65) == 0x07;
+    assert mem_at(71) == 0x01;
+    assert mem_read64(64, 0, 8) == v;
 }
