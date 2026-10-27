@@ -6254,3 +6254,13 @@ Sources:
   limit. Let the gates decide.
 - Do not silently drop wide operands from `$display` messages. The current code
   still prints the local identifier, preserving debuggability.
+
+## 2026-10-27: FAILOVER-402 real-pipeline verification
+With scripts/tri repaired (commit 6fee0beca) the ticket's previously simulated
+test claims were re-run through the real toolchain and confirmed:
+- tri typecheck: both specs 0 errors
+- t27b test specs/t27os/keys.t27      -> 113 passed, 0 failed
+- t27b test specs/t27os/pty_logic.t27 -> 58 passed, 0 failed
+Also repaired in the same session (commit da1a336fcc): base32/base64/builder
+specs had unterminated string literals and reed_solomon an unknown-type param;
+all five extended-crypto specs now typecheck clean.
