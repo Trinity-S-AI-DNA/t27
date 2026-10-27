@@ -209,6 +209,34 @@ printed within a second. That is the heartbeat primitive.
 - A spec that runs in 0.0 s did not run. Every number above has its command
   printed beside it, and so should yours.
 
+## Download
+
+The complete measured package - specs, blog, all four infographics, and the four-language
+benchmark sources - as one verifiable archive:
+
+**Release:** `backend-shootout-v1.0.0` (19,709 bytes, 19 files)
+**SHA-256:** `285e4043f63155fcc37ad49406d467e858a28e712a6f5044fbac4c414e9c45e5`
+
+- In this repository: [`releases/backend-shootout-v1.0.0.tar.gz`](../../releases/backend-shootout-v1.0.0.tar.gz)
+  (checksum beside it: [`releases/backend-shootout-v1.0.0.tar.gz.sha256`](../../releases/backend-shootout-v1.0.0.tar.gz.sha256))
+- Verify and unpack:
+
+```bash
+shasum -a 256 -c backend-shootout-v1.0.0.tar.gz.sha256
+tar xzf backend-shootout-v1.0.0.tar.gz
+cd backend-shootout-v1.0.0
+```
+
+Inside: `MANIFEST.txt` (every number with its command), the three `.t27` specs
+(the widget spec re-verifies the card's arithmetic with `t27b test` - 7/7 PASS, verified
+against this exact archive before publication), the blog post, all infographics, and
+`bench-sources/` - the same six functions in C, Zig, Go and Rust plus the 200M-call
+harness, so any of the seven toolchains can reproduce the runtime row.
+
+Publishing upstream: drop the tarball and checksum onto a GitHub release for this
+repository (`gh release create backend-shootout-v1.0.0 releases/*.tar.gz*`), and the
+link above becomes a permalink; the archive itself is final and checksummed either way.
+
 ## Artifacts
 
 - Spec under test: [`specs/t27os/heartbeat_monitor.t27`](../../specs/t27os/heartbeat_monitor.t27)
@@ -219,6 +247,7 @@ printed within a second. That is the heartbeat primitive.
 - Full six-toolchain infographic: [`docs/blog/t27b-vs-native-languages.svg`](t27b-vs-native-languages.svg)
 - Literature-to-bench infographic: [`docs/blog/science-under-the-shootout.svg`](science-under-the-shootout.svg)
 - Cited works: Mokhov, Mitchell & Peyton Jones, "Build Systems à la Carte" (ICFP 2018); Hammer, Acar, Chen & Mulhern, "Adapton: Composable, Demand-Driven Incremental Computation" (PLDI 2014); Necula & Lee, "Proof-Carrying Code" (POPL 1996); Ghuloum, "An Incremental Approach to Compiler Construction" (2006); Thompson, "Reflections on Trusting Trust" (1984). Literature cited for ideas; every number in this post is ours, each with its command.
+- Release package: [`releases/backend-shootout-v1.0.0.tar.gz`](../../releases/backend-shootout-v1.0.0.tar.gz) - sha256 `285e4043f63155fcc37ad49406d467e858a28e712a6f5044fbac4c414e9c45e5`
 - C equivalent used in the shootout: `/tmp/heartbeat_monitor.c` + `/tmp/bench_verdict.c` (200M-call harness; bench commands in the table above); zig/go/rust equivalents: `/tmp/heartbeat_monitor.{zig,go,rs}`
 - The widget spec (source of truth for the site's `public/widgets/backend-shootout/` page): [`specs/widgets/backend_shootout.t27`](../../specs/widgets/backend_shootout.t27) - every word a `SAY_` constant, every number a `K_` constant, 6/6 tests passing under `t27b test`, typecheck clean under `t27c`
 
