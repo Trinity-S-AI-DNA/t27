@@ -6,13 +6,11 @@
 
 use std::default::Default;
 
-use serde::Serialize;
-
 // ============================================================================
 // AST Node Types (from parser.t27)
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum NodeKind {
     Module,
     UseDecl,
@@ -49,7 +47,7 @@ pub enum NodeKind {
     StmtExpr, // bare expression statement: func(a, b);
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct Node {
     pub kind: NodeKind,
@@ -1146,9 +1144,29 @@ impl Parser {
         // Optional type annotation `: Type`
         if self.current.kind == TokenKind::Colon {
             self.advance(); // consume :
-            // W528: use the shared type parser so multi-dimensional array
-            // annotations like `[2][3]Pt` are preserved correctly.
-            decl.extra_type = self.parse_type_annotation();
+                            // Type can be complex: u8, i8, []Trit, [N]T, etc.
+            let mut type_str = String::new();
+            // Handle [] prefix for slice types
+            if self.current.kind == TokenKind::LBracket {
+                type_str.push('[');
+                self.advance();
+                // Might have a size expression
+                while self.current.kind != TokenKind::RBracket
+                    && self.current.kind != TokenKind::Eof
+                {
+                    type_str.push_str(&self.current.lexeme);
+                    self.advance();
+                }
+                type_str.push(']');
+                if self.current.kind == TokenKind::RBracket {
+                    self.advance();
+                }
+            }
+            if self.current.kind == TokenKind::Ident {
+                type_str.push_str(&self.current.lexeme);
+                self.advance();
+            }
+            decl.extra_type = type_str;
         }
 
         // = value
@@ -1182,231 +1200,8 @@ impl Parser {
                 self.parse_struct_body(&mut decl)?;
                 self.expect(TokenKind::RBrace)?;
             } else if self.current.kind == TokenKind::LBracket {
-                // 2026-10-26: a declared `[1]T` annotation pins the arity, so a
-                // bracketed single element in the value position is a ONE-ELEMENT
-                // LIST, not a dimension -- `[42]` is otherwise indistinguishable
-                // from the dimension of a `[42]T` spelling, which is why
-                // parse_bare_array_literal refuses single integer elements. The
-                // declared annotation settles that ambiguity: parse the one
-                // element directly (epic_progress.t27 DATE is the case that
-                // reached the legacy text collector as an ExprIdentifier).
-                let declared_arity_one = decl.extra_type.starts_with("[1]");
-                let mut one_element_handled = false;
-                if declared_arity_one {
-                    let save = self.save_state();
-                    self.advance(); // consume [
-                    if let Ok(elem) = self.parse_expr() {
-                        if self.current.kind == TokenKind::RBracket {
-                            self.advance(); // consume ]
-                            let mut lit = Node::new(NodeKind::ExprArrayLiteral);
-                            lit.children.push(elem);
-                            decl.children.push(lit);
-                            one_element_handled = true;
-                        }
-                    }
-                    if !one_element_handled {
-                        self.restore_state(save);
-                    }
-                }
-                if !one_element_handled {
                 // pub const TernaryWord = [WORD_BYTES]u8; or [_]u8{...} ** N
-                // W383: try to parse the bracket expression as an array literal.
-                // If it carries element children (e.g. [4]u16{...}), it is a ROM
-                // initializer and should be emitted as a Verilog memory. If it
-                // has no children (e.g. [WORD_BYTES]u8), it is a type alias and
-                // we restore the parser state and preserve the legacy text form.
-                // If parse_array_literal cannot handle the shape (e.g. ['T','R']),
-                // fall back to the legacy text collection so old specs keep parsing.
-                let save = self.save_state();
-                let array_literal_result = self.parse_array_literal();
-                let use_literal = match &array_literal_result {
-                    Ok(lit) => !lit.children.is_empty(),
-                    Err(_) => false,
-                };
-                if use_literal {
-                    decl.children.push(array_literal_result.unwrap());
-                } else if let Some(bare) = {
-                    self.restore_state(save.clone());
-                    self.parse_bare_array_literal()
-                } {
-                    // W568: a BARE bracketed list -- `const A: [3]u32 = [1, 2, 3]`.
-                    // `parse_array_literal` only understands the Zig-ish
-                    // `[N]T{ ... }` spelling, so it returned a childless node
-                    // here and control fell through to the text collector
-                    // below, which runs to the next SEMICOLON. t27 top-level
-                    // declarations are newline-terminated, so one such const
-                    // swallowed every declaration after it -- an entire spec
-                    // collapsed into a single unparsable string.
-                    decl.children.push(bare);
-                } else {
-                    self.restore_state(save);
-                    // The collector runs to the next SEMICOLON, and t27's
-                    // top-level declarations are newline-terminated, so an
-                    // unrecognised bracket value used to consume the rest of
-                    // the file. Stop as well at a declaration keyword that
-                    // OPENS ITS OWN LINE -- the same-line test is what keeps
-                    // `[]const u8` (whose `const` follows `[]` on one line)
-                    // intact.
-                    let mut val_text = String::new();
-                    let mut last_line = self.current.line;
-                    while self.current.kind != TokenKind::Semicolon
-                        && self.current.kind != TokenKind::Eof
-                    {
-                        if self.current.line > last_line
-                            && Self::opens_declaration(self.current.kind)
-                        {
-                            break;
-                        }
-                        last_line = self.current.line;
-                        val_text.push_str(&self.current.lexeme);
-                        self.advance();
-                    }
-                    // FIX: Handle single-element array literals like [48] that fall through
-                    // from parse_bare_array_literal. This fixes issue #6084.
-                    if val_text.starts_with("[") && val_text.ends_with("]") && val_text.len() > 1 {
-                        // This looks like a single-element array literal like [48]
-                        let mut array_node = Node::new(NodeKind::ExprArrayLiteral);
-                        let element_text = &val_text[1..val_text.len() - 1]; // Remove [ and ]
-                        
-                        // Try to parse the element as a literal
-                        let mut element_node = Node::new(NodeKind::ExprLiteral);
-                        element_node.value = element_text.to_string();
-                        element_node.extra_kind = "number"; // Assume it's a number for now
-                        array_node.children.push(element_node);
-                        decl.children.push(array_node);
-                    } else {
-                        let mut val_node = Node::new(NodeKind::ExprIdentifier);
-                        val_node.name = val_text;
-                        decl.children.push(val_node);
-                    }
-                }
-                if self.current.kind == TokenKind::Semicolon {
-                    self.advance();
-                }
-                return Ok(decl);                }
-            } else if self.current.kind == TokenKind::LParen {
-
-                // W652: a PARENTHESISED initialiser -- `const P : u32 = (A + 1) * 2;`
-                // reached none of the branches below and fell through to the
-                // trailing default, which pushed no child at all. Verilog then
-                // emitted `localparam P = 0` and Zig emitted `const P: u32;`
-                // with no initialiser -- not even valid Zig.
-                let lit = self.parse_expr()?;
-                decl.children.push(lit);
-            } else if self.current.kind == TokenKind::Minus {
-                // [BUG 10 FIX] Negative number: -1 or expression
-                // W652: `-<Number>` with nothing after it keeps the cheap path.
-                // Anything else -- `-A`, `-A - 1` -- must go through parse_expr.
-                // Previously `-A` consumed the `-`, found no Number, and pushed
-                // NOTHING: an initialiser silently vanished.
-                let simple_negative_literal = self.peek.kind == TokenKind::Number;
-                if simple_negative_literal {
-                    let save = self.save_state();
-                    self.advance(); // consume -
-                    let lexeme = self.current.lexeme.clone();
-                    self.advance(); // consume the number
-                    if Self::const_value_continues(&self.current) {
-                        self.restore_state(save);
-                        let lit = self.parse_expr()?;
-                        decl.children.push(lit);
-                    } else {
-                        let mut val_node = Node::new(NodeKind::ExprLiteral);
-                        val_node.value = format!("-{}", lexeme);
-                        decl.children.push(val_node);
-                    }
-                } else {
-                    let lit = self.parse_expr()?;
-                    decl.children.push(lit);
-                }
-            } else if self.current.kind == TokenKind::Number {
-                // W652: `const LIT : u32 = 100 / 7;` used to emit `LIT = 100`.
-                if Self::const_value_continues(&self.peek) {
-                    let lit = self.parse_expr()?;
-                    decl.children.push(lit);
-                } else {
-                    let mut val_node = Node::new(NodeKind::ExprLiteral);
-                    val_node.value = self.current.lexeme.clone();
-                    decl.children.push(val_node);
-                    self.advance();
-                }
-            } else if self.current.kind == TokenKind::Ident {
-                // W533/W543: a scalar struct literal initializer `const x : T = T{...}`
-                // or a function-call initializer `const x : T = make(5)` is parsed as
-                // a full expression so the AST preserves arguments and field values.
-                // Plain identifiers stay as `ExprIdentifier` for type aliases and
-                // cross-const references.
-                let name = self.current.lexeme.clone();
-                // W651: a QUALIFIED path must go through `parse_expr` too.
-                // `parse_expr_primary` concatenates `a::b` into one flat name
-                // (compiler.rs ~3620); this branch took only
-                // `self.current.lexeme` and advanced ONE token, so
-                // `const A : u8 = constants::COMPLEXITY_HIGH;` became
-                // `A = constants` -- a silently WRONG VALUE, in all four
-                // backends, with no error and no warning. 98 such initialisers
-                // across 29 specs.
-                //
-                // The asymmetry is T60's shape exactly: `constants::make(5)`
-                // already worked, because `(` routed it through `parse_expr`.
-                // Only the bare-path spelling took the truncating branch.
-                //
-                // W652: the same hole, one operator wider. `const DIV : u32 =
-                // A / B;` emitted `DIV = A` -- the divisor was DISCARDED, in
-                // all five backends, silently. `A > 5` emitted `A`; `Cfg.width`
-                // emitted `Cfg`. The C backend turned each into a `typedef`,
-                // so a constant became a TYPE. `f(A) + 1` was correct all
-                // along, because `(` routed it through `parse_expr` -- the
-                // delimiter, not the meaning, decided correctness.
-                let qualified =
-                    self.peek.kind == TokenKind::Colon;
-                if self.peek.kind == TokenKind::LBrace
-                    || self.peek.kind == TokenKind::LParen
-                    || qualified
-                    || Self::const_value_continues(&self.peek)
-                {
-                    let lit = self.parse_expr()?;
-                    decl.children.push(lit);
-                } else {
-                    let mut val_node = Node::new(NodeKind::ExprIdentifier);
-                    val_node.name = name;
-                    decl.children.push(val_node);
-                    self.advance();
-                }
-            } else if (self.current.kind == TokenKind::KwTrue
-                || self.current.kind == TokenKind::KwFalse)
-                && Self::const_value_continues(&self.peek)
-            {
-                // #6048: `true and false` kept only `true`.
-                let lit = self.parse_expr()?;
-                decl.children.push(lit);
-            } else if matches!(
-                self.current.kind,
-                TokenKind::Tilde | TokenKind::Bang | TokenKind::CharLiteral
-            ) {
-                // #6048/#6049: `~5`, `!true` and `'a'` reached the default
-                // below, which skipped to `;` and pushed no child, so the
-                // constant was never emitted and every use of it was an
-                // undeclared name. They are expressions like any other.
-                let lit = self.parse_expr()?;
-                decl.children.push(lit);
-            } else if self.current.kind == TokenKind::KwTrue
-                || self.current.kind == TokenKind::KwFalse
-            {
-                let mut val_node = Node::new(NodeKind::ExprLiteral);
-                val_node.value = self.current.lexeme.clone();
-                decl.children.push(val_node);
-                self.advance();
-            } else if self.current.kind == TokenKind::String {
-                let mut val_node = Node::new(NodeKind::ExprLiteral);
-                // W458: mark string literals so the Verilog backend can escape
-                // newlines/tabs/quotes before emitting them.
-                val_node.value = self.current.lexeme.clone();
-                val_node.extra_kind = "string".to_string();
-                decl.children.push(val_node);
-                self.advance();
-            } else if self.current.kind == TokenKind::KwFn {
-                // W914: `pub const Middleware = fn(Ctx) bool;` -- a function
-                // TYPE alias. The counted skip charged it as a discard; the
-                // text collector preserves it as the value, uncounted.
+                // Collect the full expression as value text
                 let mut val_text = String::new();
                 while self.current.kind != TokenKind::Semicolon
                     && self.current.kind != TokenKind::Eof
@@ -1436,21 +1231,11 @@ impl Parser {
                 decl.children.push(val_node);
                 self.advance();
             } else if self.current.kind == TokenKind::Ident {
-                // W533/W543: a scalar struct literal initializer `const x : T = T{...}`
-                // or a function-call initializer `const x : T = make(5)` is parsed as
-                // a full expression so the AST preserves arguments and field values.
-                // Plain identifiers stay as `ExprIdentifier` for type aliases and
-                // cross-const references.
-                let name = self.current.lexeme.clone();
-                if self.peek.kind == TokenKind::LBrace || self.peek.kind == TokenKind::LParen {
-                    let lit = self.parse_expr()?;
-                    decl.children.push(lit);
-                } else {
-                    let mut val_node = Node::new(NodeKind::ExprIdentifier);
-                    val_node.name = name;
-                    decl.children.push(val_node);
-                    self.advance();
-                }
+                // Type alias or expression start: pub const PackedTrit = u8;
+                let mut val_node = Node::new(NodeKind::ExprIdentifier);
+                val_node.name = self.current.lexeme.clone();
+                decl.children.push(val_node);
+                self.advance();
             } else if self.current.kind == TokenKind::KwTrue
                 || self.current.kind == TokenKind::KwFalse
             {
@@ -2665,8 +2450,8 @@ impl Parser {
             } else if self.current.kind == TokenKind::Ident {
                 // Allow field = expr without dot prefix
                 let n = self.current.lexeme.clone();
-                // Peek: only treat as field init if followed by '=' or ':'
-                if self.peek.kind == TokenKind::Equals || self.peek.kind == TokenKind::Colon {
+                // Peek: only treat as field init if followed by '='
+                if self.peek.kind == TokenKind::Equals {
                     field_name = n;
                     self.advance(); // consume field name
                 } else {
@@ -2676,8 +2461,8 @@ impl Parser {
                 break;
             }
 
-            if self.current.kind == TokenKind::Equals || self.current.kind == TokenKind::Colon {
-                self.advance(); // consume = or :
+            if self.current.kind == TokenKind::Equals {
+                self.advance(); // consume =
             }
 
             let val = self.parse_expr()?;
@@ -2694,38 +2479,22 @@ impl Parser {
         Ok(lit)
     }
 
-    /// Parse array literal: [_]Type{ values }, [N]Type{ values }, or
-    /// [N][M]Type{ values } (multi-dimensional). W527: consumes all leading
-    /// bracket dimensions and the element type before the brace.
+    /// Parse array literal: [_]Type{ values } or [N]Type{ values }
     fn parse_array_literal(&mut self) -> Result<Node, String> {
         let mut node = Node::new(NodeKind::ExprArrayLiteral);
-        self.advance(); // consume first '['
+        self.advance();
 
-        let mut dims: Vec<String> = Vec::new();
-        loop {
-            // Collect the contents of the current bracket pair.
-            if self.current.kind == TokenKind::RBracket {
-                dims.push(String::new());
+        if self.current.kind == TokenKind::RBracket {
+            self.advance();
+        } else {
+            let mut bracket_content = String::new();
+            while self.current.kind != TokenKind::RBracket && self.current.kind != TokenKind::Eof {
+                bracket_content.push_str(&self.current.lexeme);
                 self.advance();
-            } else {
-                let mut bracket_content = String::new();
-                while self.current.kind != TokenKind::RBracket
-                    && self.current.kind != TokenKind::Eof
-                {
-                    bracket_content.push_str(&self.current.lexeme);
-                    self.advance();
-                }
-                dims.push(bracket_content.trim().to_string());
-                self.expect(TokenKind::RBracket)?;
             }
-            // Another leading bracket -> multi-dimensional literal.
-            if self.current.kind == TokenKind::LBracket {
-                self.advance(); // consume next '['
-            } else {
-                break;
-            }
+            node.extra_size = bracket_content.trim().to_string();
+            self.expect(TokenKind::RBracket)?;
         }
-        node.extra_size = dims.join("][");
 
         if self.current.kind == TokenKind::Ident {
             node.extra_type = self.current.lexeme.clone();
@@ -2982,110 +2751,6 @@ impl Parser {
 pub struct Codegen {
     output: String,
     indent: u32,
-    /// Locals reassigned somewhere in the current fn/test/bench body: Zig needs
-    /// them declared `var`, and it ERRORS both on a mutated `const` and on a
-    /// never-mutated `var` -- so the choice must be inferred, exactly like the
-    /// Rust backend's collect_mutable_names.
-    mut_names: std::collections::HashSet<String>,
-    /// Names that already received `_ = &name;`. Zig treats that as a USE, so a
-    /// later bare `_ = name;` is a "pointless discard of local variable" and the
-    /// file stops compiling. W730 measured 9 of 130 generating specs hitting it.
-    discarded_by_ref: std::collections::HashSet<String>,
-    /// Names the enclosing Zig CONTAINER declares. A Zig parameter may not
-    /// shadow one; t27 permits it (W734: fanout, clock_cfg, slack, diff_text
-    /// each name a parameter after a FUNCTION in the same module).
-    module_decl_names: std::collections::HashSet<String>,
-    /// #6295: the module-level `var`s among `module_decl_names`. A test block
-    /// that writes `rx_ready = false;` to one of these sets module state; it
-    /// does not bind a new local.
-    module_var_names: std::collections::HashSet<String>,
-    /// All module-level declarations (both var and const) so test/bench assignments
-    /// don't create conflicting local bindings.
-    module_scope_names: std::collections::HashSet<String>,
-    /// Parameter renames in force for the function being emitted. The `_arg`
-    /// re-binding used for MUTABLE parameters cannot serve the shadow case --
-    /// `var fanout = fanout_arg;` recreates the very collision it was meant to
-    /// remove ("local variable shadows declaration"). So a shadowing parameter
-    /// is renamed all the way through: signature AND every body reference.
-    param_renames: std::collections::HashMap<String, String>,
-    /// Declared value bindings in the current fn/test/bench. A value named
-    /// f16 needs quoting; an unbound f16 expression still denotes a type.
-    zig_value_names: std::collections::HashSet<String>,
-    /// Functions the spec declares itself. Bare `abs(`/`sqrt(`/... are mapped
-    /// to Zig builtins ONLY when absent from this set, so a spec that defines
-    /// its own `fn max(...)` still calls its own.
-    declared_fns: std::collections::HashSet<String>,
-    /// How many times each test name has already been emitted. Zig requires
-    /// test names to be unique within a file and rejects the whole file
-    /// otherwise; four IGLA RACE specs accumulated colliding names across
-    /// waves (`cordic_fixed_sin_zero_angle` appears seven times). Suffixing
-    /// repeats keeps every test runnable instead of losing the file.
-    test_name_counts: std::collections::HashMap<String, u32>,
-    /// Declared parameter types, by function name. An anonymous list `.{ … }`
-    /// coerces to `[N]T` but NOT to `[]T`, so an array-literal argument passed
-    /// where the callee declares a slice needs `&[_]T{ … }` -- and the element
-    /// type is only knowable from the callee's signature.
-    declared_fn_params: std::collections::HashMap<String, Vec<String>>,
-    /// Declared return type by function name, so a positional destructure of a
-    /// NAMED-tuple return can be lowered to field accesses (W596).
-    declared_fn_returns: std::collections::HashMap<String, String>,
-    /// Locals bound to an array literal and later passed where a callee
-    /// declares a SLICE, mapped to the element type the callee requires. Such a
-    /// local must be a real `[_]T{ … }` array and be passed by reference; an
-    /// anonymous `.{ … }` cannot coerce to `[]T`.
-    slice_locals: std::collections::HashMap<String, String>,
-    /// Locals bound to the undefined scaffold helpers `default_input()` /
-    /// `valid_input()`, mapped to the Zig type their consumer declares.
-    scaffold_locals: std::collections::HashMap<String, String>,
-    /// W625: UNTYPED locals whose initializer is `.len`-tainted, so the binding
-    /// is `usize` in Zig. Found by forcing analysis of the 14% of generated
-    /// bodies nothing referenced (T21): `estimate_10k_size` in `coder/dataset`
-    /// carries a length through FOUR untyped `const`s before returning it under
-    /// `-> u32`, and W624's expression-local taint could not see it. A local
-    /// with a DECLARED type never enters this set -- the W624 `let` rule
-    /// already casts at the binding, so the name really is that type. See T23.
-    len_locals: std::collections::HashSet<String>,
-    /// Enum types the spec declares. Used to lower `<`/`>` on enum variants to
-    /// a tag comparison -- Zig has no ordering on enums.
-    declared_enums: std::collections::HashSet<String>,
-    /// W609: `(struct, field) -> declared type`. The Zig backend collected
-    /// struct field NAMES (for `string_names` / `float_names` / `signed_names`)
-    /// but never their types, so a slice-typed field receiving an array literal
-    /// got `.{ a, b }` -- which Zig rejects with "type '[]T' does not support
-    /// array initialization syntax". 589 sites across 20 specs.
-    struct_field_types: std::collections::HashMap<(String, String), String>,
-    /// Field and parameter names the spec declares with a string type. Zig has
-    /// no `==` for slices, and the literal-operand test cannot see
-    /// `a.name == b.name`, where BOTH sides are `[]const u8` expressions.
-    string_names: std::collections::HashSet<String>,
-    /// Field and parameter names the spec declares with a float type, so a cast
-    /// can pick `@floatCast` over `@floatFromInt` (W592).
-    float_names: std::collections::HashSet<String>,
-    /// Names the spec declares with a SIGNED integer type. Zig refuses `/` on
-    /// signed integers -- the rounding mode must be explicit -- so a division
-    /// with a known-signed operand is emitted as `@divTrunc` (W593).
-    signed_names: std::collections::HashSet<String>,
-    /// Declared return type of the function currently being emitted, so a
-    /// returned array literal can be given the element type the signature
-    /// requires (W593).
-    current_return_type: String,
-    /// W566: param/typed-local name -> t27 type, scoped to the current fn body.
-    /// Lets ExprCast tell a narrowing integer cast (needs `@truncate`) from a
-    /// widening one (needs `@intCast`) without a full type checker.
-    zig_var_types: std::collections::HashMap<String, String>,
-    /// The declared integer type of the declaration whose initializer is being
-    /// emitted right now, if it has one.
-    ///
-    /// A shift with a runtime amount needs its LHS pinned to a width, because
-    /// `comptime_int << runtime` is not a thing in Zig. With no other
-    /// information the width was inferred from the literal's MAGNITUDE, so `1`
-    /// became `u32` -- and `var half: i32 = @as(u32, 1) << @intCast(d);` is a
-    /// u32 expression initialising an i32, which Zig rejects.
-    ///
-    /// Measured: 58 emitted sites carry `@as(u32, 1) <<`, and 33 of them are a
-    /// declaration that states its type. The type was in hand two lines above
-    /// the expression that had to guess it.
-    zig_decl_int_ty: Option<String>,
 }
 
 impl Codegen {
@@ -3093,28 +2758,6 @@ impl Codegen {
         Self {
             output: String::new(),
             indent: 0,
-            mut_names: std::collections::HashSet::new(),
-            discarded_by_ref: std::collections::HashSet::new(),
-            module_decl_names: std::collections::HashSet::new(),
-            module_var_names: std::collections::HashSet::new(),
-            module_scope_names: std::collections::HashSet::new(),
-            param_renames: std::collections::HashMap::new(),
-            zig_value_names: std::collections::HashSet::new(),
-            declared_fns: std::collections::HashSet::new(),
-            test_name_counts: std::collections::HashMap::new(),
-            declared_fn_params: std::collections::HashMap::new(),
-            declared_fn_returns: std::collections::HashMap::new(),
-            slice_locals: std::collections::HashMap::new(),
-            scaffold_locals: std::collections::HashMap::new(),
-            len_locals: std::collections::HashSet::new(),
-            declared_enums: std::collections::HashSet::new(),
-            struct_field_types: std::collections::HashMap::new(),
-            string_names: std::collections::HashSet::new(),
-            float_names: std::collections::HashSet::new(),
-            signed_names: std::collections::HashSet::new(),
-            current_return_type: String::new(),
-            zig_var_types: std::collections::HashMap::new(),
-            zig_decl_int_ty: None,
         }
     }
 
@@ -3251,73 +2894,6 @@ impl Codegen {
         self.output
     }
 
-    /// Collect the names the Zig container will declare, so a parameter cannot
-    /// silently shadow one. Called once per module walk.
-    fn collect_module_decl_names(&mut self, decls: &[Node]) {
-        self.module_decl_names.clear();
-        self.module_var_names.clear();
-        self.collect_module_scope_names(decls);
-        for d in decls {
-            if matches!(
-                d.kind,
-                NodeKind::FnDecl | NodeKind::StructDecl | NodeKind::EnumDecl
-            ) && !d.name.is_empty()
-            {
-                self.module_decl_names.insert(d.name.clone());
-            }
-        }
-    }
-
-    /// Collect all module-level declarations (both var and const) so test/bench
-    /// assignments don't create conflicting local bindings.
-    fn collect_module_scope_names(&mut self, decls: &[Node]) {
-        self.module_scope_names.clear();
-        for d in decls {
-            // Collect module-level vars (represented as const with extra_mutable=true)
-            if d.kind == NodeKind::ConstDecl && d.extra_mutable && !d.name.is_empty() {
-                self.module_scope_names.insert(d.name.clone());
-            }
-            // Collect module-level consts (represented as const with extra_mutable=false)
-            if d.kind == NodeKind::ConstDecl && !d.extra_mutable && !d.name.is_empty() {
-                self.module_scope_names.insert(d.name.clone());
-            }
-        }
-    }
-
-    /// Apply any rename in force for the function being emitted.
-    fn renamed(&self, n: &str) -> String {
-        self.param_renames.get(n).cloned().unwrap_or_else(|| n.to_string())
-    }
-
-    /// Local declarations in a FN BODY whose name collides with a container
-    /// declaration. W736 measured ten specs where Zig answers "local variable
-    /// shadows declaration of 'x'". Renaming every occurrence inside the
-    /// function is safe precisely BECAUSE Zig forbids the shadow: the spec
-    /// cannot also be calling the module-level name from here.
-    ///
-    /// SCOPE, and it is a real limit: only `StmtLocal` is collected. Inside a
-    /// test or bench block the same source line parses as `StmtAssign`, and
-    /// extending this to cover that was attempted and REVERTED -- it renamed
-    /// references while the binding site kept its old name, turning a shadow
-    /// error into "use of undeclared identifier", which is worse. Nine specs
-    /// still carry the defect and they are named in T271.
-    fn collect_shadowing_locals(
-        decls: &[Node],
-        module_names: &std::collections::HashSet<String>,
-        out: &mut Vec<String>,
-    ) {
-        for d in decls {
-            if matches!(d.kind, NodeKind::StmtLocal)
-                && !d.name.is_empty()
-                && module_names.contains(d.name.as_str())
-                && !out.contains(&d.name)
-            {
-                out.push(d.name.clone());
-            }
-            Self::collect_shadowing_locals(&d.children, module_names, out);
-        }
-    }
-
     fn gen_decl(&mut self, node: &Node) {
         match node.kind {
             NodeKind::ConstDecl => self.gen_const_decl(node),
@@ -3450,70 +3026,6 @@ impl Codegen {
 
         self.dedent();
         self.write_line("}");
-        for n in &local_floats {
-            self.float_names.remove(n);
-        }
-        for n in &local_signed {
-            self.signed_names.remove(n);
-        }
-        for n in &param_float {
-            self.float_names.remove(n);
-        }
-        for n in &param_signed {
-            self.signed_names.remove(n);
-        }
-        for n in &param_string {
-            self.string_names.remove(n);
-        }
-        self.zig_value_names.clear();
-    }
-
-    /// #6295: the renames a test or bench block needs, set up the way
-    /// `gen_fn_decl` sets up W736. A `StmtLocal` named like a module
-    /// declaration, and a first `name = ...` binding named like a module
-    /// declaration that is NOT a module `var`, are new locals and get `_lv`.
-    /// A write to a module `var` is left alone: it is an assignment.
-    fn block_shadow_renames(&mut self, children: &[Node]) {
-        self.param_renames.clear();
-        let mut shadow_locals: Vec<String> = Vec::new();
-        Self::collect_shadowing_locals(children, &self.module_decl_names, &mut shadow_locals);
-        for stmt in children {
-            if stmt.kind == NodeKind::StmtAssign
-                && stmt.children.len() >= 2
-                && stmt.children[0].kind == NodeKind::ExprIdentifier
-            {
-                let n = &stmt.children[0].name;
-                if self.module_decl_names.contains(n.as_str())
-                    && !self.module_scope_names.contains(n.as_str())
-                    && !shadow_locals.contains(n)
-                {
-                    shadow_locals.push(n.clone());
-                }
-            }
-        }
-        for l in shadow_locals {
-            self.param_renames.entry(l.clone()).or_insert(format!("{}_lv", l));
-        }
-    }
-
-    /// #6295: is this top-level block statement the FIRST binding of a name?
-    /// A name the block already declared with `var`/`let` is not, and neither
-    /// is a write to a module `var` or `const` (unless a block local shadows it).
-    fn block_fresh_binding(
-        &self,
-        stmt: &Node,
-        bound: &mut std::collections::HashSet<String>,
-    ) -> bool {
-        if stmt.kind == NodeKind::StmtLocal && !stmt.name.is_empty() {
-            bound.insert(stmt.name.clone());
-        }
-        stmt.kind == NodeKind::StmtAssign
-            && stmt.children.len() >= 2
-            && stmt.children[0].kind == NodeKind::ExprIdentifier
-            && !stmt.children[0].name.is_empty()
-            && !(self.module_scope_names.contains(stmt.children[0].name.as_str())
-                && !self.param_renames.contains_key(&stmt.children[0].name))
-            && bound.insert(stmt.children[0].name.clone())
     }
 
     fn gen_test_block(&mut self, node: &Node) {
@@ -3999,88 +3511,15 @@ pub struct VerilogCodegen {
     indent: u32,
     module_name: String,
     current_fn_name: String,
-    current_fn_return_type: String,
-    // Width of the parameters of the function currently being lowered, keyed by
-    // parameter name. Populated in `gen_verilog_fn`. Used by `ExprCast` lowering
-    // to skip a redundant truncation mask when the operand is a parameter that is
-    // no wider than the cast target (a widening or same-width cast).
-    param_widths: std::collections::HashMap<String, usize>,
-    // W527: top-level struct declarations -> field names and types, for
-    // packed-vector scalar-struct array lowering.
-    struct_decls: std::collections::HashMap<String, Vec<(String, String)>>,
-    // W527: function-local variable names -> declared type string, used to
-    // resolve multi-dimensional array-of-struct indexing and field access.
-    local_types: std::collections::HashMap<String, String>,
-    // W528: module-level const/var names -> declared type string.
-    module_types: std::collections::HashMap<String, String>,
-    // W528: function parameter names -> declared type string.
-    param_types: std::collections::HashMap<String, String>,
-    // W533: top-level function names -> declared return type string, used to
-    // resolve field access on scalar-struct function-call results.
-    fn_return_types: std::collections::HashMap<String, String>,
-    // W545: module-level const/var primitive scalar arrays that are stored as
-    // packed vectors (key: name, value: (dims, elem_type)).  These are created
-    // when the initializer is a function call returning the array; indexing is
-    // lowered as bit-slices instead of unpacked array access.
-    module_packed_primitive_arrays: std::collections::HashMap<String, (Vec<usize>, String)>,
-    // W546: function-local primitive scalar arrays that are stored as packed
-    // vectors.  The same bit-slice access path applies inside the function scope.
-    local_packed_primitive_arrays: std::collections::HashMap<String, (Vec<usize>, String)>,
-    // W530: when true, emit active test assertions for Icarus simulation
-    // instead of commented-out placeholders.
-    emit_test_assertions: bool,
-    // W538: monotonic probe index for assert_eq VCD probes inside test blocks.
-    probe_counter: usize,
-    // W539: per-test-block probe metadata: (probe_name, width_bits, is_signed).
-    // W540: extended to include an optional slice offset for multi-signal probes.
-    probe_specs: Vec<(String, u32, bool, Option<u32>)>,
-    // W553: pre-declared packed-vector temporaries for function calls that return
-    // primitive scalar arrays. Key is the call expression text; value is the
-    // generated temporary name. The associated packed width/signedness and array
-    // info are stored in call_array_tmp_info.
-    call_array_tmp_names: std::collections::HashMap<String, String>,
-    call_array_tmp_info: std::collections::HashMap<String, (Vec<usize>, String, u32, bool)>,
-    // W553: set of call-array temporaries already assigned in the current block.
-    call_array_tmp_materialized: std::collections::HashSet<String>,
-    // W557: while true, gen_verilog_expr substitutes pre-declared call temporaries
-    // for raw ExprCall nodes. This is set only while emitting test/bench blocks.
-    use_call_array_temps: bool,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum LocalEmitPhase {
-    Decl,
-    Init,
-    Full,
 }
 
 impl VerilogCodegen {
     pub fn new() -> Self {
-        Self::with_options(false)
-    }
-
-    pub fn with_options(emit_test_assertions: bool) -> Self {
         Self {
             output: String::new(),
             indent: 0,
             module_name: String::new(),
             current_fn_name: String::new(),
-            current_fn_return_type: String::new(),
-            param_widths: std::collections::HashMap::new(),
-            struct_decls: std::collections::HashMap::new(),
-            local_types: std::collections::HashMap::new(),
-            module_types: std::collections::HashMap::new(),
-            param_types: std::collections::HashMap::new(),
-            fn_return_types: std::collections::HashMap::new(),
-            module_packed_primitive_arrays: std::collections::HashMap::new(),
-            local_packed_primitive_arrays: std::collections::HashMap::new(),
-            emit_test_assertions,
-            probe_counter: 0,
-            probe_specs: Vec::new(),
-            call_array_tmp_names: std::collections::HashMap::new(),
-            call_array_tmp_info: std::collections::HashMap::new(),
-            call_array_tmp_materialized: std::collections::HashSet::new(),
-            use_call_array_temps: false,
         }
     }
 
@@ -4136,1530 +3575,12 @@ impl VerilogCodegen {
         matches!(ty, "i8" | "i16" | "i32" | "i64")
     }
 
-    /// W532: total bit width of a scalar-struct field that may be a bare scalar
-    /// or a fixed-size array of scalars (e.g. `[3]i16` -> 48).
-    fn scalar_field_width(ty: &str) -> u32 {
-        let trimmed = ty.trim();
-        if let Some(close) = trimmed.find(']') {
-            let inner = trimmed[1..close].trim();
-            let count: u32 = inner.parse().unwrap_or(1);
-            let base = trimmed[close + 1..].trim();
-            count * Self::type_to_width(base)
-        } else {
-            Self::type_to_width(trimmed)
-        }
-    }
-
-    /// W532: true if a scalar-struct field is signed (bare signed scalar or fixed-
-    /// size array of signed scalars).
-    fn scalar_field_is_signed(ty: &str) -> bool {
-        let trimmed = ty.trim();
-        let base = if let Some(close) = trimmed.find(']') {
-            trimmed[close + 1..].trim()
-        } else {
-            trimmed
-        };
-        Self::type_is_signed(base)
-    }
-
-    /// W532: if `ty` is a fixed-size array of primitive scalars, return
-    /// (count, element_width, signed).
-    fn scalar_array_info(ty: &str) -> Option<(usize, u32, bool)> {
-        let trimmed = ty.trim();
-        let close = trimmed.find(']')?;
-        let inner = trimmed[1..close].trim();
-        let count: usize = inner.parse().ok()?;
-        let base = trimmed[close + 1..].trim();
-        if !Self::is_primitive_scalar_type(base) {
-            return None;
-        }
-        Some((count, Self::type_to_width(base), Self::type_is_signed(base)))
-    }
-
-    /// W532: emit a single scalar value (literal or expression) as a Verilog
-    /// expression string of the given width and signedness.
-    fn emit_packed_scalar_value(&self,
-        val: &Node,
-        width: u32,
-        signed: bool,
-    ) -> String {
-        // Helper: signed negative literal as a sized expression accepted by
-        // Icarus (e.g. -16'sd2) so the result occupies exactly `width` bits.
-        let signed_negative = |n: i128| {
-            let abs = (-n) as u128;
-            format!("-{}'sd{}", width, abs)
-        };
-
-        if val.kind == NodeKind::ExprLiteral {
-            match val.value.as_str() {
-                "true" => return "1'b1".to_string(),
-                "false" => return "1'b0".to_string(),
-                v => {
-                    if signed {
-                        if let Ok(n) = v.parse::<i128>() {
-                            if n < 0 {
-                                return signed_negative(n);
-                            } else {
-                                return format!("{}'sd{}", width, n.to_string());
-                            }
-                        }
-                        return format!("{}'sd{}", width, v);
-                    }
-                    return format!("{}'d{}", width, v);
-                }
-            }
-        }
-
-        // Unary minus on a numeric literal is common for negative initializers
-        // and is not parsed as a single ExprLiteral in t27.
-        if signed
-            && val.kind == NodeKind::ExprUnary
-            && val.extra_op.trim() == "-"
-            && val.children.len() == 1
-            && val.children[0].kind == NodeKind::ExprLiteral
-        {
-            let v = val.children[0].value.as_str();
-            if let Ok(n) = v.parse::<i128>() {
-                return signed_negative(-n);
-            }
-        }
-
-        let mut buf = String::new();
-        self.collect_expr_text(val, &mut buf);
-        if signed {
-            format!("$signed({})", buf)
-        } else {
-            buf
-        }
-    }
-
-    /// W532: emit the value for one scalar-struct field (bare scalar or fixed-
-    /// size scalar array) as a Verilog expression string suitable for a packed
-    /// concatenation.
-    fn emit_packed_struct_field_value(&self,
-        val: &Node,
-        ftype: &str,
-    ) -> String {
-        if let Some((count, elem_w, signed)) = Self::scalar_array_info(ftype) {
-            if val.kind == NodeKind::ExprArrayLiteral {
-                let mut parts = Vec::new();
-                for elem in val.children.iter().take(count) {
-                    parts.push(
-                        self.emit_packed_scalar_value(elem, elem_w, signed),
-                    );
-                }
-                while parts.len() < count {
-                    parts.push(format!("{}'d0", elem_w));
-                }
-                // Verilog concatenation is MSB-first; t27 element [0] is LSB.
-                parts.reverse();
-                return format!("{{{}}}", parts.join(", "));
-            }
-            return format!("{}'d0", count as u32 * elem_w);
-        }
-        let fwidth = Self::scalar_field_width(ftype);
-        let signed = Self::scalar_field_is_signed(ftype);
-        self.emit_packed_scalar_value(val, fwidth, signed)
-    }
-
-    /// W532: emit a scalar array-literal element (primitive scalar or scalar
-    /// struct) as a Verilog expression string for a packed concatenation.
-    fn emit_packed_array_element_value(&self,
-        val: &Node,
-        elem_type: &str,
-    ) -> String {
-        if self.struct_decls.contains_key(elem_type) {
-            let mut buf = String::new();
-            self.collect_expr_text(val, &mut buf);
-            return buf;
-        }
-        let width = Self::type_to_width(elem_type.trim());
-        let signed = Self::type_is_signed(elem_type.trim());
-        self.emit_packed_scalar_value(val, width, signed)
-    }
-
     /// Format a Verilog range declaration like [31:0]
     fn range_decl(width: u32) -> String {
         if width == 1 {
             String::new()
         } else {
             format!("[{}:0]", width - 1)
-        }
-    }
-
-    /// W528/W533: total packed bit width of any t27 type. Multi-dimensional
-    /// arrays of scalar structs and bare scalar structs are expanded into a
-    /// packed-vector width; primitive arrays (and all other types) preserve the
-    /// legacy scalar width so existing parameter/return signatures stay stable.
-    fn packed_width(&self, ty: &str) -> u32 {
-        if let Some((dims, elem_type)) = Self::parse_array_type(ty) {
-            if self.is_lowerable_scalar_struct_type(&elem_type) {
-                let elem_w = self.element_width(&elem_type) as u32;
-                return dims.iter().fold(elem_w, |acc, d| acc * (*d as u32));
-            }
-            // W545: primitive scalar arrays (e.g. [3]u8) are lowered as a single
-            // packed vector whose width is the product of dimensions and element
-            // width.  This aligns function return declarations with the packed
-            // concatenation emitted for array literals.
-            if Self::is_primitive_scalar_type(&elem_type) {
-                let elem_w = Self::type_to_width(&elem_type);
-                return dims.iter().fold(elem_w, |acc, d| acc * (*d as u32));
-            }
-        }
-        if self.is_lowerable_scalar_struct_type(ty) {
-            return self.element_width(&Self::base_type_name(ty));
-        }
-        Self::type_to_width(ty)
-    }
-
-    /// W528/W533: signedness of the packed representation of a t27 type. Scalar
-    /// structs and scalar-struct arrays are emitted as unsigned packed vectors;
-    /// primitive arrays keep the scalar signedness of their element type;
-    /// non-array types keep their original signedness.
-    fn packed_signed(&self, ty: &str) -> bool {
-        if let Some((_dims, elem_type)) = Self::parse_array_type(ty) {
-            if self.is_lowerable_scalar_struct_type(&elem_type) {
-                return false;
-            }
-            return Self::type_is_signed(&elem_type);
-        }
-        if self.is_lowerable_scalar_struct_type(ty) {
-            return false;
-        }
-        Self::type_is_signed(ty)
-    }
-
-    /// W553/W557: if `node` is a function call whose return type is a primitive
-    /// scalar (including fixed-size scalar arrays), return a temporary descriptor
-    /// and a stable textual key for the call.
-    fn call_returning_cse_value_info(
-        &self,
-        node: &Node,
-    ) -> Option<(String, Vec<usize>, String, u32, bool)> {
-        if node.kind != NodeKind::ExprCall {
-            return None;
-        }
-        let ret_ty = self.fn_return_types.get(&node.name)?;
-        let mut key = String::new();
-        self.collect_expr_text(node, &mut key);
-        if Self::is_primitive_scalar_type(ret_ty) {
-            let width = Self::type_to_width(ret_ty);
-            let signed = Self::type_is_signed(ret_ty);
-            return Some((key, Vec::new(), ret_ty.to_string(), width, signed));
-        }
-        // W560: packed scalar-struct returns are also lowerable to a single packed
-        // vector and can be shared across sites via the call-CSE temporary.
-        if self.is_lowerable_scalar_struct_type(ret_ty)
-            && Self::parse_array_type(ret_ty).is_none()
-        {
-            let width = self.packed_width(ret_ty);
-            let signed = self.packed_signed(ret_ty);
-            return Some((
-                key,
-                Vec::new(),
-                Self::base_type_name(ret_ty),
-                width,
-                signed,
-            ));
-        }
-        // W563: arrays of lowerable packed scalar structs are treated like packed
-        // primitive scalar arrays: one temporary per call, indexed by element/field.
-        let (dims, elem_type) = Self::parse_array_type(ret_ty)?;
-        if Self::is_primitive_scalar_type(&elem_type)
-            || self.is_lowerable_scalar_struct_type(&elem_type)
-        {
-            let width = self.packed_width(ret_ty);
-            let signed = self.packed_signed(ret_ty);
-            return Some((key, dims, elem_type, width, signed));
-        }
-        None
-    }
-
-    /// W553/W556: recursively scan an expression subtree and pre-declare
-    /// packed-vector temporaries for any primitive-scalar-array value returned by a
-    /// function call, whether indexed or used as a whole-array value.
-    /// Declarations are emitted in `probe_prelude` before any procedural statement.
-    fn predeclare_call_array_tmps(
-        &mut self,
-        node: &Node,
-        block_name: &str,
-    ) {
-        // If this is an index expression rooted at a function call, register a
-        // temporary for the call's packed return value.
-        if node.kind == NodeKind::ExprIndex {
-            let mut base = node;
-            while base.kind == NodeKind::ExprIndex {
-                base = match base.children.first() {
-                    Some(c) => c,
-                    None => break,
-                };
-            }
-            if base.kind == NodeKind::ExprCall {
-                if let Some((key, dims, elem_type, width, signed)) =
-                    self.call_returning_cse_value_info(base)
-                {
-                    if !self.call_array_tmp_names.contains_key(&key) {
-                        let tmp_name = format!(
-                            "_t27_call_tmp_{}_{}",
-                            Self::sanitize_identifier(block_name),
-                            self.call_array_tmp_names.len()
-                        );
-                        self.call_array_tmp_names.insert(key.clone(), tmp_name.clone());
-                        self.call_array_tmp_info
-                            .insert(tmp_name, (dims, elem_type, width, signed));
-                    }
-                }
-            }
-        }
-        // W556/W557: a bare function call whose return type is a primitive scalar
-        // or scalar array also needs a packed-vector / scalar temporary so the
-        // same value can be used at multiple sites in one block.
-        if node.kind == NodeKind::ExprCall {
-            if let Some((key, dims, elem_type, width, signed)) =
-                self.call_returning_cse_value_info(node)
-            {
-                if !self.call_array_tmp_names.contains_key(&key) {
-                    let tmp_name = format!(
-                        "_t27_call_tmp_{}_{}",
-                        Self::sanitize_identifier(block_name),
-                        self.call_array_tmp_names.len()
-                    );
-                    self.call_array_tmp_names.insert(key.clone(), tmp_name.clone());
-                    self.call_array_tmp_info
-                        .insert(tmp_name, (dims, elem_type, width, signed));
-                }
-            }
-        }
-        for child in &node.children {
-            self.predeclare_call_array_tmps(child, block_name);
-        }
-    }
-
-    /// W553/W557: emit the temporary assignment for a call returning a primitive
-    /// scalar or scalar array if it has not already been materialized in this
-    /// block.
-    fn materialize_call_array_tmp(
-        &mut self,
-        call_node: &Node,
-    ) {
-        let Some((key, _dims, _elem_type, _width, _signed)) =
-            self.call_returning_cse_value_info(call_node)
-        else {
-            return;
-        };
-        let Some(tmp_name) = self.call_array_tmp_names.get(&key).cloned() else {
-            return;
-        };
-        if self.call_array_tmp_materialized.contains(&tmp_name) {
-            return;
-        }
-        let mut call_text = String::new();
-        self.collect_expr_text(call_node, &mut call_text);
-        self.write_indent();
-        self.write_line(&format!("{} = {};", tmp_name, call_text),
-        );
-        self.call_array_tmp_materialized.insert(tmp_name);
-    }
-
-    /// W557: enable call-temporary substitution while emitting a test/bench
-    /// block, then disable it again so synthesizable code paths keep raw calls.
-    fn with_call_array_temps_enabled<F, R>(&mut self,
-        f: F,
-    ) -> R
-    where
-        F: FnOnce(&mut Self) -> R,
-    {
-        self.use_call_array_temps = true;
-        let result = f(self);
-        self.use_call_array_temps = false;
-        result
-    }
-
-    /// W553/W556: recursively scan an expression and materialize every
-    /// packed-vector temporary that backs a function-call-return array value,
-    /// whether indexed or used as a whole-array value.
-    fn materialize_call_array_tmps_in_expr(
-        &mut self,
-        node: &Node,
-    ) {
-        if node.kind == NodeKind::ExprIndex {
-            let mut base = node;
-            while base.kind == NodeKind::ExprIndex {
-                base = match base.children.first() {
-                    Some(c) => c,
-                    None => break,
-                };
-            }
-            if base.kind == NodeKind::ExprCall {
-                self.materialize_call_array_tmp(base);
-            }
-        }
-        // W556: materialize the temporary for a bare call returning a primitive
-        // scalar array before the statement that uses it.
-        if node.kind == NodeKind::ExprCall {
-            self.materialize_call_array_tmp(node);
-        }
-        for child in &node.children {
-            self.materialize_call_array_tmps_in_expr(child);
-        }
-    }
-
-    /// W539: infer the scalar bit width and signedness of an expression in the
-    /// Icarus-lowerable subset. Returns None for non-scalar or unresolvable
-    /// expressions (structs, arrays, strings, etc.).
-    fn expr_width_signed(&self, node: &Node) -> Option<(u32, bool)> {
-        match node.kind {
-            NodeKind::ExprLiteral => {
-                // Booleans are scalar; numeric literals default to the width of
-                // their inferred type when the literal carries an explicit type
-                // annotation, otherwise to the platform int width.
-                let lit = node.value.as_str();
-                if lit == "true" || lit == "false" {
-                    return Some((1, false));
-                }
-                let ty = node.extra_type.as_str();
-                if !ty.is_empty() {
-                    return Some((Self::type_to_width(ty), Self::type_is_signed(ty)));
-                }
-                // Untyped integer literal: default to 32-bit signed (matches
-                // the Verilog expression context).
-                Some((32, true))
-            }
-            NodeKind::ExprIdentifier => {
-                let ty = self.local_types.get(&node.name)
-                    .or_else(|| self.param_types.get(&node.name))
-                    .or_else(|| self.module_types.get(&node.name))?;
-                // Primitive scalar identifiers are probe-able as before.
-                if Self::is_primitive_scalar_type(ty) {
-                    Some((Self::type_to_width(ty), Self::type_is_signed(ty)))
-                } else if self.is_lowerable_scalar_struct_type(ty)
-                    || Self::is_primitive_array_type(ty)
-                {
-                    // W541/W555/W564: lowerable packed scalar structs, arrays of
-                    // scalar structs, and primitive scalar arrays all lower to a
-                    // single packed vector that can be probed / compared directly.
-                    Some((self.packed_width(ty), self.packed_signed(ty)))
-                } else {
-                    None
-                }
-            }
-            NodeKind::ExprCall => {
-                // Parameterless function calls whose return type is scalar, a
-                // lowerable packed scalar struct (W540 wide probe path), or a
-                // primitive scalar array (W555 whole-array bench assert_eq), or
-                // a packed 1-D array of lowerable scalar structs (W564).
-                let ret_ty = self.fn_return_types.get(&node.name)?;
-                if Self::is_primitive_scalar_type(ret_ty) {
-                    Some((Self::type_to_width(ret_ty), Self::type_is_signed(ret_ty)))
-                } else if self.is_lowerable_scalar_struct_type(ret_ty) {
-                    // W564: this also covers arrays of scalar structs because
-                    // packed_width folds array dimensions into the total width.
-                    Some((self.packed_width(ret_ty), self.packed_signed(ret_ty)))
-                } else if Self::is_primitive_array_type(ret_ty) {
-                    Some((self.packed_width(ret_ty), self.packed_signed(ret_ty)))
-                } else {
-                    None
-                }
-            }
-            NodeKind::ExprFieldAccess => {
-                if node.children.is_empty() {
-                    return None;
-                }
-                let child = &node.children[0];
-                // W527/W533: field access on packed scalar struct or array element.
-                let base_name = match child.kind {
-                    NodeKind::ExprIdentifier => child.name.clone(),
-                    NodeKind::ExprIndex if !child.children.is_empty() => {
-                        match child.children[0].kind {
-                            NodeKind::ExprIdentifier => child.children[0].name.clone(),
-                            _ => return None,
-                        }
-                    }
-                    _ => return None,
-                };
-                let local_ty = self.local_types.get(&base_name)
-                    .or_else(|| self.param_types.get(&base_name))
-                    .or_else(|| self.module_types.get(&base_name))?;
-                let base_ty = Self::base_type_name(local_ty);
-                let struct_name = if self.is_lowerable_scalar_struct_type(local_ty) {
-                    base_ty
-                } else if Self::parse_array_type(local_ty).is_some()
-                    && self.is_lowerable_scalar_struct_type(&base_ty)
-                {
-                    base_ty
-                } else {
-                    return None;
-                };
-                let fields = self.struct_decls.get(&struct_name)?;
-                let ftype = fields.iter()
-                    .find(|(n, _)| n == &node.name)
-                    .map(|(_, t)| t.clone())?;
-                if Self::is_primitive_scalar_type(&ftype) {
-                    Some((Self::type_to_width(&ftype), Self::type_is_signed(&ftype)))
-                } else {
-                    Self::scalar_array_info(&ftype)
-                        .map(|(count, w, signed)| (count as u32 * w, signed))
-                }
-            }
-            NodeKind::ExprIndex => {
-                if node.children.len() < 2 {
-                    return None;
-                }
-                // Try to resolve the base as a primitive scalar array.
-                let mut current = &node.children[0];
-                while current.kind == NodeKind::ExprIndex {
-                    current = current.children.first()?;
-                }
-                if current.kind == NodeKind::ExprCall {
-                    // W553: indexing the packed primitive scalar array returned by a
-                    // function call (e.g. seq()[0]).
-                    if let Some((_key, _dims, elem_type, _width, _signed)) =
-                        self.call_returning_cse_value_info(current)
-                    {
-                        return Some((
-                            Self::type_to_width(&elem_type),
-                            Self::type_is_signed(&elem_type),
-                        ));
-                    }
-                    return None;
-                }
-                if current.kind != NodeKind::ExprIdentifier {
-                    return None;
-                }
-                let local_ty = self.local_types.get(&current.name)
-                    .or_else(|| self.param_types.get(&current.name))
-                    .or_else(|| self.module_types.get(&current.name))?;
-                if let Some((_, elem_type)) = Self::parse_array_type(local_ty) {
-                    if Self::is_primitive_scalar_type(&elem_type) {
-                        return Some((
-                            Self::type_to_width(&elem_type),
-                            Self::type_is_signed(&elem_type),
-                        ));
-                    }
-                }
-                // Scalar-struct array field element access: base is a field
-                // access, the field is a fixed-size scalar array.
-                if node.children[0].kind == NodeKind::ExprFieldAccess {
-                    if let Some(info) = self.field_scalar_array_info(&node.children[0]
-                    ) {
-                        return Some((info.1, info.2));
-                    }
-                }
-                None
-            }
-            NodeKind::ExprBinary => {
-                if node.children.len() < 2 {
-                    return None;
-                }
-                let op = node.extra_op.as_str();
-                // Logical operators return bool (1 bit unsigned).
-                if matches!(op, "&&" | "||" | "and" | "or") {
-                    return Some((1, false));
-                }
-                if matches!(op, "==" | "!=" | "<" | "<=" | ">" | ">=") {
-                    return Some((1, false));
-                }
-                // Arithmetic / bitwise operators inherit width/sign from the
-                // left operand when both operands are scalar; otherwise fall back.
-                let left = self.expr_width_signed(&node.children[0])?;
-                let right = self.expr_width_signed(&node.children[1])?;
-                // Result width is the max operand width for non-shift ops.
-                if matches!(op, "<<" | ">>") {
-                    // Shift result width equals the left operand width.
-                    return Some(left);
-                }
-                let width = left.0.max(right.0);
-                let signed = left.1 || right.1;
-                Some((width, signed))
-            }
-            NodeKind::ExprUnary => {
-                if node.children.is_empty() {
-                    return None;
-                }
-                let op = node.extra_op.as_str();
-                let child = self.expr_width_signed(&node.children[0])?;
-                // Logical negation returns bool.
-                if op == "!" || op == "not" {
-                    return Some((1, false));
-                }
-                // Bitwise/arithmetic negation preserves width/sign.
-                Some(child)
-            }
-            NodeKind::ExprCast => {
-                if node.children.is_empty() {
-                    return None;
-                }
-                let base_ty = node
-                    .extra_type
-                    .split('[')
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                let width = Self::type_to_width(&base_ty);
-                let signed = Self::type_is_signed(&base_ty);
-                Some((width, signed))
-            }
-            NodeKind::ExprArrayLiteral => {
-                // W555/W564: a primitive scalar array literal or a lowerable packed
-                // scalar-struct array literal has the packed width of its element
-                // type times all dimensions.
-                let elem = node.extra_type.trim();
-                let dims: Vec<usize> = node.extra_size.split("][")
-                    .filter_map(|s| s.parse().ok())
-                    .collect();
-                let dims_count = node.extra_size.split("][").count();
-                if !dims.is_empty()
-                    && dims.len() == dims_count
-                    && (Self::is_primitive_scalar_type(elem)
-                        || self.is_lowerable_scalar_struct_type(elem))
-                {
-                    let ty = format!("[{}]{}", node.extra_size, elem);
-                    Some((self.packed_width(&ty), self.packed_signed(&ty)))
-                } else {
-                    None
-                }
-            }
-            NodeKind::ExprSwitch => {
-                // Result type is the type of any case result; use the first one.
-                node.children.get(1)
-                    .and_then(|c| self.expr_width_signed(c))
-            }
-            NodeKind::ExprStructLit => {
-                // A literal of a lowerable packed scalar struct has the packed
-                // vector width of that struct (W540 wide probe path).
-                let ty = node.extra_type.as_str();
-                let struct_name = if !ty.is_empty() {
-                    ty.to_string()
-                } else {
-                    node.name.clone()
-                };
-                if self.is_lowerable_scalar_struct_type(&struct_name) {
-                    Some((self.element_width(&struct_name), false))
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
-    /// W539: helper to extract (count, element_width, signed) for a scalar-array
-    /// field inside a scalar struct, given a field-access expression node.
-    fn field_scalar_array_info(
-        &self,
-        field_access: &Node,
-    ) -> Option<(usize, u32, bool)> {
-        if field_access.kind != NodeKind::ExprFieldAccess || field_access.children.is_empty() {
-            return None;
-        }
-        let child = &field_access.children[0];
-        let base_name = match child.kind {
-            NodeKind::ExprIdentifier => child.name.clone(),
-            NodeKind::ExprIndex if !child.children.is_empty() => {
-                match child.children[0].kind {
-                    NodeKind::ExprIdentifier => child.children[0].name.clone(),
-                    _ => return None,
-                }
-            }
-            _ => return None,
-        };
-        let local_ty = self.local_types.get(&base_name)
-            .or_else(|| self.param_types.get(&base_name))
-            .or_else(|| self.module_types.get(&base_name))?;
-        let base_ty = Self::base_type_name(local_ty);
-        let struct_name = if self.is_lowerable_scalar_struct_type(local_ty) {
-            base_ty
-        } else if Self::parse_array_type(local_ty).is_some()
-            && self.is_lowerable_scalar_struct_type(&base_ty)
-        {
-            base_ty
-        } else {
-            return None;
-        };
-        let fields = self.struct_decls.get(&struct_name)?;
-        let ftype = fields.iter()
-            .find(|(n, _)| n == &field_access.name)
-            .map(|(_, t)| t.clone())?;
-        Self::scalar_array_info(&ftype)
-    }
-
-    /// W527: parse a t27 array type string like "[2][3]Pt" into a list of
-    /// dimension sizes and the element type name. Returns None for malformed or
-    /// non-array types.
-    fn parse_array_type(ty: &str) -> Option<(Vec<usize>, String)> {
-        let trimmed = ty.trim();
-        let mut rest = trimmed;
-        let mut dims = Vec::new();
-        while rest.starts_with('[') {
-            let close = rest.find(']')?;
-            let inner = rest[1..close].trim();
-            let size: usize = inner.parse().ok()?;
-            dims.push(size);
-            rest = rest[close + 1..].trim();
-        }
-        if dims.is_empty() || rest.is_empty() {
-            return None;
-        }
-        Some((dims, rest.to_string()))
-    }
-
-    /// W533: strip array brackets from a type string, returning the base type
-    /// name. For non-array types the input is returned unchanged.
-    fn base_type_name(ty: &str) -> String {
-        let trimmed = ty.trim();
-        if let Some((_, elem)) = Self::parse_array_type(trimmed) {
-            return elem;
-        }
-        trimmed.to_string()
-    }
-
-    /// W527: total bit width of a scalar struct element, or of a primitive
-    /// element type. Fixed-size scalar-array fields are counted as
-    /// `width * count`.
-    fn element_width(&self,
-        elem_type: &str,
-    ) -> u32 {
-        if let Some(fields) = self.struct_decls.get(elem_type) {
-            let mut w = 0u32;
-            for (_, ft) in fields {
-                let trimmed = ft.trim();
-                if let Some(close) = trimmed.find(']') {
-                    let inner = trimmed[1..close].trim();
-                    let count: u32 = inner.parse().unwrap_or(1);
-                    let base = trimmed[close + 1..].trim();
-                    w += count * Self::type_to_width(base);
-                } else {
-                    w += Self::type_to_width(trimmed);
-                }
-            }
-            return w.max(1);
-        }
-        Self::type_to_width(elem_type)
-    }
-
-    /// W527: for a scalar struct, return the bit offset (from the LSB of the
-    /// element) and width of the named field.
-    fn struct_field_offset(&self,
-        struct_name: &str,
-        field_name: &str,
-    ) -> Option<(u32, u32)> {
-        let fields = self.struct_decls.get(struct_name)?;
-        let mut offset = 0u32;
-        for (name, ftype) in fields {
-            let trimmed = ftype.trim();
-            let fw = if let Some(close) = trimmed.find(']') {
-                let inner = trimmed[1..close].trim();
-                let count: u32 = inner.parse().unwrap_or(1);
-                let base = trimmed[close + 1..].trim();
-                count * Self::type_to_width(base)
-            } else {
-                Self::type_to_width(trimmed)
-            };
-            if name == field_name {
-                return Some((offset, fw));
-            }
-            offset += fw;
-        }
-        None
-    }
-
-    /// W527: emit a Verilog part-select expression for one element of a packed
-    /// multi-dimensional array-of-struct local. `linear_expr` is the pre-quoted
-    /// textual expression for the linearized element index.
-    fn emit_packed_struct_element_slice(
-        &mut self,
-        var: &str,
-        linear_expr: &str,
-        elem_width: u32,
-        field_offset: u32,
-        field_width: u32,
-    ) {
-        if field_offset == 0 && field_width == elem_width {
-            // Whole element: no inner offset needed.
-            self.write(&format!(
-                "{}[({}) * {} +: {}]",
-                var, linear_expr, elem_width, elem_width
-            ));
-        } else {
-            self.write(&format!(
-                "{}[(({}) * {} + {}) +: {}]",
-                var, linear_expr, elem_width, field_offset, field_width
-            ));
-        }
-    }
-
-    /// W527/W563: walk a chain of ExprIndex nodes rooted at a local
-    /// array-of-struct identifier or a call returning an array of scalar structs,
-    /// and emit the corresponding packed slice. `trailing_field` is Some("x")
-    /// for `m[i][j].x`, None for `m[i][j]`. Returns true if the chain was
-    /// recognized and emitted.
-    fn try_emit_struct_array_access(
-        &mut self,
-        node: &Node,
-        trailing_field: Option<&str>,
-    ) -> bool {
-        // Walk down ExprIndex nodes to find the base identifier or call.
-        let mut current = node;
-        let mut indices: Vec<String> = Vec::new();
-        while current.kind == NodeKind::ExprIndex {
-            if current.children.len() >= 2 {
-                let mut idx_buf = String::new();
-                self.collect_expr_text(&current.children[1], &mut idx_buf);
-                indices.push(idx_buf);
-            }
-            current = match current.children.first() {
-                Some(c) => c,
-                None => return false,
-            };
-        }
-
-        // Resolve the base expression, dimensions, and element struct type.
-        let (base_expr, dims, elem_type) = match current.kind {
-            NodeKind::ExprIdentifier if !current.name.is_empty() => {
-                let base_name = current.name.clone();
-                let local_ty = match self.local_types.get(&base_name)
-                    .or_else(|| self.param_types.get(&base_name))
-                    .or_else(|| self.module_types.get(&base_name))
-                {
-                    Some(t) => t.clone(),
-                    None => return false,
-                };
-                let (dims, elem_type) = match Self::parse_array_type(&local_ty) {
-                    Some(v) => v,
-                    None => return false,
-                };
-                if !self.struct_decls.contains_key(&elem_type) {
-                    return false;
-                }
-                (base_name, dims, elem_type)
-            }
-            NodeKind::ExprCall if !current.name.is_empty() => {
-                let ret_ty = match self.fn_return_types.get(&current.name) {
-                    Some(t) => t.clone(),
-                    None => return false,
-                };
-                let (dims, elem_type) = match Self::parse_array_type(&ret_ty) {
-                    Some(v) => v,
-                    None => return false,
-                };
-                if !self.struct_decls.contains_key(&elem_type) {
-                    return false;
-                }
-                let mut call_key = String::new();
-                self.collect_expr_text(current, &mut call_key);
-                let base_expr = if self.use_call_array_temps
-                    && !self.call_array_tmp_names.is_empty()
-                {
-                    self.call_array_tmp_names
-                        .get(&call_key)
-                        .cloned()
-                        .unwrap_or_else(|| format!("({})", call_key))
-                } else {
-                    format!("({})", call_key)
-                };
-                (base_expr, dims, elem_type)
-            }
-            _ => return false,
-        };
-
-        // Indices were collected from outermost to innermost; reverse to row-major.
-        indices.reverse();
-        if indices.len() != dims.len() {
-            return false;
-        }
-
-        let elem_width = self.element_width(&elem_type);
-        let linear = if dims.len() == 1 {
-            indices[0].clone()
-        } else {
-            let mut expr = indices[0].clone();
-            for (i, dim) in dims.iter().enumerate().skip(1) {
-                expr = format!("(({}) * {} + {})", expr, dim, indices[i]);
-            }
-            expr
-        };
-
-        let (field_offset, field_width) = if let Some(fname) = trailing_field {
-            match self.struct_field_offset(&elem_type, fname) {
-                Some(v) => v,
-                None => return false,
-            }
-        } else {
-            (0u32, elem_width)
-        };
-
-        self.emit_packed_struct_element_slice(
-            &base_expr,
-            &linear,
-            elem_width,
-            field_offset,
-            field_width,
-        );
-        true
-    }
-
-    /// W532/W562: emit a packed slice for `base[outer...].field[inner]` where
-    /// `field` is a fixed-size scalar array inside a scalar struct. Handles both
-    /// single scalar structs (`p.data[k]`) and arrays of scalar structs
-    /// (`grid[i][j].data[k]`). Also handles the case where the base is a call
-    /// returning a scalar struct with a scalar-array field, slicing a
-    /// pre-declared packed-vector temporary if one exists. Returns true if the
-    /// access was recognised.
-    fn try_emit_struct_array_field_element_access(
-        &mut self,
-        node: &Node,
-    ) -> bool {
-        if node.kind != NodeKind::ExprIndex || node.children.len() < 2 {
-            return false;
-        }
-        let field_access = match node.children.first() {
-            Some(fa) if fa.kind == NodeKind::ExprFieldAccess => fa,
-            _ => return false,
-        };
-        let field_name = &field_access.name;
-        if field_access.children.is_empty() {
-            return false;
-        }
-
-        // W562: the base may be a function call returning a scalar struct.
-        // Determine the base expression text, optional call temporary, and the
-        // struct element type that owns the scalar-array field.
-        let base_child = &field_access.children[0];
-        let mut base_expr = String::new();
-        let mut elem_type = String::new();
-        let mut needs_parens = true;
-        let mut base_is_array_of_struct = false;
-        let mut outer_indices: Vec<String> = Vec::new();
-
-        match base_child.kind {
-            NodeKind::ExprCall if !base_child.name.is_empty() => {
-                self.collect_expr_text(base_child, &mut base_expr);
-                if let Some(ret_ty) = self.fn_return_types.get(&base_child.name) {
-                    elem_type = Self::base_type_name(ret_ty);
-                    if !self.is_lowerable_scalar_struct_type(&elem_type)
-                        || Self::parse_array_type(ret_ty).is_some()
-                    {
-                        return false;
-                    }
-                    // W562: if a call temporary exists, slice it directly.
-                    if self.use_call_array_temps
-                        && !self.call_array_tmp_names.is_empty()
-                    {
-                        if let Some(tmp_name) =
-                            self.call_array_tmp_names.get(&base_expr).cloned()
-                        {
-                            base_expr = tmp_name;
-                            needs_parens = false;
-                        }
-                    }
-                } else {
-                    return false;
-                }
-            }
-            _ => {
-                // Walk the outer ExprIndex chain inside the field access to find
-                // the base identifier (existing W532 path).
-                let mut current = base_child;
-                while current.kind == NodeKind::ExprIndex {
-                    if current.children.len() >= 2 {
-                        let mut idx_buf = String::new();
-                        self.collect_expr_text(&current.children[1], &mut idx_buf);
-                        outer_indices.push(idx_buf);
-                    }
-                    current = match current.children.first() {
-                        Some(c) => c,
-                        None => return false,
-                    };
-                }
-                let base_name = match current.kind {
-                    NodeKind::ExprIdentifier if !current.name.is_empty() => {
-                        current.name.clone()
-                    }
-                    _ => return false,
-                };
-                let local_ty = match self.local_types.get(&base_name)
-                    .or_else(|| self.param_types.get(&base_name))
-                    .or_else(|| self.module_types.get(&base_name))
-                {
-                    Some(t) => t.clone(),
-                    None => return false,
-                };
-
-                // Resolve the element type and outer dimensions.
-                let (dims, et) = match Self::parse_array_type(&local_ty) {
-                    Some((d, et)) => {
-                        base_is_array_of_struct = true;
-                        (d, et)
-                    }
-                    None => (Vec::new(), local_ty.clone()),
-                };
-                if !self.struct_decls.contains_key(&et) {
-                    return false;
-                }
-                elem_type = et;
-                outer_indices.reverse();
-                if outer_indices.len() != dims.len() {
-                    return false;
-                }
-                base_expr = base_name;
-                needs_parens = false;
-            }
-        }
-
-        if elem_type.is_empty() {
-            return false;
-        }
-
-        let field_offset = match self.struct_field_offset(&elem_type, field_name,
-        ) {
-            Some((off, _)) => off,
-            None => return false,
-        };
-        let field_type = match self.struct_decls.get(&elem_type) {
-            Some(fields) => match fields.iter().find(|(n, _)| n == field_name) {
-                Some((_, ft)) => ft.clone(),
-                None => return false,
-            },
-            None => return false,
-        };
-        let (_count, inner_w, signed) = match Self::scalar_array_info(&field_type
-        ) {
-            Some(v) => v,
-            None => return false,
-        };
-        let mut inner_idx = String::new();
-        self.collect_expr_text(&node.children[1], &mut inner_idx);
-
-        let slice_expr = if base_is_array_of_struct {
-            let elem_width = self.element_width(&elem_type);
-            let linear = if outer_indices.is_empty() {
-                "0".to_string()
-            } else {
-                let mut expr = outer_indices[0].clone();
-                for (i, dim) in Self::parse_array_type(
-                    &format!("[{}]", outer_indices.iter().map(|_| "1").collect::<Vec<_>>().join("]["))).unwrap_or_default().0.iter().enumerate().skip(1)
-                {
-                    let _ = dim;
-                    expr = format!("(({}) * 1 + {})", expr, outer_indices[i]);
-                }
-                for (i, dim) in Self::parse_array_type(
-                    &format!("[{}]dummy", outer_indices.iter().map(|_| "1").collect::<Vec<_>>().join("]["))).unwrap_or_default().0.iter().enumerate().skip(1)
-                {
-                    let _ = dim;
-                    expr = format!("(({}) * 1 + {})", expr, outer_indices[i]);
-                }
-                // Reconstruct actual dims from the base type for correct stride.
-                let (dims, _et) = Self::parse_array_type(
-                    &self.local_types.get(&base_expr).or_else(|| self.param_types.get(&base_expr)).or_else(|| self.module_types.get(&base_expr)).cloned().unwrap_or_default()
-                ).unwrap_or_default();
-                let mut expr = outer_indices[0].clone();
-                for (i, dim) in dims.iter().enumerate().skip(1) {
-                    expr = format!("(({}) * {} + {})", expr, dim, outer_indices[i]);
-                }
-                expr
-            };
-            format!(
-                "{}[(({}) * {} + {} + ({} * {})) +: {}]",
-                base_expr, linear, elem_width, field_offset, inner_idx, inner_w, inner_w
-            )
-        } else {
-            // Single scalar-struct base (or call temporary): no outer element
-            // stride, just field offset + inner index * element width.
-            format!(
-                "{}[({} + ({} * {})) +: {}]",
-                base_expr, field_offset, inner_idx, inner_w, inner_w
-            )
-        };
-
-        // W560/W562: parenthesize the base expression only if it is a raw
-        // function call; identifiers and temporaries do not need parentheses
-        // around a part-select.
-        let final_expr = if needs_parens {
-            format!("({})[({} + ({} * {})) +: {}]", base_expr, field_offset, inner_idx, inner_w, inner_w)
-        } else {
-            slice_expr
-        };
-
-        if signed {
-            self.write(&format!("$signed({})", final_expr));
-        } else {
-            self.write(&final_expr);
-        }
-        true
-    }
-
-    /// W527: helper that renders an expression subtree into a buffer without
-    /// touching `self.output`. Used to build index expressions for dynamic
-    /// part-selects and to build stable textual keys for call CSE.
-    fn collect_expr_text(&self,
-        node: &Node,
-        buf: &mut String,
-    ) {
-        // Dispatch into a temporary codegen instance so we reuse the existing
-        // expression emitter without mutating the real output.
-        // W557: the temporary instance must never substitute call temporaries,
-        // because this function is used both to build deduplication keys and to
-        // render the RHS of the temporary assignment itself.
-        let mut tmp = VerilogCodegen {
-            output: String::new(),
-            indent: 0,
-            module_name: String::new(),
-            current_fn_name: String::new(),
-            current_fn_return_type: String::new(),
-            param_widths: self.param_widths.clone(),
-            struct_decls: self.struct_decls.clone(),
-            local_types: self.local_types.clone(),
-            module_types: self.module_types.clone(),
-            param_types: self.param_types.clone(),
-            fn_return_types: self.fn_return_types.clone(),
-            module_packed_primitive_arrays: self.module_packed_primitive_arrays.clone(),
-            local_packed_primitive_arrays: self.local_packed_primitive_arrays.clone(),
-            emit_test_assertions: self.emit_test_assertions,
-            probe_counter: 0,
-            probe_specs: Vec::new(),
-            call_array_tmp_names: self.call_array_tmp_names.clone(),
-            call_array_tmp_info: self.call_array_tmp_info.clone(),
-            call_array_tmp_materialized: std::collections::HashSet::new(),
-            use_call_array_temps: false,
-        };
-        tmp.gen_verilog_expr(node);
-        buf.push_str(&tmp.output);
-    }
-
-    /// W527: emit procedural assignments that initialize a packed multi-
-    /// dimensional array-of-struct local from a nested array literal.
-    fn emit_packed_struct_array_init(
-        &mut self,
-        var: &str,
-        ty: &str,
-        init: &Node,
-    ) {
-        let (dims, elem_type) = match Self::parse_array_type(ty) {
-            Some(v) => v,
-            None => return,
-        };
-        let elem_width = self.element_width(&elem_type) as usize;
-        self.emit_packed_struct_array_init_level(var, &dims, 0, elem_width, init, "");
-    }
-
-    fn emit_packed_struct_array_init_level(
-        &mut self,
-        var: &str,
-        dims: &[usize],
-        depth: usize,
-        elem_width: usize,
-        node: &Node,
-        base_expr: &str,
-    ) {
-        if depth + 1 == dims.len() {
-            // Innermost dimension: `node` should be an array literal of elements.
-            if node.kind != NodeKind::ExprArrayLiteral {
-                return;
-            }
-            let current_dim = dims[depth];
-            for (i, elem) in node.children.iter().enumerate() {
-                if i >= current_dim {
-                    break;
-                }
-                let idx = if base_expr.is_empty() {
-                    i.to_string()
-                } else {
-                    format!("({}) * {} + {}", base_expr, current_dim, i)
-                };
-                let mut rhs = String::new();
-                self.collect_expr_text(elem, &mut rhs);
-                self.write_indent();
-                self.write_line(&format!(
-                    "{}[({}) * {} +: {}] = {};",
-                    var, idx, elem_width, elem_width, rhs
-                ));
-            }
-            return;
-        }
-
-        // Outer dimension: `node` is an array literal of sub-arrays.
-        if node.kind != NodeKind::ExprArrayLiteral {
-            return;
-        }
-        let current_dim = dims[depth];
-        for (i, sub) in node.children.iter().enumerate() {
-            if i >= current_dim {
-                break;
-            }
-            let idx = if base_expr.is_empty() {
-                i.to_string()
-            } else {
-                format!("({}) * {} + {}", base_expr, current_dim, i)
-            };
-            self.emit_packed_struct_array_init_level(
-                var, dims, depth + 1, elem_width, sub, &idx,
-            );
-        }
-    }
-
-    /// W528: parse an array-literal text fragment (e.g. the ExprIdentifier
-    /// stored for a module-level const like `[2][3]Pt{...}`) into an
-    /// ExprArrayLiteral on demand. This avoids changing the shared AST for
-    /// other backends.
-    fn parse_array_literal_text(&self, text: &str) -> Option<Node> {
-        let lexer = Lexer::new(text);
-        let mut parser = Parser::new(lexer);
-        parser.parse_array_literal().ok()
-    }
-
-    /// W528: emit a nested array literal as a single packed concatenation,
-    /// suitable for a module-level parameter/localparam initializer. Each
-    /// innermost element is rendered through `emit_packed_array_element_value`
-    /// so primitive scalars are sized correctly and scalar struct literals lower
-    /// to their packed concatenation. Missing entries are padded with sized zero.
-    fn emit_packed_array_literal_concat(
-        &mut self,
-        node: &Node,
-        ty: &str,
-    ) {
-        let (dims, elem_type) = match Self::parse_array_type(ty) {
-            Some(v) => v,
-            None => {
-                self.write("0 /* TODO: packed array literal for non-array type */");
-                return;
-            }
-        };
-        let elem_w = self.element_width(&elem_type) as usize;
-        self.emit_packed_array_literal_concat_level(
-            node, &dims, 0, elem_w, &elem_type,
-        );
-    }
-
-    fn emit_packed_array_literal_concat_level(
-        &mut self,
-        node: &Node,
-        dims: &[usize],
-        depth: usize,
-        elem_w: usize,
-        elem_type: &str,
-    ) {
-        let current_dim = dims[depth];
-        let mut parts = Vec::new();
-        if depth + 1 == dims.len() {
-            // Innermost dimension: elements are scalar struct literals or
-            // primitive expressions. Render each element to a string.
-            let inner = if node.kind == NodeKind::ExprArrayLiteral {
-                &node.children[..]
-            } else {
-                &node.children[..0]
-            };
-            for elem in inner.iter().take(current_dim) {
-                parts.push(self.emit_packed_array_element_value(elem, elem_type));
-            }
-        } else {
-            // Outer dimensions: each child is a sub-array literal.
-            let outer = if node.kind == NodeKind::ExprArrayLiteral {
-                &node.children[..]
-            } else {
-                &node.children[..0]
-            };
-            for sub in outer.iter().take(current_dim) {
-                let mut tmp = VerilogCodegen {
-                    output: String::new(),
-                    indent: 0,
-                    module_name: String::new(),
-                    current_fn_name: String::new(),
-                    current_fn_return_type: String::new(),
-                    param_widths: self.param_widths.clone(),
-                    struct_decls: self.struct_decls.clone(),
-                    local_types: self.local_types.clone(),
-                    module_types: self.module_types.clone(),
-                    param_types: self.param_types.clone(),
-                    fn_return_types: self.fn_return_types.clone(),
-                    module_packed_primitive_arrays: self.module_packed_primitive_arrays.clone(),
-                    local_packed_primitive_arrays: self.local_packed_primitive_arrays.clone(),
-                    emit_test_assertions: self.emit_test_assertions,
-                    probe_counter: 0,
-                    probe_specs: Vec::new(),
-                    call_array_tmp_names: self.call_array_tmp_names.clone(),
-                    call_array_tmp_info: self.call_array_tmp_info.clone(),
-                    call_array_tmp_materialized: std::collections::HashSet::new(),
-                    use_call_array_temps: false,
-                };
-                tmp.emit_packed_array_literal_concat_level(
-                    sub, dims, depth + 1, elem_w, elem_type,
-                );
-                parts.push(tmp.output);
-            }
-        }
-        // Pad missing entries with sized zero.
-        while parts.len() < current_dim {
-            parts.push(format!("{}'d0", elem_w));
-        }
-        // Verilog concatenation is MSB-first, but t27 element [0] is stored at
-        // the LSB of the packed vector, so emit elements in reverse order.
-        parts.reverse();
-        self.write(&format!("{{{}}}", parts.join(", ")));
-    }
-
-    /// W531: primitive scalar types that can be packed into a bit vector.
-    fn is_primitive_scalar_type(ty: &str) -> bool {
-        matches!(
-            ty.trim(),
-            "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "bool"
-        )
-    }
-
-    /// W532: a scalar struct is lowerable to a packed vector iff every field is
-    /// either a primitive scalar or a fixed-size array of primitive scalars.
-    /// Fields of type string, enum, float, or nested aggregate are rejected.
-    fn is_lowerable_scalar_struct(
-        name: &str,
-        structs: &std::collections::HashMap<String, Vec<(String, String)>>,
-    ) -> bool {
-        let Some(fields) = structs.get(name) else {
-            return false;
-        };
-        !fields.is_empty()
-            && fields.iter().all(|(_, t)| {
-                let trimmed = t.trim();
-                if let Some(end) = trimmed.find(']') {
-                    let base = trimmed[end + 1..].trim();
-                    return Self::is_primitive_scalar_type(base);
-                }
-                Self::is_primitive_scalar_type(trimmed)
-            })
-    }
-
-    /// W533: true if `ty` (possibly an array of scalar structs, or a bare scalar
-    /// struct) is lowerable to a packed vector.
-    fn is_lowerable_scalar_struct_type(
-        &self,
-        ty: &str,
-    ) -> bool {
-        let base = Self::base_type_name(ty);
-        Self::is_lowerable_scalar_struct(&base, &self.struct_decls)
-    }
-
-    /// W531: true if `ty` is an array whose element type is a primitive scalar.
-    fn is_primitive_array_type(ty: &str) -> bool {
-        let Some((_, elem_type)) = Self::parse_array_type(ty) else {
-            return false;
-        };
-        Self::is_primitive_scalar_type(&elem_type)
-    }
-
-    /// W531: return the dimension sizes and element type of a primitive array.
-    fn primitive_array_info(ty: &str) -> Option<(Vec<usize>, String)> {
-        let (dims, elem_type) = Self::parse_array_type(ty)?;
-        if !Self::is_primitive_scalar_type(&elem_type) {
-            return None;
-        }
-        Some((dims, elem_type))
-    }
-
-    /// W531: emit an element access expression for an unpacked primitive array
-    /// using Verilog multidimensional indexing (e.g. `m[i][j]`).
-    fn emit_unpacked_primitive_array_access(
-        &mut self,
-        var: &str,
-        indices: &[String],
-    ) {
-        self.write(var);
-        for idx in indices {
-            self.write("[");
-            self.write(idx);
-            self.write("]");
-        }
-    }
-
-    /// W531: walk a chain of ExprIndex nodes rooted at a primitive array
-    /// identifier and emit the corresponding unpacked element access. Returns
-    /// true if the chain was recognized and emitted.
-    fn try_emit_primitive_array_access(&mut self, node: &Node) -> bool {
-        // Walk down ExprIndex nodes to find the base identifier.
-        let mut current = node;
-        let mut indices: Vec<String> = Vec::new();
-        while current.kind == NodeKind::ExprIndex {
-            if current.children.len() >= 2 {
-                let mut idx_buf = String::new();
-                self.collect_expr_text(&current.children[1], &mut idx_buf);
-                indices.push(idx_buf);
-            }
-            current = match current.children.first() {
-                Some(c) => c,
-                None => return false,
-            };
-        }
-        let (base_name, packed_info) = match current.kind {
-            NodeKind::ExprIdentifier if !current.name.is_empty() => {
-                let info = self.module_packed_primitive_arrays.get(&current.name)
-                    .or_else(|| self.local_packed_primitive_arrays.get(&current.name))
-                    .cloned();
-                (current.name.clone(), info)
-            }
-            NodeKind::ExprCall => {
-                // W553: indexing a function call that returns a packed primitive
-                // scalar array. A pre-declared packed-vector temporary is used as
-                // the indexing base because Verilog does not allow bit-select on a
-                // function-call expression directly.
-                let mut call_text = String::new();
-                self.collect_expr_text(current, &mut call_text);
-                match self.call_array_tmp_names.get(&call_text).cloned() {
-                    Some(tmp_name) => {
-                        let info = self
-                            .call_array_tmp_info
-                            .get(&tmp_name)
-                            .map(|(dims, elem_type, _width, _signed)| {
-                                (dims.clone(), elem_type.clone())
-                            });
-                        (tmp_name, info)
-                    }
-                    None => return false,
-                }
-            }
-            _ => return false,
-        };
-
-        // W545/W546/W553: primitive scalar arrays stored as packed vectors are
-        // indexed by bit-slices.
-        let packed_info = packed_info.as_ref();
-        if let Some((dims, elem_type)) = packed_info {
-            let elem_w = Self::type_to_width(elem_type).max(1) as usize;
-            if indices.len() != dims.len() {
-                return false;
-            }
-            // Multi-dimensional packed layout: row-major linearization in element
-            // units.  For [2][3]u8 with element width 8, element [i][j] is at
-            // flat element index (i * 3 + j).  The bit offset is that index times
-            // elem_w.
-            // W554: indices are collected outermost-first; put them in source order
-            // before computing the row-major flat index.
-            indices.reverse();
-            let flat_idx = if indices.len() == 1 {
-                indices[0].clone()
-            } else {
-                // W548: compute the flat element index first.
-                let mut stride = 1usize;
-                let mut parts = Vec::new();
-                for (idx, dim) in indices.iter().zip(dims.iter()).rev() {
-                    if stride == 1 {
-                        parts.push(idx.clone());
-                    } else {
-                        parts.push(format!("({} * {})", idx, stride));
-                    }
-                    stride *= dim;
-                }
-                parts.reverse();
-                parts.join(" + ")
-            };
-            // W547: a part-select of a signed packed vector is unsigned in
-            // Verilog.  Wrap the slice with $signed(...) when the element type is
-            // signed so that comparisons, arithmetic, and probes preserve t27's
-            // two's-complement semantics.
-            let elem_signed = Self::type_is_signed(&elem_type);
-            if elem_signed {
-                self.write("$signed(");
-            }
-            let is_literal_idx = flat_idx.parse::<u32>().is_ok();
-            if is_literal_idx {
-                // Literal flat index: scale by elem_w to get bit offset.
-                let i: usize = flat_idx.parse().unwrap_or(0);
-                let hi = (i + 1) * elem_w - 1;
-                let lo = i * elem_w;
-                self.write(&format!("{}[{}:{}]", base_name, hi, lo));
-            } else {
-                // W548: scale the flat element index by elem_w to get the bit
-                // offset for the variable part-select.
-                self.write(&format!(
-                    "{}[(({}) * {}) +: {}]",
-                    base_name, flat_idx, elem_w, elem_w
-                ));
-            }
-            if elem_signed {
-                self.write(")");
-            }
-            return true;
-        }
-
-        let local_ty = match self.local_types.get(&base_name)
-            .or_else(|| self.param_types.get(&base_name))
-            .or_else(|| self.module_types.get(&base_name))
-        {
-            Some(t) => t.clone(),
-            None => return false,
-        };
-        let (dims, _elem_type) = match Self::primitive_array_info(&local_ty) {
-            Some(v) => v,
-            None => return false,
-        };
-
-        // Indices were collected from outermost to innermost; reverse to row-major.
-        indices.reverse();
-        if indices.len() != dims.len() {
-            return false;
-        }
-
-        self.emit_unpacked_primitive_array_access(&base_name, &indices);
-        true
-    }
-
-    /// W531: emit procedural assignments that initialize an unpacked primitive
-    /// multi-dimensional array from a nested array literal.
-    fn emit_unpacked_primitive_array_init(
-        &mut self,
-        var: &str,
-        ty: &str,
-        init: &Node,
-    ) {
-        let (dims, _elem_type) = match Self::primitive_array_info(ty) {
-            Some(v) => v,
-            None => return,
-        };
-        let mut indices: Vec<String> = Vec::new();
-        self.emit_unpacked_primitive_array_init_level(
-            var, &dims, 0, init, &mut indices,
-        );
-    }
-
-    fn emit_unpacked_primitive_array_init_level(
-        &mut self,
-        var: &str,
-        dims: &[usize],
-        depth: usize,
-        node: &Node,
-        indices: &mut Vec<String>,
-    ) {
-        if depth + 1 == dims.len() {
-            // Innermost dimension: `node` should be an array literal of elements.
-            if node.kind != NodeKind::ExprArrayLiteral {
-                return;
-            }
-            let current_dim = dims[depth];
-            for (i, elem) in node.children.iter().enumerate() {
-                if i >= current_dim {
-                    break;
-                }
-                indices.push(i.to_string());
-                let mut rhs = String::new();
-                self.collect_expr_text(elem, &mut rhs);
-                self.write_indent();
-                self.emit_unpacked_primitive_array_access(var, indices);
-                self.write_line(&format!(" = {};", rhs));
-                indices.pop();
-            }
-            return;
-        }
-
-        // Outer dimension: `node` is an array literal of sub-arrays.
-        if node.kind != NodeKind::ExprArrayLiteral {
-            return;
-        }
-        let current_dim = dims[depth];
-        for (i, sub) in node.children.iter().enumerate() {
-            if i >= current_dim {
-                break;
-            }
-            indices.push(i.to_string());
-            self.emit_unpacked_primitive_array_init_level(
-                var, dims, depth + 1, sub, indices,
-            );
-            indices.pop();
         }
     }
 
@@ -5704,33 +3625,6 @@ impl VerilogCodegen {
                 NodeKind::InvariantBlock => invariants.push(decl),
                 NodeKind::BenchBlock => benches.push(decl),
                 _ => {}
-            }
-        }
-
-        // W527: cache struct declarations for packed-vector AoS lowering.
-        for s in &structs {
-            let fields: Vec<(String, String)> = s
-                .children
-                .iter()
-                .map(|f| (f.name.clone(), f.extra_type.clone()))
-                .collect();
-            self.struct_decls.insert(s.name.clone(), fields);
-        }
-
-        // W528: cache module-level const/var type annotations so function-local
-        // and test-bench code can resolve packed array-of-struct accesses.
-        for c in &consts {
-            if !c.extra_type.is_empty() {
-                self.module_types.insert(c.name.clone(), c.extra_type.clone());
-            }
-        }
-
-        // W533: cache top-level function return types for field access on call
-        // results.
-        for f in &functions {
-            if !f.extra_return_type.is_empty() {
-                self.fn_return_types
-                    .insert(f.name.clone(), f.extra_return_type.clone());
             }
         }
 
@@ -5822,21 +3716,6 @@ impl VerilogCodegen {
             self.write_line("// -------------------------------------------------------");
             self.write_indent();
             self.write_line("// synthesis translate_off");
-            // W538: enable VCD waveform capture only in simulation mode (when
-            // active test assertions are emitted).  Synthesis-mode output must
-            // remain unchanged so seals stay stable.
-            if self.emit_test_assertions {
-                self.write_indent();
-                self.write_line("initial begin");
-                self.indent();
-                self.write_indent();
-                self.write_line("$dumpfile(\"dump.vcd\");");
-                self.write_indent();
-                self.write_line("$dumpvars(0);");
-                self.dedent();
-                self.write_indent();
-                self.write_line("end");
-            }
             for t in &tests {
                 self.gen_verilog_test(t);
             }
@@ -5874,20 +3753,14 @@ impl VerilogCodegen {
                     Self::sanitize_identifier(&b.name)
                 ));
                 self.indent();
-                let block_locals = self.gen_verilog_probe_prelude(b, &b.name);
                 self.write_indent();
                 self.write_line(&format!("$display(\"[BENCH] {} : starting\");", b.name));
                 self.write_indent();
-                self.write_line(&format!("{} = 0;", counter));
-                self.with_call_array_temps_enabled(|this| {
-                    for child in &b.children {
-                        this.gen_verilog_test_stmt(child, &b.name, "BENCH");
-                        this.write_indent();
-                        this.write_line(&format!("{} = {} + 1;", counter, counter));
-                    }
-                });
-                for name in block_locals {
-                    self.local_types.remove(&name);
+                self.write_line("integer _bench_cycles = 0;");
+                for child in &b.children {
+                    self.gen_verilog_test_stmt(child, &b.name);
+                    self.write_indent();
+                    self.write_line("_bench_cycles = _bench_cycles + 1;");
                 }
                 self.write_indent();
                 self.write_line(&format!(
@@ -5895,7 +3768,7 @@ impl VerilogCodegen {
                     b.name
                 ));
                 self.write_indent();
-                self.write_line(&format!("$display(\"[BENCH] {} : PASSED\");", b.name));
+                self.write_line(&format!("$display(\"[BENCH] {} : DONE\");", b.name));
                 self.dedent();
                 self.write_indent();
                 self.write_line("end // synthesis translate_on");
@@ -5915,129 +3788,6 @@ impl VerilogCodegen {
         if node.extra_mutable {
             self.gen_verilog_var(node);
             return;
-        }
-
-        // Type alias (e.g. `const GF16 = u16;`, `const TernaryWord = [N]u8;`).
-        // Verilog has no typedef and the alias carries no runtime value, so emitting it
-        // as `parameter [31:0] GF16 = u16;` is invalid (non-numeric RHS). Emit a comment.
-        if node.children.len() == 1 && node.children[0].kind == NodeKind::ExprIdentifier {
-            let target = &node.children[0].name;
-            // A pure type (alias). NOT a value: array literals like `[32]u16{0x..}` carry
-            // a `{...}` initializer and are LUT constants, not type aliases — exclude those.
-            let looks_like_type = !target.contains('{')
-                && (target.starts_with('[')
-                    || target.chars().next().map(|c| c.is_uppercase()).unwrap_or(false)
-                    || matches!(target.as_str(),
-                        "u8"|"u16"|"u32"|"u64"|"usize"|"i8"|"i16"|"i32"|"i64"|"bool"|"trit"|"f32"|"f64"));
-            if looks_like_type {
-                self.write_line(&format!("// type alias: {} = {} (no Verilog typedef)", node.name, target));
-                return;
-            }
-        }
-
-        // W533: bare scalar structs are lowered as a single packed
-        // parameter/localparam. Arrays of scalar structs keep the W528 path below.
-        if Self::parse_array_type(&node.extra_type).is_none()
-            && self.is_lowerable_scalar_struct_type(&node.extra_type)
-        {
-            let base = Self::base_type_name(&node.extra_type);
-            let width = self.element_width(&base);
-            let range = Self::range_decl(width);
-            self.write_indent();
-            if node.extra_pub {
-                self.write("parameter ");
-            } else {
-                self.write("localparam ");
-            }
-            if !range.is_empty() {
-                self.write(&format!("{} ", range));
-            }
-            self.write(&format!("{} = ", node.name));
-            if !node.children.is_empty() {
-                self.gen_verilog_expr(&node.children[0]);
-            } else {
-                self.write(&format!("{}'d0", width));
-            }
-            self.write_line(";");
-            return;
-        }
-
-        // W528: multi-dimensional arrays of scalar structs are lowered as a
-        // single packed parameter/localparam, matching the function-local
-        // packed-vector AoS layout.
-        if let Some((_dims, elem_type)) = Self::parse_array_type(&node.extra_type) {
-            if self.struct_decls.contains_key(&elem_type) {
-                let width = self.packed_width(&node.extra_type);
-                let signed = self.packed_signed(&node.extra_type);
-                self.write_indent();
-                if node.extra_pub {
-                    self.write("parameter ");
-                } else {
-                    self.write("localparam ");
-                }
-                if signed {
-                    self.write("signed ");
-                }
-                let range = Self::range_decl(width);
-                if !range.is_empty() {
-                    self.write(&format!("{} ", range));
-                }
-                self.write(&format!("{} = ", node.name));
-                let init_node = if !node.children.is_empty() {
-                    match node.children[0].kind {
-                        NodeKind::ExprArrayLiteral => Some(node.children[0].clone()),
-                        NodeKind::ExprIdentifier => {
-                            self.parse_array_literal_text(&node.children[0].name)
-                        }
-                        _ => None,
-                    }
-                } else {
-                    None
-                };
-                if let Some(init) = init_node {
-                    self.emit_packed_array_literal_concat(
-                        &init, &node.extra_type);
-                } else {
-                    self.write(&format!("{}'d0", width));
-                }
-                self.write_line(";");
-                return;
-            }
-        }
-
-        // W545: module-level primitive scalar arrays initialized by a function
-        // call are stored as a packed vector so the function's packed return
-        // value can be assigned directly.  Static indexing is lowered as
-        // bit-slices in try_emit_primitive_array_access.
-        if let Some((dims, elem_type)) = Self::primitive_array_info(&node.extra_type
-        ) {
-            if !node.children.is_empty()
-                && node.children[0].kind == NodeKind::ExprCall
-            {
-                let width = self.packed_width(&node.extra_type);
-                let signed = self.packed_signed(&node.extra_type);
-                let range = Self::range_decl(width);
-                self.write_indent();
-                if node.extra_pub {
-                    self.write("parameter ");
-                } else {
-                    self.write("localparam ");
-                }
-                if signed {
-                    self.write("signed ");
-                }
-                if !range.is_empty() {
-                    self.write(&format!("{} ", range));
-                }
-                self.write(&format!("{} = ", node.name));
-                self.gen_verilog_expr(&node.children[0]);
-                self.write_line(";");
-                self.module_packed_primitive_arrays.insert(
-                    node.name.clone(),
-                    (dims.clone(), elem_type.clone()),
-                );
-                return;
-            }
         }
 
         // Determine if this is an array constant (LUT)
@@ -6112,154 +3862,6 @@ impl VerilogCodegen {
     }
 
     fn gen_verilog_var(&mut self, node: &Node) {
-        // W533: bare scalar structs are lowered as a single packed-vector register
-        // with procedural whole-struct init.
-        if Self::parse_array_type(&node.extra_type).is_none()
-            && self.is_lowerable_scalar_struct_type(&node.extra_type)
-        {
-            let base = Self::base_type_name(&node.extra_type);
-            let width = self.element_width(&base);
-            self.write_indent();
-            self.write_line(&format!("reg [{}:0] {};", width.saturating_sub(1), node.name),
-            );
-            if !node.children.is_empty() {
-                self.write_indent();
-                self.write_line("initial begin");
-                self.indent();
-                self.write_indent();
-                self.write(&format!("{} = ", node.name));
-                self.gen_verilog_expr(&node.children[0]);
-                self.write_line(";");
-                self.dedent();
-                self.write_indent();
-                self.write_line("end");
-            }
-            self.write_line("");
-            return;
-        }
-
-        // W528: multi-dimensional arrays of scalar structs are lowered as a
-        // single packed-vector register with procedural per-element init.
-        if let Some((_dims, elem_type)) = Self::parse_array_type(&node.extra_type) {
-            if self.struct_decls.contains_key(&elem_type) {
-                let width = self.packed_width(&node.extra_type);
-                self.write_indent();
-                self.write_line(
-                    &format!("reg [{}:0] {};", width.saturating_sub(1), node.name),
-                );
-                if !node.children.is_empty() {
-                    self.write_indent();
-                    self.write_line("initial begin");
-                    self.indent();
-                    let init_node = match node.children[0].kind {
-                        NodeKind::ExprArrayLiteral => node.children[0].clone(),
-                        NodeKind::ExprIdentifier => {
-                            self.parse_array_literal_text(&node.children[0].name)
-                                .unwrap_or_else(|| node.children[0].clone())
-                        }
-                        _ => node.children[0].clone(),
-                    };
-                    self.emit_packed_struct_array_init(
-                        &node.name,
-                        &node.extra_type,
-                        &init_node,
-                    );
-                    self.dedent();
-                    self.write_indent();
-                    self.write_line("end");
-                }
-                self.write_line("");
-                return;
-            }
-        }
-
-        // W545: module-level primitive scalar arrays initialized by a function
-        // call are stored as a packed vector so the function's packed return
-        // value can be assigned directly in an initial block.
-        if let Some((dims, elem_type)) = Self::primitive_array_info(
-            &node.extra_type
-        ) {
-            if !node.children.is_empty()
-                && node.children[0].kind == NodeKind::ExprCall
-            {
-                let width = self.packed_width(&node.extra_type);
-                let signed = self.packed_signed(&node.extra_type);
-                let signed_str = if signed { "signed " } else { "" };
-                let range = Self::range_decl(width);
-                self.write_indent();
-                self.write(&format!("reg {}{}", signed_str, range));
-                if !range.is_empty() {
-                    self.write(" ");
-                }
-                self.write_line(&format!("{};", node.name));
-                self.write_indent();
-                self.write_line("initial begin");
-                self.indent();
-                self.write_indent();
-                self.write(&format!("{} = ", node.name));
-                self.gen_verilog_expr(&node.children[0]);
-                self.write_line(";");
-                self.dedent();
-                self.write_indent();
-                self.write_line("end");
-                self.write_line("");
-                self.module_packed_primitive_arrays.insert(
-                    node.name.clone(),
-                    (dims.clone(), elem_type.clone()),
-                );
-                return;
-            }
-        }
-
-        // W531: module-level arrays of primitive scalars are lowered as
-        // unpacked Verilog arrays so that signed widths and variable indices
-        // are preserved.
-        if Self::is_primitive_array_type(&node.extra_type) {
-            let (dims, elem_type) = Self::primitive_array_info(&node.extra_type
-            ).unwrap_or((Vec::new(), "u32".to_string()));
-            let elem_w = Self::type_to_width(&elem_type).max(1) as usize;
-            let signed = Self::type_is_signed(
-                &Self::parse_array_type(&node.extra_type)
-                    .map(|(_, et)| et)
-                    .unwrap_or_default(),
-            );
-            let signed_str = if signed { "signed " } else { "" };
-            let dims_str = dims
-                .iter()
-                .map(|d| format!("[0:{}]", d - 1))
-                .collect::<String>();
-            self.write_indent();
-            self.write_line(
-                &format!(
-                    "reg {}{}[{}:0] {}{};",
-                    signed_str, "", elem_w - 1, node.name, dims_str
-                ),
-            );
-            if !node.children.is_empty() {
-                self.write_indent();
-                self.write_line("initial begin");
-                self.indent();
-                let init_node = match node.children[0].kind {
-                    NodeKind::ExprArrayLiteral => node.children[0].clone(),
-                    NodeKind::ExprIdentifier => {
-                        self.parse_array_literal_text(&node.children[0].name
-                        ).unwrap_or_else(|| node.children[0].clone())
-                    }
-                    _ => node.children[0].clone(),
-                };
-                self.emit_unpacked_primitive_array_init(
-                    &node.name,
-                    &node.extra_type,
-                    &init_node,
-                );
-                self.dedent();
-                self.write_indent();
-                self.write_line("end");
-            }
-            self.write_line("");
-            return;
-        }
-
         let width = Self::type_to_width(&node.extra_type);
         let signed = Self::type_is_signed(&node.extra_type);
         let signed_str = if signed { "signed " } else { "" };
@@ -6343,23 +3945,6 @@ impl VerilogCodegen {
     fn gen_verilog_struct(&mut self, node: &Node) {
         self.write_indent();
         self.write_line(&format!("// struct {}", node.name));
-        if Self::is_lowerable_scalar_struct(&node.name, &self.struct_decls) {
-            // W533: lowerable scalar structs are emitted as packed vectors at their
-            // use sites (module-level const/var or function-local reg). No per-field
-            // registers are needed.
-            self.write_indent();
-            self.write_line(&format!(
-                "// struct {} lowered as packed vector ({} bits)",
-                node.name,
-                self.element_width(&node.name)
-            ));
-            return;
-        }
-        self.write_indent();
-        self.write_line(&format!(
-                "// UNSUPPORTED_ICARUS: struct {} contains non-lowerable fields",
-                node.name
-            ));
         for field in &node.children {
             self.write_indent();
             let width = Self::type_to_width(&field.extra_type);
@@ -6397,38 +3982,18 @@ impl VerilogCodegen {
 
     fn gen_verilog_fn(&mut self, node: &Node) {
         self.current_fn_name = node.name.clone();
-        self.current_fn_return_type = node.extra_return_type.clone();
-        self.param_widths.clear();
-        self.local_types.clear();
-        self.param_types.clear();
-        self.local_packed_primitive_arrays.clear();
-        // W527: cache local variable types for array-of-struct resolution.
-        for stmt in &node.children {
-            if stmt.kind == NodeKind::StmtLocal && !stmt.name.is_empty() {
-                self.local_types
-                    .insert(stmt.name.clone(), stmt.extra_type.clone());
-            }
-        }
-        for (pname, ptype) in &node.params {
-            // W528: packed width for array-of-struct parameters; primitive width
-            // for scalar parameters.
-            self.param_widths
-                .insert(pname.clone(), self.packed_width(ptype) as usize);
-            self.param_types
-                .insert(pname.clone(), ptype.clone());
-        }
         self.write_line("");
         self.write_indent();
         self.write_line(&format!("// function: {}", node.name));
 
         // Emit as a Verilog function declaration
         let ret_width = if !node.extra_return_type.is_empty() {
-            self.packed_width(&node.extra_return_type)
+            Self::type_to_width(&node.extra_return_type)
         } else {
             32
         };
         let ret_signed = if !node.extra_return_type.is_empty() {
-            self.packed_signed(&node.extra_return_type)
+            Self::type_is_signed(&node.extra_return_type)
         } else {
             false
         };
@@ -6465,8 +4030,8 @@ impl VerilogCodegen {
         // Emit parameters as input declarations
         for (pname, ptype) in &node.params {
             self.write_indent();
-            let pw = self.packed_width(ptype);
-            let ps = self.packed_signed(ptype);
+            let pw = Self::type_to_width(ptype);
+            let ps = Self::type_is_signed(ptype);
             let ps_str = if ps { "signed " } else { "" };
             let pr = Self::range_decl(pw);
             let pr_str = if pr.is_empty() {
@@ -6503,196 +4068,6 @@ impl VerilogCodegen {
             self.write_line("endfunction");
         }
         self.current_fn_name.clear();
-        self.current_fn_return_type.clear();
-        self.param_widths.clear();
-    }
-
-    /// Emit a Verilog function body statement list, rewriting the
-    /// `if (c) { return A }  <rest>` shape (guarded early return with no
-    /// else) into `if (c) begin ... end else begin <rest> end`. Because a
-    /// Verilog `return` is lowered to a blocking assignment to the function
-    /// name, a bare fall-through would let the trailing statements clobber
-    /// the guarded assignment (last write wins). Wrapping the remainder in an
-    /// else preserves the early-return semantics.
-    fn gen_verilog_fn_body(&mut self, stmts: &[Node]) {
-        for (idx, stmt) in stmts.iter().enumerate() {
-            let is_guarded_return = stmt.kind == NodeKind::StmtIf
-                && stmt.children.len() == 2 // [cond, then]; no else block
-                && stmt.children[1]
-                    .children
-                    .last()
-                    .map_or(false, |s| s.kind == NodeKind::ExprReturn);
-            if is_guarded_return && idx + 1 < stmts.len() {
-                // Emit: if (cond) begin <then> end else begin <rest> end
-                self.write_indent();
-                self.write("if (");
-                self.gen_verilog_expr(&stmt.children[0]);
-                self.write_line(") begin");
-                self.indent();
-                for s in &stmt.children[1].children {
-                    self.gen_verilog_stmt(s);
-                }
-                self.dedent();
-                self.write_indent();
-                self.write_line("end else begin");
-                self.indent();
-                self.gen_verilog_fn_body(&stmts[idx + 1..]);
-                self.dedent();
-                self.write_indent();
-                self.write_line("end");
-                return;
-            }
-            self.gen_verilog_stmt(stmt);
-        }
-    }
-
-    // W551: hoist probe registers and block-local variable declarations for
-    // any simulation block (test or deterministic bench) that contains
-    // assert_eq statements. Returns the names of block-local variables whose
-    // types were cached so the caller can clean them up after the block.
-    fn gen_verilog_probe_prelude(&mut self, node: &Node, block_name: &str) -> Vec<String> {
-        // W538: probe indices are per-block.
-        self.probe_counter = 0;
-        // W533: cache block-local variable types for packed scalar-struct
-        // field access (e.g. `var tmp : Pt = make(...); assert_eq(tmp.x, 1);`).
-        let mut block_locals: Vec<String> = Vec::new();
-        for child in &node.children {
-            if child.kind == NodeKind::StmtLocal
-                && !child.name.is_empty()
-                && !child.extra_type.is_empty()
-            {
-                self.local_types
-                    .insert(child.name.clone(), child.extra_type.clone());
-                block_locals.push(child.name.clone());
-            }
-        }
-        // W533: hoist block-local variable declarations to the top of the
-        // initial block. Verilog requires all `reg` declarations before any
-        // procedural statements.
-        // W538: also hoist scalar assert_eq probe registers for VCD capture.
-        // W539: probe width/signedness is inferred from the actual expression.
-        self.probe_specs.clear();
-        // W553: each test/bench block gets its own set of call-return packed-array
-        // temporaries. They are declared here and assigned on first use.
-        self.call_array_tmp_names.clear();
-        self.call_array_tmp_info.clear();
-        self.call_array_tmp_materialized.clear();
-        if self.emit_test_assertions {
-            self.predeclare_call_array_tmps(node, block_name);
-            let mut probe_idx = 0usize;
-            for child in &node.children {
-                if child.kind == NodeKind::StmtLocal
-                    && !child.name.is_empty()
-                    && !child.extra_type.is_empty()
-                {
-                    self.write_indent();
-                    self.emit_local(child, LocalEmitPhase::Decl);
-                }
-                // Pre-declare a probe for every assert_eq in the block.
-                let stmt = if child.kind == NodeKind::StmtExpr {
-                    child.children.first()
-                } else {
-                    None
-                };
-                let is_assert = stmt.map_or(false, |s| {
-                    s.kind == NodeKind::ExprCall
-                        && s.name == "assert_eq"
-                        && s.children.len() == 2
-                });
-                if is_assert {
-                    let actual = &stmt.unwrap().children[0];
-                    let (width, signed) = self.expr_width_signed(actual)
-                        .unwrap_or((64, false));
-                    if width <= 64 {
-                        let probe_name = format!(
-                            "_t27_probe_{}_{}",
-                            Self::sanitize_identifier(block_name),
-                            probe_idx
-                        );
-                        let signed_kw = if signed { " signed" } else { "" };
-                        let decl = if width == 1 {
-                            format!("reg{}", signed_kw)
-                        } else {
-                            format!("reg{} [{}:0]", signed_kw, width - 1)
-                        };
-                        self.write_indent();
-                        self.write_line(&format!(
-                            "{} {}; // W539 typed probe w={} signed={}",
-                            decl, probe_name, width, signed
-                        ));
-                        self.probe_specs.push((probe_name, width, signed, None));
-                        probe_idx += 1;
-                    } else {
-                        // W540: split the wide expression into 64-bit (or final
-                        // partial) slice probes.  Declare a temporary packed reg
-                        // here so all variable declarations precede procedural
-                        // statements in the test block.
-                        let tmp_name = format!(
-                            "_t27_probe_tmp_{}_{}",
-                            Self::sanitize_identifier(block_name),
-                            probe_idx
-                        );
-                        self.write_indent();
-                        self.write_line(&format!(
-                            "reg [{}:0] {}; // W540 wide probe tmp",
-                            width - 1,
-                            tmp_name
-                        ));
-                        let mut offset = 0u32;
-                        let mut slice_idx = 0usize;
-                        while offset < width {
-                            let slice_width = (width - offset).min(64);
-                            let slice_name = format!(
-                                "_t27_probe_{}_{}_s{}",
-                                Self::sanitize_identifier(block_name),
-                                probe_idx,
-                                slice_idx
-                            );
-                            let range = Self::range_decl(slice_width);
-                            self.write_indent();
-                            self.write_line(&format!(
-                                "reg {}{} {}; // W540 slice offset={} w={} signed={}",
-                                range,
-                                if range.is_empty() { "" } else { " " },
-                                slice_name,
-                                offset,
-                                slice_width,
-                                signed
-                            ));
-                            self.probe_specs.push((slice_name, slice_width, signed, Some(offset)));
-                            offset += slice_width;
-                            slice_idx += 1;
-                        }
-                        probe_idx += 1;
-                    }
-                }
-            }
-            // W553/W557: after probe registers, declare temporaries for any
-            // function calls returning primitive scalars or scalar arrays that are
-            // used at multiple sites in this block.
-            let tmp_decls: Vec<(String, u32, bool)> = self
-                .call_array_tmp_info
-                .iter()
-                .map(|(n, (_, _, w, s))| (n.clone(), *w, *s))
-                .collect();
-            for (tmp_name, width, signed) in tmp_decls {
-                let range = Self::range_decl(width);
-                let signed_kw = if signed { " signed" } else { "" };
-                self.write_indent();
-                if range.is_empty() {
-                    self.write_line(&format!(
-                        "reg{} {}; // W557 packed/scalar call tmp w={} signed={}",
-                        signed_kw, tmp_name, width, signed
-                    ));
-                } else {
-                    self.write_line(&format!(
-                        "reg{} [{}:0] {}; // W557 packed/scalar call tmp w={} signed={}",
-                        signed_kw, width - 1, tmp_name, width, signed
-                    ));
-                }
-            }
-        }
-        block_locals
     }
 
     fn gen_verilog_test(&mut self, node: &Node) {
@@ -6704,16 +4079,10 @@ impl VerilogCodegen {
             Self::sanitize_identifier(&node.name)
         ));
         self.indent();
-        let block_locals = self.gen_verilog_probe_prelude(node, &node.name);
         self.write_indent();
         self.write_line(&format!("$display(\"[TEST] {} : starting\");", node.name));
-        self.with_call_array_temps_enabled(|this| {
-            for child in &node.children {
-                this.gen_verilog_test_stmt(child, &node.name, "TEST");
-            }
-        });
-        for name in block_locals {
-            self.local_types.remove(&name);
+        for child in &node.children {
+            self.gen_verilog_test_stmt(child, &node.name);
         }
         self.write_indent();
         self.write_line(&format!("$display(\"[TEST] {} : PASSED\");", node.name));
@@ -6722,155 +4091,31 @@ impl VerilogCodegen {
         self.write_line("end");
     }
 
-    fn gen_verilog_test_stmt(&mut self, node: &Node, test_name: &str, block_tag: &str) {
-        if self.emit_test_assertions {
-            match node.kind {
-                NodeKind::StmtExpr => {
-                    // W553: materialize any call-return packed-array temporaries
-                    // before the statement that uses them.
-                    self.materialize_call_array_tmps_in_expr(node);
-                    if let Some(expr) = node.children.first() {
-                        if expr.kind == NodeKind::ExprCall
-                            && expr.name == "assert_eq"
-                            && expr.children.len() == 2
-                        {
-                            // W538: assign the scalar probe that captures the
-                            // actual expression value for independent VCD cross-check.
-                            // W539: probe metadata was recorded during hoisting.
-                            // W540: wide expressions are split into slice probes.
-                            let probe_idx = self.probe_counter;
-                            self.probe_counter += 1;
-                            let base_name = format!(
-                                "_t27_probe_{}_{}",
-                                Self::sanitize_identifier(test_name),
-                                probe_idx
-                            );
-                            let slice_prefix = format!("{}_s", base_name);
-                            let specs: Vec<(String, u32, bool, Option<u32>)> = self
-                                .probe_specs
-                                .iter()
-                                .filter(|(n, _, _, _)| {
-                                    n == &base_name || n.starts_with(&slice_prefix)
-                                })
-                                .cloned()
-                                .collect();
-                            let is_wide = specs.iter().any(|(_, _, _, off)| off.is_some());
-                            if is_wide {
-                                // W540: multi-slice probe.  Determine the full
-                                // packed width from the slice coverage.
-                                let full_width = specs
-                                    .iter()
-                                    .map(|(_, w, _, off)| off.unwrap_or(0) + w)
-                                    .max()
-                                    .unwrap_or(64);
-                                // The packed temporary reg was declared with
-                                // the probe slices; just assign it here.
-                                let tmp_name = format!(
-                                    "_t27_probe_tmp_{}_{}",
-                                    Self::sanitize_identifier(test_name),
-                                    probe_idx
-                                );
-                                self.write_indent();
-                                self.write(&format!("{} = (", tmp_name));
-                                self.gen_verilog_expr(&expr.children[0]);
-                                self.write_line(");");
-                                for (slice_name, slice_width, _signed, offset) in &specs {
-                                    let off = offset.unwrap_or(0);
-                                    self.write_indent();
-                                    self.write_line(&format!(
-                                        "{} = {}[{} +: {}];",
-                                        slice_name, tmp_name, off, slice_width
-                                    ));
-                                    self.write_indent();
-                                    self.write_line(&format!(
-                                        "$display(\"[PROBE] {} {} = %0d\", {});",
-                                        test_name, probe_idx, slice_name
-                                    ));
-                                }
-                            } else {
-                                self.write_indent();
-                                self.write(&format!("{} = (", base_name));
-                                self.gen_verilog_expr(&expr.children[0]);
-                                self.write_line(");");
-                                self.write_indent();
-                                self.write_line(&format!(
-                                    "$display(\"[PROBE] {} {} = %0d\", {});",
-                                    test_name, probe_idx, base_name
-                                ));
-                            }
-                            self.write_indent();
-                            self.write("if (((");
-                            self.gen_verilog_expr(&expr.children[0]);
-                            self.write(") != (");
-                            self.gen_verilog_expr(&expr.children[1]);
-                            self.write("))) begin\n");
-                            self.indent();
-                            self.write_indent();
-                            self.write_line(&format!(
-                                "$display(\"[{}] {} : FAILED\");",
-                                block_tag, test_name
-                            ));
-                            self.write_indent();
-                            self.write("$display(\"  expected %0d, got %0d\", (");
-                            self.gen_verilog_expr(&expr.children[1]);
-                            self.write("), (");
-                            self.gen_verilog_expr(&expr.children[0]);
-                            self.write_line("));");
-                            self.dedent();
-                            self.write_indent();
-                            self.write_line("end");
-                        } else {
-                            self.write_indent();
-                            self.gen_verilog_expr(expr);
-                            self.write_line(";");
-                        }
+    fn gen_verilog_test_stmt(&mut self, node: &Node, _test_name: &str) {
+        match node.kind {
+            NodeKind::StmtExpr => {
+                if let Some(expr) = node.children.first() {
+                    if expr.kind == NodeKind::ExprCall {
+                        self.write_indent();
+                        self.write("// ");
+                        self.gen_verilog_expr(expr);
+                        self.write_line(";");
                     }
-                }
-                NodeKind::StmtLocal => {
-                    // W553: materialize any call-return packed-array temporaries
-                    // before the local initializer that uses them.
-                    self.materialize_call_array_tmps_in_expr(node);
-                    self.write_indent();
-                    self.emit_local(node, LocalEmitPhase::Init);
-                }
-                NodeKind::StmtAssign => {
-                    // W553: materialize any call-return packed-array temporaries
-                    // before the assignment that uses them.
-                    self.materialize_call_array_tmps_in_expr(node);
-                    self.write_indent();
-                    self.gen_verilog_stmt(node);
-                }
-                _ => {
-                    self.write_indent();
-                    self.write_line(&format!("// (stmt: {:?})", node.kind));
                 }
             }
-        } else {
-            match node.kind {
-                NodeKind::StmtExpr => {
-                    if let Some(expr) = node.children.first() {
-                        if expr.kind == NodeKind::ExprCall {
-                            self.write_indent();
-                            self.write("// ");
-                            self.gen_verilog_expr(expr);
-                            self.write_line(";");
-                        }
-                    }
-                }
-                NodeKind::StmtLocal => {
-                    self.write_indent();
-                    self.write("// ");
-                    self.gen_verilog_stmt(node);
-                }
-                NodeKind::StmtAssign => {
-                    self.write_indent();
-                    self.write("// ");
-                    self.gen_verilog_stmt(node);
-                }
-                _ => {
-                    self.write_indent();
-                    self.write_line(&format!("// (stmt: {:?})", node.kind));
-                }
+            NodeKind::StmtLocal => {
+                self.write_indent();
+                self.write("// ");
+                self.gen_verilog_stmt(node);
+            }
+            NodeKind::StmtAssign => {
+                self.write_indent();
+                self.write("// ");
+                self.gen_verilog_stmt(node);
+            }
+            _ => {
+                self.write_indent();
+                self.write_line(&format!("// (stmt: {:?})", node.kind));
             }
         }
     }
@@ -6891,210 +4136,6 @@ impl VerilogCodegen {
         }
     }
 
-    /// Emit a local variable declaration and/or initialization. `phase` selects
-    /// whether to output only the `reg` declaration, only the procedural
-    /// assignment, or the full original combined form.
-    fn emit_local(&mut self, node: &Node, phase: LocalEmitPhase) {
-        // W533: bare scalar structs are lowered as a single packed-vector
-        // register with whole-struct initialization.
-        if Self::parse_array_type(&node.extra_type).is_none()
-            && self.is_lowerable_scalar_struct_type(&node.extra_type)
-        {
-            let base = Self::base_type_name(&node.extra_type);
-            let width = self.element_width(&base);
-            if phase != LocalEmitPhase::Init {
-                self.write_indent();
-                self.write_line(&format!("reg [{}:0] {};", width - 1, node.name));
-            }
-            if phase != LocalEmitPhase::Decl && !node.children.is_empty() {
-                if phase == LocalEmitPhase::Full {
-                    self.write_line("");
-                }
-                self.write_indent();
-                self.write(&format!("{} = ", node.name));
-                self.gen_verilog_expr(&node.children[0]);
-                self.write_line(";");
-            } else if phase == LocalEmitPhase::Full {
-                self.write_line("");
-            }
-            return;
-        }
-
-        // W563: one-dimensional arrays of scalar structs are lowered as a single
-        // packed-vector register and assigned wholesale (from a call or from a
-        // packed array literal).
-        if let Some((dims, elem_type)) = Self::parse_array_type(&node.extra_type) {
-            if dims.len() == 1 && self.struct_decls.contains_key(&elem_type) {
-                let elem_w = self.element_width(&elem_type) as usize;
-                let total_width = dims[0] * elem_w;
-                if phase != LocalEmitPhase::Init {
-                    self.write_indent();
-                    self.write_line(&format!("reg [{}:0] {};", total_width - 1, node.name));
-                }
-                if phase != LocalEmitPhase::Decl && !node.children.is_empty() {
-                    let child = &node.children[0];
-                    self.write_indent();
-                    self.write(&format!("{} = ", node.name));
-                    if child.kind == NodeKind::ExprArrayLiteral {
-                        self.emit_packed_array_literal_concat(child, &node.extra_type);
-                    } else {
-                        self.gen_verilog_expr(child);
-                    }
-                    self.write_line(";");
-                } else if phase == LocalEmitPhase::Full {
-                    self.write_line("");
-                }
-                return;
-            }
-        }
-
-        // W527: multi-dimensional arrays of scalar structs are lowered as a
-        // single packed-vector register with procedural per-element
-        // initialization.
-        if let Some((dims, elem_type)) = Self::parse_array_type(&node.extra_type) {
-            if dims.len() >= 2 && self.struct_decls.contains_key(&elem_type) {
-                let elem_w = self.element_width(&elem_type) as usize;
-                let total_width: usize = dims.iter().product::<usize>() * elem_w;
-                if phase != LocalEmitPhase::Init {
-                    self.write_indent();
-                    self.write_line(&format!("reg [{}:0] {};", total_width - 1, node.name));
-                }
-                if phase != LocalEmitPhase::Decl && !node.children.is_empty() {
-                    let child = &node.children[0];
-                    // W566: a 2-D array of scalar structs initialized from a packed-vector
-                    // expression (function call or other non-literal) can be assigned
-                    // wholesale because the layout matches the packed-vector register.
-                    if child.kind != NodeKind::ExprArrayLiteral {
-                        self.write_indent();
-                        self.write(&format!("{} = ", node.name));
-                        self.gen_verilog_expr(child);
-                        self.write_line(";");
-                    } else {
-                        self.write_indent();
-                        self.write_line("begin");
-                        self.indent();
-                        self.emit_packed_struct_array_init(
-                            &node.name,
-                            &node.extra_type,
-                            child,
-                        );
-                        self.dedent();
-                        self.write_indent();
-                        self.write_line("end");
-                    }
-                } else if phase == LocalEmitPhase::Full {
-                    self.write_line("");
-                }
-                return;
-            }
-        }
-
-        // W531/W546: 1-D and multi-D arrays of primitive scalars are lowered as
-        // unpacked Verilog arrays when initialized by an array literal, so that
-        // variable-index writes are preserved.  When initialized by a function call
-        // (or any other packed-vector expression), they are stored as a packed
-        // vector and assigned wholesale.
-        if Self::is_primitive_array_type(&node.extra_type) {
-            let (dims, elem_type) = Self::primitive_array_info(&node.extra_type
-            ).unwrap_or((Vec::new(), "u32".to_string()));
-            let child = node.children.first();
-            let is_packed_init = child.map_or(false, |c| {
-                c.kind != NodeKind::ExprArrayLiteral
-            });
-            if is_packed_init {
-                let width = self.packed_width(&node.extra_type) as usize;
-                let signed = self.packed_signed(&node.extra_type);
-                let signed_str = if signed { "signed " } else { "" };
-                let range = Self::range_decl(width as u32);
-                let range_str = if range.is_empty() {
-                    String::new()
-                } else {
-                    format!("{} ", range)
-                };
-                if phase != LocalEmitPhase::Init {
-                    self.write_indent();
-                    self.write_line(&format!(
-                        "reg {}{}{};",
-                        signed_str, range_str, node.name
-                    ));
-                }
-                if phase != LocalEmitPhase::Decl && child.is_some() {
-                    self.write_indent();
-                    self.write(&format!("{} = ", node.name));
-                    self.gen_verilog_expr(child.unwrap());
-                    self.write_line(";");
-                } else if phase == LocalEmitPhase::Full {
-                    self.write_line("");
-                }
-                self.local_packed_primitive_arrays.insert(
-                    node.name.clone(),
-                    (dims.clone(), elem_type.clone()),
-                );
-                return;
-            }
-            let elem_w = Self::type_to_width(&elem_type).max(1) as usize;
-            let signed = Self::type_is_signed(
-                &Self::parse_array_type(&node.extra_type)
-                    .map(|(_, et)| et)
-                    .unwrap_or_default(),
-            );
-            let signed_str = if signed { "signed " } else { "" };
-            let dims_str = dims
-                .iter()
-                .map(|d| format!("[0:{}]", d - 1))
-                .collect::<String>();
-            if phase != LocalEmitPhase::Init {
-                self.write_indent();
-                self.write_line(&format!(
-                    "reg {}{}[{}:0] {}{};",
-                    signed_str, "", elem_w - 1, node.name, dims_str
-                ));
-            }
-            if phase != LocalEmitPhase::Decl && child.is_some() {
-                let child = child.unwrap();
-                self.write_indent();
-                self.write_line("begin");
-                self.indent();
-                self.emit_unpacked_primitive_array_init(
-                    &node.name,
-                    &node.extra_type,
-                    child,
-                );
-                self.dedent();
-                self.write_indent();
-                self.write_line("end");
-            } else if phase == LocalEmitPhase::Full {
-                self.write_line("");
-            }
-            return;
-        }
-
-        if phase != LocalEmitPhase::Init {
-            self.write_indent();
-            let kw = "reg";
-            let width = Self::type_to_width(&node.extra_type);
-            let signed = Self::type_is_signed(&node.extra_type);
-            let signed_str = if signed { "signed " } else { "" };
-            let range = Self::range_decl(width);
-            let range_str = if range.is_empty() {
-                String::new()
-            } else {
-                format!("{} ", range)
-            };
-            self.write(&format!("{} {}{}{};", kw, signed_str, range_str, node.name));
-            if phase != LocalEmitPhase::Init {
-                self.write_line("");
-            }
-        }
-        if phase != LocalEmitPhase::Decl && !node.children.is_empty() {
-            self.write_indent();
-            self.write(&node.name);
-            self.write(" = ");
-            self.gen_verilog_expr(&node.children[0]);
-            self.write_line(";");
-        }
-    }
-
     fn gen_verilog_stmt(&mut self, node: &Node) {
         match node.kind {
             NodeKind::ExprReturn => {
@@ -7107,73 +4148,47 @@ impl VerilogCodegen {
                         self.current_fn_name.clone()
                     };
                     self.write(&format!("{} = ", fn_name));
-                    // W528: when returning a nested array literal of scalar structs,
-                    // lower it to a single packed concatenation matching the
-                    // function's declared return width.
-                    // W545: extend the same treatment to primitive scalar arrays so
-                    // that [3]u8{...} is returned as a 24-bit packed vector.
-                    let return_type = self.current_fn_return_type.clone();
-                    let is_packed_array_return = node.children[0].kind
-                        == NodeKind::ExprArrayLiteral
-                        && Self::parse_array_type(&return_type)
-                            .map(|(_, et)| {
-                                self.struct_decls.contains_key(&et)
-                                    || Self::is_primitive_scalar_type(&et)
-                            })
-                            .unwrap_or(false);
-                    if is_packed_array_return {
-                        self.emit_packed_array_literal_concat(
-                            &node.children[0],
-                            &return_type,
-                        );
-                    } else {
-                        self.gen_verilog_expr(&node.children[0]);
-                    }
+                    self.gen_verilog_expr(&node.children[0]);
                     self.write_line(";");
                 }
             }
             NodeKind::StmtLocal => {
-                self.emit_local(node, LocalEmitPhase::Full);
+                self.write_indent();
+                let kw = "reg";
+                let width = Self::type_to_width(&node.extra_type);
+                let signed = Self::type_is_signed(&node.extra_type);
+                let signed_str = if signed { "signed " } else { "" };
+                let range = Self::range_decl(width);
+                let range_str = if range.is_empty() {
+                    String::new()
+                } else {
+                    format!("{} ", range)
+                };
+
+                self.write(&format!("{} {}{}{};", kw, signed_str, range_str, node.name));
+                if !node.children.is_empty() {
+                    self.write_line("");
+                    self.write_indent();
+                    self.write(&node.name);
+                    self.write(" = ");
+                    self.gen_verilog_expr(&node.children[0]);
+                    self.write_line(";");
+                } else {
+                    self.write_line("");
+                }
             }
             NodeKind::StmtAssign => {
                 self.write_indent();
                 if node.children.len() >= 2 {
-                    let lhs = &node.children[0];
-                    let rhs = &node.children[1];
-                    // W546: detect assignment of a packed-vector expression to a
-                    // function-local primitive scalar array.  The target identifier
-                    // must be tracked as packed, and the RHS must be a call or
-                    // array literal that produces a packed vector of the same width.
-                    let is_packed_array_assign = lhs.kind == NodeKind::ExprIdentifier
-                        && !lhs.name.is_empty()
-                        && Self::is_primitive_array_type(&lhs.extra_type)
-                        && (rhs.kind == NodeKind::ExprCall
-                            || rhs.kind == NodeKind::ExprArrayLiteral);
-                    if is_packed_array_assign {
-                        let (dims, elem_type) = Self::primitive_array_info(&lhs.extra_type
-                        ).unwrap_or((Vec::new(), "u32".to_string()));
-                        self.write(&format!("{} = ", lhs.name));
-                        if rhs.kind == NodeKind::ExprArrayLiteral {
-                            self.emit_packed_array_literal_concat(rhs, &lhs.extra_type);
-                        } else {
-                            self.gen_verilog_expr(rhs);
-                        }
-                        self.write_line(";");
-                        self.local_packed_primitive_arrays.insert(
-                            lhs.name.clone(),
-                            (dims.clone(), elem_type.clone()),
-                        );
+                    self.gen_verilog_expr(&node.children[0]);
+                    if node.extra_op == "+=" {
+                        self.write(" = ");
+                        self.gen_verilog_expr(&node.children[0]);
+                        self.write(" + ");
                     } else {
-                        self.gen_verilog_expr(lhs);
-                        if node.extra_op == "+=" {
-                            self.write(" = ");
-                            self.gen_verilog_expr(lhs);
-                            self.write(" + ");
-                        } else {
-                            self.write(" = ");
-                        }
-                        self.gen_verilog_expr(rhs);
+                        self.write(" = ");
                     }
+                    self.gen_verilog_expr(&node.children[1]);
                 }
                 self.write_line(";");
             }
@@ -7364,17 +4379,6 @@ impl VerilogCodegen {
                 self.write(&node.name);
             }
             NodeKind::ExprCall => {
-                // W557: inside test/bench blocks, reference a pre-declared temporary
-                // for pure calls instead of re-invoking them. The temporary was
-                // assigned earlier in the block by materialize_call_array_tmp.
-                if self.use_call_array_temps && !self.call_array_tmp_names.is_empty() {
-                    let mut call_text = String::new();
-                    self.collect_expr_text(node, &mut call_text);
-                    if let Some(tmp_name) = self.call_array_tmp_names.get(&call_text).cloned() {
-                        self.write(&tmp_name);
-                        return;
-                    }
-                }
                 self.write(&node.name);
                 self.write("(");
                 for (i, arg) in node.children.iter().enumerate() {
@@ -7382,12 +4386,6 @@ impl VerilogCodegen {
                         self.write(", ");
                     }
                     self.gen_verilog_expr(arg);
-                }
-                // W530: zero-argument functions are emitted with a dummy `_unused`
-                // input by gen_verilog_fn, so Icarus Verilog needs a placeholder
-                // argument at call sites.
-                if node.children.is_empty() {
-                    self.write("1'b0");
                 }
                 self.write(")");
             }
@@ -7436,112 +4434,7 @@ impl VerilogCodegen {
             }
             NodeKind::ExprFieldAccess => {
                 if !node.children.is_empty() {
-                    // W527: packed array-of-struct field access (e.g. m[i][j].x).
-                    if self.try_emit_struct_array_access(&node.children[0], Some(&node.name)) {
-                        return;
-                    }
                     let child = &node.children[0];
-                    // W533: packed single scalar-struct field access (e.g. p.x).
-                    let base_name = match child.kind {
-                        NodeKind::ExprIdentifier => child.name.clone(),
-                        NodeKind::ExprIndex if !child.children.is_empty() => {
-                            match child.children[0].kind {
-                                NodeKind::ExprIdentifier => child.children[0].name.clone(),
-                                _ => String::new(),
-                            }
-                        }
-                        _ => String::new(),
-                    };
-                    if !base_name.is_empty() {
-                        if let Some(local_ty) = self.local_types
-                            .get(&base_name)
-                            .or_else(|| self.param_types.get(&base_name))
-                            .or_else(|| self.module_types.get(&base_name))
-                        {
-                            let base_ty = Self::base_type_name(local_ty);
-                            if self.is_lowerable_scalar_struct_type(local_ty)
-                                && Self::parse_array_type(local_ty).is_none()
-                            {
-                                if let Some((off, fw)) =
-                                    self.struct_field_offset(&base_ty, &node.name)
-                                {
-                                    let ftype = self.struct_decls.get(&base_ty)
-                                        .and_then(|fs| {
-                                            fs.iter()
-                                                .find(|(n, _)| n == &node.name)
-                                                .map(|(_, t)| t.clone())
-                                        })
-                                        .unwrap_or_default();
-                                    let signed = Self::scalar_field_is_signed(&ftype);
-                                    let slice = format!("{}[{} +: {}]", base_name, off, fw);
-                                    if signed {
-                                        self.write(&format!("$signed({})", slice));
-                                    } else {
-                                        self.write(&slice);
-                                    }
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                    // W533: packed scalar-struct field access on a function-call
-                    // result (e.g. make().x).
-                    if child.kind == NodeKind::ExprCall && !child.name.is_empty() {
-                        if let Some(ret_ty) = self.fn_return_types.get(&child.name) {
-                            let base_ty = Self::base_type_name(ret_ty);
-                            if self.is_lowerable_scalar_struct_type(ret_ty)
-                                && Self::parse_array_type(ret_ty).is_none()
-                            {
-                                if let Some((off, fw)) =
-                                    self.struct_field_offset(&base_ty, &node.name)
-                                {
-                                    let ftype = self.struct_decls.get(&base_ty)
-                                        .and_then(|fs| {
-                                            fs.iter()
-                                                .find(|(n, _)| n == &node.name)
-                                                .map(|(_, t)| t.clone())
-                                        })
-                                        .unwrap_or_default();
-                                    let signed = Self::scalar_field_is_signed(&ftype);
-                                    let mut call_key = String::new();
-                                    self.collect_expr_text(child, &mut call_key);
-                                    // W560: if a call temporary has been pre-declared
-                                    // for this scalar-struct return, slice the temporary
-                                    // instead of re-invoking the function.
-                                    let (base_expr, needs_parens) =
-                                        if self.use_call_array_temps
-                                            && !self.call_array_tmp_names.is_empty()
-                                        {
-                                            if let Some(tmp_name) =
-                                                self.call_array_tmp_names.get(&call_key).cloned()
-                                            {
-                                                // W560: slice the pre-declared temporary
-                                                // directly; parentheses are unnecessary and
-                                                // some simulators reject them around a part-
-                                                // select of a temporary identifier.
-                                                (tmp_name, false)
-                                            } else {
-                                                (call_key, true)
-                                            }
-                                        } else {
-                                            (call_key, true)
-                                        };
-                                    let slice = if needs_parens {
-                                        format!("({})[{} +: {}]", base_expr, off, fw)
-                                    } else {
-                                        format!("{}[{} +: {}]", base_expr, off, fw)
-                                    };
-                                    if signed {
-                                        self.write(&format!("$signed({})", slice));
-                                    } else {
-                                        self.write(&slice);
-                                    }
-                                    return;
-                                }
-                            }
-                        }
-                    }
-
                     if child.kind == NodeKind::ExprIndex && !child.children.is_empty() {
                         let base_name = match child.children[0].kind {
                             NodeKind::ExprIdentifier => child.children[0].name.clone(),
@@ -7564,19 +4457,6 @@ impl VerilogCodegen {
             }
             NodeKind::ExprIndex => {
                 if node.children.len() >= 2 {
-                    // W532: packed scalar-struct field-with-index access
-                    // (e.g. p.data[k] or grid[i][j].data[k]).
-                    if self.try_emit_struct_array_field_element_access(node) {
-                        return;
-                    }
-                    // W527: packed array-of-struct element access (e.g. m[i][j]).
-                    if self.try_emit_struct_array_access(node, None) {
-                        return;
-                    }
-                    // W531: packed primitive array element access (e.g. temps[i]).
-                    if self.try_emit_primitive_array_access(node) {
-                        return;
-                    }
                     self.gen_verilog_expr(&node.children[0]);
                     self.write("[");
                     self.gen_verilog_expr(&node.children[1]);
@@ -7584,71 +4464,19 @@ impl VerilogCodegen {
                 }
             }
             NodeKind::ExprArrayLiteral => {
-                // W544/W555/W564: fixed-size scalar array literals in expression
-                // context (e.g. function return values and assert_eq expected
-                // values) lower to a packed concatenation when the element type is
-                // a primitive scalar or a lowerable packed scalar struct.
-                // Multi-dimensional literals are handled by splitting extra_size
-                // on "][".
-                let elem = node.extra_type.trim();
-                let dims: Vec<usize> = node.extra_size.split("][")
-                    .filter_map(|s| s.parse().ok())
-                    .collect();
-                let dims_count = node.extra_size.split("][").count();
-                if !dims.is_empty()
-                    && dims.len() == dims_count
-                    && (Self::is_primitive_scalar_type(elem)
-                        || self.is_lowerable_scalar_struct_type(elem))
-                {
-                    let ty = format!("[{}]{}", node.extra_size, elem);
-                    self.emit_packed_array_literal_concat(node, &ty);
-                } else {
-                    self.write(&format!(
-                        "0 /* TODO: array literal [{}]{} not yet lowered to Verilog */",
-                        node.extra_size, node.extra_type
-                    ));
+                self.write(&format!(
+                    "/* array [{}]{}{{",
+                    node.extra_size, node.extra_type
+                ));
+                for elem in &node.children {
+                    self.write(" ");
+                    self.gen_verilog_expr(elem);
+                    self.write(",");
                 }
+                self.write("} */");
             }
             NodeKind::ExprStructLit => {
-                // W527/W532: scalar struct literals lower to a concatenation of
-                // their field values in reverse declaration order (last field
-                // becomes MSB), matching the packed-vector AoS layout used for
-                // arrays. Fixed-size scalar-array fields are rendered as nested
-                // concatenations of their elements.
-                if let Some(fields) = self.struct_decls.get(&node.name) {
-                    let all_scalar = !fields.is_empty()
-                        && fields.iter().all(|(_, ft)| {
-                            let trimmed = ft.trim();
-                            let base = if let Some(close) = trimmed.find(']') {
-                                trimmed[close + 1..].trim()
-                            } else {
-                                trimmed
-                            };
-                            Self::is_primitive_scalar_type(base)
-                        });
-                    if all_scalar {
-                        let mut parts = Vec::new();
-                        for (fname, ftype) in fields.iter().rev() {
-                            let child = node.children.iter().find(|c| {
-                                c.kind == NodeKind::ExprFieldAccess
-                                    && c.name == *fname
-                                    && !c.children.is_empty()
-                            });
-                            if let Some(c) = child {
-                                let val = &c.children[0];
-                                parts.push(
-                                    self.emit_packed_struct_field_value(val, ftype),
-                                );
-                            } else {
-                                let fwidth = Self::scalar_field_width(ftype);
-                                parts.push(format!("{}'d0", fwidth));
-                            }
-                        }
-                        self.write(&format!("{{{}}}", parts.join(", ")));
-                        return;
-                    }
-                }
-                // Fallback for non-scalar structs.
+                // Verilog has no struct literals — emit as comment + value 0
                 self.write(&format!("0 /* {} {{...}} */", node.name));
             }
             NodeKind::ExprSwitch => {
@@ -7718,66 +4546,8 @@ impl VerilogCodegen {
                 self.write(")");
             }
             NodeKind::ExprCast => {
-                // Width-correct cast lowering. `extra_type` holds the target type
-                // (possibly with a trailing `[N]` array suffix). We derive the
-                // target bit width and signedness and emit a Verilog form that is
-                // valid regardless of the operand's source width:
-                //   * signed target -> `$signed(op)` so the value sign-extends
-                //     when it feeds a wider expression context;
-                //   * unsigned scalar target of width W < 64 -> `(op & {W{1'b1}})`
-                //     which truncates a wider operand to exactly W bits.  When the
-                //     operand is signed and narrower than W, emit an explicit
-                //     W-bit concatenation `({(W-N){($signed(op) < 0)}}, op)` that
-                //     sign-extends without relying on Icarus' mixed signed/unsigned
-                //     expression-context semantics;
-                //   * 64-bit / array / unknown -> emit the operand verbatim.
-                if node.children.is_empty() {
-                    return;
-                }
-                let base_ty = node
-                    .extra_type
-                    .split('[')
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                let signed = Self::type_is_signed(&base_ty);
-                let width = Self::type_to_width(&base_ty) as usize;
-                let is_array = node.extra_type.contains('[');
-                // Infer the operand's scalar width/signedness so we can decide
-                // whether to emit a mask, sign-extend, or skip the mask for a
-                // widening unsigned cast.
-                let operand = &node.children[0];
-                let operand_ws = self.expr_width_signed(operand);
-                let operand_signed = operand_ws.map(|(_, s)| s).unwrap_or(false);
-                let operand_width = operand_ws.map(|(w, _)| w as usize);
-                let is_widening_unsigned =
-                    operand_width.map(|ow| ow <= width).unwrap_or(false) && !operand_signed;
-                let needs_sign_ext =
-                    operand_signed && operand_width.map(|ow| ow < width).unwrap_or(false);
-                if signed {
-                    self.write("$signed(");
-                    self.gen_verilog_expr(operand);
-                    self.write(")");
-                } else if !is_array && width >= 1 && width < 64 && !is_widening_unsigned {
-                    if needs_sign_ext {
-                        let ext = width - operand_width.unwrap();
-                        // Explicit sign-extension: replicate the sign bit (computed
-                        // via comparison so it works for any operand expression)
-                        // and concatenate with the original operand.
-                        self.write("({{");
-                        self.write(&ext.to_string());
-                        self.write("{($signed(");
-                        self.gen_verilog_expr(operand);
-                        self.write(") < 0)}}, ");
-                        self.gen_verilog_expr(operand);
-                        self.write("})");
-                    } else {
-                        self.write("(");
-                        self.gen_verilog_expr(operand);
-                        self.write(&format!(" & {{{}{{1'b1}}}})", width));
-                    }
-                } else {
-                    self.gen_verilog_expr(operand);
+                if !node.children.is_empty() {
+                    self.gen_verilog_expr(&node.children[0]);
                 }
             }
             _ => {
@@ -8905,93 +5675,12 @@ impl Compiler {
         Ok(codegen.into_string())
     }
 
-    /// W526/W527: reject multi-dimensional arrays of aggregate types that the
-    /// Verilog backend cannot yet lower cleanly. Scalar-struct arrays with only
-    /// primitive scalar fields are allowed through because W527 adds packed-vector
-    /// AoS lowering for them. Returns a clear diagnostic the caller can surface.
-    fn detect_unsupported_verilog_locals(
-        ast: &Node,
-        structs: &std::collections::HashMap<String, Vec<(String, String)>>,
-    ) -> Result<(), String> {
-        static PRIMITIVE_TYPES: &[&str] = &[
-            "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64",
-            "bool", "void", "string",
-        ];
-        fn is_primitive(t: &str) -> bool {
-            PRIMITIVE_TYPES.contains(&t.trim())
-        }
-
-        for child in &ast.children {
-            if child.kind != NodeKind::StmtLocal {
-                continue;
-            }
-            let ty = &child.extra_type;
-            // Only multi-dimensional array types trigger this boundary.
-            if !ty.contains("][") {
-                continue;
-            }
-            // Extract element type after the last closing bracket.
-            let elem = ty.rsplit_once(']').map(|(_, e)| e).unwrap_or(ty).trim();
-            if elem.is_empty() || is_primitive(elem) {
-                continue;
-            }
-            if VerilogCodegen::is_lowerable_scalar_struct(elem, structs) {
-                continue;
-            }
-            return Err(format!(
-                "unsupported multi-dimensional array of aggregate type `{}` for local variable `{}` at line {}: 2-D array-of-struct lowering is not yet implemented for non-scalar structs/enums (see docs/reports/W469_2D_STRUCT_ARRAY_DESIGN.md)",
-                ty, child.name, child.line
-            ));
-        }
-        // Module-level declarations live directly under the Module node; nested
-        // bodies (functions) are also scanned recursively with the same struct map.
-        for child in &ast.children {
-            Self::detect_unsupported_verilog_locals(child, structs)?;
-        }
-        Ok(())
-    }
-
-    fn collect_struct_decls(
-        ast: &Node,
-    ) -> std::collections::HashMap<String, Vec<(String, String)>> {
-        let mut structs = std::collections::HashMap::new();
-        fn walk(node: &Node, structs: &mut std::collections::HashMap<String, Vec<(String, String)>>) {
-            if node.kind == NodeKind::StructDecl {
-                let fields: Vec<(String, String)> = node
-                    .children
-                    .iter()
-                    .map(|f| (f.name.clone(), f.extra_type.clone()))
-                    .collect();
-                structs.insert(node.name.clone(), fields);
-            }
-            for child in &node.children {
-                walk(child, structs);
-            }
-        }
-        walk(ast, &mut structs);
-        structs
-    }
-
     pub fn compile_verilog(source: &str) -> Result<String, String> {
-        Self::compile_verilog_with_options(source, false)
-    }
-
-    pub fn compile_verilog_for_simulation(source: &str) -> Result<String, String> {
-        Self::compile_verilog_with_options(source, true)
-    }
-
-    fn compile_verilog_with_options(source: &str, emit_test_assertions: bool) -> Result<String, String> {
         let lexer = Lexer::new(source);
         let mut parser = Parser::new(lexer);
         let mut ast = parser.parse()?;
-        // W526: catch unsupported multi-dimensional aggregate arrays before the
-        // optimizer drops the declaration or before we emit broken placeholders.
-        // Build the struct map from the *full* module AST so nested function bodies
-        // can still recognize module-level scalar structs as lowerable.
-        let structs = Self::collect_struct_decls(&ast);
-        Self::detect_unsupported_verilog_locals(&ast, &structs)?;
         optimize(&mut ast, &OptConfig::default());
-        let mut codegen = VerilogCodegen::with_options(emit_test_assertions);
+        let mut codegen = VerilogCodegen::new();
         codegen.gen_verilog(&ast);
         Ok(codegen.into_string())
     }
@@ -9009,19 +5698,9 @@ impl Compiler {
     pub fn compile_rust(source: &str) -> Result<String, String> {
         let lexer = Lexer::new(source);
         let mut parser = Parser::new(lexer);
-        let ast = parser.parse()?;
-        // Emit FAITHFUL Rust from the AST. Do NOT run t27c's own optimizer on the
-        // Rust backend: several of its passes (const-propagation and the
-        // unconditional copy-propagation / dead-store passes) corrupt a
-        // reassigned mutable local -- e.g. `var x = 0; ... x = a;` loses its
-        // declaration while its uses remain, producing E0425. rustc/LLVM optimize
-        // the emitted code far more reliably, so faithful codegen is both correct
-        // and sufficient here. Verilog/Zig/C backends keep their own pipelines.
-        // Fixes gHashTag/t27#1455.
+        let mut ast = parser.parse()?;
+        optimize(&mut ast, &OptConfig::default());
         let mut codegen = RustCodegen::new();
-        // #11182: field names whose type is `[]T` (never `[]const u8`); the assign path knows only the name.
-        codegen.slice_fields = Self::collect_struct_decls(&ast).values().flatten().filter(|(_, t)| (t.trim_start().starts_with("[]") || t.trim_start().starts_with("Vec<")) && t.trim() != "[]const u8").map(|(n, _)| n.clone()).collect();
-        codegen.collect_static_muts(&ast);
         codegen.gen_rust(&ast);
         Ok(codegen.into_string())
     }
@@ -9076,302 +5755,6 @@ impl Compiler {
         let ast = parser.parse()?;
         let hir = AstToHir::convert(&ast)?;
         Ok(format!("{:#?}", hir))
-    }
-
-    /// W534: structural Icarus-lowerability classifier.
-    ///
-    /// Returns `Ok(true)` when the source uses only constructs that the Verilog
-    /// backend can lower to synthesizable Icarus Verilog.  Returns `Ok(false)`
-    /// with a reason string when a non-lowerable construct is found.
-    ///
-    /// This is the Rust side of the lowerability boundary; it is designed to
-    /// align with `Trinity.IcarusLowerable.Module.isLowerable` in Lean 4.
-    pub fn is_icarus_lowerable(source: &str) -> Result<bool, String> {
-        let ast = Self::parse_ast(source)?;
-        let structs = Self::collect_struct_decls(&ast);
-        let mut functions = std::collections::HashSet::new();
-        Self::collect_function_names(&ast, &mut functions);
-        Self::ast_is_icarus_lowerable(&ast, &structs, &functions, false)
-    }
-
-    /// W534: reason string version of the structural classifier.
-    pub fn icarus_lowerability_reason(source: &str) -> Result<String, String> {
-        match Self::is_icarus_lowerable(source) {
-            Ok(true) => Ok(String::new()),
-            Ok(false) => Err("not lowerable".to_string()),
-            Err(e) => Err(e),
-        }
-    }
-
-    fn collect_function_names(
-        node: &Node,
-        functions: &mut std::collections::HashSet<String>,
-    ) {
-        if node.kind == NodeKind::FnDecl && !node.name.is_empty() {
-            functions.insert(node.name.clone());
-        }
-        for child in &node.children {
-            Self::collect_function_names(child, functions);
-        }
-    }
-
-    /// W534: true when `ty` is a scalar primitive or an array of lowerable
-    /// scalar primitives / scalar structs.
-    fn is_icarus_lowerable_type(
-        ty: &str,
-        structs: &std::collections::HashMap<String, Vec<(String, String)>>,
-    ) -> bool {
-        let trimmed = ty.trim();
-        if trimmed.is_empty() {
-            return true; // untyped / inferred
-        }
-        if VerilogCodegen::is_primitive_scalar_type(trimmed) {
-            return true;
-        }
-        // Strip array dimensions: "[3][4]Pt" -> "Pt", "[3]i16" -> "i16".
-        let mut rest = trimmed;
-        while rest.starts_with('[') {
-            if let Some(end) = rest.find(']') {
-                rest = rest[end + 1..].trim();
-            } else {
-                return false;
-            }
-        }
-        if rest.is_empty() {
-            return false;
-        }
-        if VerilogCodegen::is_primitive_scalar_type(rest) {
-            return true;
-        }
-        VerilogCodegen::is_lowerable_scalar_struct(rest, structs)
-    }
-
-    /// W534: true when `name` refers to a lowerable scalar struct or a primitive
-    /// scalar/array type.
-    fn is_icarus_lowerable_struct_name(
-        name: &str,
-        structs: &std::collections::HashMap<String, Vec<(String, String)>>,
-    ) -> bool {
-        VerilogCodegen::is_lowerable_scalar_struct(name, structs)
-    }
-
-    /// W534: structural lowerability check for the whole module AST.
-    fn ast_is_icarus_lowerable(
-        node: &Node,
-        structs: &std::collections::HashMap<String, Vec<(String, String)>>,
-        functions: &std::collections::HashSet<String>,
-        in_loop: bool,
-    ) -> Result<bool, String> {
-        match node.kind {
-            NodeKind::Module => {
-                for child in &node.children {
-                    if !Self::ast_is_icarus_lowerable(child, structs, functions, in_loop)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            NodeKind::UseDecl => Ok(true), // imports themselves are not lowerability blockers
-            NodeKind::ConstDecl | NodeKind::EnumDecl | NodeKind::EnumVariant => Ok(true),
-            NodeKind::StructDecl => {
-                if let Some(fields) = structs.get(&node.name) {
-                    for (_, ty) in fields {
-                        if !Self::is_icarus_lowerable_type(ty, structs) {
-                            return Ok(false);
-                        }
-                    }
-                }
-                Ok(true)
-            }
-            NodeKind::FnDecl => {
-                // Return type and parameter types must be lowerable.
-                if !node.extra_return_type.is_empty()
-                    && !Self::is_icarus_lowerable_type(&node.extra_return_type, structs)
-                {
-                    return Ok(false);
-                }
-                for (_, ty) in &node.params {
-                    if !ty.is_empty() && !Self::is_icarus_lowerable_type(ty, structs) {
-                        return Ok(false);
-                    }
-                }
-                // Function body.
-                for child in &node.children {
-                    if !Self::ast_is_icarus_lowerable(child, structs, functions, in_loop)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            NodeKind::TestBlock | NodeKind::BenchBlock | NodeKind::InvariantBlock => {
-                // Tests/benches/invariants are host-side harness code and are not
-                // part of the synthesizable Icarus model.
-                Ok(true)
-            }
-            NodeKind::StmtLocal | NodeKind::StmtAssign => {
-                if !node.extra_type.is_empty()
-                    && !Self::is_icarus_lowerable_type(&node.extra_type, structs)
-                {
-                    return Ok(false);
-                }
-                for child in &node.children {
-                    if !Self::ast_is_icarus_lowerable(child, structs, functions, in_loop)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            NodeKind::StmtIf => {
-                for child in &node.children {
-                    if !Self::ast_is_icarus_lowerable(child, structs, functions, in_loop)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            NodeKind::StmtFor => {
-                // Iterator-style `for` is not lowerable; only range-for is.
-                return Ok(false);
-            }
-            NodeKind::StmtForRange => {
-                for child in &node.children {
-                    if !Self::ast_is_icarus_lowerable(child, structs, functions, in_loop)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            NodeKind::StmtWhile => {
-                // Unbounded `while (true)` cannot be lowered to a fuel-bounded
-                // Icarus model.  Bounded while loops (e.g. `while (i < N)`) are
-                // accepted structurally; termination is checked by the Lean
-                // soundness layer.
-                if let Some(cond) = node.children.first() {
-                    if cond.kind == NodeKind::ExprLiteral
-                        && matches!(cond.value.as_str(), "true" | "1")
-                    {
-                        return Ok(false);
-                    }
-                    if !Self::ast_is_icarus_lowerable(cond, structs, functions, false)? {
-                        return Ok(false);
-                    }
-                }
-                for child in node.children.iter().skip(1) {
-                    if !Self::ast_is_icarus_lowerable(child, structs, functions, true)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            NodeKind::StmtBreak | NodeKind::StmtContinue => {
-                // Break/continue are lowerable only inside a loop body.
-                Ok(in_loop)
-            }
-            NodeKind::StmtExpr => {
-                if let Some(expr) = node.children.first() {
-                    if !Self::ast_is_icarus_lowerable(expr, structs, functions, in_loop)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            NodeKind::ExprReturn => {
-                for child in &node.children {
-                    if !Self::ast_is_icarus_lowerable(child, structs, functions, in_loop)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            NodeKind::ExprLiteral | NodeKind::ExprIdentifier | NodeKind::ExprEnumValue => {
-                Ok(true)
-            }
-            NodeKind::ExprBinary | NodeKind::ExprUnary | NodeKind::ExprIndex
-            | NodeKind::ExprFieldAccess => {
-                for child in &node.children {
-                    if !Self::ast_is_icarus_lowerable(child, structs, functions, in_loop)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            NodeKind::ExprCast => {
-                if !node.extra_type.is_empty()
-                    && !Self::is_icarus_lowerable_type(&node.extra_type, structs)
-                {
-                    return Ok(false);
-                }
-                for child in &node.children {
-                    if !Self::ast_is_icarus_lowerable(child, structs, functions, in_loop)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            NodeKind::ExprCall => {
-                let callee = &node.name;
-                // Qualified calls (namespace::name) cannot be resolved in the
-                // synthesizable Icarus model.
-                if callee.contains("::") {
-                    return Ok(false);
-                }
-                // Calls to functions not defined in this module are rejected,
-                // except for a small set of builtins that the Verilog backend
-                // injects or handles specially.
-                if !functions.contains(callee) && !Self::is_icarus_builtin(callee) {
-                    return Ok(false);
-                }
-                for child in &node.children {
-                    if !Self::ast_is_icarus_lowerable(child, structs, functions, in_loop)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            NodeKind::ExprStructLit => {
-                // The struct being constructed must itself be lowerable.
-                if !Self::is_icarus_lowerable_struct_name(&node.name, structs) {
-                    return Ok(false);
-                }
-                for child in &node.children {
-                    if !Self::ast_is_icarus_lowerable(child, structs, functions, in_loop)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            NodeKind::ExprArrayLiteral => {
-                if !node.extra_type.is_empty()
-                    && !Self::is_icarus_lowerable_type(&node.extra_type, structs)
-                {
-                    return Ok(false);
-                }
-                for child in &node.children {
-                    if !Self::ast_is_icarus_lowerable(child, structs, functions, in_loop)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            NodeKind::ExprSwitch => {
-                for child in &node.children {
-                    if !Self::ast_is_icarus_lowerable(child, structs, functions, in_loop)? {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            }
-            _ => Ok(true),
-        }
-    }
-
-    /// W534: built-in functions that the Verilog backend handles without a
-    /// source-level definition.
-    fn is_icarus_builtin(name: &str) -> bool {
-        matches!(
-            name,
-            "__mul_noop" // injected R-SI-1 multiplication helper
-        )
     }
 }
 
@@ -9828,35 +6211,12 @@ fn dead_store_elim(stmts: &mut Vec<Node>, stats: &mut OptStats) {
     }
     let before = stmts.len();
     stmts.retain(|s| {
-        // R-OPT-1 (#918, W46): the target of StmtAssign is the LHS
-        // expression stored in `s.children[0]` and `s.name` is the empty
-        // string. The previous code tested `reads.contains(&s.name)` on
-        // StmtAssign, so the test was `reads.contains("")`, which is always
-        // false, and the assignment was unconditionally dropped. This removed
-        // every assignment from every optimised program.
-        //
-        // We must only eliminate an assignment whose LHS is a *simple
-        // identifier*: `arr[i] = x` and `s.field = x` write through a base
-        // that may be live, and dropping them is unsound. We therefore guard on
-        // the LHS kind before consulting `reads`.
-        //
-        // Initialized local bindings (`let y = x`) are kept even when their
-        // only use is inlined by copy-propagation, because the backends emit
-        // the declaration as a named register. Tuple-destructuring locals have
-        // no name and are still eliminated if they are never read.
-        if s.kind == NodeKind::StmtLocal
-            && !s.children.is_empty()
-            && s.name.is_empty()
-            && !reads.contains(&s.name)
-        {
-            return false;
-        }
-        if s.kind == NodeKind::StmtAssign && s.children.len() >= 2 {
-            let lhs = &s.children[0];
-            if lhs.kind == NodeKind::ExprIdentifier
-                && !lhs.name.is_empty()
-                && !reads.contains(&lhs.name)
-            {
+        if s.kind == NodeKind::StmtLocal && !s.children.is_empty()
+            && !reads.contains(&s.name) {
+                return false;
+            }
+        if s.kind == NodeKind::StmtAssign && !s.children.is_empty()
+            && !reads.contains(&s.name) {
                 return false;
             }
         true
@@ -10562,92 +6922,6 @@ fn resolve_type_str(s: &str) -> TypeInfo {
 pub struct RustCodegen {
     output: String,
     indent: usize,
-    /// Names of locals that are reassigned in the current function body
-    /// (via simple assignment `x = ...` or index assignment `arr[i] = ...`).
-    /// Used to infer `let mut` for locals declared with `let`.
-    mut_names: std::collections::HashSet<String>,
-    /// Rust return type of the function currently being emitted. Used to
-    /// coerce t27's integer-valued booleans into the declared return type.
-    fn_ret_type: String,
-    /// Functions in this module whose declared return type is `bool`.
-    bool_fns: std::collections::HashSet<String>,
-    /// Per function, the `[]T` parameters written through -- directly or by
-    /// being threaded into a callee that writes them. Emitted as `&mut [T]`.
-    written_slice_params:
-        std::collections::HashMap<String, std::collections::HashSet<String>>,
-    /// Every struct field name this file declares. Guards the `.len` lowering:
-    /// 6 corpus specs give a struct a field actually named `len`, and rewriting
-    /// that field access into a method call would be wrong there.
-    field_names: std::collections::HashSet<String>,
-    /// Parameter names by position, per function. Pairs with the map above so a
-    /// call site can ask "is argument 2 a `&mut [T]` slot?".
-    param_names: std::collections::HashMap<String, Vec<(String, String)>>,
-    /// The slice parameters of the function currently being emitted that are
-    /// themselves `&mut [T]`. Passing one of those on is a reborrow and must
-    /// NOT get another `&mut`.
-    current_mut_slice_params: std::collections::HashSet<String>,
-    /// True while the initialiser of a `pub const` is being emitted. Rust's
-    /// float methods are not `const fn`, so a builtin rewrite is invalid there
-    /// in any spelling: `(x).sqrt()` is E0015 where the bare `sqrt(x)` was
-    /// E0425. Both fail, but only the first is a NEW failure introduced here.
-    in_const_init: bool,
-    /// Every function name this file declares, whatever its return type.
-    /// Guards the bare math-builtin lowering: a spec's own `fn abs` must keep
-    /// its call, not become `(x).abs()`.
-    declared_fns: std::collections::HashSet<String>,
-    /// Parameters and locals of the current function declared `bool`.
-    bool_vars: std::collections::HashSet<String>,
-    /// Module-level `var x : bool`. `bool_vars` is cleared per function and
-    /// refilled from parameters and locals, so a bool declared beside the
-    /// functions rather than inside one was never in it.
-    bool_module_vars: std::collections::HashSet<String>,
-    /// Field names this FILE declares as `bool`.
-    ///
-    /// `expr_is_bool` had no arm for `ExprFieldAccess`, so a condition on a
-    /// bool field fell to the integer default: `!debouncer.enabled` was emitted
-    /// as `((debouncer.enabled) == 0)`, which rustc rejects with E0308. The
-    /// emitter prints `pub enabled: bool,` into the same file and never
-    /// consulted it.
-    ///
-    /// Keyed by NAME, not by (struct, field): measured over the corpus, zero
-    /// of the 650 specs declare one field name as `bool` in one struct and as
-    /// something else in another, so within a single generated file the name
-    /// is unambiguous. 35 names collide ACROSS files, which is why this is
-    /// cleared per file and never shared.
-    bool_fields: std::collections::HashSet<String>,
-    /// Rust type of every explicitly typed parameter/local of the current
-    /// function. Feeds `infer_int_type`.
-    var_types: std::collections::HashMap<String, String>,
-    /// Rust type of every explicitly typed constant in this module.
-    const_types: std::collections::HashMap<String, String>,
-    /// Declared Rust return type of every function in this module.
-    fn_ret_types: std::collections::HashMap<String, String>,
-    /// Names of enums declared in this module.
-    ///
-    /// t27 writes an enum member as `Verdict.escalate`, which is Zig's
-    /// spelling and what the parser produces. Rust spells it
-    /// `Verdict::escalate`. Without knowing which identifiers name enums the
-    /// emitter cannot tell that access apart from a struct field.
-    /// Declared types that qualify for `#[derive(Copy)]`, as a fixed point over
-    /// struct fields. See `copy_qualified_types`.
-    copy_types: std::collections::HashSet<String>,
-    enum_names: std::collections::HashSet<String>,
-    /// Type-parameter names the module declares, from `ArrayView(T)`. Module
-    /// level in a spec, so a free function may use one without declaring it;
-    /// Rust has no module-scoped type parameter and needs it on the function.
-    type_params: std::collections::HashSet<String>,
-    /// Module-level names declared `var`, i.e. MUTABLE.
-    ///
-    /// Rust has no safe mutable global. gen-verilog lowers this to a `reg`,
-    /// gen-c to a `static`, Zig to a `var` -- all three mean SHARED mutable
-    /// state, so Rust's answer has to be `static mut`, and every access to one
-    /// needs `unsafe`. Collected in a pre-pass because a function may be
-    /// emitted before the declaration it reads.
-    static_mut_names: std::collections::HashSet<String>,
-    decl_types: std::collections::HashMap<String, String>,
-    /// Field NAMES whose declared type is `[]T` in any struct of the module;
-    /// the assign path knows only the name, so the name set is the lookup. #11182.
-    slice_fields: std::collections::HashSet<String>,
 }
 
 #[allow(dead_code)]
@@ -10656,27 +6930,6 @@ impl RustCodegen {
         RustCodegen {
             output: String::new(),
             indent: 0,
-            mut_names: std::collections::HashSet::new(),
-            fn_ret_type: String::new(),
-            bool_fns: std::collections::HashSet::new(),
-            declared_fns: std::collections::HashSet::new(),
-            in_const_init: false,
-            written_slice_params: std::collections::HashMap::new(),
-            param_names: std::collections::HashMap::new(),
-            field_names: std::collections::HashSet::new(),
-            current_mut_slice_params: std::collections::HashSet::new(),
-            bool_vars: std::collections::HashSet::new(),
-            bool_module_vars: std::collections::HashSet::new(),
-            bool_fields: std::collections::HashSet::new(),
-            var_types: std::collections::HashMap::new(),
-            const_types: std::collections::HashMap::new(),
-            fn_ret_types: std::collections::HashMap::new(),
-            copy_types: std::collections::HashSet::new(),
-            enum_names: std::collections::HashSet::new(),
-            type_params: std::collections::HashSet::new(),
-            static_mut_names: std::collections::HashSet::new(),
-            decl_types: std::collections::HashMap::new(),
-            slice_fields: std::collections::HashSet::new(),
         }
     }
 
@@ -10770,32 +7023,6 @@ impl RustCodegen {
         self.indent -= 1;
         self.write_line("}");
         self.blank_line();
-    }
-
-    /// Record every module-level `var` before anything is emitted.
-    /// #11182: the COPY lowering for a value captured into a `[]T` field:
-    /// `x.to_vec()` covers a `[]T` parameter (`Vec<T>`), a fixed array local and a `&x` borrow alike.
-    fn slice_copy_of(&self, v: &Node) -> Option<String> {
-        let inner = if v.kind == NodeKind::ExprUnary && v.extra_op == "&" { v.children.first()? } else { v };
-        (inner.kind == NodeKind::ExprIdentifier && !inner.name.is_empty()).then(|| format!("{}.to_vec()", rust_ident(&inner.name)))
-    }
-
-    fn collect_static_muts(&mut self, node: &Node) {
-        if node.kind == NodeKind::ConstDecl && node.extra_mutable && !node.name.is_empty() {
-            self.static_mut_names.insert(node.name.clone());
-        }
-        for c in &node.children {
-            self.collect_static_muts(c);
-        }
-    }
-
-    /// Does this subtree name a module-level mutable? Then its enclosing
-    /// function body has to be `unsafe` in Rust.
-    fn touches_static_mut(&self, node: &Node) -> bool {
-        if self.static_mut_names.contains(&node.name) {
-            return true;
-        }
-        node.children.iter().any(|c| self.touches_static_mut(c))
     }
 
     fn gen_enum(&mut self, node: &Node) {
@@ -11021,15 +7248,9 @@ impl RustCodegen {
             }
             NodeKind::StmtAssign => {
                 if stmt.children.len() >= 2 {
-                    let target = self.expr_to_rust(&stmt.children[0]);
-                    // #11182: `s.f = p` into a `[]T` field takes a COPY; the caller keeps its storage.
-                    let val = if stmt.children[0].kind == NodeKind::ExprFieldAccess && self.slice_fields.contains(&stmt.children[0].name) { self.slice_copy_of(&stmt.children[1]).unwrap_or_else(|| self.expr_to_rust(&stmt.children[1])) } else { self.expr_to_rust(&stmt.children[1]) };
-                    self.write_line(&format!(
-                        "{}{}{};",
-                        target,
-                        assign_op_text(&stmt.extra_op),
-                        val
-                    ));
+                    let target = Self::expr_to_rust(&stmt.children[0]);
+                    let val = Self::expr_to_rust(&stmt.children[1]);
+                    self.write_line(&format!("{} = {};", target, val));
                 }
             }
             NodeKind::StmtIf => {
@@ -11184,8 +7405,6 @@ impl RustCodegen {
                     .map(|c| {
                         let val = if c.children.is_empty() {
                             "{}".to_string()
-                        } else if let Some(t) = self.decl_types.get(&format!("{}.{}", node.name, c.name)) {
-                            if (t.trim_start().starts_with("[]") || t.trim_start().starts_with("Vec<")) && t.trim() != "[]const u8" { self.slice_copy_of(&c.children[0]).unwrap_or_else(|| self.expr_to_rust_as(&c.children[0], t)) } else { self.expr_to_rust_as(&c.children[0], t) } // #8891 cast; #11182: a []T field takes a COPY (decl_types stores the RUST type here)
                         } else {
                             Self::expr_to_rust(&c.children[0])
                         };
@@ -22584,19 +18803,8 @@ mod tests_hir_pipeline_parity {
     }
 }"#;
         let v = Compiler::compile_verilog(src).unwrap();
-        assert!(
-            !v.contains("pairsa"),
-            "indexed field access must not concatenate names: got 'pairsa'"
-        );
-        assert!(
-            !v.contains("pairs_a"),
-            "indexed field access must not use flattened name pairs_a"
-        );
-        assert!(
-            v.contains("pairs[((idx) * 16 + 0) +: 8]"),
-            "expected packed slice for indexed field access, got:\n{}",
-            v
-        );
+        assert!(!v.contains("pairsa"), "indexed field access must use underscore: got 'pairsa'");
+        assert!(v.contains("pairs_a"), "expected flattened name pairs_a");
     }
 
     #[test]
@@ -24791,85 +20999,5 @@ mod tests_phase40_coverage {
         cm.hit("g1");
         cm.hit("g1");
         assert!(cm.is_complete());
-    }
-}
-
-/// Regression test for #6771: test/bench assignments to module-level vars
-/// should not create conflicting local bindings.
-#[cfg(test)]
-mod tests_6771_module_var_assignments {
-    use super::*;
-
-    const TEST_SPEC: &str = r#"module TestAssignGlobal {
-    var counter : u32 = 0;
-
-    fn bump() {
-        counter = counter + 1;
-    }
-
-    test assigns_module_var {
-        counter = 5;
-        bump();
-        invariant counter == 6;
-    }
-}"#;
-
-    const BENCH_SPEC: &str = r#"module TestAssignGlobal {
-    var trace_en : bool = false;
-
-    bench bench_trace_enable {
-        trace_en = true;
-        invariant trace_en == true;
-    }
-}"#;
-
-    fn zig(src: &str) -> String {
-        Compiler::compile(src).expect("gen-zig should succeed")
-    }
-
-    #[test]
-    fn test_assigns_module_var_not_const() {
-        let z = zig(TEST_SPEC);
-        // The test should generate `counter = 5;` not `const counter = 5;`
-        assert!(
-            z.contains("counter = 5;"),
-            "Expected 'counter = 5;' in generated Zig, got:\n{}",
-            z
-        );
-        // There should be no `const counter = ` declaration
-        assert!(
-            !z.contains("const counter = "),
-            "Found unexpected 'const counter = ' in generated Zig:\n{}",
-            z
-        );
-        // The module-level var should be declared at the top
-        assert!(
-            z.contains("var counter: u32 = 0;"),
-            "Expected module-level 'var counter: u32 = 0;' in generated Zig, got:\n{}",
-            z
-        );
-    }
-
-    #[test]
-    fn test_bench_assigns_module_var_not_const() {
-        let z = zig(BENCH_SPEC);
-        // The bench should generate `trace_en = true;` not `const trace_en = true;`
-        assert!(
-            z.contains("trace_en = true;"),
-            "Expected 'trace_en = true;' in generated Zig, got:\n{}",
-            z
-        );
-        // There should be no `const trace_en = ` declaration
-        assert!(
-            !z.contains("const trace_en = "),
-            "Found unexpected 'const trace_en = ' in generated Zig:\n{}",
-            z
-        );
-        // The module-level var should be declared at the top
-        assert!(
-            z.contains("var trace_en: bool = false;"),
-            "Expected module-level 'var trace_en: bool = false;' in generated Zig, got:\n{}",
-            z
-        );
     }
 }
