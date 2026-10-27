@@ -71,6 +71,46 @@ The seven **Invariant Laws (L1–L8)** are defined in [`docs/T27-CONSTITUTION.md
 
 ---
 
+## 7. t27b backends and measured pipeline (2026-10-27)
+
+`t27b` (`./target/release/t27b`) is the subset JIT/native compiler: one `.t27` spec, several backends.
+Measured on `specs/t27os/heartbeat_monitor.t27` (3 tests), warm cache, this Mac:
+
+| Backend | Command | Warm time | Output | Status on heartbeat_monitor |
+|---------|---------|-----------|--------|------------------------------|
+| JIT test | `t27b test <spec>` | ~5.3 ms total (run 0.005 ms) | pass/fail verdict | 3/3 PASS; 242 words (968 B) JIT image |
+| Native object | `t27b build <spec> -o out.o` | ~0.9-1.1 ms | arm64 object, 172 B `__text`, 608 B object | works |
+| Asm listing | `t27b asm <spec>` | ~10 ms | arm64 assembly, ~170 lines | works |
+| Verilog | `t27b verilog <spec>` | ~20-120 ms | ~311 lines, one module per pub fn | works |
+| TypeScript | `t27b ts <spec>` | - | - | refuses non-integer/bool fn params (u64 fns unsupported) |
+
+Reference path: `t27c test <spec>` (~10 ms warm process time) — the full-frontend verdict; t27b is the fast subset.
+Cold first run is ~30x slower (t27b build 32.5 ms) — process start and cache, not codegen.
+
+### t27b vs native languages (measured 2026-10-27, same heartbeat functions, 200M-call harness)
+
+| Toolchain | Compile (warm) | Artifact | Run (200M calls) |
+|-----------|----------------|----------|-------------------|
+| `t27b build` | **~1.0 ms** | **608 B** object | 0.44 s (456M calls/s) |
+| `clang -O2` | 70-110 ms | 17 KB | 0.43 s |
+| `gcc -O2` | 1.49 s | 17 KB | not measured |
+| zig 0.13 ReleaseFast | ~3.8 s | 182 KB | 0.20-0.21 s |
+| zig 0.16 ReleaseFast | 6.7-13.9 s | 377 KB | 0.15 s |
+| go 1.25 | 70-160 ms | 2.4 MB | 0.83 s |
+| rustc 1.99 -O | 110-140 ms | 470 KB | 0.14-0.15 s |
+
+The t27b object links via the C ABI unchanged (same `_verdict` / `_frozen_count` symbols clang emits). Compile time is t27b's home turf (~400x faster than zig, ~70x than clang); runtime is a three-way optimizer tie (rust/zig/C) with t27b within 2.4% of C. Zig/go/rust were installed on this bench for the measurement (HOMEs in /tmp); runtime comparisons are indicative within ~2x (per-language loop harness). Still not measured: erlang/BEAM, GHC, Clean (multi-GB installs vs a 40 KiB/s network — rows stay empty, bench rule). Blog: `docs/blog/2026-10-27-t27b-backend-shootout.md`, infographics `t27b-vs-c-comparison.svg` + `t27b-vs-native-languages.svg`.
+
+Rules learned (keep following them):
+- t27b subset: no str methods, fn return types use `->`, params are integers/bools only for `ts`.
+- `scripts/tri` no longer passes `--repo-root` (t27c dropped the flag); `tri test` / `tri typecheck` pass args through.
+- `t27b watch <spec> -o out.o --then '<cmd>'` rebuilds on file change and runs `<cmd>` after a successful build — the canonical live-monitor primitive for AEL v2.0 heartbeats.
+- AEL v2.0 monitor law: `specs/t27os/heartbeat_monitor.t27` (liveness, frozen-tick budget 3, phase-wrap legality) and `specs/t27os/ael_v2.t27` (phase state machine, marker codes).
+
+Blog write-up with the comparison infographic: [`docs/blog/2026-10-27-t27b-backend-shootout.md`](docs/blog/2026-10-27-t27b-backend-shootout.md).
+
+---
+
 **φ² + 1/φ² = 3 | TRINITY**
 
 ---
