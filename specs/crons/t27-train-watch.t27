@@ -51,3 +51,84 @@ test a_stalled_queue_is_never_ok {
     assert queue_watch(5, 0) == WATCH;
     assert queue_watch(1, 0) == WATCH;
 }
+
+; The owner's MERGE_ALL order (2026-10-27): while active, every open PR of
+; the repo is armed on squash auto-merge the moment it opens -- the gates,
+; not the owner, decide what merges. The order suspends itself in a STORM
+; (the arming law above) and resumes when the queue drains under STORM.
+
+pub const MERGE_ALL_INACTIVE : u8 = 0;
+pub const MERGE_ALL_ACTIVE : u8 = 1;
+pub const MERGE_ALL_SUSPENDED : u8 = 2;
+
+pub fn merge_all_mode(order_active: bool, queued: u32) -> u8 {
+    if (order_active == false) { return MERGE_ALL_INACTIVE; }
+    if (queue_watch(queued, 1) == 2) { return MERGE_ALL_SUSPENDED; }
+    return MERGE_ALL_ACTIVE;
+}
+
+test the_order_arms_everything_until_a_storm {
+    const ACTIVE : u8 = 1;
+    const SUSPENDED : u8 = 2;
+    const INACTIVE : u8 = 0;
+    assert merge_all_mode(true, 95) == ACTIVE;
+    assert merge_all_mode(true, 301) == SUSPENDED;
+    assert merge_all_mode(true, 502) == SUSPENDED;
+    assert merge_all_mode(false, 22) == INACTIVE;
+}
+
+; The arming law (owner rule 2026-10-27): a STORM pauses the arming of new
+; lanes -- every merge into a 500-deep queue restarts every required check at
+; the back of it, so landing into a storm wastes the CI the storm is made of.
+; A WATCH arms only the merge train itself, not new lanes.
+
+pub const ARM_CONTINUE : u8 = 0;
+pub const ARM_PAUSE : u8 = 1;
+
+pub fn storm_action(queued: u32) -> u8 {
+    if (queue_watch(queued, 1) == 2) { return ARM_PAUSE; }
+    return ARM_CONTINUE;
+}
+
+; 139 (the second measured storm) is a WATCH, not a STORM: the train keeps
+; landing -- only the STORM threshold pauses new lanes.
+test a_storm_pauses_the_arming_and_a_watch_does_not {
+    const PAUSE : u8 = 1;
+    const CONTINUE : u8 = 0;
+    assert storm_action(502) == PAUSE;
+    assert storm_action(301) == PAUSE;
+    assert storm_action(139) == CONTINUE;
+}
+
+test a_calm_queue_arms_normally {
+    const CONTINUE : u8 = 0;
+    assert storm_action(22) == CONTINUE;
+    assert storm_action(100) == CONTINUE;
+    assert storm_action(101) == CONTINUE;
+}
+
+; The stale-armed repair (2026-10-27): an armed PR whose last check run is
+; older than the newest landing on master is running STALE checks -- its
+; gates judge a base that no longer exists. The repair is mechanical: update
+; the branch from master, let the checks rerun, stay armed. A branch that
+; was stale TWICE needs hands (its fix likely no longer applies cleanly).
+
+pub const STALE_ARM_FRESH : u8 = 0;
+pub const STALE_ARM_REPAIR : u8 = 1;
+pub const STALE_ARM_TWICE : u8 = 2;
+
+pub fn stale_arm_repair(stale_count: u32) -> u8 {
+    if (stale_count == 0) { return STALE_ARM_FRESH; }
+    if (stale_count == 1) { return STALE_ARM_REPAIR; }
+    return STALE_ARM_TWICE;
+}
+
+test stale_once_repairs_itself_twice_needs_hands {
+    const FRESH : u8 = 0;
+    const REPAIR : u8 = 1;
+    const TWICE : u8 = 2;
+    assert stale_arm_repair(0) == FRESH;
+    assert stale_arm_repair(1) == REPAIR;
+    assert stale_arm_repair(2) == TWICE;
+    assert stale_arm_repair(5) == TWICE;
+}

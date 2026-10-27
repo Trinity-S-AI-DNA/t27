@@ -9009,9 +9009,19 @@ impl Compiler {
     pub fn compile_rust(source: &str) -> Result<String, String> {
         let lexer = Lexer::new(source);
         let mut parser = Parser::new(lexer);
-        let mut ast = parser.parse()?;
-        optimize(&mut ast, &OptConfig::default());
+        let ast = parser.parse()?;
+        // Emit FAITHFUL Rust from the AST. Do NOT run t27c's own optimizer on the
+        // Rust backend: several of its passes (const-propagation and the
+        // unconditional copy-propagation / dead-store passes) corrupt a
+        // reassigned mutable local -- e.g. `var x = 0; ... x = a;` loses its
+        // declaration while its uses remain, producing E0425. rustc/LLVM optimize
+        // the emitted code far more reliably, so faithful codegen is both correct
+        // and sufficient here. Verilog/Zig/C backends keep their own pipelines.
+        // Fixes gHashTag/t27#1455.
         let mut codegen = RustCodegen::new();
+        // #11182: field names whose type is `[]T` (never `[]const u8`); the assign path knows only the name.
+        codegen.slice_fields = Self::collect_struct_decls(&ast).values().flatten().filter(|(_, t)| (t.trim_start().starts_with("[]") || t.trim_start().starts_with("Vec<")) && t.trim() != "[]const u8").map(|(n, _)| n.clone()).collect();
+        codegen.collect_static_muts(&ast);
         codegen.gen_rust(&ast);
         Ok(codegen.into_string())
     }
@@ -10552,6 +10562,92 @@ fn resolve_type_str(s: &str) -> TypeInfo {
 pub struct RustCodegen {
     output: String,
     indent: usize,
+    /// Names of locals that are reassigned in the current function body
+    /// (via simple assignment `x = ...` or index assignment `arr[i] = ...`).
+    /// Used to infer `let mut` for locals declared with `let`.
+    mut_names: std::collections::HashSet<String>,
+    /// Rust return type of the function currently being emitted. Used to
+    /// coerce t27's integer-valued booleans into the declared return type.
+    fn_ret_type: String,
+    /// Functions in this module whose declared return type is `bool`.
+    bool_fns: std::collections::HashSet<String>,
+    /// Per function, the `[]T` parameters written through -- directly or by
+    /// being threaded into a callee that writes them. Emitted as `&mut [T]`.
+    written_slice_params:
+        std::collections::HashMap<String, std::collections::HashSet<String>>,
+    /// Every struct field name this file declares. Guards the `.len` lowering:
+    /// 6 corpus specs give a struct a field actually named `len`, and rewriting
+    /// that field access into a method call would be wrong there.
+    field_names: std::collections::HashSet<String>,
+    /// Parameter names by position, per function. Pairs with the map above so a
+    /// call site can ask "is argument 2 a `&mut [T]` slot?".
+    param_names: std::collections::HashMap<String, Vec<(String, String)>>,
+    /// The slice parameters of the function currently being emitted that are
+    /// themselves `&mut [T]`. Passing one of those on is a reborrow and must
+    /// NOT get another `&mut`.
+    current_mut_slice_params: std::collections::HashSet<String>,
+    /// True while the initialiser of a `pub const` is being emitted. Rust's
+    /// float methods are not `const fn`, so a builtin rewrite is invalid there
+    /// in any spelling: `(x).sqrt()` is E0015 where the bare `sqrt(x)` was
+    /// E0425. Both fail, but only the first is a NEW failure introduced here.
+    in_const_init: bool,
+    /// Every function name this file declares, whatever its return type.
+    /// Guards the bare math-builtin lowering: a spec's own `fn abs` must keep
+    /// its call, not become `(x).abs()`.
+    declared_fns: std::collections::HashSet<String>,
+    /// Parameters and locals of the current function declared `bool`.
+    bool_vars: std::collections::HashSet<String>,
+    /// Module-level `var x : bool`. `bool_vars` is cleared per function and
+    /// refilled from parameters and locals, so a bool declared beside the
+    /// functions rather than inside one was never in it.
+    bool_module_vars: std::collections::HashSet<String>,
+    /// Field names this FILE declares as `bool`.
+    ///
+    /// `expr_is_bool` had no arm for `ExprFieldAccess`, so a condition on a
+    /// bool field fell to the integer default: `!debouncer.enabled` was emitted
+    /// as `((debouncer.enabled) == 0)`, which rustc rejects with E0308. The
+    /// emitter prints `pub enabled: bool,` into the same file and never
+    /// consulted it.
+    ///
+    /// Keyed by NAME, not by (struct, field): measured over the corpus, zero
+    /// of the 650 specs declare one field name as `bool` in one struct and as
+    /// something else in another, so within a single generated file the name
+    /// is unambiguous. 35 names collide ACROSS files, which is why this is
+    /// cleared per file and never shared.
+    bool_fields: std::collections::HashSet<String>,
+    /// Rust type of every explicitly typed parameter/local of the current
+    /// function. Feeds `infer_int_type`.
+    var_types: std::collections::HashMap<String, String>,
+    /// Rust type of every explicitly typed constant in this module.
+    const_types: std::collections::HashMap<String, String>,
+    /// Declared Rust return type of every function in this module.
+    fn_ret_types: std::collections::HashMap<String, String>,
+    /// Names of enums declared in this module.
+    ///
+    /// t27 writes an enum member as `Verdict.escalate`, which is Zig's
+    /// spelling and what the parser produces. Rust spells it
+    /// `Verdict::escalate`. Without knowing which identifiers name enums the
+    /// emitter cannot tell that access apart from a struct field.
+    /// Declared types that qualify for `#[derive(Copy)]`, as a fixed point over
+    /// struct fields. See `copy_qualified_types`.
+    copy_types: std::collections::HashSet<String>,
+    enum_names: std::collections::HashSet<String>,
+    /// Type-parameter names the module declares, from `ArrayView(T)`. Module
+    /// level in a spec, so a free function may use one without declaring it;
+    /// Rust has no module-scoped type parameter and needs it on the function.
+    type_params: std::collections::HashSet<String>,
+    /// Module-level names declared `var`, i.e. MUTABLE.
+    ///
+    /// Rust has no safe mutable global. gen-verilog lowers this to a `reg`,
+    /// gen-c to a `static`, Zig to a `var` -- all three mean SHARED mutable
+    /// state, so Rust's answer has to be `static mut`, and every access to one
+    /// needs `unsafe`. Collected in a pre-pass because a function may be
+    /// emitted before the declaration it reads.
+    static_mut_names: std::collections::HashSet<String>,
+    decl_types: std::collections::HashMap<String, String>,
+    /// Field NAMES whose declared type is `[]T` in any struct of the module;
+    /// the assign path knows only the name, so the name set is the lookup. #11182.
+    slice_fields: std::collections::HashSet<String>,
 }
 
 #[allow(dead_code)]
@@ -10560,6 +10656,27 @@ impl RustCodegen {
         RustCodegen {
             output: String::new(),
             indent: 0,
+            mut_names: std::collections::HashSet::new(),
+            fn_ret_type: String::new(),
+            bool_fns: std::collections::HashSet::new(),
+            declared_fns: std::collections::HashSet::new(),
+            in_const_init: false,
+            written_slice_params: std::collections::HashMap::new(),
+            param_names: std::collections::HashMap::new(),
+            field_names: std::collections::HashSet::new(),
+            current_mut_slice_params: std::collections::HashSet::new(),
+            bool_vars: std::collections::HashSet::new(),
+            bool_module_vars: std::collections::HashSet::new(),
+            bool_fields: std::collections::HashSet::new(),
+            var_types: std::collections::HashMap::new(),
+            const_types: std::collections::HashMap::new(),
+            fn_ret_types: std::collections::HashMap::new(),
+            copy_types: std::collections::HashSet::new(),
+            enum_names: std::collections::HashSet::new(),
+            type_params: std::collections::HashSet::new(),
+            static_mut_names: std::collections::HashSet::new(),
+            decl_types: std::collections::HashMap::new(),
+            slice_fields: std::collections::HashSet::new(),
         }
     }
 
@@ -10653,6 +10770,32 @@ impl RustCodegen {
         self.indent -= 1;
         self.write_line("}");
         self.blank_line();
+    }
+
+    /// Record every module-level `var` before anything is emitted.
+    /// #11182: the COPY lowering for a value captured into a `[]T` field:
+    /// `x.to_vec()` covers a `[]T` parameter (`Vec<T>`), a fixed array local and a `&x` borrow alike.
+    fn slice_copy_of(&self, v: &Node) -> Option<String> {
+        let inner = if v.kind == NodeKind::ExprUnary && v.extra_op == "&" { v.children.first()? } else { v };
+        (inner.kind == NodeKind::ExprIdentifier && !inner.name.is_empty()).then(|| format!("{}.to_vec()", rust_ident(&inner.name)))
+    }
+
+    fn collect_static_muts(&mut self, node: &Node) {
+        if node.kind == NodeKind::ConstDecl && node.extra_mutable && !node.name.is_empty() {
+            self.static_mut_names.insert(node.name.clone());
+        }
+        for c in &node.children {
+            self.collect_static_muts(c);
+        }
+    }
+
+    /// Does this subtree name a module-level mutable? Then its enclosing
+    /// function body has to be `unsafe` in Rust.
+    fn touches_static_mut(&self, node: &Node) -> bool {
+        if self.static_mut_names.contains(&node.name) {
+            return true;
+        }
+        node.children.iter().any(|c| self.touches_static_mut(c))
     }
 
     fn gen_enum(&mut self, node: &Node) {
@@ -10878,9 +11021,15 @@ impl RustCodegen {
             }
             NodeKind::StmtAssign => {
                 if stmt.children.len() >= 2 {
-                    let target = Self::expr_to_rust(&stmt.children[0]);
-                    let val = Self::expr_to_rust(&stmt.children[1]);
-                    self.write_line(&format!("{} = {};", target, val));
+                    let target = self.expr_to_rust(&stmt.children[0]);
+                    // #11182: `s.f = p` into a `[]T` field takes a COPY; the caller keeps its storage.
+                    let val = if stmt.children[0].kind == NodeKind::ExprFieldAccess && self.slice_fields.contains(&stmt.children[0].name) { self.slice_copy_of(&stmt.children[1]).unwrap_or_else(|| self.expr_to_rust(&stmt.children[1])) } else { self.expr_to_rust(&stmt.children[1]) };
+                    self.write_line(&format!(
+                        "{}{}{};",
+                        target,
+                        assign_op_text(&stmt.extra_op),
+                        val
+                    ));
                 }
             }
             NodeKind::StmtIf => {
@@ -11035,6 +11184,8 @@ impl RustCodegen {
                     .map(|c| {
                         let val = if c.children.is_empty() {
                             "{}".to_string()
+                        } else if let Some(t) = self.decl_types.get(&format!("{}.{}", node.name, c.name)) {
+                            if (t.trim_start().starts_with("[]") || t.trim_start().starts_with("Vec<")) && t.trim() != "[]const u8" { self.slice_copy_of(&c.children[0]).unwrap_or_else(|| self.expr_to_rust_as(&c.children[0], t)) } else { self.expr_to_rust_as(&c.children[0], t) } // #8891 cast; #11182: a []T field takes a COPY (decl_types stores the RUST type here)
                         } else {
                             Self::expr_to_rust(&c.children[0])
                         };
