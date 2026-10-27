@@ -1,0 +1,51 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+@AGENTS.md
+
+## Commands
+
+- `npm run dev` — run the CLI (`start` command) via `tsx watch`, hot-reloading on change.
+- `npm run build` — `tsc` compile to `dist/` + copy `src/assets/icon.svg` to `dist/assets`.
+- `npm run start` — run the built server (`node dist/app/cli.js start`).
+- No test suite and no lint script exist in this repo. Prettier config is `.prettierrc` (single quotes, semicolons, trailing commas, 100 print width) but there's no `format`/`lint` script — format via editor integration.
+- Package manager is pnpm (`pnpm-lock.yaml`, `pnpm-workspace.yaml`), even though `README`/`CONTRIBUTING` reference `npm`. Use `pnpm install`.
+- `npm run push` builds and pushes a Fly.io image (`deploy/fly.toml`, app `openbot-runtime`) — this is a release action, not a dev command.
+
+## Architecture
+
+OpenBot is a local-first, event-driven harness for running AI agents, built on the `melony` event-bus library. Almost everything flows through one abstraction: an **agent** is a named stack of **plugins**, and the bus doesn't distinguish "runtime" plugins from "tool" plugins — that role is defined purely by which events a plugin subscribes to / emits (see `docs/plugins.md`, `docs/agents.md`).
+
+### Request flow
+
+`src/app/server.ts` is the only HTTP surface, with three routes:
+
+- `GET /api/events` — opens an SSE stream for a `channelId`(+`threadId`), or the special `__global__` channel for active-run snapshots across all channels.
+- `POST /api/publish` — publishes an event; the common case is `agent:invoke`, which resolves a target agent and calls `runAgent` (fire-and-forget, streamed back over SSE + persisted). Also special-cased inline for file upload/write and `action:agent_run_stop`.
+- `GET /api/state` — same dispatch as `/api/publish` but synchronous (collects emitted events into a JSON response instead of streaming) and defaults to the hidden `state` agent; used for deterministic, non-LLM reads (storage plugin actions).
+
+`src/harness/index.ts` (`runAgent`) is the core execution loop for **one agent turn**: it loads `AgentDetails` and `OpenBotState` from storage, resolves every plugin referenced by the agent (`resolvePlugin`), merges their `toolDefinitions` into a shared `tools` map, builds a `melony<OpenBotState, OpenBotEvent>()` runtime by calling each plugin's `factory(context)`, and drains the resulting async generator, emitting `agent:run:start`/`agent:run:end` around it. Each run acquires a per-`channelId:threadId` `AbortSignal` from `abortRegistry` so a stop request (`action:agent_run_stop`) can cancel a parent run and any of its delegated sub-agent runs together.
+
+### Plugins (`src/plugins/*`, registered in `src/services/plugins/registry.ts`)
+
+Core built-ins: `storage` (infra handlers for `/api/state`), `plugin-manager` (marketplace + npm plugin install). The default agent runtime is **`@meetopenbot/openbot`**, a community npm package installed to `~/.openbot/plugins/@meetopenbot/openbot/` on first boot (`ensureDefaultStack`). Disk-installed plugins take precedence over built-ins in `resolvePlugin`.
+
+A `Plugin`'s `factory(context)` returns a `MelonyPlugin`; `PluginContext` carries `agentId`, `agentDetails`, per-agent `config` (from `AGENT.md` frontmatter), the shared `storage` service, the merged `tools` map, `publicBaseUrl`, the run's `abortSignal`, and `host` (platform hooks: `runAgent`, cloud auth, config).
+
+### Agents
+
+Agents are markdown files with YAML frontmatter (`~/.openbot/agents/<agentId>/AGENT.md`) listing `plugins: [{id, config}]`; the body is the system prompt. The default **`system`** orchestrator references `@meetopenbot/openbot` (materialized on first boot). Built-in agent ids in `src/app/agent-ids.ts`: `system` (orchestrator, listed) and `state` (hidden, backs `/api/state`). `system` may be customized via `agents/system/AGENT.md`; deleting that file reverts to bootstrap defaults on next start.
+
+### Storage (`src/plugins/storage/service.ts`, `src/services/plugins/domain.ts`)
+
+`storageService` is the single source of truth for agents, channels, threads, events, and files — all local-file-based under `getBaseDir()` (`~/.openbot`, or `OPENBOT_BASE_DIR`). Per-channel working directories for bash/file tools live separately under `getChannelsWorkspaceRoot()` (`~/openbot`, or `OPENBOT_CHANNELS_WORKSPACE_DIR`) — don't conflate the two roots.
+
+### Cloud mode (`src/app/cloud-mode.ts`)
+
+Set via `OPENBOT_CLOUD_MODE=1` for platform-managed (Fly.io) deployments. The `system` agent openbot plugin defaults to **credits** mode and can be switched to **BYOK** in agent config. `OPENBOT_GATEWAY_TOKEN`, when set, gates every route except `/api/health` behind an `x-openbot-gateway-token` header check (see `server.ts`) — this is how the control plane's proxy authenticates to a per-tenant instance. See `deploy/README.md` for the full env var contract and control-plane integration sequence.
+
+## Conventions
+
+- ESM throughout (`"type": "module"`, `NodeNext` module resolution) — internal imports must use `.js` extensions even though source is `.ts`.
+- Node >=20.12.0 required (enforced at CLI startup with a warning, not a hard fail).

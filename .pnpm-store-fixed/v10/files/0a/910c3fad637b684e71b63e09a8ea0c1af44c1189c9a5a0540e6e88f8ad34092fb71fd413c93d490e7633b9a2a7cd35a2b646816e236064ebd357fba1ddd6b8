@@ -1,0 +1,385 @@
+// src/utils/generate-id.ts
+var generateId = () => {
+  return typeof crypto !== "undefined" && crypto.randomUUID ? crypto.randomUUID() : Math.random().toString(36).substring(7);
+};
+
+// src/runtime.ts
+var Runtime = class {
+  constructor(config) {
+    this.config = config;
+  }
+  /**
+   * Helper to get the event type from an event object based on configuration.
+   */
+  getEventType(event) {
+    const key = this.config.eventKey || "type";
+    return event[key] || "*";
+  }
+  /**
+   * Helper to check if a value is a Melony Event.
+   */
+  isEvent(val) {
+    const key = this.config.eventKey || "type";
+    return val && typeof val === "object" && typeof val[key] === "string";
+  }
+  /**
+   * Process an incoming event through the runtime.
+   * All event processing is handled by user-defined event handlers.
+   */
+  async *run(event, options) {
+    const runId = options?.runId ?? generateId();
+    const eventKey = this.config.eventKey || "type";
+    let state;
+    if (options?.state) {
+      state = options.state;
+    } else if (typeof this.config.initialState === "function") {
+      state = await this.config.initialState();
+    } else if (this.config.initialState) {
+      state = typeof globalThis.structuredClone === "function" ? globalThis.structuredClone(this.config.initialState) : { ...this.config.initialState };
+    } else {
+      state = {};
+    }
+    const context = {
+      state,
+      runtime: this,
+      runId,
+      suspend: (event2) => {
+        throw event2 || { [eventKey]: "run-suspended", data: {} };
+      }
+    };
+    try {
+      if (this.config.onStart) {
+        const startEvents = await this.config.onStart(context, event);
+        if (startEvents) {
+          for await (const lifecycleEvent of startEvents) {
+            yield* this.runEventHandlers(lifecycleEvent, context);
+          }
+        }
+      }
+      yield* this.runEventHandlers(event, context);
+    } catch (error) {
+      let eventToEmit;
+      if (this.isEvent(error)) {
+        eventToEmit = error;
+      } else {
+        eventToEmit = {
+          [eventKey]: "error",
+          data: {
+            message: error instanceof Error ? error.message : String(error),
+            stack: error instanceof Error ? error.stack : void 0
+          }
+        };
+      }
+      if (eventToEmit) {
+        yield* this.runEventHandlers(eventToEmit, context);
+      }
+    } finally {
+      if (this.config.onEnd) {
+        const endEvents = await this.config.onEnd(context);
+        if (endEvents) {
+          for await (const lifecycleEvent of endEvents) {
+            yield* this.runEventHandlers(lifecycleEvent, context);
+          }
+        }
+      }
+    }
+  }
+  /**
+   * Run all event handlers that match the given event type.
+   */
+  async *runEventHandlers(event, context) {
+    let currentEvent = event;
+    const eventKey = this.config.eventKey || "type";
+    const globalInterceptors = this.config.interceptors.get("*") || [];
+    for (const interceptor of globalInterceptors) {
+      const result = await interceptor(currentEvent, context);
+      if (result && typeof result === "object" && eventKey in result) {
+        currentEvent = result;
+      }
+    }
+    let eventType = this.getEventType(currentEvent);
+    if (eventType !== "*") {
+      const specificInterceptors = this.config.interceptors.get(eventType) || [];
+      for (const interceptor of specificInterceptors) {
+        const result = await interceptor(currentEvent, context);
+        if (result && typeof result === "object" && eventKey in result) {
+          currentEvent = result;
+        }
+      }
+    }
+    eventType = this.getEventType(currentEvent);
+    const wildcardHandlers = this.config.handlers.get("*") || [];
+    const specificHandlers = this.config.handlers.get(eventType) || [];
+    const handlers = eventType === "*" ? [...wildcardHandlers] : [...wildcardHandlers, ...specificHandlers];
+    yield* this.emit(currentEvent, context);
+    for (const handler of handlers) {
+      const result = handler(currentEvent, context);
+      if (result) {
+        for await (const yieldedEvent of result) {
+          yield* this.runEventHandlers(yieldedEvent, context);
+        }
+      }
+    }
+  }
+  /**
+   * Internal helper to yield an event with metadata and trigger hooks.
+   */
+  async *emit(event, context) {
+    if (this.config.onEvent) {
+      await this.config.onEvent(context, event);
+    }
+    yield event;
+  }
+};
+
+// src/utils/create-json-response.ts
+async function createJsonResponse(event, options, deps) {
+  const events = [];
+  for await (const e of deps.run(event, options)) {
+    events.push(e);
+  }
+  return new Response(JSON.stringify({ events }), {
+    headers: { "Content-Type": "application/json" }
+  });
+}
+
+// src/utils/create-stream-response.ts
+function createStreamResponse(generator) {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    async start(controller) {
+      try {
+        for await (const message of generator) {
+          const chunk = `data: ${JSON.stringify(message)}
+
+`;
+          controller.enqueue(encoder.encode(chunk));
+        }
+        controller.close();
+      } catch (error) {
+        controller.error(error);
+      }
+    }
+  });
+  return new Response(stream, {
+    headers: {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive"
+    }
+  });
+}
+
+// src/utils/handle-request.ts
+async function handleMelonyRequest(request, options, deps) {
+  if (request.method === "OPTIONS") {
+    const requested = request.headers.get("access-control-request-headers");
+    const defaultAllowHeaders = "Content-Type, x-melony-thread-id, x-melony-run-id, x-melony-session-id, Authorization, Last-Event-ID";
+    const origin2 = request.headers.get("origin");
+    const allowOrigin = origin2 ?? "*";
+    const headers = {
+      "Access-Control-Allow-Origin": allowOrigin,
+      "Access-Control-Allow-Methods": "POST, GET, OPTIONS",
+      "Access-Control-Allow-Headers": requested ?? defaultAllowHeaders
+    };
+    if (origin2) {
+      headers.Vary = "Origin";
+      headers["Access-Control-Allow-Credentials"] = "true";
+    }
+    const pnr2 = request.headers.get("access-control-request-private-network");
+    if (pnr2?.toLowerCase() === "true") {
+      headers["Access-Control-Allow-Private-Network"] = "true";
+    }
+    return new Response(null, { status: 204, headers });
+  }
+  let event;
+  try {
+    if (request.method === "POST") {
+      event = await request.json();
+    } else {
+      const url = new URL(request.url);
+      event = {
+        [deps.eventKey]: url.searchParams.get("type") || "http-get",
+        data: Object.fromEntries(url.searchParams.entries())
+      };
+    }
+  } catch {
+    return new Response(JSON.stringify({ error: "Invalid JSON body" }), {
+      status: 400,
+      headers: {
+        "Content-Type": "application/json",
+        "Access-Control-Allow-Origin": "*"
+      }
+    });
+  }
+  const threadId = request.headers.get("x-melony-thread-id") || event.threadId || generateId();
+  const runId = request.headers.get("x-melony-run-id") || generateId();
+  const sessionId = request.headers.get("x-melony-session-id") || event.sessionId || generateId();
+  let state;
+  if (options?.state) {
+    state = await options.state(request);
+  } else if (typeof deps.initialState === "function") {
+    state = await deps.initialState();
+  } else if (deps.initialState) {
+    state = typeof globalThis.structuredClone === "function" ? globalThis.structuredClone(deps.initialState) : { ...deps.initialState };
+  } else {
+    state = { threadId, runId, sessionId };
+  }
+  const response = await deps.streamResponse(event, { state, runId });
+  const origin = request.headers.get("origin");
+  response.headers.set("Access-Control-Allow-Origin", origin ?? "*");
+  if (origin) {
+    response.headers.set("Vary", "Origin");
+    response.headers.set("Access-Control-Allow-Credentials", "true");
+  }
+  const pnr = request.headers.get("access-control-request-private-network");
+  if (pnr?.toLowerCase() === "true") {
+    response.headers.set("Access-Control-Allow-Private-Network", "true");
+  }
+  return response;
+}
+
+// src/melony.ts
+var MelonyRuntime = Runtime;
+var MelonyBuilder = class {
+  constructor(initialConfig) {
+    this.config = {
+      handlers: initialConfig?.handlers ?? /* @__PURE__ */ new Map(),
+      interceptors: initialConfig?.interceptors ?? /* @__PURE__ */ new Map(),
+      eventKey: initialConfig?.eventKey ?? "type",
+      initialState: initialConfig?.initialState,
+      onStart: initialConfig?.onStart,
+      onEnd: initialConfig?.onEnd,
+      onEvent: initialConfig?.onEvent
+    };
+  }
+  /**
+   * Configure the key in the event object that defines its type.
+   * Defaults to "type".
+   */
+  eventKey(key) {
+    this.config.eventKey = key;
+    return this;
+  }
+  /**
+   * Configure the initial state for the runtime.
+   * Supports a static object or a factory function.
+   */
+  initialState(state) {
+    this.config.initialState = state;
+    return this;
+  }
+  /**
+   * Register a hook called before the runtime starts processing events.
+   */
+  onStart(hook) {
+    this.config.onStart = hook;
+    return this;
+  }
+  /**
+   * Register a hook called after the runtime has finished processing events.
+   */
+  onEnd(hook) {
+    this.config.onEnd = hook;
+    return this;
+  }
+  /**
+   * Register a hook called for every event emitted by the runtime.
+   */
+  onEvent(hook) {
+    this.config.onEvent = hook;
+    return this;
+  }
+  /**
+   * Add an event handler for a specific event type. Supports method chaining.
+   * The handler receives the narrowed event type based on the eventType string.
+   */
+  on(eventType, handler) {
+    if (!this.config.handlers.has(eventType)) {
+      this.config.handlers.set(eventType, []);
+    }
+    this.config.handlers.get(eventType).push(handler);
+    return this;
+  }
+  intercept(arg1, arg2) {
+    if (typeof arg1 === "string") {
+      const type = arg1;
+      const interceptor = arg2;
+      if (!this.config.interceptors.has(type)) {
+        this.config.interceptors.set(type, []);
+      }
+      this.config.interceptors.get(type).push(interceptor);
+    } else {
+      const interceptor = arg1;
+      if (!this.config.interceptors.has("*")) {
+        this.config.interceptors.set("*", []);
+      }
+      this.config.interceptors.get("*").push(interceptor);
+    }
+    return this;
+  }
+  /**
+   * Use a plugin to extend the builder.
+   * This is ideal for modularizing common handlers.
+   */
+  use(plugin) {
+    plugin(this);
+    return this;
+  }
+  /**
+   * Build and return the Melony runtime instance.
+   * This is the final method in the fluent chain.
+   */
+  build() {
+    return new Runtime(this.config);
+  }
+  /**
+   * Execute the runtime for a specific event.
+   */
+  async run(event, options) {
+    const runtime = this.build();
+    return runtime.run(event, options);
+  }
+  /**
+   * Execute and stream the response for an event.
+   * This is a convenience method that builds the runtime and calls run().
+   */
+  async streamResponse(event, options) {
+    const runtime = this.build();
+    const generator = runtime.run(event, options);
+    return createStreamResponse(generator);
+  }
+  /**
+   * Execute the agent and return the data from the last event of a specific type as a JSON response.
+   * Ideal for initialization or non-streaming requests where you only need the final UI state.
+   */
+  async jsonResponse(event, options) {
+    return createJsonResponse(event, options, {
+      run: (e, opts) => this.build().run(e, opts)
+    });
+  }
+  /**
+   * A unified Web-Standard Request Handler.
+   * Automatically parses a Request and returns a streaming Response.
+   */
+  async handle(request, options) {
+    return handleMelonyRequest(request, options, {
+      eventKey: this.config.eventKey || "type",
+      initialState: this.config.initialState,
+      streamResponse: (event, opts) => this.streamResponse(event, opts)
+    });
+  }
+  /**
+   * Get the current configuration (useful for debugging or serialization).
+   */
+  getConfig() {
+    return { ...this.config };
+  }
+};
+function melony(initialConfig) {
+  return new MelonyBuilder(initialConfig);
+}
+
+export { MelonyBuilder, MelonyRuntime, Runtime, createJsonResponse, createStreamResponse, generateId, handleMelonyRequest, melony };
+//# sourceMappingURL=index.js.map
+//# sourceMappingURL=index.js.map

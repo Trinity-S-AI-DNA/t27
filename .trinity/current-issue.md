@@ -1,8 +1,19 @@
-# Wave Loop 579 — Current Issue
+# Test PHI LOOP — Calculator Implementation
 
-**Issue #1550** — Next step after 12-D array-of-struct return call deduplication.
-**Branch:** `wave-loop-579` (to be created from `wave-loop-578`).
-**Previous:** Wave Loop 578 closed (#1549, branch `wave-loop-578`).
+**Issue #TEST-001** — Create a simple calculator in T27 OS
+**Branch:** `test-calculator`
+**Previous:** None (initial test run)
+
+### Task: Execute complete PHI LOOP for calculator implementation
+- **Phase 1**: Issue definition for calculator requirements
+- **Phase 2**: Specification creation with TDD
+- **Phase 3**: Test implementation
+- **Phase 4**: Implementation
+- **Phase 5**: Backend generation
+- **Phase 6**: Sealing and verification
+- **Phase 7**: Testing and validation
+- **Phase 8**: Integration
+- **Phase 9**: Learning and documentation
 
 ## Acceptance
 

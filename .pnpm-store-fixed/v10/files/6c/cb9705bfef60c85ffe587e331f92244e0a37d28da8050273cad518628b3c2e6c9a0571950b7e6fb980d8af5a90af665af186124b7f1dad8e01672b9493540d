@@ -1,0 +1,124 @@
+import { melony } from 'melony';
+import { ensureEventId } from '../app/utils.js';
+import { storageService } from '../plugins/storage/service.js';
+import { STATE_AGENT_ID, ORCHESTRATOR_AGENT_ID } from '../app/agent-ids.js';
+import { resolvePlugin } from '../services/plugins/registry.js';
+import { abortRegistry, abortKey } from '../services/abort.js';
+import { loadConfig } from '../app/config.js';
+import { getPublicBaseUrl } from '../plugins/storage/files.js';
+import { createPluginHost } from '../services/plugins/host.js';
+import { getEventInvokeConfig, getInvokeConfigOverrides, mergePluginConfig, readThreadInvokeConfig, THREAD_INVOKE_CONFIG_KEY, } from './merge-plugin-config.js';
+export { STATE_AGENT_ID, ORCHESTRATOR_AGENT_ID };
+async function emitEvent(chunk, state, { persistEvents, onEvent, parentAgentId, parentToolCallId, }) {
+    ensureEventId(chunk);
+    // Enrich event with parent metadata if not already present
+    if (parentAgentId || parentToolCallId) {
+        chunk.meta = {
+            ...chunk.meta,
+            parentAgentId: chunk.meta?.parentAgentId || parentAgentId,
+            parentToolCallId: chunk.meta?.parentToolCallId || parentToolCallId,
+        };
+    }
+    const channelId = state?.channelId;
+    if (persistEvents && channelId) {
+        await storageService.storeEvent({
+            channelId,
+            threadId: state?.threadId,
+            event: chunk,
+        });
+    }
+    await onEvent(chunk, state);
+}
+/**
+ * Runs a single agent turn.
+ * Fire and forget.
+ */
+export async function runAgent(options) {
+    const { runId, agentId, event, onEvent } = options;
+    const persistEvents = options.persistEvents !== false;
+    let publicBaseUrl = options.publicBaseUrl;
+    if (!publicBaseUrl) {
+        const config = loadConfig();
+        const port = Number(config.port ?? process.env.PORT ?? 4132);
+        publicBaseUrl = getPublicBaseUrl(port, config.publicUrl);
+    }
+    const parentAgentId = event.meta?.parentAgentId;
+    const parentToolCallId = event.meta?.parentToolCallId;
+    const agentDetails = await storageService.getAgentDetails({ agentId });
+    const state = await storageService.getOpenBotState({
+        runId,
+        agentId,
+        event,
+    });
+    const storedInvokeConfig = readThreadInvokeConfig(state.threadDetails?.state);
+    const eventInvokeConfig = getEventInvokeConfig(event);
+    if (state.channelId && state.threadId && eventInvokeConfig) {
+        await storageService.patchThreadState({
+            channelId: state.channelId,
+            threadId: state.threadId,
+            state: { [THREAD_INVOKE_CONFIG_KEY]: eventInvokeConfig },
+        });
+    }
+    // Shared per-thread abort signal so a stop request cancels this run and any
+    // delegated sub-agent runs (which execute in the same channel/thread).
+    const runKey = state.channelId ? abortKey(state.channelId, state.threadId) : runId;
+    const abortSignal = abortRegistry.acquire(runKey);
+    await emitEvent({
+        type: 'agent:run:start',
+        data: { runId, agentId, channelId: state.channelId, threadId: state.threadId },
+    }, state, { persistEvents, onEvent, parentAgentId, parentToolCallId });
+    try {
+        const pluginRefs = agentDetails.pluginRefs ?? [];
+        const tools = {};
+        for (const ref of pluginRefs) {
+            const plugin = await resolvePlugin(ref.id);
+            if (plugin?.toolDefinitions) {
+                Object.assign(tools, plugin.toolDefinitions);
+            }
+        }
+        const builder = melony().initialState(state);
+        const pluginHost = createPluginHost(runAgent);
+        const invokeConfigOverrides = getInvokeConfigOverrides(event, storedInvokeConfig);
+        const pluginConfigs = Object.fromEntries(pluginRefs.map((ref) => [
+            ref.id,
+            mergePluginConfig(ref.config, invokeConfigOverrides, ref.id),
+        ]));
+        for (const ref of pluginRefs) {
+            const plugin = await resolvePlugin(ref.id);
+            if (!plugin)
+                continue;
+            builder.use(plugin.factory({
+                agentId,
+                agentDetails,
+                config: pluginConfigs[ref.id],
+                storage: storageService,
+                tools,
+                publicBaseUrl,
+                abortSignal,
+                host: pluginHost,
+            }));
+        }
+        const runtime = builder.build();
+        const generator = runtime.run(event, { runId, state });
+        for await (const outputEvent of generator) {
+            if (abortSignal.aborted)
+                break;
+            await emitEvent(outputEvent, state, {
+                persistEvents,
+                onEvent,
+                parentAgentId,
+                parentToolCallId,
+            });
+        }
+    }
+    catch (error) {
+        console.error(`[harness] Error running agent ${agentId}:`, error);
+    }
+    finally {
+        abortRegistry.release(runKey);
+        await emitEvent({
+            type: 'agent:run:end',
+            data: { runId, agentId, channelId: state.channelId, threadId: state.threadId },
+        }, state, { persistEvents, onEvent, parentAgentId, parentToolCallId });
+    }
+}

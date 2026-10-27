@@ -1,0 +1,1599 @@
+import { ORCHESTRATOR_AGENT_ID, STATE_AGENT_ID } from '../../app/agent-ids.js';
+import { assertCloudSystemAgentPluginsMutable, DEFAULT_CLOUD_OPENBOT_AUTH_MODE, isCloudMode, } from '../../app/cloud-mode.js';
+import { DEFAULT_PLUGINS_DIR, DEFAULT_AGENTS_DIR, DEFAULT_CHANNELS_DIR, getBaseDir, getDefaultChannelCwd, formatChannelCwdForDisplay, resolveChannelCwd, resolvePath, VARIABLES_FILE, } from '../../app/config.js';
+import fs from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import crypto from 'node:crypto';
+import matter from 'gray-matter';
+import { DEFAULT_THREAD_PAGE_SIZE, MAX_THREAD_PAGE_SIZE, } from '../../services/plugins/domain.js';
+import { OPENBOT_PLUGIN_ID } from '../../app/openbot-plugin.js';
+import { listBuiltInPlugins, resolvePlugin } from '../../services/plugins/registry.js';
+import { enrichOpenbotPluginDescriptor } from '../../services/plugins/enrich-openbot-plugin.js';
+import { processService } from '../../services/process.js';
+import { memoryService } from '../memory/service.js';
+import { guessMimeType, resolveChannelFile, statChannelFile } from './files.js';
+const resolveBaseDir = () => getBaseDir();
+const ENTITY_SVG_CANDIDATE_NAMES = ['avatar.svg', 'icon.svg', 'image.svg', 'logo.svg'];
+const toSvgDataUrl = (svg) => `data:image/svg+xml;base64,${Buffer.from(svg, 'utf-8').toString('base64')}`;
+let bundledSystemAgentImage;
+let bundledSystemAgentImageLoaded = false;
+/** OpenBot mark from `src/assets/icon.svg` (also copied to `dist/assets` at build). */
+function getBundledSystemAgentImage() {
+    if (bundledSystemAgentImageLoaded)
+        return bundledSystemAgentImage;
+    bundledSystemAgentImageLoaded = true;
+    try {
+        const iconPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../assets/icon.svg');
+        const trimmed = readFileSync(iconPath, 'utf-8').trim();
+        if (!trimmed.startsWith('<svg'))
+            return undefined;
+        bundledSystemAgentImage = toSvgDataUrl(trimmed);
+    }
+    catch {
+        bundledSystemAgentImage = undefined;
+    }
+    return bundledSystemAgentImage;
+}
+const tryReadSvgDataUrl = async (filePath) => {
+    try {
+        const svg = await fs.readFile(filePath, 'utf-8');
+        const trimmed = svg.trim();
+        if (!trimmed.startsWith('<svg'))
+            return null;
+        return toSvgDataUrl(trimmed);
+    }
+    catch {
+        return null;
+    }
+};
+const resolveEntityImageDataUrl = async (entityDir) => {
+    const preferredDirs = [path.join(entityDir, 'assets'), entityDir];
+    for (const dir of preferredDirs) {
+        for (const fileName of ENTITY_SVG_CANDIDATE_NAMES) {
+            const dataUrl = await tryReadSvgDataUrl(path.join(dir, fileName));
+            if (dataUrl)
+                return dataUrl;
+        }
+    }
+    for (const dir of preferredDirs) {
+        try {
+            const entries = await fs.readdir(dir, { withFileTypes: true });
+            const firstSvg = entries.find((entry) => entry.isFile() && entry.name.toLowerCase().endsWith('.svg'));
+            if (!firstSvg)
+                continue;
+            const dataUrl = await tryReadSvgDataUrl(path.join(dir, firstSvg.name));
+            if (dataUrl)
+                return dataUrl;
+        }
+        catch {
+            // ignore
+        }
+    }
+    return undefined;
+};
+const getConversationDir = (channelId, threadId) => {
+    const base = resolvePath(resolveBaseDir() + '/' + DEFAULT_CHANNELS_DIR + '/' + channelId);
+    return threadId ? `${base}/threads/${threadId}` : base;
+};
+const clampThreadPageSize = (limit) => Math.min(Math.max(limit ?? DEFAULT_THREAD_PAGE_SIZE, 1), MAX_THREAD_PAGE_SIZE);
+const listProvisionedChannelIds = async () => {
+    const channelsDir = resolvePath(resolveBaseDir() + '/' + DEFAULT_CHANNELS_DIR);
+    try {
+        await fs.access(channelsDir);
+    }
+    catch {
+        return [];
+    }
+    return (await fs.readdir(channelsDir)).filter((name) => !name.startsWith('.') && name !== '_meta');
+};
+const listThreadStubsForChannel = async (channelId) => {
+    const threadsDir = resolvePath(resolveBaseDir() + '/' + DEFAULT_CHANNELS_DIR + '/' + channelId + '/threads');
+    try {
+        await fs.access(threadsDir);
+    }
+    catch {
+        return [];
+    }
+    const threadNames = (await fs.readdir(threadsDir)).filter((name) => !name.startsWith('.'));
+    return Promise.all(threadNames.map(async (threadId) => ({
+        channelId,
+        threadId,
+        stats: await fs.stat(path.join(threadsDir, threadId)),
+    })));
+};
+const compareThreadStubs = (a, b, sort, order) => {
+    const aTime = (sort === 'createdAt' ? a.stats.birthtime : a.stats.mtime).getTime();
+    const bTime = (sort === 'createdAt' ? b.stats.birthtime : b.stats.mtime).getTime();
+    const diff = bTime - aTime;
+    if (diff !== 0) {
+        return order === 'desc' ? diff : -diff;
+    }
+    const channelDiff = a.channelId.localeCompare(b.channelId);
+    if (channelDiff !== 0) {
+        return channelDiff;
+    }
+    return a.threadId.localeCompare(b.threadId);
+};
+const threadHasUnseenMessages = async (channelId, threadId, channelLastRead) => {
+    try {
+        const events = await storageService.getEvents({ channelId, threadId });
+        const latestId = events[events.length - 1]?.id;
+        return !!(latestId && latestId !== channelLastRead[threadId]);
+    }
+    catch {
+        return false;
+    }
+};
+const hydrateThread = async (stub, channelLastRead) => {
+    const { channelId, threadId, stats } = stub;
+    const threadStatePath = path.join(getConversationDir(channelId, threadId), 'state.json');
+    let threadDisplayName = threadId;
+    let preview;
+    try {
+        const threadState = await readJsonFile(threadStatePath, {});
+        const threadName = typeof threadState.name === 'string' ? threadState.name.trim() : '';
+        if (threadName) {
+            threadDisplayName = threadName;
+        }
+        preview = parseThreadPreview(threadState.preview);
+    }
+    catch (error) {
+        if (error?.code !== 'ENOENT') {
+            console.error(`Failed to read thread state for channel ${channelId} thread ${threadId}`, error);
+        }
+    }
+    const hasUnseen = await threadHasUnseenMessages(channelId, threadId, channelLastRead);
+    return {
+        id: threadId,
+        name: threadDisplayName,
+        channelId,
+        createdAt: stats.birthtime,
+        updatedAt: stats.mtime,
+        hasUnseenMessages: hasUnseen,
+        ...(preview ? { preview } : {}),
+    };
+};
+const channelHasUnseenThreads = async (channelId, channelLastRead) => {
+    const stubs = await listThreadStubsForChannel(channelId);
+    for (const stub of stubs) {
+        if (await threadHasUnseenMessages(channelId, stub.threadId, channelLastRead)) {
+            return true;
+        }
+    }
+    return false;
+};
+/** Built-in orchestrator agent id. Not creatable as a normal disk agent. */
+const SYSTEM_AGENT_ID = ORCHESTRATOR_AGENT_ID;
+const SYSTEM_DEFAULT_PLUGINS = [
+    {
+        id: OPENBOT_PLUGIN_ID,
+        config: {
+            model: 'openai/gpt-5.4-mini',
+        },
+    },
+];
+function getCloudSystemDefaultPlugins() {
+    return SYSTEM_DEFAULT_PLUGINS.map((ref) => {
+        if (ref.id !== OPENBOT_PLUGIN_ID)
+            return ref;
+        return {
+            ...ref,
+            config: {
+                ...ref.config,
+                authMode: DEFAULT_CLOUD_OPENBOT_AUTH_MODE,
+            },
+        };
+    });
+}
+function mergeCloudSystemPluginRefs(defaults, diskRefs) {
+    const defaultOpenbot = defaults.find((ref) => ref.id === OPENBOT_PLUGIN_ID);
+    const diskOpenbot = diskRefs.find((ref) => ref.id === OPENBOT_PLUGIN_ID);
+    if (!defaultOpenbot)
+        return defaults;
+    return [
+        {
+            ...defaultOpenbot,
+            config: {
+                ...defaultOpenbot.config,
+                ...diskOpenbot?.config,
+            },
+        },
+    ];
+}
+/** No `openbot` / `bash` — storage-side effects and infra plugins only. */
+const STATE_DEFAULT_PLUGINS = [{ id: 'storage' }, { id: 'plugin-manager' }];
+const STATE_AGENT_INSTRUCTIONS = 'Built-in infra agent for deterministic state reads. No conversational model is attached; handle storage, approvals, memory, and plugin marketplace events.';
+function getSystemAgentDetails(overrides) {
+    const defaultPlugins = isCloudMode() ? getCloudSystemDefaultPlugins() : SYSTEM_DEFAULT_PLUGINS;
+    const defaults = {
+        id: SYSTEM_AGENT_ID,
+        name: 'OpenBot',
+        image: getBundledSystemAgentImage(),
+        description: 'First-party orchestration agent for OpenBot.',
+        instructions: '',
+        plugins: defaultPlugins.map((ref) => ref.id),
+        pluginRefs: defaultPlugins,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+    };
+    if (!overrides)
+        return defaults;
+    const diskInstructions = overrides.instructions?.trim();
+    const instructions = diskInstructions && diskInstructions.length > 0 ? diskInstructions : defaults.instructions;
+    if (isCloudMode()) {
+        const diskRefs = overrides.pluginRefs && overrides.pluginRefs.length > 0 ? overrides.pluginRefs : undefined;
+        const refs = diskRefs
+            ? mergeCloudSystemPluginRefs(defaults.pluginRefs, diskRefs)
+            : defaults.pluginRefs;
+        return {
+            ...defaults,
+            ...overrides,
+            id: SYSTEM_AGENT_ID,
+            instructions,
+            image: overrides.image || defaults.image,
+            plugins: refs.map((ref) => ref.id),
+            pluginRefs: refs,
+            updatedAt: new Date(),
+        };
+    }
+    const refs = overrides.pluginRefs && overrides.pluginRefs.length > 0
+        ? overrides.pluginRefs
+        : defaults.pluginRefs;
+    return {
+        ...defaults,
+        ...overrides,
+        id: SYSTEM_AGENT_ID,
+        instructions,
+        image: overrides.image || defaults.image,
+        plugins: refs.map((ref) => ref.id),
+        pluginRefs: refs,
+        updatedAt: new Date(),
+    };
+}
+function getStateAgentDetails(overrides) {
+    const defaults = {
+        id: STATE_AGENT_ID,
+        name: 'State',
+        image: getBundledSystemAgentImage(),
+        description: 'Infrastructure agent for OpenBot — storage and hooks without an LLM.',
+        instructions: STATE_AGENT_INSTRUCTIONS,
+        plugins: STATE_DEFAULT_PLUGINS.map((ref) => ref.id),
+        pluginRefs: STATE_DEFAULT_PLUGINS,
+        hidden: true,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+    };
+    if (!overrides)
+        return defaults;
+    const refs = overrides.pluginRefs && overrides.pluginRefs.length > 0
+        ? overrides.pluginRefs
+        : defaults.pluginRefs;
+    const diskInstructions = overrides.instructions?.trim();
+    const instructions = diskInstructions && diskInstructions.length > 0 ? diskInstructions : defaults.instructions;
+    return {
+        ...defaults,
+        ...overrides,
+        id: STATE_AGENT_ID,
+        instructions,
+        image: overrides.image || defaults.image,
+        hidden: overrides.hidden !== undefined ? overrides.hidden : defaults.hidden,
+        plugins: refs.map((ref) => ref.id),
+        pluginRefs: refs,
+        updatedAt: new Date(),
+    };
+}
+const agentSummaryFromDetails = (details) => ({
+    id: details.id,
+    name: details.name || details.id,
+    description: details.description || '',
+    image: details.image,
+    plugins: details.plugins,
+    hidden: details.hidden,
+    createdAt: details.createdAt,
+    updatedAt: details.updatedAt,
+});
+/** Built-in agents may persist optional `agents/<id>/AGENT.md` overlays; read path merges them with defaults. */
+const isBuiltinOverlayAgentId = (agentId) => agentId === SYSTEM_AGENT_ID || agentId === STATE_AGENT_ID;
+const assertAgentIdFormat = (agentId) => {
+    if (!agentId || typeof agentId !== 'string') {
+        throw new Error('agentId is required');
+    }
+    if (!/^[a-zA-Z0-9_-]+$/.test(agentId)) {
+        throw new Error('agentId must contain only letters, digits, underscores, and hyphens');
+    }
+};
+const getAgentsRootDir = () => path.join(resolveBaseDir(), DEFAULT_AGENTS_DIR);
+const getLastReadFilePath = () => path.join(resolvePath(resolveBaseDir() + '/' + DEFAULT_CHANNELS_DIR), '_meta', 'last-read.json');
+/** Sentinel key for channel-root events (no threadId). */
+export const ROOT_THREAD_KEY = '__root__';
+const readLastReadMap = async () => {
+    const raw = await readJsonFile(getLastReadFilePath(), {});
+    const map = {};
+    for (const [channelId, value] of Object.entries(raw)) {
+        if (typeof value === 'string') {
+            // Migrate old format
+            map[channelId] = { [ROOT_THREAD_KEY]: value };
+        }
+        else if (value && typeof value === 'object') {
+            map[channelId] = value;
+        }
+    }
+    return map;
+};
+const THREAD_TITLE_MAX_LENGTH = 80;
+const buildThreadTitleFromEvent = (event) => {
+    let rawContent = '';
+    if (event.type === 'agent:invoke' &&
+        event.data?.role === 'user' &&
+        typeof event.data.content === 'string') {
+        rawContent = event.data.content;
+    }
+    const normalized = rawContent.replace(/\s+/g, ' ').trim();
+    if (!normalized)
+        return undefined;
+    if (normalized.length <= THREAD_TITLE_MAX_LENGTH) {
+        return normalized;
+    }
+    return `${normalized.slice(0, THREAD_TITLE_MAX_LENGTH).trimEnd()}...`;
+};
+const isTimelineMessage = (event) => {
+    if (event.type !== 'agent:invoke' && event.type !== 'agent:output') {
+        return false;
+    }
+    const content = event.data.content;
+    return typeof content === 'string' && content.trim().length > 0;
+};
+const getTimelineMessageContent = (event) => {
+    const content = event.type === 'agent:invoke' || event.type === 'agent:output'
+        ? event.data
+            .content
+        : '';
+    return String(content).trim();
+};
+const buildThreadPreviewSender = (event) => {
+    if (event.type === 'agent:output') {
+        const agentId = typeof event.meta?.agentId === 'string' ? event.meta.agentId : undefined;
+        return agentId ? { kind: 'agent', agentId } : { kind: 'agent' };
+    }
+    const invokeData = event.data;
+    if (invokeData?.role === 'user') {
+        const sender = { kind: 'user' };
+        if (typeof event.meta?.userName === 'string' && event.meta.userName.trim()) {
+            sender.userName = event.meta.userName.trim();
+        }
+        if (typeof event.meta?.userAvatarUrl === 'string' && event.meta.userAvatarUrl.trim()) {
+            sender.userAvatarUrl = event.meta.userAvatarUrl.trim();
+        }
+        return sender;
+    }
+    const agentId = (typeof invokeData?.agentId === 'string' ? invokeData.agentId : undefined) ??
+        (typeof event.meta?.agentId === 'string' ? event.meta.agentId : undefined);
+    return agentId ? { kind: 'agent', agentId } : { kind: 'agent' };
+};
+const extractTimelineAgentId = (event) => {
+    if (event.type === 'agent:output') {
+        return typeof event.meta?.agentId === 'string' ? event.meta.agentId : undefined;
+    }
+    const invokeData = event.data;
+    if (invokeData?.role === 'user') {
+        return undefined;
+    }
+    return ((typeof invokeData?.agentId === 'string' ? invokeData.agentId : undefined) ??
+        (typeof event.meta?.agentId === 'string' ? event.meta.agentId : undefined));
+};
+const parseThreadPreview = (value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        return undefined;
+    }
+    const record = value;
+    const content = typeof record.content === 'string' ? record.content : undefined;
+    if (!content) {
+        return undefined;
+    }
+    const senderRaw = record.sender;
+    if (!senderRaw || typeof senderRaw !== 'object' || Array.isArray(senderRaw)) {
+        return undefined;
+    }
+    const senderRecord = senderRaw;
+    const kind = senderRecord.kind === 'user' || senderRecord.kind === 'agent' ? senderRecord.kind : undefined;
+    if (!kind) {
+        return undefined;
+    }
+    const sender = { kind };
+    if (typeof senderRecord.agentId === 'string' && senderRecord.agentId.trim()) {
+        sender.agentId = senderRecord.agentId.trim();
+    }
+    if (typeof senderRecord.userName === 'string' && senderRecord.userName.trim()) {
+        sender.userName = senderRecord.userName.trim();
+    }
+    if (typeof senderRecord.userAvatarUrl === 'string' && senderRecord.userAvatarUrl.trim()) {
+        sender.userAvatarUrl = senderRecord.userAvatarUrl.trim();
+    }
+    const preview = { content, sender };
+    if (typeof record.messageCount === 'number' && Number.isFinite(record.messageCount)) {
+        preview.messageCount = record.messageCount;
+    }
+    if (Array.isArray(record.participantAgentIds)) {
+        preview.participantAgentIds = record.participantAgentIds.filter((id) => typeof id === 'string' && id.trim().length > 0);
+    }
+    return preview;
+};
+const updateThreadPreview = (current, event) => {
+    const agentId = extractTimelineAgentId(event);
+    if (!current) {
+        return {
+            content: getTimelineMessageContent(event),
+            sender: buildThreadPreviewSender(event),
+            messageCount: 1,
+            participantAgentIds: agentId ? [agentId] : [],
+        };
+    }
+    const participantAgentIds = [...(current.participantAgentIds ?? [])];
+    if (agentId && !participantAgentIds.includes(agentId)) {
+        participantAgentIds.push(agentId);
+    }
+    return {
+        content: current.content,
+        sender: current.sender,
+        messageCount: (current.messageCount ?? 1) + 1,
+        participantAgentIds,
+    };
+};
+const readJsonFile = async (filePath, fallback) => {
+    try {
+        const content = (await fs.readFile(filePath, 'utf-8')).trim();
+        if (!content)
+            return fallback;
+        return JSON.parse(content);
+    }
+    catch (e) {
+        if (e?.code === 'ENOENT')
+            return fallback;
+        if (e instanceof SyntaxError)
+            return fallback;
+        throw e;
+    }
+};
+const writeJsonFileAtomically = async (filePath, data) => {
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.tmp`;
+    await fs.writeFile(tmp, JSON.stringify(data, null, 2), 'utf-8');
+    await fs.rename(tmp, filePath);
+};
+const toVariablesRecord = (raw) => {
+    if (!raw || typeof raw !== 'object') {
+        return {};
+    }
+    if ('variables' in raw && Array.isArray(raw.variables)) {
+        const entries = raw.variables
+            .filter((variable) => typeof variable?.key === 'string')
+            .map((variable) => [variable.key, String(variable.value ?? '')]);
+        return Object.fromEntries(entries);
+    }
+    return Object.fromEntries(Object.entries(raw).map(([key, value]) => [
+        key,
+        String(value ?? ''),
+    ]));
+};
+let cachedRuntimeVersion;
+const getRuntimeVersion = () => {
+    if (cachedRuntimeVersion !== undefined)
+        return cachedRuntimeVersion || undefined;
+    try {
+        const pkgPath = path.join(path.dirname(fileURLToPath(import.meta.url)), '../../../package.json');
+        const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8'));
+        cachedRuntimeVersion = typeof pkg.version === 'string' ? pkg.version : '';
+    }
+    catch {
+        cachedRuntimeVersion = '';
+    }
+    return cachedRuntimeVersion || undefined;
+};
+const readPluginPackageVersion = async (pluginDir) => {
+    try {
+        const pkg = JSON.parse(await fs.readFile(path.join(pluginDir, 'package.json'), 'utf-8'));
+        return typeof pkg.version === 'string' ? pkg.version : undefined;
+    }
+    catch {
+        return undefined;
+    }
+};
+const listBuiltInPluginDescriptors = async () => {
+    const version = getRuntimeVersion();
+    return listBuiltInPlugins().map((plugin) => ({
+        id: plugin.id,
+        name: plugin.name,
+        description: plugin.description,
+        builtIn: true,
+        version,
+        image: plugin.image,
+        configSchema: plugin.configSchema,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+    }));
+};
+/**
+ * Walk `plugins/` and yield candidate plugin ids (npm names). Includes scoped
+ * packages by recursing one level into directories starting with `@`.
+ */
+const listInstalledPluginIds = async (pluginsDir) => {
+    const out = [];
+    let topEntries;
+    try {
+        topEntries = await fs.readdir(pluginsDir, { withFileTypes: true });
+    }
+    catch {
+        return out;
+    }
+    for (const entry of topEntries) {
+        if (entry.name.startsWith('.'))
+            continue;
+        if (!entry.isDirectory() && !entry.isSymbolicLink())
+            continue;
+        if (entry.name.startsWith('@')) {
+            try {
+                const inner = await fs.readdir(path.join(pluginsDir, entry.name), { withFileTypes: true });
+                for (const sub of inner) {
+                    if (sub.name.startsWith('.'))
+                        continue;
+                    if (sub.isDirectory() || sub.isSymbolicLink()) {
+                        out.push(`${entry.name}/${sub.name}`);
+                    }
+                }
+            }
+            catch {
+                // ignore
+            }
+            continue;
+        }
+        out.push(entry.name);
+    }
+    return out;
+};
+const listPluginsFromDisk = async () => {
+    const pluginsDir = resolvePath(resolveBaseDir() + '/' + DEFAULT_PLUGINS_DIR);
+    try {
+        await fs.access(pluginsDir);
+    }
+    catch {
+        await fs.mkdir(pluginsDir, { recursive: true });
+    }
+    const ids = await listInstalledPluginIds(pluginsDir);
+    const descriptors = await Promise.all(ids.map(async (id) => {
+        try {
+            const plugin = await resolvePlugin(id);
+            if (!plugin)
+                return null;
+            const pluginDir = path.join(pluginsDir, id);
+            const [image, version] = await Promise.all([
+                resolveEntityImageDataUrl(pluginDir),
+                readPluginPackageVersion(pluginDir),
+            ]);
+            return {
+                id,
+                name: plugin.name || id,
+                description: plugin.description || '',
+                builtIn: false,
+                version,
+                image: plugin.image || image,
+                configSchema: plugin.configSchema,
+                createdAt: new Date(),
+                updatedAt: new Date(),
+            };
+        }
+        catch (error) {
+            console.warn(`[storage] Failed to load plugin ${id}:`, error);
+            return null;
+        }
+    }));
+    return descriptors.filter((d) => d !== null);
+};
+const isRecord = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
+/** Display-oriented fields persisted in a channel's `state.json`. */
+const readChannelStateFileFields = (parsed) => {
+    if (!isRecord(parsed)) {
+        return {};
+    }
+    const name = typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.trim() : undefined;
+    const cwd = typeof parsed.cwd === 'string' ? parsed.cwd : undefined;
+    return { name, cwd };
+};
+const isChannelProvisioned = async (channelId) => {
+    const statePath = `${getConversationDir(channelId)}/state.json`;
+    const state = await readJsonFile(statePath, {});
+    return !!readChannelStateFileFields(state).cwd;
+};
+/**
+ * Parse the `plugins:` array from AGENT.md frontmatter. Each entry must have an
+ * `id`; `config` is optional. Strings are accepted as a shorthand for `{ id }`.
+ */
+const parseHiddenFlag = (raw) => {
+    if (raw === true)
+        return true;
+    if (raw === false)
+        return false;
+    return undefined;
+};
+const parsePluginRefs = (raw) => {
+    if (!Array.isArray(raw))
+        return [];
+    const refs = [];
+    for (const entry of raw) {
+        if (typeof entry === 'string' && entry.trim()) {
+            refs.push({ id: entry.trim() });
+            continue;
+        }
+        if (isRecord(entry) && typeof entry.id === 'string' && entry.id.trim()) {
+            const config = isRecord(entry.config) ? entry.config : undefined;
+            refs.push({ id: entry.id.trim(), ...(config ? { config } : {}) });
+        }
+    }
+    return refs;
+};
+const serializePluginRefs = (refs) => refs.map((ref) => (ref.config ? { id: ref.id, config: ref.config } : { id: ref.id }));
+export const storageService = {
+    getLastReadMap: async () => {
+        return readLastReadMap();
+    },
+    setLastRead: async ({ channelId, threadId, lastReadEventId, }) => {
+        const p = getLastReadFilePath();
+        await fs.mkdir(path.dirname(p), { recursive: true });
+        const map = await readLastReadMap();
+        if (!map[channelId])
+            map[channelId] = {};
+        map[channelId][threadId || ROOT_THREAD_KEY] = lastReadEventId;
+        const tmp = `${p}.tmp`;
+        await fs.writeFile(tmp, JSON.stringify(map, null, 2), 'utf-8');
+        await fs.rename(tmp, p);
+    },
+    getChannels: async () => {
+        const channelsDir = resolvePath(resolveBaseDir() + '/' + DEFAULT_CHANNELS_DIR);
+        try {
+            await fs.access(channelsDir);
+        }
+        catch {
+            await fs.mkdir(channelsDir, { recursive: true });
+        }
+        const channelNames = (await fs.readdir(channelsDir)).filter((name) => !name.startsWith('.') && name !== '_meta');
+        const lastReadMap = await storageService.getLastReadMap();
+        const channels = await Promise.all(channelNames.map(async (name) => {
+            const channelDir = getConversationDir(name);
+            const stats = await fs.stat(channelDir);
+            const statePath = path.join(channelDir, 'state.json');
+            let cwd;
+            let displayName = name;
+            try {
+                const parsed = await readJsonFile(statePath, {});
+                const fields = readChannelStateFileFields(parsed);
+                cwd = fields.cwd ? formatChannelCwdForDisplay(fields.cwd) : undefined;
+                displayName = fields.name ?? name;
+            }
+            catch {
+                // ignore
+            }
+            if (!cwd) {
+                return null;
+            }
+            const channel = {
+                id: name,
+                name: displayName,
+                description: '',
+                cwd,
+                createdAt: stats.birthtime,
+                updatedAt: stats.mtime,
+            };
+            const channelLastRead = lastReadMap[name] || {};
+            try {
+                // Check root unread
+                const rootEvents = await storageService.getEvents({ channelId: name });
+                const rootLatestId = rootEvents[rootEvents.length - 1]?.id;
+                const rootUnseen = !!(rootLatestId && rootLatestId !== channelLastRead[ROOT_THREAD_KEY]);
+                // Check threads unread
+                const recentThreads = await storageService.getThreads({
+                    channelId: name,
+                    limit: DEFAULT_THREAD_PAGE_SIZE,
+                });
+                channel.recentThreads = recentThreads.items;
+                const threadsUnseen = await channelHasUnseenThreads(name, channelLastRead);
+                channel.hasUnseenMessages = rootUnseen || threadsUnseen;
+            }
+            catch {
+                channel.hasUnseenMessages = false;
+                channel.recentThreads = [];
+            }
+            return channel;
+        }));
+        return channels
+            .filter((channel) => channel !== null)
+            .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    },
+    createChannel: async ({ channelId, spec, initialState, cwd, }) => {
+        const normalizedChannelId = channelId.trim();
+        if (!normalizedChannelId) {
+            throw new Error('channelId is required');
+        }
+        const channelDir = getConversationDir(normalizedChannelId);
+        const specPath = `${channelDir}/SPEC.md`;
+        const statePath = `${channelDir}/state.json`;
+        try {
+            await fs.access(channelDir);
+            throw new Error(`Channel "${normalizedChannelId}" already exists`);
+        }
+        catch (error) {
+            const code = error?.code;
+            if (code !== 'ENOENT') {
+                throw error;
+            }
+        }
+        const finalState = {
+            ...(initialState || {}),
+        };
+        const rawCwd = (typeof cwd === 'string' && cwd.trim()) ||
+            (typeof finalState.cwd === 'string' && finalState.cwd.trim()) ||
+            getDefaultChannelCwd(normalizedChannelId);
+        const resolvedCwd = resolveChannelCwd(rawCwd);
+        finalState.cwd = resolvedCwd;
+        await fs.mkdir(resolvedCwd, { recursive: true });
+        await fs.mkdir(channelDir, { recursive: true });
+        await fs.writeFile(specPath, spec?.trim() || `# ${normalizedChannelId}\n\n`);
+        await writeJsonFileAtomically(statePath, finalState);
+    },
+    ensureChannel: async ({ channelId, spec, initialState, cwd, }) => {
+        const normalizedChannelId = channelId.trim();
+        if (!normalizedChannelId) {
+            throw new Error('channelId is required');
+        }
+        const channelDir = getConversationDir(normalizedChannelId);
+        const specPath = `${channelDir}/SPEC.md`;
+        const statePath = `${channelDir}/state.json`;
+        const existingState = await readJsonFile(statePath, {});
+        const existingFields = readChannelStateFileFields(existingState);
+        if (existingFields.cwd) {
+            await fs.mkdir(resolveChannelCwd(existingFields.cwd), { recursive: true });
+            return;
+        }
+        const finalState = {
+            ...existingState,
+            ...(initialState || {}),
+        };
+        const rawCwd = (typeof cwd === 'string' && cwd.trim()) ||
+            (typeof finalState.cwd === 'string' && finalState.cwd.trim()) ||
+            getDefaultChannelCwd(normalizedChannelId);
+        const resolvedCwd = resolveChannelCwd(rawCwd);
+        finalState.cwd = resolvedCwd;
+        await fs.mkdir(resolvedCwd, { recursive: true });
+        await fs.mkdir(channelDir, { recursive: true });
+        try {
+            await fs.access(specPath);
+        }
+        catch (error) {
+            if (error?.code === 'ENOENT') {
+                await fs.writeFile(specPath, spec?.trim() || `# ${normalizedChannelId}\n\n`);
+            }
+            else {
+                throw error;
+            }
+        }
+        await writeJsonFileAtomically(statePath, finalState);
+    },
+    deleteChannel: async ({ channelId }) => {
+        const normalizedChannelId = channelId.trim();
+        if (!normalizedChannelId) {
+            throw new Error('channelId is required');
+        }
+        if (normalizedChannelId === '_meta') {
+            throw new Error('Cannot delete reserved channel path');
+        }
+        const channelDir = getConversationDir(normalizedChannelId);
+        try {
+            await fs.access(channelDir);
+        }
+        catch (error) {
+            if (error?.code === 'ENOENT') {
+                const err = new Error(`Channel "${normalizedChannelId}" does not exist.`);
+                err.code = 'CHANNEL_NOT_FOUND';
+                throw err;
+            }
+            throw error;
+        }
+        await fs.rm(channelDir, { recursive: true, force: true });
+        try {
+            const lastReadPath = getLastReadFilePath();
+            const map = await readJsonFile(lastReadPath, {});
+            if (normalizedChannelId in map) {
+                delete map[normalizedChannelId];
+                await fs.mkdir(path.dirname(lastReadPath), { recursive: true });
+                const tmp = `${lastReadPath}.tmp`;
+                await fs.writeFile(tmp, JSON.stringify(map, null, 2), 'utf-8');
+                await fs.rename(tmp, lastReadPath);
+            }
+        }
+        catch {
+            // ignore last-read cleanup failures
+        }
+    },
+    createThread: async ({ channelId, threadId, threadTitle, initialState, }) => {
+        const normalizedChannelId = channelId.trim();
+        const normalizedThreadId = threadId.trim();
+        if (!normalizedChannelId)
+            throw new Error('channelId is required');
+        if (!normalizedThreadId)
+            throw new Error('threadId is required');
+        const threadDir = getConversationDir(normalizedChannelId, normalizedThreadId);
+        const statePath = `${threadDir}/state.json`;
+        try {
+            await fs.access(threadDir);
+            throw new Error(`Thread "${normalizedThreadId}" already exists in channel "${normalizedChannelId}"`);
+        }
+        catch (error) {
+            const code = error?.code;
+            if (code !== 'ENOENT') {
+                throw error;
+            }
+        }
+        const baseState = { ...(initialState || {}) };
+        if (threadTitle?.trim()) {
+            baseState.name = threadTitle.trim();
+        }
+        await writeJsonFileAtomically(statePath, baseState);
+    },
+    getThreads: async ({ channelId, limit, offset, sort = 'updatedAt', order = 'desc', }) => {
+        const pageLimit = clampThreadPageSize(limit);
+        const pageOffset = Math.max(offset ?? 0, 0);
+        const channelIds = channelId ? [channelId] : await listProvisionedChannelIds();
+        const stubLists = await Promise.all(channelIds.map((id) => listThreadStubsForChannel(id)));
+        const stubs = stubLists.flat().sort((a, b) => compareThreadStubs(a, b, sort, order));
+        const total = stubs.length;
+        const page = stubs.slice(pageOffset, pageOffset + pageLimit);
+        const lastReadMap = await storageService.getLastReadMap();
+        const items = await Promise.all(page.map((stub) => hydrateThread(stub, lastReadMap[stub.channelId] || {})));
+        return {
+            items,
+            total,
+            limit: pageLimit,
+            offset: pageOffset,
+            hasMore: pageOffset + items.length < total,
+        };
+    },
+    getThreadDetails: async ({ channelId, threadId, }) => {
+        const threadDir = getConversationDir(channelId, threadId);
+        const statePath = `${threadDir}/state.json`;
+        let state = {};
+        try {
+            state = await readJsonFile(statePath, {});
+        }
+        catch (error) {
+            if (error?.code !== 'ENOENT') {
+                console.error(`Failed to read thread state for channel ${channelId} thread ${threadId}`, error);
+            }
+        }
+        const threadName = isRecord(state) && typeof state.name === 'string' ? state.name.trim() : '';
+        return {
+            id: threadId,
+            name: threadName || threadId,
+            channelId,
+            state: (isRecord(state) ? state : {}),
+        };
+    },
+    getChannelDetails: async ({ channelId }) => {
+        const channelDir = getConversationDir(channelId);
+        const specPath = `${channelDir}/SPEC.md`;
+        const statePath = `${channelDir}/state.json`;
+        let spec = '';
+        try {
+            spec = await fs.readFile(specPath, 'utf-8');
+        }
+        catch (error) {
+            if (error?.code !== 'ENOENT') {
+                console.error(`Failed to read spec file for channel ${channelId}`, error);
+            }
+        }
+        let state = {};
+        try {
+            state = await readJsonFile(statePath, {});
+        }
+        catch (error) {
+            if (error?.code !== 'ENOENT') {
+                console.error(`Failed to read state file for channel ${channelId}`, error);
+            }
+        }
+        const diskFields = readChannelStateFileFields(state);
+        const cwd = diskFields.cwd ? formatChannelCwdForDisplay(diskFields.cwd) : undefined;
+        const displayName = diskFields.name ?? channelId;
+        const displayState = cwd && isRecord(state) ? { ...state, cwd } : state;
+        const details = {
+            id: channelId,
+            name: displayName,
+            spec,
+            state: displayState,
+            cwd,
+        };
+        const threadPage = await storageService.getThreads({
+            channelId,
+            limit: MAX_THREAD_PAGE_SIZE,
+        });
+        details.threads = threadPage.items;
+        return details;
+    },
+    patchChannelState: async ({ channelId, state: patch, }) => {
+        const channelDir = getConversationDir(channelId);
+        const statePath = `${channelDir}/state.json`;
+        try {
+            const currentDetails = await storageService.getChannelDetails({ channelId });
+            const currentState = currentDetails.state || {};
+            const newState = {
+                ...currentState,
+                ...patch,
+            };
+            if (typeof newState.cwd === 'string' && newState.cwd.trim()) {
+                newState.cwd = resolveChannelCwd(newState.cwd);
+            }
+            await writeJsonFileAtomically(statePath, newState);
+        }
+        catch (error) {
+            console.error(`Failed to patch channel state for channel ${channelId}`, error);
+            throw error;
+        }
+    },
+    patchThreadState: async ({ channelId, threadId, state: patch, }) => {
+        const threadDir = getConversationDir(channelId, threadId);
+        const statePath = `${threadDir}/state.json`;
+        try {
+            const currentDetails = await storageService.getThreadDetails({ channelId, threadId });
+            const currentState = currentDetails.state || {};
+            const newState = {
+                ...currentState,
+                ...patch,
+            };
+            await writeJsonFileAtomically(statePath, newState);
+        }
+        catch (error) {
+            console.error(`Failed to patch thread state for channel ${channelId} thread ${threadId}`, error);
+            throw error;
+        }
+    },
+    patchChannelSpec: async ({ channelId, spec, }) => {
+        const channelDir = getConversationDir(channelId);
+        const specPath = `${channelDir}/SPEC.md`;
+        try {
+            await fs.mkdir(channelDir, { recursive: true });
+            await fs.writeFile(specPath, spec);
+        }
+        catch (error) {
+            console.error(`Failed to patch channel spec for channel ${channelId}`, error);
+            throw error;
+        }
+    },
+    getAgents: async () => {
+        const agentsDir = resolvePath(resolveBaseDir() + '/' + DEFAULT_AGENTS_DIR);
+        try {
+            await fs.access(agentsDir);
+        }
+        catch {
+            await fs.mkdir(agentsDir, { recursive: true });
+        }
+        const agentIds = (await fs.readdir(agentsDir)).filter((name) => !name.startsWith('.'));
+        const agents = await Promise.all(agentIds.map(async (id) => {
+            try {
+                const details = await storageService.getAgentDetails({ agentId: id });
+                return agentSummaryFromDetails(details);
+            }
+            catch {
+                return {
+                    id,
+                    name: id,
+                    description: '',
+                    plugins: [],
+                    createdAt: new Date(),
+                    updatedAt: new Date(),
+                };
+            }
+        }));
+        const system = await storageService.getAgentDetails({ agentId: SYSTEM_AGENT_ID });
+        const builtInSystemAgent = agentSummaryFromDetails(system);
+        const builtInStateRow = await storageService.getAgentDetails({ agentId: STATE_AGENT_ID });
+        const builtInStateAgent = agentSummaryFromDetails(builtInStateRow);
+        const deduped = new Map();
+        deduped.set(builtInSystemAgent.id, builtInSystemAgent);
+        deduped.set(builtInStateAgent.id, builtInStateAgent);
+        for (const agent of agents) {
+            if (!deduped.has(agent.id))
+                deduped.set(agent.id, agent);
+        }
+        return Array.from(deduped.values()).filter((agent) => !agent.hidden);
+    },
+    getPlugins: async () => {
+        const [builtIn, fromDisk] = await Promise.all([
+            listBuiltInPluginDescriptors(),
+            listPluginsFromDisk(),
+        ]);
+        const enrichPlugin = (plugin) => enrichOpenbotPluginDescriptor(plugin);
+        const merged = [...builtIn.map(enrichPlugin), ...fromDisk.map(enrichPlugin)];
+        const deduped = new Map();
+        for (const plugin of merged) {
+            if (!deduped.has(plugin.id)) {
+                deduped.set(plugin.id, plugin);
+            }
+        }
+        return Array.from(deduped.values());
+    },
+    getAgentDetails: async ({ agentId }) => {
+        const agentDir = resolvePath(resolveBaseDir() + '/' + DEFAULT_AGENTS_DIR + '/' + agentId);
+        const agentMdPath = `${agentDir}/AGENT.md`;
+        let diskDetails;
+        try {
+            await fs.access(agentMdPath);
+            const agentMd = await fs.readFile(agentMdPath, 'utf-8');
+            const { data, content: instructions } = matter(agentMd);
+            const discoveredImage = await resolveEntityImageDataUrl(agentDir);
+            const stats = await fs.stat(agentMdPath);
+            const pluginRefs = parsePluginRefs(data.plugins);
+            const frontmatterImage = typeof data.image === 'string' && data.image.trim() !== '' ? data.image.trim() : undefined;
+            diskDetails = {
+                id: agentId,
+                name: typeof data.name === 'string' ? data.name : agentId,
+                instructions: instructions.trim(),
+                plugins: pluginRefs.map((ref) => ref.id),
+                pluginRefs,
+                description: typeof data.description === 'string' ? data.description : '',
+                image: frontmatterImage || discoveredImage || undefined,
+                hidden: parseHiddenFlag(data.hidden),
+                createdAt: stats.birthtime,
+                updatedAt: stats.mtime,
+            };
+        }
+        catch (error) {
+            if (agentId !== SYSTEM_AGENT_ID && agentId !== STATE_AGENT_ID) {
+                const err = new Error(`Agent "${agentId}" does not exist.`);
+                err.code = 'AGENT_NOT_FOUND';
+                throw err;
+            }
+            // swallow: built-in agents have optional `agents/<id>/AGENT.md` overrides
+            void error;
+        }
+        if (agentId === SYSTEM_AGENT_ID) {
+            return getSystemAgentDetails(diskDetails);
+        }
+        if (agentId === STATE_AGENT_ID) {
+            return getStateAgentDetails(diskDetails);
+        }
+        if (!diskDetails) {
+            const error = new Error(`Agent "${agentId}" does not exist.`);
+            error.code = 'AGENT_NOT_FOUND';
+            throw error;
+        }
+        return diskDetails;
+    },
+    createAgent: async ({ agentId, name, description = '', image, hidden, instructions, plugins, }) => {
+        assertAgentIdFormat(agentId);
+        assertCloudSystemAgentPluginsMutable(agentId, plugins);
+        const agentDir = resolvePath(path.join(getAgentsRootDir(), agentId));
+        const agentMdPath = path.join(agentDir, 'AGENT.md');
+        try {
+            await fs.access(agentMdPath);
+            throw new Error(`Agent "${agentId}" already exists`);
+        }
+        catch (error) {
+            const code = error?.code;
+            if (code === 'ENOENT') {
+                // proceed
+            }
+            else if (error instanceof Error && error.message.includes('already exists')) {
+                throw error;
+            }
+            else {
+                throw error;
+            }
+        }
+        await fs.mkdir(agentDir, { recursive: true });
+        const data = {
+            name,
+            description,
+            plugins: serializePluginRefs(plugins),
+        };
+        if (typeof image === 'string' && image.trim() !== '') {
+            data.image = image.trim();
+        }
+        if (hidden === true) {
+            data.hidden = true;
+        }
+        const body = matter.stringify(`${instructions.trim()}\n`, data);
+        await fs.writeFile(agentMdPath, body, 'utf-8');
+    },
+    updateAgent: async ({ agentId, name, description, image, hidden, instructions, plugins, }) => {
+        assertAgentIdFormat(agentId);
+        assertCloudSystemAgentPluginsMutable(agentId, plugins);
+        const agentDir = resolvePath(path.join(getAgentsRootDir(), agentId));
+        const agentMdPath = path.join(agentDir, 'AGENT.md');
+        let raw;
+        try {
+            raw = await fs.readFile(agentMdPath, 'utf-8');
+        }
+        catch (error) {
+            if (error?.code === 'ENOENT') {
+                if (!isBuiltinOverlayAgentId(agentId)) {
+                    const err = new Error(`Agent "${agentId}" does not exist.`);
+                    err.code = 'AGENT_NOT_FOUND';
+                    throw err;
+                }
+                raw = '';
+            }
+            else {
+                throw error;
+            }
+        }
+        const parsed = raw === '' ? { data: {}, content: '' } : matter(raw);
+        const nextData = { ...parsed.data };
+        if (name !== undefined)
+            nextData.name = name;
+        if (description !== undefined)
+            nextData.description = description;
+        if (plugins !== undefined)
+            nextData.plugins = serializePluginRefs(plugins);
+        if (image !== undefined) {
+            if (typeof image === 'string' && image.trim() !== '') {
+                nextData.image = image.trim();
+            }
+            else {
+                delete nextData.image;
+            }
+        }
+        if (hidden !== undefined) {
+            if (hidden) {
+                nextData.hidden = true;
+            }
+            else {
+                delete nextData.hidden;
+            }
+        }
+        let nextContent = instructions !== undefined ? instructions : parsed.content;
+        // Built-in agents merge disk overlays with code defaults on read; on write, partial
+        // updates (e.g. plugins-only) must still persist a complete AGENT.md.
+        if (isBuiltinOverlayAgentId(agentId)) {
+            const pluginRefs = plugins ?? (nextData.plugins !== undefined ? parsePluginRefs(nextData.plugins) : undefined);
+            const diskOverrides = {};
+            if (typeof nextData.name === 'string' && nextData.name.trim() !== '') {
+                diskOverrides.name = nextData.name;
+            }
+            if (typeof nextData.description === 'string') {
+                diskOverrides.description = nextData.description;
+            }
+            const trimmedContent = String(nextContent).trim();
+            if (trimmedContent) {
+                diskOverrides.instructions = trimmedContent;
+            }
+            if (pluginRefs && pluginRefs.length > 0) {
+                diskOverrides.pluginRefs = pluginRefs;
+            }
+            const effective = agentId === SYSTEM_AGENT_ID
+                ? getSystemAgentDetails(diskOverrides)
+                : getStateAgentDetails(diskOverrides);
+            if (name === undefined)
+                nextData.name = effective.name;
+            if (description === undefined)
+                nextData.description = effective.description;
+            if (instructions === undefined && !String(nextContent).trim()) {
+                nextContent = effective.instructions;
+            }
+        }
+        const body = matter.stringify(`${String(nextContent).trim()}\n`, nextData);
+        await fs.mkdir(path.dirname(agentMdPath), { recursive: true });
+        await fs.writeFile(agentMdPath, body, 'utf-8');
+    },
+    deleteAgent: async ({ agentId }) => {
+        assertAgentIdFormat(agentId);
+        const agentDir = resolvePath(path.join(getAgentsRootDir(), agentId));
+        const agentMdPath = path.join(agentDir, 'AGENT.md');
+        const packageJsonPath = path.join(agentDir, 'package.json');
+        if (isBuiltinOverlayAgentId(agentId)) {
+            try {
+                await fs.access(agentMdPath);
+            }
+            catch (error) {
+                if (error?.code === 'ENOENT') {
+                    const err = new Error(`Agent "${agentId}" has no AGENT.md on disk; nothing to remove (defaults already apply).`);
+                    err.code = 'AGENT_NOT_FOUND';
+                    throw err;
+                }
+                throw error;
+            }
+            await fs.unlink(agentMdPath);
+            try {
+                const remaining = await fs.readdir(agentDir);
+                if (remaining.length === 0) {
+                    await fs.rmdir(agentDir);
+                }
+            }
+            catch {
+                // ignore cleanup failures
+            }
+            return;
+        }
+        try {
+            await fs.access(agentDir);
+        }
+        catch (error) {
+            if (error?.code === 'ENOENT') {
+                const err = new Error(`Agent "${agentId}" does not exist.`);
+                err.code = 'AGENT_NOT_FOUND';
+                throw err;
+            }
+            throw error;
+        }
+        let hasPackage = false;
+        let hasAgentMd = false;
+        try {
+            await fs.access(packageJsonPath);
+            hasPackage = true;
+        }
+        catch {
+            // ignore
+        }
+        try {
+            await fs.access(agentMdPath);
+            hasAgentMd = true;
+        }
+        catch {
+            // ignore
+        }
+        if (hasPackage && !hasAgentMd) {
+            throw new Error(`Cannot delete TypeScript agent package "${agentId}" through this action; remove the folder manually.`);
+        }
+        if (!hasAgentMd) {
+            throw new Error(`Agent "${agentId}" has no AGENT.md and cannot be deleted through this action.`);
+        }
+        await fs.rm(agentDir, { recursive: true, force: true });
+    },
+    getEvents: async ({ channelId, threadId, }) => {
+        try {
+            const threadDir = getConversationDir(channelId, threadId);
+            const eventsPath = `${threadDir}/events.jsonl`;
+            const eventsData = await fs.readFile(eventsPath);
+            const events = eventsData
+                .toString()
+                .split(/\r?\n/)
+                .map((line) => line.trim())
+                .filter(Boolean)
+                .map((line) => {
+                const event = JSON.parse(line);
+                if (!event.id) {
+                    event.id = crypto.randomUUID();
+                }
+                return event;
+            });
+            if (!threadId) {
+                const threadsDir = resolvePath(resolveBaseDir() + '/' + DEFAULT_CHANNELS_DIR + '/' + channelId + '/threads');
+                try {
+                    const threadDirs = await fs.readdir(threadsDir);
+                    const threadSet = new Set(threadDirs);
+                    return events.map((event) => {
+                        const eventThreadId = event.id;
+                        if (eventThreadId && threadSet.has(eventThreadId)) {
+                            return {
+                                ...event,
+                                meta: {
+                                    ...(event.meta || {}),
+                                    hasThread: true,
+                                },
+                            };
+                        }
+                        return event;
+                    });
+                }
+                catch {
+                    return events;
+                }
+            }
+            return events;
+        }
+        catch (error) {
+            if (error?.code !== 'ENOENT') {
+                console.error(`Failed to get events for channel ${channelId} thread ${threadId}`, error);
+            }
+            return [];
+        }
+    },
+    storeEvent: async ({ channelId, threadId, event, }) => {
+        try {
+            if (!(await isChannelProvisioned(channelId))) {
+                return;
+            }
+            const threadDir = getConversationDir(channelId, threadId);
+            if (threadId) {
+                let exists = false;
+                try {
+                    await fs.access(threadDir);
+                    exists = true;
+                }
+                catch (error) {
+                    if (error?.code === 'ENOENT') {
+                        const threadTitle = buildThreadTitleFromEvent(event);
+                        await storageService.createThread({
+                            channelId,
+                            threadId,
+                            threadTitle,
+                        });
+                    }
+                    else {
+                        throw error;
+                    }
+                }
+                if (exists) {
+                    // If the thread already exists, check if it has a name.
+                    // This handles threads created via action:create_thread without a title.
+                    const threadDetails = await storageService.getThreadDetails({ channelId, threadId });
+                    const currentState = threadDetails.state || {};
+                    if (!currentState.name) {
+                        const threadTitle = buildThreadTitleFromEvent(event);
+                        if (threadTitle) {
+                            await storageService.patchThreadState({
+                                channelId,
+                                threadId,
+                                state: { name: threadTitle },
+                            });
+                        }
+                    }
+                }
+            }
+            else {
+                await fs.mkdir(threadDir, { recursive: true });
+            }
+            if (!event.id) {
+                event.id = crypto.randomUUID();
+            }
+            await fs.appendFile(`${threadDir}/events.jsonl`, `${JSON.stringify(event)}\n`);
+            if (threadId && isTimelineMessage(event)) {
+                const threadDetails = await storageService.getThreadDetails({ channelId, threadId });
+                const currentPreview = parseThreadPreview(threadDetails.state.preview);
+                const nextPreview = updateThreadPreview(currentPreview, event);
+                await storageService.patchThreadState({
+                    channelId,
+                    threadId,
+                    state: { preview: nextPreview },
+                });
+            }
+        }
+        catch (error) {
+            console.error(`Failed to store event for channel ${channelId} thread ${threadId}`, error);
+            throw error;
+        }
+    },
+    getVariables: async () => {
+        const variablesFilePath = resolvePath(resolveBaseDir() + '/' + VARIABLES_FILE);
+        const raw = await readJsonFile(variablesFilePath, {});
+        if (raw &&
+            typeof raw === 'object' &&
+            'variables' in raw &&
+            Array.isArray(raw.variables)) {
+            const entries = raw.variables
+                .filter((v) => typeof v?.key === 'string')
+                .map((v) => [v.key, { value: String(v.value ?? ''), secret: !!v.secret }]);
+            return Object.fromEntries(entries);
+        }
+        return toVariablesRecord(raw);
+    },
+    createVariable: async ({ key, value, secret = false, }) => {
+        const variablesFilePath = resolvePath(resolveBaseDir() + '/' + VARIABLES_FILE);
+        const raw = await readJsonFile(variablesFilePath, { version: 1, variables: [] });
+        let variables = [];
+        if (raw &&
+            typeof raw === 'object' &&
+            'variables' in raw &&
+            Array.isArray(raw.variables)) {
+            variables = raw.variables;
+        }
+        else {
+            variables = Object.entries(toVariablesRecord(raw)).map(([k, v]) => ({
+                key: k,
+                value: v,
+                secret: false,
+            }));
+        }
+        const existingIndex = variables.findIndex((v) => v.key === key);
+        if (existingIndex !== -1) {
+            variables[existingIndex] = { key, value, secret };
+        }
+        else {
+            variables.push({ key, value, secret });
+        }
+        await fs.mkdir(path.dirname(variablesFilePath), { recursive: true });
+        await fs.writeFile(variablesFilePath, JSON.stringify({ version: 1, variables }, null, 2), 'utf-8');
+        processService.syncWorkspaceVariablesToProcessEnv();
+    },
+    deleteVariable: async ({ key }) => {
+        const variablesFilePath = resolvePath(resolveBaseDir() + '/' + VARIABLES_FILE);
+        const raw = await readJsonFile(variablesFilePath, { version: 1, variables: [] });
+        let variables = [];
+        if (raw &&
+            typeof raw === 'object' &&
+            'variables' in raw &&
+            Array.isArray(raw.variables)) {
+            variables = raw.variables;
+        }
+        else {
+            variables = Object.entries(toVariablesRecord(raw)).map(([k, v]) => ({
+                key: k,
+                value: v,
+                secret: false,
+            }));
+        }
+        const newVariables = variables.filter((v) => v.key !== key);
+        if (newVariables.length === variables.length) {
+            return;
+        }
+        await fs.mkdir(path.dirname(variablesFilePath), { recursive: true });
+        await fs.writeFile(variablesFilePath, JSON.stringify({ version: 1, variables: newVariables }, null, 2), 'utf-8');
+        processService.syncWorkspaceVariablesToProcessEnv();
+    },
+    listFiles: async ({ channelId, path: subPath = '', }) => {
+        const details = await storageService.getChannelDetails({ channelId });
+        const baseCwd = details.cwd;
+        if (!baseCwd) {
+            throw new Error('Channel has no CWD configured');
+        }
+        const targetDir = subPath ? resolveChannelFile(baseCwd, subPath) : resolveChannelCwd(baseCwd);
+        const entries = await fs.readdir(targetDir, { withFileTypes: true });
+        return entries
+            .filter((e) => !e.name.startsWith('.'))
+            .map((e) => ({
+            name: e.name,
+            isDirectory: e.isDirectory(),
+        }));
+    },
+    readFile: async ({ channelId, path: filePath, }) => {
+        const details = await storageService.getChannelDetails({ channelId });
+        const baseCwd = details.cwd;
+        if (!baseCwd) {
+            throw new Error('Channel has no CWD configured');
+        }
+        const targetFile = resolveChannelFile(baseCwd, filePath);
+        return fs.readFile(targetFile, 'utf-8');
+    },
+    readChannelFile: async ({ channelId, path: filePath, encoding = 'utf8', }) => {
+        const details = await storageService.getChannelDetails({ channelId });
+        const baseCwd = details.cwd;
+        if (!baseCwd) {
+            throw new Error('Channel has no CWD configured');
+        }
+        const targetFile = resolveChannelFile(baseCwd, filePath);
+        const buf = await fs.readFile(targetFile);
+        const content = encoding === 'base64' ? buf.toString('base64') : buf.toString('utf-8');
+        return {
+            content,
+            mimeType: guessMimeType(targetFile),
+            size: buf.length,
+        };
+    },
+    writeChannelFile: async ({ channelId, path: filePath, content, encoding = 'utf8', overwrite = false, }) => {
+        const details = await storageService.getChannelDetails({ channelId });
+        const baseCwd = details.cwd;
+        if (!baseCwd) {
+            throw new Error('Channel has no CWD configured');
+        }
+        const abs = resolveChannelFile(baseCwd, filePath);
+        await fs.mkdir(path.dirname(abs), { recursive: true });
+        if (!overwrite) {
+            try {
+                await fs.access(abs);
+                throw new Error('File already exists');
+            }
+            catch (error) {
+                const code = error?.code;
+                if (code !== 'ENOENT') {
+                    throw error;
+                }
+            }
+        }
+        const buf = encoding === 'base64' ? Buffer.from(content, 'base64') : Buffer.from(content, 'utf8');
+        await fs.writeFile(abs, buf);
+        return {
+            path: filePath,
+            size: buf.length,
+            mimeType: guessMimeType(abs),
+        };
+    },
+    uploadChannelFile: async ({ channelId, path: filePath, body, overwrite = false, }) => {
+        const details = await storageService.getChannelDetails({ channelId });
+        const baseCwd = details.cwd;
+        if (!baseCwd) {
+            throw new Error('Channel has no CWD configured');
+        }
+        const abs = resolveChannelFile(baseCwd, filePath);
+        await fs.mkdir(path.dirname(abs), { recursive: true });
+        if (!overwrite) {
+            try {
+                await fs.access(abs);
+                throw new Error('File already exists');
+            }
+            catch (error) {
+                const code = error?.code;
+                if (code !== 'ENOENT') {
+                    throw error;
+                }
+            }
+        }
+        await fs.writeFile(abs, body);
+        return {
+            path: filePath,
+            size: body.length,
+            mimeType: guessMimeType(abs),
+        };
+    },
+    getChannelFileStat: async ({ channelId, path: filePath, }) => {
+        const details = await storageService.getChannelDetails({ channelId });
+        const baseCwd = details.cwd;
+        if (!baseCwd) {
+            throw new Error('Channel has no CWD configured');
+        }
+        const { abs, size } = await statChannelFile(baseCwd, filePath);
+        return { abs, size, mimeType: guessMimeType(abs) };
+    },
+    appendMemory: memoryService.appendMemory,
+    listMemories: memoryService.listMemories,
+    deleteMemory: memoryService.deleteMemory,
+    updateMemory: memoryService.updateMemory,
+    /**
+     * Hydrates the full OpenBot state from disk/storage before a run.
+     */
+    getOpenBotState: async (options) => {
+        const { runId, agentId, event } = options;
+        const channelId = typeof event.meta?.channelId === 'string'
+            ? event.meta.channelId.trim() || undefined
+            : undefined;
+        const threadId = typeof event.meta?.threadId === 'string'
+            ? event.meta.threadId.trim() || undefined
+            : undefined;
+        let agentDetails;
+        try {
+            agentDetails = await storageService.getAgentDetails({ agentId });
+        }
+        catch (error) {
+            console.warn(`[storage] Failed to load agent details for agent: ${agentId}`, error);
+            throw error;
+        }
+        let channelDetails;
+        if (channelId) {
+            try {
+                channelDetails = await storageService.getChannelDetails({ channelId });
+            }
+            catch (error) {
+                console.warn(`[storage] Failed to load channel details for channel ${channelId}`, error);
+            }
+        }
+        let threadDetails;
+        if (channelId && threadId) {
+            try {
+                threadDetails = await storageService.getThreadDetails({ channelId, threadId });
+            }
+            catch (error) {
+                console.warn(`[storage] Failed to load thread details for channel ${channelId} thread: ${threadId}`, error);
+            }
+        }
+        const threadState = threadDetails?.state || {};
+        return {
+            runId,
+            agentId,
+            channelId,
+            threadId,
+            triggerEvent: event,
+            pendingToolCallIds: Array.isArray(threadState.pendingToolCallIds)
+                ? threadState.pendingToolCallIds
+                : undefined,
+            agentDetails: {
+                id: agentDetails.id,
+                name: agentDetails.name,
+                description: agentDetails.description || '',
+                image: agentDetails.image,
+                instructions: agentDetails.instructions || '',
+                plugins: agentDetails.plugins,
+                pluginRefs: agentDetails.pluginRefs,
+                createdAt: agentDetails.createdAt,
+                updatedAt: agentDetails.updatedAt,
+            },
+            channelDetails: channelDetails,
+            threadDetails: threadDetails,
+        };
+    },
+};

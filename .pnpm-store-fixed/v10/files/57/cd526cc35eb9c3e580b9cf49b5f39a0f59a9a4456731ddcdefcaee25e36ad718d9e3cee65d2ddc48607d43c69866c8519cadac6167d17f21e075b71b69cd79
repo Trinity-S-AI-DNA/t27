@@ -1,0 +1,146 @@
+import z from 'zod';
+import { todoService } from './service.js';
+/**
+ * `todo` — thread-scoped task checklist for multi-step agent work.
+ *
+ * Persisted at `~/.openbot/channels/<channelId>/threads/<threadId>/todos.json`.
+ * The agent replaces the full list via `todo_write`; the runtime injects the
+ * current list into context each turn.
+ */
+/** Map todo statuses onto UI list-item status label + variant. */
+function toWidgetItemStatus(status) {
+    switch (status) {
+        case 'pending':
+            return { status: 'Pending', statusVariant: 'default' };
+        case 'in_progress':
+            return { status: 'In progress', statusVariant: 'info' };
+        case 'completed':
+            return { status: 'Done', statusVariant: 'success' };
+        case 'cancelled':
+            return { status: 'Cancelled', statusVariant: 'danger' };
+    }
+}
+function formatTodoOutput(list) {
+    if (list.items.length === 0)
+        return 'Todo list is empty.';
+    const lines = list.items.map((t) => `- [${t.status}] (${t.id}) ${t.content}`);
+    return `Todos (${list.items.length}):\n${lines.join('\n')}`;
+}
+function todoListWidget(args) {
+    const items = args.list.items.map((t) => ({
+        id: t.id,
+        label: t.content,
+        ...toWidgetItemStatus(t.status),
+    }));
+    return {
+        type: 'client:ui:widget',
+        data: {
+            // One widget per agent run — repeated todo_write calls update in place.
+            widgetId: `todos:${args.runId}`,
+            kind: 'list',
+            title: 'Todos',
+            description: args.list.items.length === 0
+                ? 'No todos'
+                : `${args.list.items.filter((t) => t.status === 'completed').length}/${args.list.items.length} completed`,
+            items,
+            display: 'expanded',
+            state: 'open',
+        },
+        meta: {},
+    };
+}
+const todoItemSchema = z.object({
+    id: z.string().min(1).describe('Stable todo id (e.g. "1", "setup-repo").'),
+    content: z.string().min(1).describe('Short imperative description of the step.'),
+    status: z
+        .enum(['pending', 'in_progress', 'completed', 'cancelled'])
+        .describe('Todo status. At most one item may be in_progress.'),
+});
+const todoToolDefinitions = {
+    todo_write: {
+        description: 'Replace the current thread todo list with the provided items. Use for multi-step tasks: write the plan first, keep exactly one item in_progress while working, mark items completed immediately after finishing, and when done leave all items as completed (do not clear the list). Pass the full intended list each call (not a partial patch).',
+        inputSchema: z.object({
+            items: z
+                .array(todoItemSchema)
+                .max(20)
+                .describe('Full todo list for this thread (max 20). Replaces any previous list.'),
+        }),
+    },
+    todo_read: {
+        description: 'Read the current thread todo list. Usually unnecessary — the list is already injected into context each turn. Use only if you need an explicit refresh after an external change.',
+        inputSchema: z.object({}),
+    },
+};
+export const todoPlugin = {
+    id: 'todo',
+    name: 'Todo',
+    description: 'Thread-scoped todo checklist for multi-step task tracking (todo_write / todo_read).',
+    toolDefinitions: todoToolDefinitions,
+    factory: () => (builder) => {
+        builder.on('action:todo_write', async function* (event, context) {
+            const resultMeta = { ...(event.meta || {}), agentId: context.state.agentId };
+            try {
+                const channelId = context.state.channelId;
+                const threadId = context.state.threadId;
+                if (!channelId || !threadId) {
+                    throw new Error('Missing channelId or threadId for todo_write');
+                }
+                const items = event.data.items;
+                const list = await todoService.writeTodos({ channelId, threadId, items });
+                const runId = context.state.runId;
+                if (!runId) {
+                    throw new Error('Missing runId for todo_write widget');
+                }
+                const widget = todoListWidget({ runId, list });
+                widget.meta = { ...resultMeta, threadId, runId };
+                yield widget;
+                yield {
+                    type: 'action:todo_write:result',
+                    data: { success: true, list, output: formatTodoOutput(list) },
+                    meta: resultMeta,
+                };
+            }
+            catch (error) {
+                const message = error instanceof Error ? error.message : 'Unknown error';
+                yield {
+                    type: 'action:todo_write:result',
+                    data: {
+                        success: false,
+                        error: message,
+                        output: message,
+                    },
+                    meta: resultMeta,
+                };
+            }
+        });
+        builder.on('action:todo_read', async function* (event, context) {
+            const resultMeta = { ...(event.meta || {}), agentId: context.state.agentId };
+            try {
+                const channelId = context.state.channelId;
+                const threadId = context.state.threadId;
+                if (!channelId || !threadId) {
+                    throw new Error('Missing channelId or threadId for todo_read');
+                }
+                const list = await todoService.getTodos({ channelId, threadId });
+                yield {
+                    type: 'action:todo_read:result',
+                    data: { success: true, list, output: formatTodoOutput(list) },
+                    meta: resultMeta,
+                };
+            }
+            catch (error) {
+                const message = error instanceof Error ? error.message : 'Unknown error';
+                yield {
+                    type: 'action:todo_read:result',
+                    data: {
+                        success: false,
+                        error: message,
+                        output: message,
+                    },
+                    meta: resultMeta,
+                };
+            }
+        });
+    },
+};
+export default todoPlugin;

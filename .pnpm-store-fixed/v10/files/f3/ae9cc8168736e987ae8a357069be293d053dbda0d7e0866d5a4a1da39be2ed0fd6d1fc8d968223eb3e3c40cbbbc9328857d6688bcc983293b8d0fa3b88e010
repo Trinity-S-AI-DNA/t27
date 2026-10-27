@@ -1,0 +1,126 @@
+import { DEFAULT_MARKETPLACE_REGISTRY_URL, loadConfig, } from '../../app/config.js';
+import { OPENBOT_PLUGIN_ID } from '../../app/openbot-plugin.js';
+import { DEFAULT_CLOUD_OPENBOT_AUTH_MODE, isCloudMode, } from '../../app/cloud-mode.js';
+let cachedRegistry = null;
+let cacheUrl = null;
+function getRegistryUrl() {
+    const { marketplaceRegistryUrl } = loadConfig();
+    return marketplaceRegistryUrl?.trim() || DEFAULT_MARKETPLACE_REGISTRY_URL;
+}
+export async function resolveModelRegistry() {
+    const url = getRegistryUrl();
+    if (cachedRegistry && cacheUrl === url)
+        return cachedRegistry;
+    try {
+        const res = await fetch(url, {
+            headers: { Accept: 'application/json' },
+            signal: AbortSignal.timeout(15000),
+        });
+        if (!res.ok) {
+            throw new Error(`Registry HTTP ${res.status} ${res.statusText}`);
+        }
+        cachedRegistry = (await res.json());
+        cacheUrl = url;
+        return cachedRegistry;
+    }
+    catch (err) {
+        console.warn('[model-registry] fetch failed:', err instanceof Error ? err.message : err);
+        return { providers: {} };
+    }
+}
+export function listModelOptionsFromRegistry(registry) {
+    const providers = registry.providers ?? {};
+    const out = [];
+    for (const [providerId, provider] of Object.entries(providers)) {
+        for (const model of provider.models ?? []) {
+            out.push({
+                value: `${providerId}/${model.id}`,
+                label: `${provider.label} — ${model.label}`,
+                description: model.description,
+                provider: providerId,
+            });
+        }
+    }
+    return out;
+}
+export async function listRegistryModelOptions() {
+    const registry = await resolveModelRegistry();
+    return listModelOptionsFromRegistry(registry);
+}
+export function listApiKeyProvidersFromRegistry(registry) {
+    const providers = registry.providers ?? {};
+    return Object.entries(providers).map(([id, provider]) => ({
+        id,
+        label: provider.label,
+    }));
+}
+function pickDefaultModelValue(options) {
+    if (options.length === 0)
+        return undefined;
+    const values = options.map((option) => option.value);
+    const preferred = values.find((value) => value.startsWith('openai/'));
+    return preferred ?? values[0];
+}
+export function enrichOpenbotPluginDescriptor(descriptor, modelOptions) {
+    if (descriptor.id !== OPENBOT_PLUGIN_ID || !descriptor.configSchema)
+        return descriptor;
+    const modelProperty = descriptor.configSchema.properties.model;
+    if (!modelProperty)
+        return descriptor;
+    const values = modelOptions.map((option) => option.value);
+    const staticDefault = typeof modelProperty.default === 'string' ? modelProperty.default : undefined;
+    const defaultModel = staticDefault && values.includes(staticDefault)
+        ? staticDefault
+        : pickDefaultModelValue(modelOptions) ?? staticDefault;
+    const nextModelProperty = {
+        ...modelProperty,
+        description: modelProperty.description ?? 'Model from the hosted marketplace registry.',
+    };
+    if (values.length > 0) {
+        nextModelProperty.enum = values;
+        nextModelProperty.options = modelOptions.map((option) => ({
+            label: option.label,
+            value: option.value,
+            description: option.description,
+        }));
+    }
+    if (defaultModel) {
+        nextModelProperty.default = defaultModel;
+    }
+    const { model: _model, authMode: _authMode, ...otherProperties } = descriptor.configSchema.properties;
+    const cloudAuthModeProperty = {
+        type: 'string',
+        description: 'Credits uses OpenBot platform billing. BYOK uses your own API keys.',
+        enum: ['credits', 'byok'],
+        default: DEFAULT_CLOUD_OPENBOT_AUTH_MODE,
+        options: [
+            {
+                label: 'Credits',
+                value: 'credits',
+                description: 'Use OpenBot platform credits.',
+            },
+            {
+                label: 'Bring your own key',
+                value: 'byok',
+                description: 'Use your own provider API keys.',
+            },
+        ],
+    };
+    const nextProperties = isCloudMode()
+        ? {
+            authMode: cloudAuthModeProperty,
+            model: nextModelProperty,
+            ...otherProperties,
+        }
+        : {
+            model: nextModelProperty,
+            ...otherProperties,
+        };
+    return {
+        ...descriptor,
+        configSchema: {
+            ...descriptor.configSchema,
+            properties: nextProperties,
+        },
+    };
+}

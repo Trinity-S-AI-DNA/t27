@@ -6254,3 +6254,14 @@ Sources:
   limit. Let the gates decide.
 - Do not silently drop wide operands from `$display` messages. The current code
   still prints the local identifier, preserving debuggability.
+## 402 Failover Resolution Pattern
+- **Problem**: 402 payment failure caused pane to stall due to missing error classification
+- **Solution**: Added explicit 402 class and recovery logic to error_start patterns
+- **Pattern**: Always classify payment errors as terminal (FC_NO_BALANCE) with immediate respawn
+- **Test**: Two-row shape recognition ("This turn failed" + "402: {...}")
+- **Outcome**: 113/113 green (keys), 58/58 green (pty_logic)
+
+## PHI LOOP Efficiency
+- Specs were already modified in local phases 1-4 + 7
+- Only needed Gen -> Seal -> Land for completion
+- Branch isolation prevents disruption of main development

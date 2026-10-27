@@ -1,0 +1,93 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { DEFAULT_CHANNELS_DIR, getBaseDir, resolvePath } from '../../app/config.js';
+export const MAX_TODO_ITEMS = 20;
+const TODO_STATUSES = new Set([
+    'pending',
+    'in_progress',
+    'completed',
+    'cancelled',
+]);
+const getThreadDir = (channelId, threadId) => {
+    const base = resolvePath(path.join(getBaseDir(), DEFAULT_CHANNELS_DIR, channelId));
+    return path.join(base, 'threads', threadId);
+};
+const getTodosPath = (channelId, threadId) => path.join(getThreadDir(channelId, threadId), 'todos.json');
+const emptyList = () => ({
+    items: [],
+    updatedAt: new Date().toISOString(),
+});
+/**
+ * Validate and normalize a todo list write. Throws on invalid input.
+ * Enforces: non-empty content, known statuses, unique ids, max size,
+ * and at most one `in_progress` item.
+ */
+export function validateTodoItems(items) {
+    if (!Array.isArray(items)) {
+        throw new Error('todos must be an array');
+    }
+    if (items.length > MAX_TODO_ITEMS) {
+        throw new Error(`At most ${MAX_TODO_ITEMS} todos allowed`);
+    }
+    const seen = new Set();
+    let inProgressCount = 0;
+    const normalized = [];
+    for (const raw of items) {
+        if (!raw || typeof raw !== 'object') {
+            throw new Error('Each todo must be an object');
+        }
+        const id = typeof raw.id === 'string' ? raw.id.trim() : '';
+        const content = typeof raw.content === 'string' ? raw.content.trim() : '';
+        const status = raw.status;
+        if (!id)
+            throw new Error('Each todo requires a non-empty id');
+        if (!content)
+            throw new Error(`Todo "${id}" requires non-empty content`);
+        if (!TODO_STATUSES.has(status)) {
+            throw new Error(`Todo "${id}" has invalid status "${String(status)}"; expected pending|in_progress|completed|cancelled`);
+        }
+        if (seen.has(id))
+            throw new Error(`Duplicate todo id "${id}"`);
+        seen.add(id);
+        if (status === 'in_progress')
+            inProgressCount += 1;
+        normalized.push({ id, content, status: status });
+    }
+    if (inProgressCount > 1) {
+        throw new Error('At most one todo may be in_progress');
+    }
+    return normalized;
+}
+export const todoService = {
+    getTodos: async (args) => {
+        const filePath = getTodosPath(args.channelId, args.threadId);
+        try {
+            const raw = await fs.readFile(filePath, 'utf-8');
+            const parsed = JSON.parse(raw);
+            const items = Array.isArray(parsed.items) ? parsed.items : [];
+            return {
+                items,
+                updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+            };
+        }
+        catch (e) {
+            if (e?.code === 'ENOENT')
+                return emptyList();
+            throw e;
+        }
+    },
+    writeTodos: async (args) => {
+        const items = validateTodoItems(args.items);
+        const list = {
+            items,
+            updatedAt: new Date().toISOString(),
+        };
+        const threadDir = getThreadDir(args.channelId, args.threadId);
+        await fs.mkdir(threadDir, { recursive: true });
+        const filePath = getTodosPath(args.channelId, args.threadId);
+        const tmp = `${filePath}.tmp`;
+        await fs.writeFile(tmp, `${JSON.stringify(list, null, 2)}\n`, 'utf-8');
+        await fs.rename(tmp, filePath);
+        return list;
+    },
+};

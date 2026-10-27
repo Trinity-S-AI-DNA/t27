@@ -1,0 +1,95 @@
+import { ActiveRunsSnapshotEvent } from './types.js';
+
+export type ActiveRunRecord = {
+  runId: string;
+  channelId: string;
+  threadId?: string;
+  agentId: string;
+};
+
+type Bucket = {
+  channelId: string;
+  threadId?: string;
+  activeCount: number;
+  agentIds: Set<string>;
+};
+
+export function getRunKey(
+  runId: string,
+  agentId: string,
+  channelId: string,
+  threadId?: string,
+): string {
+  return `${runId}:${agentId}:${channelId}:${threadId || ''}`;
+}
+
+export class ActiveRunsTracker {
+  private runs = new Map<string, ActiveRunRecord>();
+
+  trackStart(data: ActiveRunRecord): void {
+    this.runs.set(getRunKey(data.runId, data.agentId, data.channelId, data.threadId), data);
+  }
+
+  trackEnd(data: ActiveRunRecord): void {
+    this.runs.delete(getRunKey(data.runId, data.agentId, data.channelId, data.threadId));
+  }
+
+  buildSnapshot(): ActiveRunsSnapshotEvent {
+    const byBucket = new Map<string, Bucket>();
+    for (const run of this.runs.values()) {
+      const threadId = run.threadId || undefined;
+      const key = JSON.stringify([run.channelId, threadId ?? null]);
+      let bucket = byBucket.get(key);
+      if (!bucket) {
+        bucket = {
+          channelId: run.channelId,
+          threadId,
+          activeCount: 0,
+          agentIds: new Set<string>(),
+        };
+        byBucket.set(key, bucket);
+      }
+      bucket.activeCount += 1;
+      bucket.agentIds.add(run.agentId);
+    }
+    const channels = Array.from(byBucket.values())
+      .sort((a, b) => {
+        const c = a.channelId.localeCompare(b.channelId);
+        if (c !== 0) return c;
+        return (a.threadId ?? '').localeCompare(b.threadId ?? '');
+      })
+      .map(({ channelId, threadId, activeCount, agentIds }) => {
+        const row: ActiveRunsSnapshotEvent['data']['channels'][number] = {
+          channelId,
+          activeCount,
+          agentIds: Array.from(agentIds),
+        };
+        if (threadId !== undefined) {
+          row.threadId = threadId;
+        }
+        return row;
+      });
+    return {
+      type: 'agent:active-runs:snapshot',
+      data: { channels },
+    };
+  }
+
+  /**
+   * Drop every tracked run for a channel/thread. Returns the purged records so
+   * callers can emit synthetic `agent:run:end` events to SSE clients.
+   */
+  purgeForThread(channelId: string, threadId?: string): ActiveRunRecord[] {
+    const target = threadId || undefined;
+    const removed: ActiveRunRecord[] = [];
+
+    for (const [key, run] of this.runs) {
+      if (run.channelId === channelId && (run.threadId || undefined) === target) {
+        removed.push(run);
+        this.runs.delete(key);
+      }
+    }
+
+    return removed;
+  }
+}
