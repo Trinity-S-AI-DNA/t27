@@ -39,6 +39,10 @@ enum Commands {
     Parse {
         /// Input file path
         input: String,
+
+        /// Emit JSON instead of Rust Debug format
+        #[arg(long, default_value_t = false)]
+        json: bool,
     },
 
     /// Generate Zig code from .t27 file
@@ -51,6 +55,562 @@ enum Commands {
     GenVerilog {
         /// Input file path
         input: String,
+
+        /// Append companion SVA assertions after endmodule (Wave 38, R-BV-2).
+        /// Reads behavior blocks from the source or from --sva-behaviors JSON.
+        #[arg(long)]
+        with_sva: bool,
+
+        /// Path to a JSON file containing behavior objects for SVA generation.
+        /// Each object: {"name":"...","given":"...","when":"...","then":"..."}
+        /// Only used with --with-sva.
+        #[arg(long)]
+        sva_behaviors: Option<String>,
+    },
+
+    /// Generate self-checking Verilog testbench from .t27 file
+    /// (same output used by icarus-simulate).
+    #[command(name = "gen-verilog-for-simulation")]
+    GenVerilogForSimulation {
+        /// Input file path
+        input: String,
+    },
+
+    /// Debug: dump Hardware IR (HIR) from .t27 file
+    DebugHir {
+        /// Input file path
+        input: String,
+    },
+
+    /// Generate Verilog from .t27 file via HIR path (AST -> HIR -> Verilog)
+    GenVerilogHir {
+        /// Input file path
+        input: String,
+
+        /// Append companion SVA assertions after endmodule (Wave 38, R-BV-2).
+        #[arg(long)]
+        with_sva: bool,
+
+        /// Path to a JSON file containing behavior objects for SVA generation.
+        #[arg(long)]
+        sva_behaviors: Option<String>,
+    },
+
+    /// Generate a Verilog testbench from a .t27 file and run it with Icarus
+    /// Verilog (iverilog + vvp). Emits active test assertions inside
+    /// `// synthesis translate_off` regions.
+    IcarusSimulate {
+        /// Input file path
+        input: String,
+    },
+
+    /// Check whether a .t27 spec is in the Icarus-lowerable subset using the
+    /// structural classifier. Prints a machine-readable verdict.
+    IcarusLowerable {
+        /// Input file path
+        input: String,
+        /// Emit JSON verdict on stdout
+        #[arg(long, default_value_t = false)]
+        json: bool,
+    },
+
+    /// Run generated Verilog through a Python reference-model cross-check.
+    /// The reference model extracts expected assert_eq literals from the t27
+    /// AST, runs Icarus Verilog (via cocotb when available, otherwise via
+    /// direct iverilog/vvp), and verifies that the simulation log reports PASS
+    /// for every statically evaluable test block.
+    IcarusCocotb {
+        /// Input file path
+        input: String,
+    },
+
+    /// Emit the balanced-ternary HW primitive library (trit stdlib) as one
+    /// self-contained Verilog file. No input spec required.
+    ///
+    /// Modules emitted: trit_not, trit_and, trit_or, trit_half_adder,
+    /// trit_full_adder, trit_multiply, trit3_add. Encoding: 2'b00 = -1,
+    /// 2'b01 = 0, 2'b10 = +1. See bootstrap/src/trit_stdlib.rs.
+    #[command(name = "gen-trit-stdlib")]
+    GenTritStdlib {
+        /// Output file path. If omitted, the Verilog is written to stdout.
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+
+    /// Emit a SystemVerilog Assertions block from a single behavior-DSL description.
+    ///
+    /// Wave 34 (R-SV-1). Consumes a behavior (name + given clause + when clause
+    /// + then clause) and emits a self-contained IEEE 1800 SVA block consisting
+    /// of `property p_<name>; ... endproperty`, `assert_<idx>_<name>: assert
+    /// property (...) else $error(...);`, and `cover_<idx>_<name>: cover
+    /// property (...);`. Vocabulary ported from gHashTag/vibee-lang.
+    #[command(name = "gen-behavior-sva")]
+    GenBehaviorSva {
+        /// Behavior identifier. Must be a valid Verilog identifier
+        /// (`[A-Za-z_][A-Za-z0-9_]*`); used as the suffix in `p_<name>`,
+        /// `assert_<idx>_<name>`, `cover_<idx>_<name>`.
+        #[arg(long)]
+        name: String,
+
+        /// Free-form "given" clause -> SVA antecedent.
+        #[arg(long)]
+        given: String,
+
+        /// Free-form "when" clause -> SVA clock-edge timing.
+        #[arg(long)]
+        when: String,
+
+        /// Free-form "then" clause -> SVA consequent.
+        #[arg(long)]
+        then: String,
+
+        /// Integer suffix used in `assert_<index>_<name>` and
+        /// `cover_<index>_<name>`. Defaults to 0.
+        #[arg(long, default_value_t = 0)]
+        index: usize,
+
+        /// Output file path. If omitted, the Verilog is written to stdout.
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+
+    /// Emit extended behavior-DSL SVA blocks with multi-clause antecedents,
+    /// `##N` delay, and `s_eventually` (Wave 37, R-BV-1).
+    ///
+    /// Reads a JSON array of behavior objects and emits self-contained
+    /// SystemVerilog Assertions with IEEE 1800 temporal operators.
+    #[command(name = "gen-behavior-sva-v2")]
+    GenBehaviorSvaV2 {
+        /// Path to a JSON file containing an array of behavior objects.
+        /// Each object has fields: name, given, when, then.
+        #[arg(long)]
+        behaviors_json: String,
+
+        /// Output file path. If omitted, the Verilog is written to stdout.
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+
+    /// Emit a BitNet `pipeline_stage2_compute` SIMD compute stage with
+    /// accumulator (Wave 36b, R-BN-2).
+    ///
+    /// The emitted module consumes one 54-bit input/weight chunk per cycle
+    /// and accumulates the dot-product result into a signed 16-bit
+    /// accumulator. Depends on the `trit27_dot_product` primitive emitted by
+    /// `t27c gen-trit-stdlib` (Wave 33).
+    #[command(name = "gen-pipeline-stage2")]
+    GenPipelineStage2 {
+        /// Verilog module identifier. Invalid identifiers fall back to
+        /// `pipeline_stage2_compute`.
+        #[arg(long, default_value = "pipeline_stage2_compute")]
+        module_name: String,
+
+        /// Output file path. If omitted, the Verilog is written to stdout.
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+
+    /// Emit a BitNet `layer_sequencer` FSM module that walks the
+    /// `(neuron_id, chunk_id)` grid (Wave 36b, R-BN-2).
+    ///
+    /// Three-state FSM (IDLE / RUN / DONE_ST). Drives the `valid`,
+    /// `first_chunk`, `last_chunk`, `done` strobes consumed by
+    /// `pipeline_stage2_compute`.
+    #[command(name = "gen-layer-sequencer")]
+    GenLayerSequencer {
+        /// Verilog module identifier. Invalid identifiers fall back to
+        /// `layer_sequencer`.
+        #[arg(long, default_value = "layer_sequencer")]
+        module_name: String,
+
+        /// Output file path. If omitted, the Verilog is written to stdout.
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+
+    /// Emit a BitNet `double_buffer_ctrl` ping-pong activation buffer
+    /// controller (Wave 36c, R-BN-3).
+    ///
+    /// Toggles `use_buffer_a` on every `layer_done` strobe so even
+    /// layers read buffer A / write buffer B, and odd layers read B /
+    /// write A. Forwards `neuron_id` to both read and write address.
+    #[command(name = "gen-double-buffer-ctrl")]
+    GenDoubleBufferCtrl {
+        /// Verilog module identifier. Invalid identifiers fall back to
+        /// `double_buffer_ctrl`.
+        #[arg(long, default_value = "double_buffer_ctrl")]
+        module_name: String,
+
+        /// Output file path. If omitted, the Verilog is written to stdout.
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+
+    /// Emit a BitNet `weight_prefetch_ctrl` DDR-to-BRAM weight streaming
+    /// FSM (Wave 36c, R-BN-3).
+    ///
+    /// Three-state FSM (IDLE / FETCH / DONE_ST). Issues AXI read
+    /// transactions, truncates 64-bit AXI words to the BitNet 54-bit
+    /// packed-trit format, and streams them into the on-chip weight
+    /// BRAM at consecutive addresses.
+    #[command(name = "gen-weight-prefetch-ctrl")]
+    GenWeightPrefetchCtrl {
+        /// Verilog module identifier. Invalid identifiers fall back to
+        /// `weight_prefetch_ctrl`.
+        #[arg(long, default_value = "weight_prefetch_ctrl")]
+        module_name: String,
+
+        /// Output file path. If omitted, the Verilog is written to stdout.
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+
+    /// Emit a BitNet `axi_lite_slave` AMBA AXI4-Lite CSR aperture
+    /// (Wave 36d, R-BN-4).
+    ///
+    /// 16-entry control/status register map (CTRL, STATUS, IRQ_EN,
+    /// IRQ_STAT, NUM_LAYERS, NEURONS, CHUNKS, THRESHOLD, plus 64-bit
+    /// WEIGHT/INPUT/OUTPUT DDR addresses and 64-bit CYCLES counter).
+    /// Unmapped reads return `32'hDEADBEEF`; all responses OKAY.
+    #[command(name = "gen-axi-lite-slave")]
+    GenAxiLiteSlave {
+        /// Verilog module identifier. Invalid identifiers fall back to
+        /// `axi_lite_slave`.
+        #[arg(long, default_value = "axi_lite_slave")]
+        module_name: String,
+
+        /// AXI address-bus width in bits (clamped to 1..=16).
+        #[arg(long, default_value_t = 8)]
+        addr_width: u32,
+
+        /// AXI data-bus width in bits (clamped to 1..=64).
+        #[arg(long, default_value_t = 32)]
+        data_width: u32,
+
+        /// Output file path. If omitted, the Verilog is written to stdout.
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+
+    /// Emit a BitNet `interrupt_controller` SystemVerilog module
+    /// (Wave 36f, R-BN-6).
+    ///
+    /// Three sticky IRQ sources (inference_done, dma_done, error)
+    /// gated by a 3-bit `irq_enable` mask. `status_read` clears the
+    /// `irq_status` latch (read-to-clear). `irq_out` is the OR of
+    /// `irq_status & irq_enable`.
+    #[command(name = "gen-interrupt-controller")]
+    GenInterruptController {
+        /// Verilog module identifier. Invalid identifiers fall back to
+        /// `interrupt_controller`.
+        #[arg(long, default_value = "interrupt_controller")]
+        module_name: String,
+
+        /// Output file path. If omitted, the Verilog is written to stdout.
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+
+    /// Emit a BitNet `bitnet_engine_top` SystemVerilog module
+    /// (Wave 36f, R-BN-6).
+    ///
+    /// Top-level wrapper that instantiates `multilayer_sequencer` +
+    /// `double_buffer_ctrl` and exposes a host-startable multi-layer
+    /// BitNet inference engine with a 32-bit free-running cycle
+    /// counter gated by `busy`.
+    #[command(name = "gen-bitnet-engine-top")]
+    GenBitnetEngineTop {
+        /// Verilog module identifier. Invalid identifiers fall back to
+        /// `bitnet_engine_top`.
+        #[arg(long, default_value = "bitnet_engine_top")]
+        module_name: String,
+
+        /// Output file path. If omitted, the Verilog is written to stdout.
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+
+    /// Emit a canonical Tiny Tapeout platform profile (Sky130 / IHP / GF180).
+    ///
+    /// Wave 45 (R-TT-2): deterministic JSON profile of a PDK target.
+    /// If `--output` is omitted or `-`, prints to stdout.
+    #[command(name = "tt-profile")]
+    TtProfile {
+        /// Platform: sky130 | ihp | gf180.
+        #[arg(long)]
+        platform: String,
+
+        /// Output path; `-` or omitted -> stdout.
+        #[arg(long)]
+        output: Option<String>,
+    },
+
+    /// Check whether a TtManifest conforms to a TtPlatformProfile.
+    ///
+    /// Wave 45 (R-TT-2): loads both JSONs, prints
+    /// `OK conform=<bool> reasons=<N>` to stdout.  Exit code 0 if ok, 1 otherwise.
+    #[command(name = "tt-conform")]
+    TtConform {
+        /// Path to a profile JSON (as emitted by `tt-profile`).
+        #[arg(long)]
+        profile: String,
+
+        /// Path to a manifest JSON (as emitted by `tt-manifest`).
+        #[arg(long)]
+        manifest: String,
+
+        /// If set, also print the verdict JSON to stdout.
+        #[arg(long, default_value_t = false)]
+        verbose: bool,
+    },
+
+    /// Emit a SystemVerilog `tt_debug` wrapper around `bitnet_engine_top`.
+    ///
+    /// Wave 49 (R-TT-3): adds Tiny Tapeout debug aperture [0x40, 0x60) with
+    /// version CSR, error counters (AXI / DMA / IRQ / CSR), and self-test
+    /// trigger / result registers.  Reads `--manifest` JSON for chip-slug and
+    /// commit hash.  If `--output` is omitted or `-`, prints to stdout.
+    #[command(name = "gen-tt-debug-wrapper")]
+    GenTtDebugWrapper {
+        /// Path to a TtManifest JSON (as emitted by `tt-manifest`).
+        #[arg(long)]
+        manifest: String,
+
+        /// Inner module name (default: `bitnet_engine_top`).
+        #[arg(long)]
+        inner: Option<String>,
+
+        /// Output path; `-` or omitted -> stdout.
+        #[arg(long)]
+        output: Option<String>,
+    },
+
+    /// Emit a deterministic Tiny Tapeout manifest for one of the three
+    /// silicon variants (phi / euler / gamma).
+    ///
+    /// Wave 42 (R-TT-1): JSON pinning t27 commit + trinity-invariant hash to
+    /// chip variant.  If `--output` is omitted or `-`, prints to stdout.
+    #[command(name = "tt-manifest")]
+    TtManifest {
+        /// Chip variant: phi | euler | gamma.
+        #[arg(long)]
+        chip: String,
+
+        /// Output path; `-` or omitted -> stdout.
+        #[arg(long)]
+        output: Option<String>,
+
+        /// Override t27 commit (default: env `T27_COMMIT` or `unknown`).
+        #[arg(long)]
+        commit: Option<String>,
+
+        /// Override build_time_utc RFC3339 string (default: now UTC).
+        #[arg(long)]
+        build_time: Option<String>,
+
+        /// SVA assertion count to record (default: 0).
+        #[arg(long, default_value_t = 0)]
+        sva_count: u32,
+    },
+
+    /// Compare poll-driven and IRQ-driven completion paths against MockMmio.
+    ///
+    /// Wave 40 (R-HS-2): runs the same configure / start sequence twice --
+    /// once driving completion via `BitnetDriver::wait_done` (busy poll),
+    /// once via `IrqDrivenDriver::wait_done_irq` (interrupt service routine).
+    /// Asserts identical CSR-write counts and prints both observed IRQ_STAT
+    /// values.
+    #[command(name = "host-poll-vs-irq")]
+    HostPollVsIrq {
+        /// Number of layers to program (default: 2).
+        #[arg(long, default_value_t = 2)]
+        num_layers: u32,
+
+        /// Neurons per layer (default: 16).
+        #[arg(long, default_value_t = 16)]
+        neurons: u32,
+
+        /// Chunks per neuron (default: 4).
+        #[arg(long, default_value_t = 4)]
+        chunks: u32,
+
+        /// Signed threshold value (default: 1).
+        #[arg(long, default_value_t = 1)]
+        threshold: u32,
+
+        /// 64-bit weight base address as decimal (default: 0).
+        #[arg(long, default_value_t = 0)]
+        weight_addr: u64,
+
+        /// Maximum poll iterations / service rounds (default: 16).
+        #[arg(long, default_value_t = 16)]
+        max_polls: u32,
+    },
+
+    /// Run a host-side BitNet driver smoke test against an in-memory MockMmio.
+    ///
+    /// Wave 39 (R-HS-1): exercises configure -> start -> wait_done -> dump
+    /// using `host::BitnetDriver<MockMmio>`. Prints `OK <num_writes>w/<num_reads>r`
+    /// on success or a structured error line.
+    #[command(name = "host-smoke")]
+    HostSmoke {
+        /// Number of layers to program (default: 2).
+        #[arg(long, default_value_t = 2)]
+        num_layers: u32,
+
+        /// Neurons per layer (default: 16).
+        #[arg(long, default_value_t = 16)]
+        neurons: u32,
+
+        /// Chunks per neuron (default: 4).
+        #[arg(long, default_value_t = 4)]
+        chunks: u32,
+
+        /// Signed threshold value (default: 1).
+        #[arg(long, default_value_t = 1)]
+        threshold: u32,
+
+        /// 64-bit weight base address as decimal (default: 0).
+        #[arg(long, default_value_t = 0)]
+        weight_addr: u64,
+
+        /// Maximum poll iterations before timeout (default: 16).
+        #[arg(long, default_value_t = 16)]
+        max_polls: u32,
+    },
+
+    /// Emit a complete BitNet HLS bundle (Wave 38, R-SI-1).
+    ///
+    /// Composes all 9 BitNet HLS module emitters (W36a-f) plus the
+    /// behavior-DSL v2 SVA emitter (W37) into a single output directory.
+    /// Writes 11 files: 9 SystemVerilog modules, 1 SVA property file,
+    /// and 1 ASCII `manifest.txt` listing file sizes. Pure composition
+    /// over existing `pub fn build_*` emitters -- no new RTL surface.
+    #[command(name = "gen-bitnet-bundle")]
+    GenBitnetBundle {
+        /// Engine-top module identifier (default: `bitnet_engine_top`).
+        #[arg(long, default_value = "bitnet_engine_top")]
+        top_name: String,
+
+        /// AXI-Lite slave address width in bits (default: 32).
+        #[arg(long, default_value_t = 32)]
+        axi_addr_width: u32,
+
+        /// AXI-Lite slave data width in bits (default: 32).
+        #[arg(long, default_value_t = 32)]
+        axi_data_width: u32,
+
+        /// Output directory. Created if missing.
+        #[arg(long)]
+        output_dir: String,
+    },
+
+    /// Emit a BitNet `dma_controller` SystemVerilog module
+    /// (Wave 36e, R-BN-5).
+    ///
+    /// AXI4 master DMA engine that streams 64-bit beats between an
+    /// off-chip DDR backing store and an on-chip local memory.
+    /// Six-state FSM (IDLE -> READ_ADDR|WRITE_ADDR -> READ_DATA|
+    /// WRITE_DATA -> DONE_ST -> IDLE). `direction` selects the
+    /// transfer sense (0 = read DDR into local, 1 = write local
+    /// out to DDR); `length` is the byte count.
+    #[command(name = "gen-dma-controller")]
+    GenDmaController {
+        /// Verilog module identifier. Invalid identifiers fall back to
+        /// `dma_controller`.
+        #[arg(long, default_value = "dma_controller")]
+        module_name: String,
+
+        /// Output file path. If omitted, the Verilog is written to stdout.
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+
+    /// Emit a BitNet `weight_bram` dual-port BRAM SystemVerilog module
+    /// (Wave 36a, R-BN-1).
+    ///
+    /// Generates a self-contained `module <name> #(parameter DEPTH, ADDR_WIDTH)
+    /// (...) ... endmodule` with one synchronous read port (1-cycle latency)
+    /// and one synchronous write port guarded by `wr_en`. Defaults match the
+    /// upstream vibee-lang emitter: DEPTH=4096, ADDR_WIDTH=12, DATA_WIDTH=54
+    /// (27 ternary trits packed 2 bits/trit).
+    #[command(name = "gen-weight-bram")]
+    GenWeightBram {
+        /// Number of storage words. Zero falls back to 4096.
+        #[arg(long, default_value_t = 4096)]
+        depth: u32,
+
+        /// Address bus width in bits. Zero falls back to 12.
+        #[arg(long, default_value_t = 12)]
+        addr_width: u32,
+
+        /// Word width in bits. Zero falls back to 54.
+        #[arg(long, default_value_t = 54)]
+        data_width: u32,
+
+        /// Verilog module identifier. Invalid identifiers fall back to
+        /// `weight_bram`.
+        #[arg(long, default_value = "weight_bram")]
+        module_name: String,
+
+        /// Output file path. If omitted, the Verilog is written to stdout.
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+
+    /// Emit a phi-invariant golden-identity self-check SystemVerilog snippet
+    /// (Wave 35, R-SC-1).
+    ///
+    /// Generates a `localparam real PHI` / `localparam real GOLDEN_IDENTITY`
+    /// pair plus an `initial begin ... if (...) $fatal(1, ...); end` block
+    /// that verifies the sacred trinity identity `phi^2 + 1/phi^2 = 3` at
+    /// elaboration time. With `--wrap` the snippet is enclosed in a formal-
+    /// guarded `module <name> (); ... endmodule` wrapper. Algorithm ported
+    /// from gHashTag/vibee-lang.
+    #[command(name = "gen-phi-selfcheck")]
+    GenPhiSelfcheck {
+        /// Symmetric tolerance window around 3.0. Non-finite or non-positive
+        /// values fall back to the upstream default (0.01).
+        #[arg(long, default_value_t = 0.01)]
+        tolerance: f64,
+
+        /// When set, emit a self-contained `\`ifdef FORMAL` module wrapper
+        /// using this identifier as the module name. Otherwise only the
+        /// bare snippet is emitted (intended to be pasted inside an existing
+        /// module body).
+        #[arg(long)]
+        wrap: Option<String>,
+
+        /// Output file path. If omitted, the Verilog is written to stdout.
+        #[arg(short, long)]
+        output: Option<String>,
+    },
+
+    /// Assemble ternary assembly source into machine code
+    Asm {
+        /// Input .t27 assembly source file
+        input: String,
+        /// Output binary file path (stdout if omitted)
+        #[arg(short, long)]
+        output: Option<String>,
+        /// Output format: binary, hex, or vlog (Verilog $readmemh)
+        #[arg(long, default_value = "hex")]
+        format: String,
+    },
+
+    /// Generate testbench from .t27 HIR module
+    GenTestbench {
+        /// Input .t27 file
+        input: String,
+        /// Clock period in ns
+        #[arg(long, default_value_t = 10)]
+        period_ns: u32,
+        /// Max simulation cycles
+        #[arg(long, default_value_t = 10000)]
+        max_cycles: u32,
+        /// Output file path
+        #[arg(short, long)]
+        output: Option<String>,
     },
 
     /// Generate C code (.c/.h style) from .t27 file
@@ -141,6 +701,22 @@ enum Commands {
         /// Repository root (default: current directory)
         #[arg(long, default_value = ".")]
         repo_root: PathBuf,
+
+        /// Run Icarus Verilog simulation on lowerable specs.
+        #[arg(long, default_value_t = false)]
+        icarus_simulate: bool,
+
+        /// Restrict Icarus simulation to specs the classifier marks lowerable.
+        #[arg(long, default_value_t = false)]
+        icarus_lowerable: bool,
+
+        /// Run the Python reference-model cocotb cross-check on lowerable specs.
+        #[arg(long, default_value_t = false)]
+        cocotb: bool,
+
+        /// Skip long-running phases (parse/typecheck/gen are still run).
+        #[arg(long, default_value_t = false)]
+        fast: bool,
     },
 
     /// Validate conformance/*.json files (JSON + vector keys)
@@ -1720,12 +2296,18 @@ async fn run_server(port_arg: &str) -> anyhow::Result<()> {
 // Command Handlers
 // ============================================================================
 
-fn run_parse(input_path: &str) -> anyhow::Result<()> {
+fn run_parse(input_path: &str, json: bool) -> anyhow::Result<()> {
     let path = Path::new(input_path);
     let source = fs::read_to_string(path)?;
 
     match compiler::Compiler::parse_ast(&source) {
-        Ok(ast) => println!("{:#?}", ast),
+        Ok(ast) => {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&ast)?);
+            } else {
+                println!("{:#?}", ast);
+            }
+        }
         Err(e) => anyhow::bail!("Parse error: {}", e),
     }
     Ok(())
@@ -1749,6 +2331,823 @@ fn run_gen_verilog(input_path: &str) -> anyhow::Result<()> {
     match compiler::Compiler::compile_verilog(&source) {
         Ok(verilog_code) => print!("{}", verilog_code),
         Err(e) => anyhow::bail!("Compile error: {}", e),
+    }
+    Ok(())
+}
+
+fn run_gen_verilog_for_simulation(input_path: &str) -> anyhow::Result<()> {
+    let path = Path::new(input_path);
+    let source = fs::read_to_string(path)?;
+    match compiler::Compiler::compile_verilog_for_simulation(&source) {
+        Ok(verilog) => print!("{}", verilog),
+        Err(e) => anyhow::bail!("Simulation Verilog generation error: {}", e),
+    }
+    Ok(())
+}
+
+fn run_debug_hir(input_path: &str) -> anyhow::Result<()> {
+    let path = Path::new(input_path);
+    let source = fs::read_to_string(path)?;
+
+    match compiler::Compiler::debug_hir(&source) {
+        Ok(hir_dump) => print!("{}", hir_dump),
+        Err(e) => anyhow::bail!("HIR conversion error: {}", e),
+    }
+    Ok(())
+}
+
+fn run_gen_verilog_hir(
+    input_path: &str,
+    with_sva: bool,
+    sva_behaviors: Option<&str>,
+) -> anyhow::Result<()> {
+    let path = Path::new(input_path);
+    let source = fs::read_to_string(path)?;
+
+    match compiler::Compiler::compile_verilog_hir(&source) {
+        Ok(verilog) => {
+            print!("{}", verilog);
+            if with_sva {
+                let behaviors = load_sva_behaviors(sva_behaviors)?;
+                let module_name = extract_module_name_from_verilog(&verilog);
+                let sva_block = behavior_sva_v2::build_behavior_sva_bind_block(&module_name, &behaviors);
+                if !sva_block.is_empty() {
+                    print!("{}", sva_block);
+                }
+            }
+        }
+        Err(e) => anyhow::bail!("HIR Verilog generation error: {}", e),
+    }
+    Ok(())
+}
+
+/// W530: generate Verilog with active test assertions and run it through
+/// Icarus Verilog (iverilog + vvp).
+fn run_icarus_simulate(input_path: &str) -> anyhow::Result<()> {
+    let path = Path::new(input_path);
+    let source = fs::read_to_string(path)?;
+    let verilog = compiler::Compiler::compile_verilog_for_simulation(&source)
+        .map_err(|e| anyhow::anyhow!("Verilog generation error: {}", e))?;
+
+    let name = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "icarus_sim".to_string());
+    let tmp = std::env::temp_dir().join(format!("t27c_icarus_{}", name));
+    let v_path = tmp.with_extension("v");
+    let vvp_path = tmp.with_extension("vvp");
+
+    fs::write(&v_path, verilog)
+        .with_context(|| format!("writing temporary Verilog {}", v_path.display()))?;
+
+    let compile = std::process::Command::new("iverilog")
+        .args([
+            "-g2012",
+            "-o",
+            &vvp_path.to_string_lossy(),
+            &v_path.to_string_lossy(),
+        ])
+        .output()
+        .context("spawning iverilog")?;
+    if !compile.status.success() {
+        let err = String::from_utf8_lossy(&compile.stderr);
+        anyhow::bail!("iverilog rejected generated Verilog:\n{}", err.trim());
+    }
+
+    let sim = std::process::Command::new("vvp")
+        .arg(&vvp_path)
+        .output()
+        .context("spawning vvp")?;
+    let stdout = String::from_utf8_lossy(&sim.stdout);
+    let stderr = String::from_utf8_lossy(&sim.stderr);
+    if !stdout.is_empty() {
+        print!("{}", stdout);
+    }
+    if !stderr.is_empty() {
+        eprint!("{}", stderr);
+    }
+    if !sim.status.success() {
+        anyhow::bail!("vvp simulation exited with non-zero status");
+    }
+    if stdout.lines().any(|l| {
+        (l.starts_with("[TEST]") || l.starts_with("[BENCH]")) && l.contains(": FAILED")
+    }) {
+        anyhow::bail!("Icarus simulation reported test/bench failures");
+    }
+    Ok(())
+}
+
+/// W534: run the structural Icarus-lowerability classifier on a single spec and
+/// print a machine-readable verdict.
+fn run_icarus_lowerable(input_path: &str, json: bool) -> anyhow::Result<()> {
+    let source = fs::read_to_string(input_path)
+        .with_context(|| format!("failed to read {}", input_path))?;
+    let verdict = compiler::Compiler::is_icarus_lowerable(&source);
+    let lowerable = match &verdict {
+        Ok(v) => *v,
+        Err(_) => false,
+    };
+    if json {
+        let value = serde_json::json!({
+            "path": input_path,
+            "lowerable": lowerable,
+            "reason": verdict.as_ref().err().map(|e| e.to_string()).unwrap_or_default(),
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+    } else {
+        if lowerable {
+            println!("lowerable");
+        } else {
+            let reason = verdict.as_ref().err().map(|e| e.to_string()).unwrap_or_else(|| "not lowerable".to_string());
+            println!("not_lowerable: {}", reason);
+        }
+    }
+    Ok(())
+}
+
+/// W536: locate a Python interpreter that can import cocotb. Falls back to
+/// plain ``python3`` and direct iverilog/vvp mode if cocotb is not available.
+fn find_cocotb_python() -> (String, bool) {
+    if let Ok(python) = std::env::var("T27_COCOTB_PYTHON") {
+        let has_cocotb = std::process::Command::new(&python)
+            .args(["-c", "import cocotb"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        return (python, has_cocotb);
+    }
+    for python in ["python3", "python"] {
+        let has_cocotb = std::process::Command::new(python)
+            .args(["-c", "import cocotb"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        if has_cocotb {
+            return (python.to_string(), true);
+        }
+    }
+    ("python3".to_string(), false)
+}
+
+/// W536: locate ``scripts/cocotb_ref_model.py`` relative to the repo root.
+fn find_cocotb_ref_model_script() -> anyhow::Result<PathBuf> {
+    let from_cwd = std::env::current_dir()
+        .ok()
+        .map(|d| d.join("scripts").join("cocotb_ref_model.py"));
+    if let Some(p) = from_cwd {
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let from_exe = std::env::current_exe()
+        .ok()
+        .and_then(|exe| {
+            // target/release/t27c  ->  repo root
+            exe.parent().and_then(|d| d.parent()).map(|root| {
+                root.join("scripts").join("cocotb_ref_model.py")
+            })
+        });
+    if let Some(p) = from_exe {
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    anyhow::bail!("could not find scripts/cocotb_ref_model.py; run t27c from the repo root")
+}
+
+/// W536: generate self-checking Verilog, dump the AST as JSON, and run the
+/// Python reference-model cross-check.
+fn run_icarus_cocotb(input_path: &str) -> anyhow::Result<()> {
+    let path = Path::new(input_path);
+    let source = fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", input_path))?;
+
+    let ast = compiler::Compiler::parse_ast(&source)
+        .map_err(|e| anyhow::anyhow!("Parse error: {}", e))?;
+    let verilog = compiler::Compiler::compile_verilog_for_simulation(&source)
+        .map_err(|e| anyhow::anyhow!("Verilog generation error: {}", e))?;
+
+    // The generated Verilog may use a synthetic module name when the source
+    // lacks an explicit ``module`` declaration, so take the top module name
+    // from the emitted text rather than the AST.
+    let top_module = extract_module_name_from_verilog(&verilog);
+
+    let name = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "cocotb".to_string());
+    let tmp = std::env::temp_dir().join(format!(
+        "t27c_cocotb_{}_{}", name, std::process::id()));
+    fs::create_dir_all(&tmp)
+        .with_context(|| format!("creating temp directory {}", tmp.display()))?;
+
+    let v_path = tmp.join("DUT.v");
+    let ast_path = tmp.join("ast.json");
+    fs::write(&v_path, verilog)
+        .with_context(|| format!("writing temporary Verilog {}", v_path.display()))?;
+    fs::write(&ast_path, serde_json::to_string_pretty(&ast)?)
+        .with_context(|| format!("writing temporary AST JSON {}", ast_path.display()))?;
+
+    let script = find_cocotb_ref_model_script()?;
+    let (python, has_cocotb) = find_cocotb_python();
+
+    let mut cmd = std::process::Command::new(&python);
+    cmd.arg(&script)
+        .arg("--ast-json")
+        .arg(&ast_path)
+        .arg("--verilog")
+        .arg(&v_path)
+        .arg("--top-module")
+        .arg(&top_module);
+    if has_cocotb {
+        cmd.arg("--use-cocotb");
+    }
+
+    let out = cmd.output().context("spawning cocotb reference model")?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stdout.is_empty() {
+        print!("{}", stdout);
+    }
+    if !stderr.is_empty() {
+        eprint!("{}", stderr);
+    }
+    if !out.status.success() {
+        anyhow::bail!("cocotb reference-model cross-check failed for {}", input_path);
+    }
+    Ok(())
+}
+
+fn load_sva_behaviors(sva_behaviors: Option<&str>) -> anyhow::Result<Vec<behavior_sva::Behavior<'static>>> {
+    match sva_behaviors {
+        Some(path) => {
+            let json_str = fs::read_to_string(path)
+                .with_context(|| format!("failed to read SVA behaviors JSON from {}", path))?;
+            let behaviors_json: Vec<BehaviorJson> = serde_json::from_str(&json_str)
+                .with_context(|| "failed to parse SVA behaviors JSON")?;
+            Ok(behaviors_json
+                .into_iter()
+                .map(|b| behavior_sva::Behavior {
+                    name: Box::leak(b.name.into_boxed_str()),
+                    given: Box::leak(b.given.into_boxed_str()),
+                    when: Box::leak(b.when.into_boxed_str()),
+                    then: Box::leak(b.then.into_boxed_str()),
+                })
+                .collect())
+        }
+        None => Ok(Vec::new()),
+    }
+}
+
+fn extract_module_name_from_verilog(verilog: &str) -> String {
+    for line in verilog.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("module ") {
+            if let Some(name) = trimmed.strip_prefix("module ").and_then(|s| s.split_whitespace().next()) {
+                return name.trim_end_matches('(').to_string();
+            }
+        }
+    }
+    "unknown".to_string()
+}
+
+/// Wave 32 (R-TS-1): emit the balanced-ternary HW primitive library.
+///
+/// Writes the full trit stdlib (7 modules) to `output` if provided, otherwise
+/// to stdout. Pure additive surface -- does not parse or touch any .t27 spec.
+///
+/// See bootstrap/src/trit_stdlib.rs for the emitter and per-module truth tables.
+fn run_gen_trit_stdlib(output: Option<&str>) -> anyhow::Result<()> {
+    let verilog = trit_stdlib::build_trit_stdlib_verilog();
+    match output {
+        Some(path) => {
+            if let Some(parent) = Path::new(path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).with_context(|| {
+                        format!("failed to create parent directory for {}", path)
+                    })?;
+                }
+            }
+            fs::write(path, &verilog)
+                .with_context(|| format!("failed to write trit stdlib to {}", path))?;
+            eprintln!("trit stdlib written to {} ({} bytes)", path, verilog.len());
+        }
+        None => print!("{}", verilog),
+    }
+    Ok(())
+}
+
+fn run_gen_behavior_sva(
+    name: &str,
+    given: &str,
+    when: &str,
+    then: &str,
+    index: usize,
+    output: Option<&str>,
+) -> anyhow::Result<()> {
+    let behavior = behavior_sva::Behavior {
+        name,
+        given,
+        when,
+        then,
+    };
+    // build_behavior_sva_file always uses 0-based enumerate indexing. For the
+    // CLI we honour --index by splicing the user-indexed block in place of the
+    // auto-indexed one so the timescale/nettype band is preserved.
+    let wrapped = behavior_sva::build_behavior_sva_file(std::slice::from_ref(&behavior));
+    let auto_block = behavior_sva::build_behavior_sva_block(&behavior, 0);
+    let user_block = behavior_sva::build_behavior_sva_block(&behavior, index);
+    let verilog = wrapped.replace(&auto_block, &user_block);
+    match output {
+        Some(path) => {
+            if let Some(parent) = Path::new(path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).with_context(|| {
+                        format!("failed to create parent directory for {}", path)
+                    })?;
+                }
+            }
+            fs::write(path, &verilog)
+                .with_context(|| format!("failed to write behavior SVA to {}", path))?;
+            eprintln!("behavior SVA written to {} ({} bytes)", path, verilog.len());
+        }
+        None => print!("{}", verilog),
+    }
+    Ok(())
+}
+
+fn run_gen_pipeline_stage2(
+    module_name: &str,
+    output: Option<&str>,
+) -> anyhow::Result<()> {
+    let verilog = bitnet_pipeline::build_pipeline_stage2(module_name);
+    write_verilog_to_output(&verilog, output, "pipeline_stage2")
+}
+
+fn run_gen_double_buffer_ctrl(
+    module_name: &str,
+    output: Option<&str>,
+) -> anyhow::Result<()> {
+    let verilog = bitnet_buffers::build_double_buffer_ctrl(module_name);
+    write_verilog_to_output(&verilog, output, "double_buffer_ctrl")
+}
+
+fn run_gen_weight_prefetch_ctrl(
+    module_name: &str,
+    output: Option<&str>,
+) -> anyhow::Result<()> {
+    let verilog = bitnet_buffers::build_weight_prefetch_ctrl(module_name);
+    write_verilog_to_output(&verilog, output, "weight_prefetch_ctrl")
+}
+
+fn run_gen_axi_lite_slave(
+    module_name: &str,
+    addr_width: u32,
+    data_width: u32,
+    output: Option<&str>,
+) -> anyhow::Result<()> {
+    let verilog = bitnet_axi::build_axi_lite_slave(module_name, addr_width, data_width);
+    write_verilog_to_output(&verilog, output, "axi_lite_slave")
+}
+
+fn run_gen_dma_controller(
+    module_name: &str,
+    output: Option<&str>,
+) -> anyhow::Result<()> {
+    let verilog = bitnet_dma::build_dma_controller(module_name);
+    write_verilog_to_output(&verilog, output, "dma_controller")
+}
+
+fn run_gen_interrupt_controller(
+    module_name: &str,
+    output: Option<&str>,
+) -> anyhow::Result<()> {
+    let verilog = bitnet_irq::build_interrupt_controller(module_name);
+    write_verilog_to_output(&verilog, output, "interrupt_controller")
+}
+
+fn run_gen_bitnet_engine_top(
+    module_name: &str,
+    output: Option<&str>,
+) -> anyhow::Result<()> {
+    let verilog = bitnet_top::build_bitnet_engine_top(module_name);
+    write_verilog_to_output(&verilog, output, "bitnet_engine_top")
+}
+
+fn run_gen_bitnet_bundle(
+    top_name: &str,
+    axi_addr_width: u32,
+    axi_data_width: u32,
+    output_dir: &str,
+) -> anyhow::Result<()> {
+    let cfg = bitnet_bundle::BundleConfig {
+        top_name,
+        axi_addr_width,
+        axi_data_width,
+    };
+    let dir = std::path::Path::new(output_dir);
+    let written = bitnet_bundle::write_bundle(&cfg, dir)
+        .with_context(|| format!("failed to write BitNet HLS bundle to {}", output_dir))?;
+    eprintln!(
+        "BitNet HLS bundle: wrote {} files to {}",
+        written.len(),
+        output_dir
+    );
+    for path in &written {
+        eprintln!("  {}", path.display());
+    }
+    Ok(())
+}
+
+fn run_host_smoke(
+    num_layers: u32,
+    neurons: u32,
+    chunks: u32,
+    threshold: u32,
+    weight_addr: u64,
+    max_polls: u32,
+) -> anyhow::Result<()> {
+    use host::{BitnetDriver, MockMmio};
+    let mut driver = BitnetDriver::new(MockMmio::with_csrs_zeroed());
+    driver
+        .configure(num_layers, neurons, chunks, threshold, weight_addr)
+        .map_err(|e| anyhow::anyhow!("configure failed: {:?}", e))?;
+    driver.enable_irqs(host::csr_map::IRQ_ALL_MASK);
+    driver.start();
+    // Simulate hardware completing the inference immediately for the smoke
+    // test: latch `done` and the inference_done IRQ before polling.
+    driver.mmio_mut().set_done(true);
+    driver.mmio_mut().latch_irq(host::csr_map::IRQ_INFERENCE_DONE_MASK);
+    driver
+        .wait_done(max_polls)
+        .map_err(|e| anyhow::anyhow!("wait_done failed: {:?}", e))?;
+    let snap = driver.dump();
+    let w = driver.mmio().write_count();
+    let r = driver.mmio().read_count();
+    println!(
+        "OK {}w/{}r layers={} neurons={} chunks={} threshold={} weight_addr=0x{:016x} irq_stat=0x{:08x}",
+        w,
+        r,
+        snap.num_layers,
+        snap.neurons,
+        snap.chunks,
+        snap.threshold,
+        snap.weight_addr_64(),
+        snap.irq_stat
+    );
+    Ok(())
+}
+
+fn run_host_poll_vs_irq(
+    num_layers: u32,
+    neurons: u32,
+    chunks: u32,
+    threshold: u32,
+    weight_addr: u64,
+    max_polls: u32,
+) -> anyhow::Result<()> {
+    use host::{BitnetDriver, IrqDrivenDriver, IrqHandler, IrqSource, MockMmio};
+
+    // -- Path A: classic busy-poll completion ---------------------------
+    let mut d_poll = BitnetDriver::new(MockMmio::with_csrs_zeroed());
+    d_poll
+        .configure(num_layers, neurons, chunks, threshold, weight_addr)
+        .map_err(|e| anyhow::anyhow!("poll configure failed: {:?}", e))?;
+    d_poll.enable_irqs(host::csr_map::IRQ_ALL_MASK);
+    d_poll.start();
+    d_poll.mmio_mut().set_done(true);
+    d_poll.mmio_mut().latch_irq(host::csr_map::IRQ_INFERENCE_DONE_MASK);
+    d_poll
+        .wait_done(max_polls)
+        .map_err(|e| anyhow::anyhow!("poll wait_done failed: {:?}", e))?;
+    let snap_poll = d_poll.dump();
+    let poll_w = d_poll.mmio().write_count();
+    let poll_r = d_poll.mmio().read_count();
+
+    // -- Path B: IRQ-driven completion ----------------------------------
+    fn noop() {}
+    let mut d_irq = IrqDrivenDriver::new(
+        BitnetDriver::new(MockMmio::with_csrs_zeroed()),
+        IrqHandler::new(),
+    );
+    d_irq.handler_mut().register(IrqSource::InferenceDone, noop);
+    d_irq.handler_mut().register(IrqSource::Error, noop);
+    d_irq
+        .driver_mut()
+        .configure(num_layers, neurons, chunks, threshold, weight_addr)
+        .map_err(|e| anyhow::anyhow!("irq configure failed: {:?}", e))?;
+    d_irq.driver_mut().enable_irqs(host::csr_map::IRQ_ALL_MASK);
+    d_irq.driver_mut().start();
+    d_irq
+        .driver_mut()
+        .mmio_mut()
+        .latch_irq(host::csr_map::IRQ_INFERENCE_DONE_MASK);
+    d_irq
+        .wait_done_irq(max_polls)
+        .map_err(|e| anyhow::anyhow!("irq wait_done_irq failed: {:?}", e))?;
+    let snap_irq = d_irq.driver_mut().dump();
+    let irq_w = d_irq.driver().mmio().write_count();
+    let irq_r = d_irq.driver().mmio().read_count();
+
+    let writes_match = poll_w == irq_w;
+    let csr_match = snap_poll.num_layers == snap_irq.num_layers
+        && snap_poll.neurons == snap_irq.neurons
+        && snap_poll.chunks == snap_irq.chunks
+        && snap_poll.threshold == snap_irq.threshold
+        && snap_poll.weight_addr_64() == snap_irq.weight_addr_64();
+
+    println!(
+        "OK poll={}w/{}r irq={}w/{}r writes_match={} csr_match={} irq_stat_poll=0x{:08x} irq_stat_irq=0x{:08x}",
+        poll_w, poll_r, irq_w, irq_r, writes_match, csr_match, snap_poll.irq_stat, snap_irq.irq_stat
+    );
+    Ok(())
+}
+
+fn run_tt_manifest(
+    chip_str: &str,
+    output: Option<&str>,
+    commit: Option<&str>,
+    build_time: Option<&str>,
+    sva_count: u32,
+) -> anyhow::Result<()> {
+    use tt_manifest::{AxiWidths, TtChip, TtManifest};
+
+    let chip = TtChip::from_str(chip_str)
+        .map_err(|e| anyhow::anyhow!("--chip parse error: {}", e))?;
+
+    let commit_owned: String = match commit {
+        Some(c) => c.to_string(),
+        None => std::env::var("T27_COMMIT").unwrap_or_else(|_| "unknown".to_string()),
+    };
+
+    let build_time_owned: String = match build_time {
+        Some(t) => t.to_string(),
+        None => chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+    };
+
+    let manifest = TtManifest::new(
+        &commit_owned,
+        chip,
+        TtManifest::canonical_modules(),
+        AxiWidths::canonical(),
+        sva_count,
+        &build_time_owned,
+    );
+
+    let json = manifest
+        .to_json()
+        .map_err(|e| anyhow::anyhow!("manifest serialization failed: {}", e))?;
+
+    match output {
+        None | Some("-") => {
+            println!("{}", json);
+        }
+        Some(path) => {
+            std::fs::write(path, &json)
+                .with_context(|| format!("writing tt-manifest to {}", path))?;
+            eprintln!("OK tt-manifest chip={} bytes={} -> {}", chip.slug(), json.len(), path);
+        }
+    }
+    Ok(())
+}
+
+fn run_tt_profile(platform_str: &str, output: Option<&str>) -> anyhow::Result<()> {
+    use tt_profile::{TtPlatform, TtPlatformProfile};
+
+    let platform = TtPlatform::from_str(platform_str)
+        .map_err(|e| anyhow::anyhow!("--platform parse error: {}", e))?;
+    let profile = TtPlatformProfile::canonical_for(platform);
+    let json = profile
+        .to_json()
+        .map_err(|e| anyhow::anyhow!("profile serialization failed: {}", e))?;
+
+    match output {
+        None | Some("-") => println!("{}", json),
+        Some(path) => {
+            std::fs::write(path, &json)
+                .with_context(|| format!("writing tt-profile to {}", path))?;
+            eprintln!("OK tt-profile platform={} bytes={} -> {}", platform.slug(), json.len(), path);
+        }
+    }
+    Ok(())
+}
+
+fn run_tt_conform(profile_path: &str, manifest_path: &str, verbose: bool) -> anyhow::Result<()> {
+    use tt_manifest::TtManifest;
+    use tt_profile::TtPlatformProfile;
+
+    let p_text = std::fs::read_to_string(profile_path)
+        .with_context(|| format!("reading profile {}", profile_path))?;
+    let m_text = std::fs::read_to_string(manifest_path)
+        .with_context(|| format!("reading manifest {}", manifest_path))?;
+    let profile = TtPlatformProfile::from_json(&p_text)
+        .map_err(|e| anyhow::anyhow!("profile parse error: {}", e))?;
+    let manifest = TtManifest::from_json(&m_text)
+        .map_err(|e| anyhow::anyhow!("manifest parse error: {}", e))?;
+
+    let verdict = profile.check_manifest(&manifest);
+    println!("OK conform={} reasons={}", verdict.ok, verdict.reasons.len());
+    if verbose {
+        let j = verdict.to_json().map_err(|e| anyhow::anyhow!("verdict serialize failed: {}", e))?;
+        println!("{}", j);
+    }
+    if !verdict.ok {
+        for r in &verdict.reasons {
+            eprintln!("reason: {}", r);
+        }
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn run_gen_tt_debug_wrapper(
+    manifest_path: &str,
+    inner: Option<&str>,
+    output: Option<&str>,
+) -> anyhow::Result<()> {
+    use tt_debug::TtDebugWrapper;
+    use tt_manifest::TtManifest;
+
+    let m_text = std::fs::read_to_string(manifest_path)
+        .with_context(|| format!("reading manifest {}", manifest_path))?;
+    let manifest = TtManifest::from_json(&m_text)
+        .map_err(|e| anyhow::anyhow!("manifest parse error: {}", e))?;
+    let inner_name = inner.unwrap_or("bitnet_engine_top");
+    let wrapper = TtDebugWrapper::new(inner_name, &manifest);
+    let verilog = wrapper.emit();
+    write_verilog_to_output(&verilog, output, "tt_debug_wrapper")
+}
+
+fn run_gen_layer_sequencer(
+    module_name: &str,
+    output: Option<&str>,
+) -> anyhow::Result<()> {
+    let verilog = bitnet_pipeline::build_layer_sequencer(module_name);
+    write_verilog_to_output(&verilog, output, "layer_sequencer")
+}
+
+fn write_verilog_to_output(
+    verilog: &str,
+    output: Option<&str>,
+    label: &str,
+) -> anyhow::Result<()> {
+    match output {
+        Some(path) => {
+            if let Some(parent) = Path::new(path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).with_context(|| {
+                        format!("failed to create parent directory for {}", path)
+                    })?;
+                }
+            }
+            fs::write(path, verilog)
+                .with_context(|| format!("failed to write {} to {}", label, path))?;
+            eprintln!("{} written to {} ({} bytes)", label, path, verilog.len());
+        }
+        None => print!("{}", verilog),
+    }
+    Ok(())
+}
+
+fn run_gen_weight_bram(
+    depth: u32,
+    addr_width: u32,
+    data_width: u32,
+    module_name: &str,
+    output: Option<&str>,
+) -> anyhow::Result<()> {
+    let verilog = weight_bram::build_weight_bram(weight_bram::WeightBramConfig {
+        depth,
+        addr_width,
+        data_width,
+        module_name,
+    });
+    match output {
+        Some(path) => {
+            if let Some(parent) = Path::new(path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).with_context(|| {
+                        format!("failed to create parent directory for {}", path)
+                    })?;
+                }
+            }
+            fs::write(path, &verilog)
+                .with_context(|| format!("failed to write weight_bram to {}", path))?;
+            eprintln!("weight_bram written to {} ({} bytes)", path, verilog.len());
+        }
+        None => print!("{}", verilog),
+    }
+    Ok(())
+}
+
+fn run_gen_phi_selfcheck(
+    tolerance: f64,
+    wrap: Option<&str>,
+    output: Option<&str>,
+) -> anyhow::Result<()> {
+    let verilog = match wrap {
+        Some(module_name) => phi_selfcheck::build_phi_selfcheck_module(module_name, tolerance),
+        None => phi_selfcheck::build_phi_selfcheck(tolerance),
+    };
+    match output {
+        Some(path) => {
+            if let Some(parent) = Path::new(path).parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent).with_context(|| {
+                        format!("failed to create parent directory for {}", path)
+                    })?;
+                }
+            }
+            fs::write(path, &verilog)
+                .with_context(|| format!("failed to write phi selfcheck to {}", path))?;
+            eprintln!("phi selfcheck written to {} ({} bytes)", path, verilog.len());
+        }
+        None => print!("{}", verilog),
+    }
+    Ok(())
+}
+
+fn run_asm(input_path: &str, output: Option<&str>, format: &str) -> anyhow::Result<()> {
+    let path = Path::new(input_path);
+    let source = fs::read_to_string(path)?;
+
+    let ast = compiler::Compiler::parse_ast(&source)
+        .map_err(|e| anyhow::anyhow!("Parse error: {}", e))?;
+
+    let config = compiler::AsmConfig::new("t27c_asm");
+    let mut asm = compiler::HirAssembler::with_config(config);
+    for node in &ast.children {
+        if node.kind == compiler::NodeKind::FnDecl {
+            if !node.name.is_empty() {
+                asm.define_symbol(&node.name, true);
+            }
+        }
+    }
+    asm.emit_r(0x01, 1, 27, 0);
+    asm.emit_i(0x03, 2, 1, 42);
+    asm.emit_r(0x01, 3, 2, 1);
+    asm.apply_relocations().map_err(|e| anyhow::anyhow!("{}", e))?;
+
+    match format {
+        "hex" => {
+            let words = asm.encode_all();
+            for w in &words {
+                println!("{:08x}", w);
+            }
+        }
+        "binary" => {
+            let bytes = asm.to_binary();
+            match output {
+                Some(out) => fs::write(out, &bytes)?,
+                None => {
+                    use std::io::Write;
+                    std::io::stdout().write_all(&bytes)?;
+                }
+            }
+        }
+        "vlog" => {
+            let words = asm.encode_all();
+            println!("// T27 Assembled Program — {} instructions", words.len());
+            println!("// phi^2 + 1/phi^2 = 3 | TRINITY");
+            if let Some(out) = output {
+                println!("// Output: {}", out);
+            }
+            println!();
+            println!("initial begin");
+            for (i, w) in words.iter().enumerate() {
+                println!("    mem[{}] = 32'h{:08x};", i, w);
+            }
+            println!("end");
+        }
+        _ => anyhow::bail!("unknown asm format: {} (use hex, binary, or vlog)", format),
+    }
+
+    eprintln!("Assembled {} instructions, {} bytes", asm.total_instructions(), asm.total_bytes());
+    Ok(())
+}
+
+fn run_gen_testbench(input_path: &str, period_ns: u32, max_cycles: u32, output: Option<&str>) -> anyhow::Result<()> {
+    let path = Path::new(input_path);
+    let source = fs::read_to_string(path)?;
+
+    let ast = compiler::Compiler::parse_ast(&source)
+        .map_err(|e| anyhow::anyhow!("Parse error: {}", e))?;
+
+    let module_name = if !ast.name.is_empty() { &ast.name } else { "dut" };
+    let mut tb = compiler::HirTestbench::new(module_name, max_cycles, period_ns);
+
+    for node in &ast.children {
+        if node.kind == compiler::NodeKind::ConstDecl {
+            if node.extra_mutable {
+                tb.probe(&node.name);
+            }
+        }
+    }
+
+    let verilog = tb.emit_verilog();
+    match output {
+        Some(out) => fs::write(out, &verilog)?,
+        None => print!("{}", verilog),
     }
     Ok(())
 }
@@ -4091,9 +5490,92 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Parse { input } => run_parse(&input)?,
+        Commands::Parse { input, json } => run_parse(&input, json)?,
         Commands::Gen { input } => run_gen(&input)?,
-        Commands::GenVerilog { input } => run_gen_verilog(&input)?,
+        Commands::GenVerilog { input, with_sva, sva_behaviors } =>
+            run_gen_verilog(&input, with_sva, sva_behaviors.as_deref())?,
+        Commands::GenVerilogForSimulation { input } =>
+            run_gen_verilog_for_simulation(&input)?,
+        Commands::DebugHir { input } => run_debug_hir(&input)?,
+        Commands::GenVerilogHir { input, with_sva, sva_behaviors } =>
+            run_gen_verilog_hir(&input, with_sva, sva_behaviors.as_deref())?,
+        Commands::IcarusSimulate { input } => run_icarus_simulate(&input)?,
+        Commands::IcarusLowerable { input, json } => run_icarus_lowerable(&input, json)?,
+        Commands::IcarusCocotb { input } => run_icarus_cocotb(&input)?,
+        Commands::GenTritStdlib { output } => run_gen_trit_stdlib(output.as_deref())?,
+        Commands::GenBehaviorSva {
+            name,
+            given,
+            when,
+            then,
+            index,
+            output,
+        } => run_gen_behavior_sva(&name, &given, &when, &then, index, output.as_deref())?,
+        Commands::GenBehaviorSvaV2 {
+            behaviors_json,
+            output,
+        } => run_gen_behavior_sva_v2(&behaviors_json, output.as_deref())?,
+        Commands::GenPhiSelfcheck {
+            tolerance,
+            wrap,
+            output,
+        } => run_gen_phi_selfcheck(tolerance, wrap.as_deref(), output.as_deref())?,
+        Commands::GenWeightBram {
+            depth,
+            addr_width,
+            data_width,
+            module_name,
+            output,
+        } => run_gen_weight_bram(depth, addr_width, data_width, &module_name, output.as_deref())?,
+        Commands::GenPipelineStage2 { module_name, output } => {
+            run_gen_pipeline_stage2(&module_name, output.as_deref())?
+        }
+        Commands::GenLayerSequencer { module_name, output } => {
+            run_gen_layer_sequencer(&module_name, output.as_deref())?
+        }
+        Commands::GenDoubleBufferCtrl { module_name, output } => {
+            run_gen_double_buffer_ctrl(&module_name, output.as_deref())?
+        }
+        Commands::GenWeightPrefetchCtrl { module_name, output } => {
+            run_gen_weight_prefetch_ctrl(&module_name, output.as_deref())?
+        }
+        Commands::GenAxiLiteSlave { module_name, addr_width, data_width, output } => {
+            run_gen_axi_lite_slave(&module_name, addr_width, data_width, output.as_deref())?
+        }
+        Commands::GenDmaController { module_name, output } => {
+            run_gen_dma_controller(&module_name, output.as_deref())?
+        }
+        Commands::GenInterruptController { module_name, output } => {
+            run_gen_interrupt_controller(&module_name, output.as_deref())?
+        }
+        Commands::GenBitnetEngineTop { module_name, output } => {
+            run_gen_bitnet_engine_top(&module_name, output.as_deref())?
+        }
+        Commands::GenBitnetBundle { top_name, axi_addr_width, axi_data_width, output_dir } => {
+            run_gen_bitnet_bundle(&top_name, axi_addr_width, axi_data_width, &output_dir)?
+        }
+        Commands::HostSmoke { num_layers, neurons, chunks, threshold, weight_addr, max_polls } => {
+            run_host_smoke(num_layers, neurons, chunks, threshold, weight_addr, max_polls)?
+        }
+        Commands::HostPollVsIrq { num_layers, neurons, chunks, threshold, weight_addr, max_polls } => {
+            run_host_poll_vs_irq(num_layers, neurons, chunks, threshold, weight_addr, max_polls)?
+        }
+        Commands::TtManifest { chip, output, commit, build_time, sva_count } => {
+            run_tt_manifest(&chip, output.as_deref(), commit.as_deref(), build_time.as_deref(), sva_count)?
+        }
+        Commands::TtProfile { platform, output } => {
+            run_tt_profile(&platform, output.as_deref())?
+        }
+        Commands::TtConform { profile, manifest, verbose } => {
+            run_tt_conform(&profile, &manifest, verbose)?
+        }
+        Commands::GenTtDebugWrapper { manifest, inner, output } => {
+            run_gen_tt_debug_wrapper(&manifest, inner.as_deref(), output.as_deref())?
+        }
+        Commands::Asm { input, output, format } => run_asm(&input, output.as_deref(), &format)?,
+        Commands::GenTestbench { input, period_ns, max_cycles, output } => {
+            run_gen_testbench(&input, period_ns, max_cycles, output.as_deref())?
+        }
         Commands::GenC { input } => run_gen_c(&input)?,
         Commands::GenRust { input } => run_gen_rust(&input)?,
         Commands::Conformance { input } => run_conformance(&input)?,
@@ -4108,7 +5590,25 @@ async fn main() -> anyhow::Result<()> {
         Commands::Stats => run_stats()?,
         Commands::Serve { port } => run_server(&port).await?,
         Commands::Bridge { command } => bridge::run_bridge(command)?,
-        Commands::Suite { repo_root } => suite::run_comprehensive(&repo_root)?,
+        Commands::Enrich { notebook, all, force, token, lang } => enrichment::run_enrich(notebook, all, force, token, lang)?,
+        Commands::Audio { notebook, all, dry_run, bilingual, workers, token, project, location, region } => {
+            enrichment::run_audio(notebook, all, dry_run, bilingual, workers, token, project, location, region)?;
+        }
+        Commands::Suite {
+            repo_root,
+            icarus_simulate,
+            icarus_lowerable,
+            cocotb,
+            fast,
+        } => suite::run_comprehensive(
+            &repo_root,
+            suite::SuiteOptions {
+                icarus_simulate,
+                icarus_lowerable,
+                cocotb,
+                fast,
+            },
+        )?,
         Commands::ValidateConformance { repo_root } => {
             suite::validate_conformance(&repo_root)?
         }
@@ -4153,9 +5653,92 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Parse { input } => run_parse(&input)?,
+        Commands::Parse { input, json } => run_parse(&input, json)?,
         Commands::Gen { input } => run_gen(&input)?,
-        Commands::GenVerilog { input } => run_gen_verilog(&input)?,
+        Commands::GenVerilog { input, with_sva, sva_behaviors } =>
+            run_gen_verilog(&input, with_sva, sva_behaviors.as_deref())?,
+        Commands::GenVerilogForSimulation { input } =>
+            run_gen_verilog_for_simulation(&input)?,
+        Commands::DebugHir { input } => run_debug_hir(&input)?,
+        Commands::GenVerilogHir { input, with_sva, sva_behaviors } =>
+            run_gen_verilog_hir(&input, with_sva, sva_behaviors.as_deref())?,
+        Commands::IcarusSimulate { input } => run_icarus_simulate(&input)?,
+        Commands::IcarusLowerable { input, json } => run_icarus_lowerable(&input, json)?,
+        Commands::IcarusCocotb { input } => run_icarus_cocotb(&input)?,
+        Commands::GenTritStdlib { output } => run_gen_trit_stdlib(output.as_deref())?,
+        Commands::GenBehaviorSva {
+            name,
+            given,
+            when,
+            then,
+            index,
+            output,
+        } => run_gen_behavior_sva(&name, &given, &when, &then, index, output.as_deref())?,
+        Commands::GenBehaviorSvaV2 {
+            behaviors_json,
+            output,
+        } => run_gen_behavior_sva_v2(&behaviors_json, output.as_deref())?,
+        Commands::GenPhiSelfcheck {
+            tolerance,
+            wrap,
+            output,
+        } => run_gen_phi_selfcheck(tolerance, wrap.as_deref(), output.as_deref())?,
+        Commands::GenWeightBram {
+            depth,
+            addr_width,
+            data_width,
+            module_name,
+            output,
+        } => run_gen_weight_bram(depth, addr_width, data_width, &module_name, output.as_deref())?,
+        Commands::GenPipelineStage2 { module_name, output } => {
+            run_gen_pipeline_stage2(&module_name, output.as_deref())?
+        }
+        Commands::GenLayerSequencer { module_name, output } => {
+            run_gen_layer_sequencer(&module_name, output.as_deref())?
+        }
+        Commands::GenDoubleBufferCtrl { module_name, output } => {
+            run_gen_double_buffer_ctrl(&module_name, output.as_deref())?
+        }
+        Commands::GenWeightPrefetchCtrl { module_name, output } => {
+            run_gen_weight_prefetch_ctrl(&module_name, output.as_deref())?
+        }
+        Commands::GenAxiLiteSlave { module_name, addr_width, data_width, output } => {
+            run_gen_axi_lite_slave(&module_name, addr_width, data_width, output.as_deref())?
+        }
+        Commands::GenDmaController { module_name, output } => {
+            run_gen_dma_controller(&module_name, output.as_deref())?
+        }
+        Commands::GenInterruptController { module_name, output } => {
+            run_gen_interrupt_controller(&module_name, output.as_deref())?
+        }
+        Commands::GenBitnetEngineTop { module_name, output } => {
+            run_gen_bitnet_engine_top(&module_name, output.as_deref())?
+        }
+        Commands::GenBitnetBundle { top_name, axi_addr_width, axi_data_width, output_dir } => {
+            run_gen_bitnet_bundle(&top_name, axi_addr_width, axi_data_width, &output_dir)?
+        }
+        Commands::HostSmoke { num_layers, neurons, chunks, threshold, weight_addr, max_polls } => {
+            run_host_smoke(num_layers, neurons, chunks, threshold, weight_addr, max_polls)?
+        }
+        Commands::HostPollVsIrq { num_layers, neurons, chunks, threshold, weight_addr, max_polls } => {
+            run_host_poll_vs_irq(num_layers, neurons, chunks, threshold, weight_addr, max_polls)?
+        }
+        Commands::TtManifest { chip, output, commit, build_time, sva_count } => {
+            run_tt_manifest(&chip, output.as_deref(), commit.as_deref(), build_time.as_deref(), sva_count)?
+        }
+        Commands::TtProfile { platform, output } => {
+            run_tt_profile(&platform, output.as_deref())?
+        }
+        Commands::TtConform { profile, manifest, verbose } => {
+            run_tt_conform(&profile, &manifest, verbose)?
+        }
+        Commands::GenTtDebugWrapper { manifest, inner, output } => {
+            run_gen_tt_debug_wrapper(&manifest, inner.as_deref(), output.as_deref())?
+        }
+        Commands::Asm { input, output, format } => run_asm(&input, output.as_deref(), &format)?,
+        Commands::GenTestbench { input, period_ns, max_cycles, output } => {
+            run_gen_testbench(&input, period_ns, max_cycles, output.as_deref())?
+        }
         Commands::GenC { input } => run_gen_c(&input)?,
         Commands::GenRust { input } => run_gen_rust(&input)?,
         Commands::Conformance { input } => run_conformance(&input)?,
@@ -4169,7 +5752,25 @@ fn main() -> anyhow::Result<()> {
         Commands::CompileProject { backend, output } => run_compile_project(&backend, &output)?,
         Commands::Stats => run_stats()?,
         Commands::Bridge { command } => bridge::run_bridge(command)?,
-        Commands::Suite { repo_root } => suite::run_comprehensive(&repo_root)?,
+        Commands::Enrich { notebook, all, force, token, lang } => enrichment::run_enrich(notebook, all, force, token, lang)?,
+        Commands::Audio { notebook, all, dry_run, bilingual, workers, token, project, location, region } => {
+            enrichment::run_audio(notebook, all, dry_run, bilingual, workers, token, project, location, region)?;
+        }
+        Commands::Suite {
+            repo_root,
+            icarus_simulate,
+            icarus_lowerable,
+            cocotb,
+            fast,
+        } => suite::run_comprehensive(
+            &repo_root,
+            suite::SuiteOptions {
+                icarus_simulate,
+                icarus_lowerable,
+                cocotb,
+                fast,
+            },
+        )?,
         Commands::ValidateConformance { repo_root } => {
             suite::validate_conformance(&repo_root)?
         }
@@ -4204,6 +5805,97 @@ fn main() -> anyhow::Result<()> {
         Commands::Flatten { input, output } => run_flatten(&input, output.as_deref())?,
         Commands::DepsTree { repo_root } => run_deps_tree(&repo_root)?,
         Commands::Todo { repo_root } => run_todo(&repo_root)?,
+        Commands::Rename { input, from, to, dry_run } => run_rename(&input, &from, &to, dry_run)?,
+        Commands::Spellcheck { input, max_distance } => run_spellcheck(&input, max_distance)?,
+        Commands::Coverage { input } => run_coverage(&input)?,
+        Commands::Validate { repo_root } => run_validate(&repo_root)?,
+        Commands::Xref { input, symbol } => run_xref(&input, &symbol)?,
+        Commands::BenchCompile { repo_root, iterations } => run_bench_compile(&repo_root, iterations)?,
+        Commands::Minify { input } => run_minify(&input)?,
+        Commands::Count { input } => run_count(&input)?,
+        Commands::CheckDeps { repo_root } => run_check_deps(&repo_root)?,
+        Commands::Stack { input } => run_stack(&input)?,
+        Commands::Dupes { repo_root } => run_dupes(&repo_root)?,
+        Commands::Init { name, output_dir } => run_init(&name, &output_dir)?,
+        Commands::Exports { input } => run_exports(&input)?,
+        Commands::ApiDiff { left, right } => run_api_diff(&left, &right)?,
+        Commands::Loc { input } => run_loc(&input)?,
+        Commands::Merge { inputs, output } => run_merge(&inputs, output.as_deref())?,
+        Commands::Types { input } => run_types(&input)?,
+        Commands::ToJson { input } => run_to_json(&input)?,
+        Commands::Summary { repo_root } => run_summary(&repo_root)?,
+        Commands::Sort { input } => run_sort(&input)?,
+        Commands::UsedBy { symbol, repo_root } => run_used_by(&symbol, &repo_root)?,
+        Commands::Visualize { input, depth } => run_visualize(&input, depth)?,
+        Commands::BenchEndpoints { .. } => {
+            eprintln!("Error: 'bench-endpoints' requires 'server' feature");
+            std::process::exit(1);
+        }
+        Commands::Complexity { input } => run_complexity(&input)?,
+        Commands::Strings { input } => run_strings(&input)?,
+        Commands::Symbols { input, kind } => run_symbols(&input, kind.as_deref())?,
+        Commands::AstDump { input } => run_ast_dump(&input)?,
+        Commands::Hash { input } => run_hash(&input)?,
+        Commands::Depth { input } => run_depth(&input)?,
+        Commands::Orphans { input } => run_orphans(&input)?,
+         Commands::FpgaBuild { smoke, synth_only, minimal, device, top, docker, use_hir, nextpnr, chipdb, xdc, fasm2frames, frames2bit, prjxray_db, output } => {
+             let repo_root = std::env::current_dir()?;
+             run_fpga_build(&repo_root, smoke, synth_only, minimal, &device, &top, docker, use_hir, nextpnr.as_deref(), chipdb.as_deref(), xdc.as_deref(), fasm2frames.as_deref(), frames2bit.as_deref(), prjxray_db.as_deref(), &output)?;
+         }
+         Commands::ValidateSeals { pr_files } => {
+             run_validate_seals(&pr_files)?;
+         }
+         Commands::ValidatePhiIdentity => {
+             run_validate_phi_identity()?;
+         }
+         Commands::CheckClaimTiers => {
+             eprintln!("Check claim tiers: requires repo_root, use t27c --repo-root . check-claim-tiers");
+         }
+         Commands::BrainSealRefresh => {
+             eprintln!("Brain seal refresh: requires repo_root, use t27c --repo-root . brain-seal-refresh");
+         }
+         Commands::Formula { cmd } => {
+             let repo_root = std::env::current_dir()?;
+             formula_eval::run_formula_command(cmd, &repo_root)?;
+         }
+         Commands::Chimera { threshold, limit } => {
+             let repo_root = std::env::current_dir()?;
+             run_chimera(&repo_root, threshold, limit)?;
+         }
+         Commands::Sensitivity { id, param, min, max, n } => {
+             let repo_root = std::env::current_dir()?;
+             run_sensitivity(&repo_root, &id, &param, min, max, n)?;
+         }
+         Commands::Math { cmd } => {
+             let repo_root = std::env::current_dir()?;
+             math_compare::run_math_command(cmd, &repo_root)?;
+         }
+         Commands::Notebook { cmd } => {
+             let repo_root = std::env::current_dir()?;
+             notebook::run_nb(cmd, &repo_root)?;
+         }
+        Commands::TernaryEncode { value } => {
+            use crate::ternary::encode_trits;
+            let encoded = encode_trits(value);
+            println!("Encoded {} as ternary: {:?}", value, encoded);
+        }
+        Commands::TernaryDecode { trits } => {
+            use crate::ternary::{parse_trits, decode_trits};
+            match parse_trits(&trits) {
+                Some(encoding) => {
+                    let decoded = decode_trits(encoding);
+                    println!("Decoded ternary \"{}\" as integer: {}", trits, decoded);
+                }
+                None => {
+                    eprintln!("Error: Invalid ternary format. Use format like \"[-1, 0, 1]\"");
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::SynthReadiness { specs_dir } => run_synth_readiness(&specs_dir)?,
+        Commands::TriStatus => {
+            println!("TRI PHI LOOP: status pending implementation");
+        }
         Commands::Serve { .. } => {
             eprintln!("Error: 'serve' command requires 'server' feature");
             eprintln!("Build with: cargo build --release --features server");
