@@ -22,5 +22,6 @@ Zig semantics: @floatFromInt requires an integer operand; f64 -> u64 is @intFrom
 - FR-003: no automatic lowering of an invalid cast just to make the string check pass.
 
 ## Success Criteria
-- the refusal message names @floatFromInt and states the type mismatch (machine-checkable: the text contains both `@floatFromInt` and `f64`);
-- the repro still exits non-zero under `t27b test`.
+- the invalid input is REFUSED (the repro still exits non-zero under `t27b test`);
+- the refusal message names the offending builtin `@floatFromInt` and states the type mismatch (machine-checkable: the text contains both `@floatFromInt` and `f64`);
+- an `@intFromFloat` hint is allowed only as an explicit conditional hint - the cast itself is NOT lowered.
