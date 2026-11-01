@@ -77,6 +77,16 @@ pub const OP_I64_STORE32 : u8 = 0x3E;
 pub const OP_I32_WRAP_I64 : u8 = 0xA7;
 pub const OP_I32_ADD : u8 = 0x6A;
 pub const OP_I32_SUB : u8 = 0x6B;
+; Floor CALL+FMEM (23 of 23 named): call moves pc through a return frame; the
+; four float memory ops move IEEE-754 BIT PATTERNS through the integer carriers
+; (f32 through the i32 stack, f64 through the u64 stack) -- this interpreter
+; still has no float datapath and claims none; only the bits move, exactly as
+; the reinterpret pair would move them.
+pub const OP_CALL : u8 = 0x10;
+pub const OP_F32_LOAD : u8 = 0x2A;
+pub const OP_F64_LOAD : u8 = 0x2B;
+pub const OP_F32_STORE : u8 = 0x38;
+pub const OP_F64_STORE : u8 = 0x39;
 
 ; --- frame kinds
 pub const K_BLOCK : u8 = 0;
@@ -94,6 +104,7 @@ pub const ERR_OPCODE : u8 = 5;
 pub const ERR_LABEL : u8 = 6;
 pub const ERR_PROG : u8 = 7;
 pub const ERR_MEM : u8 = 8;
+pub const ERR_CALL : u8 = 9;
 
 ; --- program ids
 pub const ID_COUNTDOWN : u32 = 0;
@@ -107,11 +118,18 @@ pub const ID_LOAD16_LE : u32 = 7;
 pub const ID_OFFSET_LOAD : u32 = 8;
 pub const ID_FILL16 : u32 = 9;
 pub const ID_I64_ROUNDTRIP : u32 = 10;
-pub const PROGS : u32 = 11;
+pub const ID_CALL : u32 = 11;
+pub const ID_CALL2 : u32 = 12;
+pub const ID_F32_BITS : u32 = 13;
+pub const ID_F64_BITS : u32 = 14;
+pub const ID_F32_STORE_LE : u32 = 15;
+pub const PROGS : u32 = 16;
 
 pub const STACK_MAX : u32 = 32;
 pub const LOCALS_MAX : u32 = 8;
 pub const LABEL_MAX : u32 = 16;
+pub const CALL_MAX : u32 = 4;
+pub const FN_MAX : u32 = 4;
 pub const CODE_MAX : u32 = 96;
 pub const MEM_MAX : u32 = 256;
 pub const STEP_LIMIT : u32 = 4096;
@@ -157,6 +175,23 @@ pub var sp : u32 = 0;
 pub var pc : u32 = 0;
 pub var code_len : u32 = 0;
 pub var err : u8 = 0;
+
+; The call stack (floor CALL). One frame per live callee: the return pc, the
+; label-stack height and the value-stack heights at the call. The callee's
+; result is whatever it leaves on the stack above the saved heights (this
+; floor's ABI: exactly one value); its END pops the frame and resumes the
+; caller. Locals stay ONE FLAT FILE -- the callee reads the caller's locals;
+; the tests pass arguments through local 7 to keep that honest and visible.
+pub var call_ret_pc : [CALL_MAX]u32 = [0, 0, 0, 0];
+pub var call_label_n : [CALL_MAX]u32 = [0, 0, 0, 0];
+pub var call_sp : [CALL_MAX]u32 = [0, 0, 0, 0];
+pub var call_sp64 : [CALL_MAX]u32 = [0, 0, 0, 0];
+pub var call_n : u32 = 0;
+
+; The function table (floor CALL): fn i's body starts at fn_pc[i]. Registered
+; by the loader for the programs that use call; fn_n bounds the legal index.
+pub var fn_pc : [FN_MAX]u32 = [0, 0, 0, 0];
+pub var fn_n : u32 = 0;
 
 pub fn push(v : u32) u32 {
     if (sp >= STACK_MAX) {
@@ -492,6 +527,22 @@ pub fn program_len(prog : u32) u32 {
     if (prog == ID_OFFSET_LOAD) { return 13; }
     if (prog == ID_FILL16) { return 37; }
     if (prog == ID_I64_ROUNDTRIP) { return 22; }
+    // ID_CALL  main(7) + fn0 double(6) = 13:
+    //   main local.get 0(2); local.set 7(2); call 0(2); end(1)
+    //   fn0  local.get 7(2); local.get 7(2); i32.add(1); end(1)
+    if (prog == ID_CALL) { return 13; }
+    // ID_CALL2 main(7) + fn1(9) + fn0(6) = 22: fn1 doubles twice,
+    //   fn1 call 0; local.set 7; local.get 7; call 0; end
+    if (prog == ID_CALL2) { return 22; }
+    // ID_F32_BITS i32.const 0; i32.const <sleb 0x3F800000, 5 bytes>;
+    // i32.store; i32.const 0; f32.load; end = 2+6+3+2+3+1 = 17
+    if (prog == ID_F32_BITS) { return 17; }
+    // ID_F64_BITS i32.const 0; i64.const <sleb 0x0102030405060708, 9 bytes>;
+    // i64.store; i32.const 0; f64.load; i32.wrap_i64; end = 2+10+3+2+3+1+1 = 22
+    if (prog == ID_F64_BITS) { return 22; }
+    // ID_F32_STORE_LE i32.const 0; i32.const <f32 bits>; f32.store;
+    // i32.const 0; i32.load8_u offset 3; end = 2+6+3+2+3+1 = 17
+    if (prog == ID_F32_STORE_LE) { return 17; }
     return 0;
 }
 
@@ -518,6 +569,8 @@ pub fn load(prog : u32, a : u32, b : u32) u8 {
     pc = 0;
     label_n = 0;
     sp64 = 0;
+    call_n = 0;
+    fn_n = 0;
     fill_at = 0;
     code_len = program_len(prog);
     if (code_len == 0) {
@@ -660,6 +713,74 @@ pub fn load(prog : u32, a : u32, b : u32) u8 {
         put(OP_I32_WRAP_I64);
         put(OP_END);
     }
+    if (prog == ID_CALL) {
+        // main at pc 0: local.get 0; local.set 7; call 0; end
+        put(OP_LOCAL_GET); put(0);
+        put(OP_LOCAL_SET); put(7);
+        put(OP_CALL); put(0);
+        put(OP_END);
+        // fn0 (the double fn) at pc 10: local.get 7; local.get 7; i32.add; end
+        fn_pc[0] = fill_at;
+        fn_n = 1;
+        put(OP_LOCAL_GET); put(7);
+        put(OP_LOCAL_GET); put(7);
+        put(OP_I32_ADD);
+        put(OP_END);
+    }
+    if (prog == ID_CALL2) {
+        // main at pc 0: local.get 0; local.set 7; call 1; end  (7 bytes)
+        put(OP_LOCAL_GET); put(0);
+        put(OP_LOCAL_SET); put(7);
+        put(OP_CALL); put(1);
+        put(OP_END);
+        // fn1 at pc 7: doubles twice -- call 0; local.set 7; local.get 7;
+        // call 0; end  (9 bytes). The callee's result comes back on the
+        // stack; local.set 7 parks it, the second call doubles it again.
+        fn_pc[1] = fill_at;
+        put(OP_CALL); put(0);
+        put(OP_LOCAL_SET); put(7);
+        put(OP_LOCAL_GET); put(7);
+        put(OP_CALL); put(0);
+        put(OP_END);
+        // fn0 at pc 16: the double fn (6 bytes)
+        fn_pc[0] = fill_at;
+        fn_n = 2;
+        put(OP_LOCAL_GET); put(7);
+        put(OP_LOCAL_GET); put(7);
+        put(OP_I32_ADD);
+        put(OP_END);
+    }
+    if (prog == ID_F32_BITS) {
+        // store the 1.0f32 bit pattern 0x3F800000 as i32, load it back as f32:
+        // the same four bytes ride out and back, proving the pattern moves
+        put(OP_I32_CONST); put(0);
+        put(OP_I32_CONST); put(0x80); put(0x80); put(0x80); put(0xFC); put(0x03);
+        put(OP_I32_STORE); put(0); put(0);
+        put(OP_I32_CONST); put(0);
+        put(OP_F32_LOAD); put(0); put(0);
+        put(OP_END);
+    }
+    if (prog == ID_F64_BITS) {
+        // store 0x0102030405060708 as i64, load the same eight bytes back as
+        // f64, wrap to i32: the low word 0x05060708 comes back byte for byte
+        put(OP_I32_CONST); put(0);
+        put(OP_I64_CONST); put(0x88); put(0x8E); put(0x98); put(0xA8); put(0xC0); put(0xE0); put(0x80); put(0x81); put(0x01);
+        put(OP_I64_STORE); put(0); put(0);
+        put(OP_I32_CONST); put(0);
+        put(OP_F64_LOAD); put(0); put(0);
+        put(OP_I32_WRAP_I64);
+        put(OP_END);
+    }
+    if (prog == ID_F32_STORE_LE) {
+        // f32.store writes the pattern LITTLE-ENDIAN: 0x3F800000 lands as
+        // 00 00 80 3F, so the byte at offset 3 is 0x3F
+        put(OP_I32_CONST); put(0);
+        put(OP_I32_CONST); put(0x80); put(0x80); put(0x80); put(0xFC); put(0x03);
+        put(OP_F32_STORE); put(0); put(0);
+        put(OP_I32_CONST); put(0);
+        put(OP_I32_LOAD8_U); put(0); put(3);
+        put(OP_END);
+    }
     if (fill_at != code_len) {
         err = ERR_PROG;
         return 0;
@@ -775,11 +896,25 @@ pub fn exec() u32 {
         }
         if (op == OP_END) {
             if (label_n == 0) {
-                // the own end of the function body
-                return pop();
+                if (call_n > 0) {
+                    // the callee's own end: pop the call frame and resume.
+                    // The callee's own execution already left the stack
+                    // heights where they belong (a well-formed callee runs
+                    // net +1), so a return rewinds nothing -- the saved
+                    // heights in the frame are for branch unwinding, not
+                    // for the return.
+                    call_n = call_n - 1;
+                    pc = call_ret_pc[call_n];
+                    label_n = call_label_n[call_n];
+                    matched = 1;
+                } else {
+                    // the top fn's own end: the run's result
+                    return pop();
+                }
+            } else {
+                label_n = label_n - 1;
+                matched = 1;
             }
-            label_n = label_n - 1;
-            matched = 1;
         }
         if (op == OP_BR) {
             idx = read_sleb();
@@ -941,6 +1076,55 @@ pub fn exec() u32 {
             var val32 : u64 = pop64();
             x = pop();
             mem_write64(x, y, val32, 4);
+            matched = 1;
+        }
+        if (op == OP_CALL) {
+            idx = read_sleb(); // the uleb function index
+            if (idx >= fn_n) {
+                err = ERR_CALL;
+            } else if (call_n >= CALL_MAX) {
+                err = ERR_CALL;
+            } else {
+                call_ret_pc[call_n] = pc;
+                call_label_n[call_n] = label_n;
+                call_sp[call_n] = sp;
+                call_sp64[call_n] = sp64;
+                call_n = call_n + 1;
+                pc = fn_pc[idx];
+            }
+            matched = 1;
+        }
+        if (op == OP_F32_LOAD) {
+            // the four bytes at the effective address ride the i32 stack as
+            // the f32's IEEE-754 bit pattern; no float arithmetic is claimed
+            idx = read_sleb();
+            y = read_sleb();
+            x = pop();
+            push(mem_read(x, y, 4));
+            matched = 1;
+        }
+        if (op == OP_F64_LOAD) {
+            // the eight bytes ride the u64 stack as the f64's bit pattern
+            idx = read_sleb();
+            y = read_sleb();
+            x = pop();
+            push64(mem_read64(x, y, 8));
+            matched = 1;
+        }
+        if (op == OP_F32_STORE) {
+            idx = read_sleb();
+            y = read_sleb();
+            cond = pop(); // the f32 bit pattern, on the i32 carrier
+            x = pop();    // address
+            mem_write(x, y, cond, 4);
+            matched = 1;
+        }
+        if (op == OP_F64_STORE) {
+            idx = read_sleb();
+            y = read_sleb();
+            var vf64 : u64 = pop64(); // the f64 bit pattern, on the u64 carrier
+            x = pop();
+            mem_write64(x, y, vf64, 8);
             matched = 1;
         }
         if (matched == 0) {
@@ -1171,4 +1355,69 @@ test i64_memory_is_little_endian {
     assert mem_at(65) == 0x07;
     assert mem_at(71) == 0x01;
     assert mem_read64(64, 0, 8) == v;
+}
+
+; -- floor CALL+FMEM: the last five named DOOM opcodes (call, f32/f64
+; load/store). 23 of 23 after these tests. --
+
+test call_returns_the_callee_result {
+    // main passes a through local 7 into fn0 (double): double(21) = 42
+    assert run_prog(ID_CALL, 21, 0) == 42;
+    assert last_err() == ERR_NONE;
+    assert run_prog(ID_CALL, 0, 0) == 0;
+    assert last_err() == ERR_NONE;
+}
+
+test call_nests_two_frames_and_returns_in_order {
+    // main calls fn1 which doubles twice through fn0: quadruple(3) = 12;
+    // both frames return, the inner first
+    assert run_prog(ID_CALL2, 3, 0) == 12;
+    assert last_err() == ERR_NONE;
+}
+
+test call_of_unknown_fn_is_refused {
+    // a call index past fn_n fails closed with ERR_CALL, no frame is opened
+    assert load(ID_CALL, 1, 0) == 1;
+    // hand-patch the callee index past the table: fn_n is 1, index 5 refuses
+    // the call sits at pc 4, its index byte at pc 5
+    code[5] = 5;
+    err = 0; pc = 0;
+    exec();
+    assert last_err() == ERR_CALL;
+    assert call_n == 0;
+}
+
+test f32_load_store_moves_the_bit_pattern {
+    // 1.0f32 = 0x3F800000 goes out on the i32 carrier and comes back on it:
+    // the run's result is the same 32 bits, read as the pattern they are
+    assert run_prog(ID_F32_BITS, 0, 0) == 0x3F800000;
+    assert last_err() == ERR_NONE;
+}
+
+test f64_load_store_roundtrips_the_low_word {
+    // 0x0102030405060708 stored as i64, loaded back as f64 (the same eight
+    // bytes on the u64 carrier), wrapped to i32: the low word 0x05060708
+    assert run_prog(ID_F64_BITS, 0, 0) == 0x05060708;
+    assert last_err() == ERR_NONE;
+}
+
+test f32_store_writes_little_endian {
+    // 0x3F800000 lands as bytes 00 00 80 3F: offset 3 holds 0x3F
+    assert run_prog(ID_F32_STORE_LE, 0, 0) == 0x3F;
+    assert last_err() == ERR_NONE;
+    assert mem_at(0) == 0x00;
+    assert mem_at(1) == 0x00;
+    assert mem_at(2) == 0x80;
+    assert mem_at(3) == 0x3F;
+}
+
+test the_floor_is_now_twentythree_of_twentythree {
+    // every named DOOM opcode byte has a dispatch case: call 0x10, the four
+    // float memory ops, and the eighteen floors before them. The audit in
+    // wasm_opcodes.t27 reads this set through name_in_doom_set.
+    assert OP_CALL == 0x10;
+    assert OP_F32_LOAD == 0x2A and OP_F64_LOAD == 0x2B;
+    assert OP_F32_STORE == 0x38 and OP_F64_STORE == 0x39;
+    assert ERR_CALL == 9;
+    assert CALL_MAX == 4 and FN_MAX == 4;
 }
