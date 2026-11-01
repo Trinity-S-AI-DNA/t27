@@ -658,11 +658,9 @@ pub fn resolve(input_path: &Path, source: &str) -> String {
     }
 
     let local_decls: Vec<Decl> = split_decls(source, "self");
-    let local: HashSet<String> = local_decls
-        .iter()
-        .map(|d| d.name.clone())
-        .chain(module_level_names(source))
-        .collect();
+    let local: HashSet<String> = local_decls.iter().map(|d| d.name.clone()).chain(module_level_names(source)).collect();
+    // A pulled var may not collide with ANY importer var decl, at any indent (t27c refuses a double declaration; train_hslm was the CI repro): such names stay unpulled, byte for byte the pre-var splice.
+    let local_vars: HashSet<String> = source.lines().filter_map(|l| { let mut t = l.trim_start(); while let Some(r) = t.strip_prefix("pub ").or_else(|| t.strip_prefix("threadlocal ")) { t = r.trim_start(); } t.strip_prefix("var ").map(|r| r.split(|c: char| !c.is_alphanumeric() && c != '_').next().unwrap_or("")).filter(|s| !s.is_empty()).map(String::from) }).collect();
 
     // One walk over the use lines feeds both rewrites: a whole-module import
     // gives its stem; an item import records the module holding the item
@@ -720,6 +718,7 @@ pub fn resolve(input_path: &Path, source: &str) -> String {
             };
             let at = use_splice::scoped_pick(distinct.iter().map(|d| d.origin.as_str()).collect::<Vec<_>>().join("\n").as_bytes(), named_origin.get(&name).map_or("", |o| o.as_str()).as_bytes());
             if at >= 0 { distinct = vec![distinct[at as usize]]; }
+            if local_vars.contains(&name) && distinct.iter().any(|d| { { let mut t = d.text.trim_start(); while let Some(r) = t.strip_prefix("pub ").or_else(|| t.strip_prefix("threadlocal ")) { t = r.trim_start(); } t.starts_with("var ") } }) { continue; } // suppressed, not ambiguous: the no-var splice never carried it
             let chosen: Option<&Decl> = if distinct.len() == 1 || all_agree(&distinct) {
                 Some(distinct[0])
             } else {
