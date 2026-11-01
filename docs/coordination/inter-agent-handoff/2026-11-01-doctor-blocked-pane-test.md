@@ -22,7 +22,7 @@ from a Claude Code session over `T27OS_CTL=list|write|read`:
    (`~/.claude/settings.json` applies to the pane's Claude Code too); the pane wrote "gate tests: not
    run (MAC_LOAD_RULE)" into its report and ended its turn in state 132 (turn done), not blocked. The
    supervisor had no row for "finished with the gate skipped". The gate then ran in a shell cell
-   (agent 9, pane 13) in the same worktree: the authorized host of #13045 FR-006.
+   (agent 9, pane 13) in the same worktree: the test host that #13045 FR-006 names. That move is not a general repair for a refused hook: without such a contract line a refusal is a blocker to report, not a reason to switch interface (owner, 2026-11-01).
 3. The coordinator classified every case by reading the pane's Claude Code transcript jsonl tail,
    because `read` returns only the oldest 4088 bytes and no verb reports the dialog text (#11316).
 
