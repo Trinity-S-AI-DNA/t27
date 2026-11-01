@@ -1,0 +1,900 @@
+// SPDX-License-Identifier: Apache-2.0
+; TriPrReady -- the PR review package.
+; One observation of one pull request, bound to the head commit it judged, and the rules that read it.
+; The host (tri CLI, t27 MCP) only ACQUIRES data and writes it as the observation text below. Every rule
+; that turns that text into a class lives in this file and nowhere else: no second copy in Rust or in a tool.
+; The result is a DIAGNOSTIC. NO_BLOCKER_SEEN means no blocker was seen in what was read. It is never a
+; word for "ready", never merge permission, and never a statement about a commit other than the one named.
+; Observation text: lines ended by LF. A missing final LF, an empty line, an unknown keyword or a line of
+; the wrong shape makes the whole text UNREAD (fail closed). Fields are separated by one space.
+;   pr <owner/name> <number>                       exactly one
+;   at <YYYY-MM-DDTHH:MM:SSZ>                      exactly one: when the data was read
+;   head <source> <oid>                            zero or more: a head commit seen, and who said so
+;   expect <oid>                                   at most one: the commit the caller means to judge
+;   list complete|partial|unavailable              exactly one: how much of the check list was read
+;   check <oid|-> pass|fail|pending|skip <name>    the commit the result is bound to; "-" = unbound
+;   cause preexisting|pr|unknown <name>            who the classifier says owns the failure of <name>
+; An oid is 10 to 40 lowercase hex digits; two oids match when the shorter is a prefix of the longer.
+; A bound check needs a head line. The check name is only the join key to a cause line: the cause of a
+; failure comes from a cause line and never from the words in a name. No cause line means unknown.
+; Classes, worst last; the highest class that applies wins:
+;   0 NO_BLOCKER_SEEN  1 STALE_IGNORED  2 PENDING  3 INCOMPLETE  4 FAILING  5 CONFLICT
+;   6 HEAD_CHANGED     7 UNREAD
+; HEAD_CHANGED: expect and head are both known, the heads agree with each other, and expect differs.
+; CONFLICT: heads disagree, or one commit and name has two states, or one name has two causes.
+; Results bound to another head are counted and ignored: they never make a verdict, good or bad.
+; Dated inputs: the fixtures FX_13061 and FX_13065 are what an earlier `tri pr ready` printed at the
+; quoted time, rewritten into this text. They are not the current status of those pull requests.
+; STATUS: not wired. No tri verb and no MCP tool calls this module yet; the host change is only a
+; proposed diff and has not been applied.
+; ASCII only (L3)
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module TriPrReady;
+
+use tri::lab::receipt::line_end;
+use tri::lab::receipt::span_is;
+use tri::lanes::lanes::digits;
+use tri::lanes::lanes::iso_seconds;
+
+// Result classes, worst last.
+pub const C_NO_BLOCKER_SEEN : u8 = 0;
+pub const C_STALE_IGNORED : u8 = 1;
+pub const C_PENDING : u8 = 2;
+pub const C_INCOMPLETE : u8 = 3;
+pub const C_FAILING : u8 = 4;
+pub const C_CONFLICT : u8 = 5;
+pub const C_HEAD_CHANGED : u8 = 6;
+pub const C_UNREAD : u8 = 7;
+
+// Line kinds of the observation text.
+pub const K_BAD : u8 = 0;
+pub const K_PR : u8 = 1;
+pub const K_AT : u8 = 2;
+pub const K_HEAD : u8 = 3;
+pub const K_EXPECT : u8 = 4;
+pub const K_LIST : u8 = 5;
+pub const K_CHECK : u8 = 6;
+pub const K_CAUSE : u8 = 7;
+
+// States of one check.
+pub const ST_NONE : u8 = 0;
+pub const ST_PASS : u8 = 1;
+pub const ST_FAIL : u8 = 2;
+pub const ST_PEND : u8 = 3;
+pub const ST_SKIP : u8 = 4;
+
+// How much of the check list was read.
+pub const L_NONE : u8 = 0;
+pub const L_COMPLETE : u8 = 1;
+pub const L_PARTIAL : u8 = 2;
+pub const L_UNAVAIL : u8 = 3;
+
+// What a check is bound to, seen from the first head line.
+pub const B_CUR : u8 = 1;
+pub const B_OTHER : u8 = 2;
+pub const B_NONE : u8 = 3;
+
+// Who owns a failure; the value is also the bit in a cause mask.
+pub const CA_PRE : u64 = 1;
+pub const CA_PR : u64 = 2;
+pub const CA_UNK : u64 = 4;
+
+// Gaps: what the observation does not establish. G_OTHER and G_NO_EXPECT only inform; they never
+// make a text INCOMPLETE (INCOMPLETE is gaps % 16 != 0, so only the four low bits count).
+pub const G_NO_HEAD : u64 = 1;
+pub const G_LIST : u64 = 2;
+pub const G_UNBOUND : u64 = 4;
+pub const G_NO_PASS : u64 = 8;
+pub const G_OTHER : u64 = 16;
+pub const G_NO_EXPECT : u64 = 32;
+
+// Package fields the host prints as key=value, in this order.
+pub const P_CLASS : u8 = 0;
+pub const P_EXIT : u8 = 1;
+pub const P_GAPS : u8 = 2;
+pub const P_CUR_PASS : u8 = 3;
+pub const P_CUR_FAIL : u8 = 4;
+pub const P_CUR_PEND : u8 = 5;
+pub const P_OTHER : u8 = 6;
+pub const P_UNBOUND : u8 = 7;
+pub const P_FAIL_PRE : u8 = 8;
+pub const P_FAIL_PR : u8 = 9;
+pub const P_FAIL_UNK : u8 = 10;
+pub const P_AT_UNIX : u8 = 11;
+pub const P_HEADS : u8 = 12;
+pub const P_COUNT : u8 = 13;
+
+// Text fields of an observation that the host prints verbatim.
+pub const S_PR : u8 = 0;
+pub const S_AT : u8 = 1;
+pub const S_HEAD : u8 = 2;
+pub const S_EXPECT : u8 = 3;
+
+/// The end of the word that starts at `from`: the next space, or `to`.
+fn word_end(text: string, from: usize, to: usize) -> usize {
+    var k : usize = from;
+    while (k < to) {
+        if (text[k] == 32) { return k; }
+        k = k + 1;
+    }
+    return to;
+}
+
+fn oid_byte(c: u8) -> bool {
+    return (c >= 48 and c <= 57) or (c >= 97 and c <= 102);
+}
+
+fn repo_byte(c: u8) -> bool {
+    return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 45 or c == 46 or c == 95;
+}
+
+/// A commit id at text[from..to]: 10 to 40 lowercase hex digits.
+fn oid_ok(text: string, from: usize, to: usize) -> bool {
+    if (to < from or to - from < 10 or to - from > 40) { return false; }
+    var k : usize = from;
+    while (k < to) {
+        if (oid_byte(text[k]) == false) { return false; }
+        k = k + 1;
+    }
+    return true;
+}
+
+/// owner/name at text[from..to]: one slash with at least one name byte on each side.
+fn repo_ok(text: string, from: usize, to: usize) -> bool {
+    if (to < from or to - from < 3) { return false; }
+    var slashes : usize = 0;
+    var slash : usize = 0;
+    var k : usize = from;
+    while (k < to) {
+        if (text[k] == 47) {
+            slashes = slashes + 1;
+            slash = k;
+        }
+        if (text[k] != 47 and repo_byte(text[k]) == false) { return false; }
+        k = k + 1;
+    }
+    return slashes == 1 and slash > from and slash + 1 < to;
+}
+
+/// Do a[a_from..a_to] and b[b_from..b_to] hold the same bytes? Compared from the end.
+fn span_eq(a: string, a_from: usize, a_to: usize, b: string, b_from: usize, b_to: usize) -> bool {
+    if (a_to < a_from or b_to < b_from or a_to - a_from != b_to - b_from) { return false; }
+    var k : usize = a_to - a_from;
+    while (k > 0) {
+        k = k - 1;
+        if (a[a_from + k] != b[b_from + k]) { return false; }
+    }
+    return true;
+}
+
+/// Two commit ids match when the shorter one is a prefix of the longer one (both are 10 or more).
+fn oid_match(a: string, a_from: usize, a_to: usize, b: string, b_from: usize, b_to: usize) -> bool {
+    var n : usize = a_to - a_from;
+    if (b_to - b_from < n) { n = b_to - b_from; }
+    if (n < 10) { return false; }
+    var k : usize = 0;
+    while (k < n) {
+        if (a[a_from + k] != b[b_from + k]) { return false; }
+        k = k + 1;
+    }
+    return true;
+}
+
+fn dash(text: string, from: usize, to: usize) -> bool {
+    return to == from + 1 and text[from] == 45;
+}
+
+fn list_value(text: string, from: usize, to: usize) -> u8 {
+    if (span_is(text, from, to, "complete")) { return L_COMPLETE; }
+    if (span_is(text, from, to, "partial")) { return L_PARTIAL; }
+    if (span_is(text, from, to, "unavailable")) { return L_UNAVAIL; }
+    return L_NONE;
+}
+
+fn state_val(text: string, from: usize, to: usize) -> u8 {
+    if (span_is(text, from, to, "pass")) { return ST_PASS; }
+    if (span_is(text, from, to, "fail")) { return ST_FAIL; }
+    if (span_is(text, from, to, "pending")) { return ST_PEND; }
+    if (span_is(text, from, to, "skip")) { return ST_SKIP; }
+    return ST_NONE;
+}
+
+fn cause_bit(text: string, from: usize, to: usize) -> u64 {
+    if (span_is(text, from, to, "preexisting")) { return CA_PRE; }
+    if (span_is(text, from, to, "pr")) { return CA_PR; }
+    if (span_is(text, from, to, "unknown")) { return CA_UNK; }
+    return 0;
+}
+
+/// Where the fields of the line text[s..e] start, after its keyword and one space.
+fn rest_from(text: string, s: usize, e: usize) -> usize {
+    return word_end(text, s, e) + 1;
+}
+
+fn chk_bind_to(text: string, s: usize, e: usize) -> usize {
+    return word_end(text, rest_from(text, s, e), e);
+}
+
+fn chk_state_from(text: string, s: usize, e: usize) -> usize {
+    return chk_bind_to(text, s, e) + 1;
+}
+
+fn chk_state_to(text: string, s: usize, e: usize) -> usize {
+    return word_end(text, chk_state_from(text, s, e), e);
+}
+
+fn chk_name_from(text: string, s: usize, e: usize) -> usize {
+    return chk_state_to(text, s, e) + 1;
+}
+
+fn cau_kind_to(text: string, s: usize, e: usize) -> usize {
+    return word_end(text, rest_from(text, s, e), e);
+}
+
+fn cau_name_from(text: string, s: usize, e: usize) -> usize {
+    return cau_kind_to(text, s, e) + 1;
+}
+
+/// Where the commit id of the head line at `s` starts (after `head <source> `).
+fn head_ref_from(text: string, s: usize) -> usize {
+    const e : usize = line_end(text, s);
+    return word_end(text, rest_from(text, s, e), e) + 1;
+}
+
+fn pr_ok(t: string, f: usize, e: usize) -> bool {
+    const b : usize = word_end(t, f, e);
+    if (b >= e) { return false; }
+    const c : usize = word_end(t, b + 1, e);
+    return c == e and repo_ok(t, f, b) and digits(t, b + 1, c) != 0;
+}
+
+fn at_ok(t: string, f: usize, e: usize) -> bool {
+    const b : usize = word_end(t, f, e);
+    return b == e and b - f == 20 and iso_seconds(t, f, b) != 0;
+}
+
+fn head_ok(t: string, f: usize, e: usize) -> bool {
+    const b : usize = word_end(t, f, e);
+    if (b >= e or b == f) { return false; }
+    return oid_ok(t, b + 1, e);
+}
+
+fn check_ok(t: string, f: usize, e: usize) -> bool {
+    const b : usize = word_end(t, f, e);
+    if (b >= e) { return false; }
+    if (dash(t, f, b) == false and oid_ok(t, f, b) == false) { return false; }
+    const c : usize = word_end(t, b + 1, e);
+    if (c >= e or state_val(t, b + 1, c) == ST_NONE) { return false; }
+    return c + 1 < e and t[c + 1] != 32;
+}
+
+fn cause_ok(t: string, f: usize, e: usize) -> bool {
+    const b : usize = word_end(t, f, e);
+    if (b >= e or cause_bit(t, f, b) == 0) { return false; }
+    return b + 1 < e and t[b + 1] != 32;
+}
+
+/// The kind of the line text[s..e]; K_BAD when it is not exactly one of the seven shapes.
+fn line_kind(t: string, s: usize, e: usize) -> u8 {
+    const ke : usize = word_end(t, s, e);
+    if (ke >= e) { return K_BAD; }
+    const f : usize = ke + 1;
+    if (span_is(t, s, ke, "pr") and pr_ok(t, f, e)) { return K_PR; }
+    if (span_is(t, s, ke, "at") and at_ok(t, f, e)) { return K_AT; }
+    if (span_is(t, s, ke, "head") and head_ok(t, f, e)) { return K_HEAD; }
+    if (span_is(t, s, ke, "expect") and oid_ok(t, f, e)) { return K_EXPECT; }
+    if (span_is(t, s, ke, "list") and list_value(t, f, e) != L_NONE) { return K_LIST; }
+    if (span_is(t, s, ke, "check") and check_ok(t, f, e)) { return K_CHECK; }
+    if (span_is(t, s, ke, "cause") and cause_ok(t, f, e)) { return K_CAUSE; }
+    return K_BAD;
+}
+
+fn count_kind(obs: string, k: u8) -> u64 {
+    var n : u64 = 0;
+    var s : usize = 0;
+    while (s < obs.len) {
+        const e : usize = line_end(obs, s);
+        if (line_kind(obs, s, e) == k) { n = n + 1; }
+        s = e + 1;
+    }
+    return n;
+}
+
+/// The start of the first line of kind k, or obs.len when there is none.
+fn first_of(obs: string, k: u8) -> usize {
+    var s : usize = 0;
+    while (s < obs.len) {
+        const e : usize = line_end(obs, s);
+        if (line_kind(obs, s, e) == k) { return s; }
+        s = e + 1;
+    }
+    return obs.len;
+}
+
+/// The reference head: where the first head line's commit id starts, or 0 when there is no head.
+fn ref_from(obs: string) -> usize {
+    const h : usize = first_of(obs, K_HEAD);
+    if (h >= obs.len) { return 0; }
+    return head_ref_from(obs, h);
+}
+
+fn ref_to(obs: string) -> usize {
+    const h : usize = first_of(obs, K_HEAD);
+    if (h >= obs.len) { return 0; }
+    return line_end(obs, h);
+}
+
+/// What the check line obs[s..e] is bound to, judged against the reference head [hf, ht).
+fn bind_class(obs: string, s: usize, e: usize, hf: usize, ht: usize) -> u8 {
+    const bf : usize = rest_from(obs, s, e);
+    const bt : usize = chk_bind_to(obs, s, e);
+    if (dash(obs, bf, bt)) { return B_NONE; }
+    if (ht > hf and oid_match(obs, bf, bt, obs, hf, ht)) { return B_CUR; }
+    return B_OTHER;
+}
+
+/// How many check lines are bound as `bc`, in state `st` (ST_NONE counts every state).
+fn count_checks(obs: string, bc: u8, st: u8) -> u64 {
+    const hf : usize = ref_from(obs);
+    const ht : usize = ref_to(obs);
+    var n : u64 = 0;
+    var s : usize = 0;
+    while (s < obs.len) {
+        const e : usize = line_end(obs, s);
+        if (line_kind(obs, s, e) == K_CHECK and bind_class(obs, s, e, hf, ht) == bc) {
+            if (st == ST_NONE or state_val(obs, chk_state_from(obs, s, e), chk_state_to(obs, s, e)) == st) {
+                n = n + 1;
+            }
+        }
+        s = e + 1;
+    }
+    return n;
+}
+
+/// Is the text one well-formed observation: every line a known shape, one pr, one at, one list,
+/// at most one expect, and no bound check without a head line.
+pub fn well_formed(obs: string) -> bool {
+    if (obs.len == 0 or obs[obs.len - 1] != 10) { return false; }
+    var s : usize = 0;
+    while (s < obs.len) {
+        const e : usize = line_end(obs, s);
+        if (line_kind(obs, s, e) == K_BAD) { return false; }
+        s = e + 1;
+    }
+    if (count_kind(obs, K_PR) != 1 or count_kind(obs, K_AT) != 1 or count_kind(obs, K_LIST) != 1) { return false; }
+    if (count_kind(obs, K_EXPECT) > 1) { return false; }
+    return count_kind(obs, K_HEAD) > 0 or count_checks(obs, B_OTHER, ST_NONE) == 0;
+}
+
+fn list_state(obs: string) -> u8 {
+    const s : usize = first_of(obs, K_LIST);
+    if (s >= obs.len) { return L_NONE; }
+    const e : usize = line_end(obs, s);
+    return list_value(obs, rest_from(obs, s, e), e);
+}
+
+/// Unix seconds of the `at` line, 0 when the text is not well formed.
+pub fn at_unix(obs: string) -> u64 {
+    const s : usize = first_of(obs, K_AT);
+    if (s >= obs.len) { return 0; }
+    const e : usize = line_end(obs, s);
+    return iso_seconds(obs, rest_from(obs, s, e), e);
+}
+
+/// Do all head lines name the same commit as the first one?
+fn heads_agree(obs: string) -> bool {
+    const h : usize = first_of(obs, K_HEAD);
+    if (h >= obs.len) { return true; }
+    const hf : usize = head_ref_from(obs, h);
+    const ht : usize = line_end(obs, h);
+    var s : usize = h;
+    while (s < obs.len) {
+        const e : usize = line_end(obs, s);
+        if (line_kind(obs, s, e) == K_HEAD) {
+            if (oid_match(obs, hf, ht, obs, head_ref_from(obs, s), e) == false) { return false; }
+        }
+        s = e + 1;
+    }
+    return true;
+}
+
+/// Is the commit the caller expects a different one from the head that was read?
+fn head_changed(obs: string) -> bool {
+    const x : usize = first_of(obs, K_EXPECT);
+    const h : usize = first_of(obs, K_HEAD);
+    if (x >= obs.len or h >= obs.len or heads_agree(obs) == false) { return false; }
+    const xe : usize = line_end(obs, x);
+    return oid_match(obs, rest_from(obs, x, xe), xe, obs, head_ref_from(obs, h), line_end(obs, h)) == false;
+}
+
+/// The cause bits claimed for the name obs[nf..nt] by cause lines.
+fn cause_mask(obs: string, nf: usize, nt: usize) -> u64 {
+    var m : u64 = 0;
+    var s : usize = 0;
+    while (s < obs.len) {
+        const e : usize = line_end(obs, s);
+        if (line_kind(obs, s, e) == K_CAUSE) {
+            if (span_eq(obs, cau_name_from(obs, s, e), e, obs, nf, nt)) {
+                const b : u64 = cause_bit(obs, rest_from(obs, s, e), cau_kind_to(obs, s, e));
+                if ((m / b) % 2 == 0) { m = m + b; }
+            }
+        }
+        s = e + 1;
+    }
+    return m;
+}
+
+/// Exactly one claim gives that claim; no claim, an explicit unknown and a clash all give unknown.
+fn cause_class(m: u64) -> u64 {
+    if (m == CA_PRE) { return CA_PRE; }
+    if (m == CA_PR) { return CA_PR; }
+    return CA_UNK;
+}
+
+/// Failing checks that count against this head (current or unbound), by the cause class `cc`.
+fn fail_by_cause(obs: string, cc: u64) -> u64 {
+    const hf : usize = ref_from(obs);
+    const ht : usize = ref_to(obs);
+    var n : u64 = 0;
+    var s : usize = 0;
+    while (s < obs.len) {
+        const e : usize = line_end(obs, s);
+        if (line_kind(obs, s, e) == K_CHECK and bind_class(obs, s, e, hf, ht) != B_OTHER) {
+            if (state_val(obs, chk_state_from(obs, s, e), chk_state_to(obs, s, e)) == ST_FAIL) {
+                if (cause_class(cause_mask(obs, chk_name_from(obs, s, e), e)) == cc) { n = n + 1; }
+            }
+        }
+        s = e + 1;
+    }
+    return n;
+}
+
+/// Does any name carry two different cause claims?
+fn cause_conflict(obs: string) -> bool {
+    var s : usize = 0;
+    while (s < obs.len) {
+        const e : usize = line_end(obs, s);
+        if (line_kind(obs, s, e) == K_CAUSE) {
+            const m : u64 = cause_mask(obs, cau_name_from(obs, s, e), e);
+            if (m != CA_PRE and m != CA_PR and m != CA_UNK) { return true; }
+        }
+        s = e + 1;
+    }
+    return false;
+}
+
+/// Do two check lines name the same result (same name, same binding) with different states?
+fn clash(obs: string, s: usize, e: usize, s2: usize, e2: usize) -> bool {
+    if (span_eq(obs, chk_name_from(obs, s, e), e, obs, chk_name_from(obs, s2, e2), e2) == false) { return false; }
+    const bf : usize = rest_from(obs, s, e);
+    const bt : usize = chk_bind_to(obs, s, e);
+    const bf2 : usize = rest_from(obs, s2, e2);
+    const bt2 : usize = chk_bind_to(obs, s2, e2);
+    if (dash(obs, bf, bt) != dash(obs, bf2, bt2)) { return false; }
+    if (dash(obs, bf, bt) == false and oid_match(obs, bf, bt, obs, bf2, bt2) == false) { return false; }
+    return state_val(obs, chk_state_from(obs, s, e), chk_state_to(obs, s, e)) != state_val(obs, chk_state_from(obs, s2, e2), chk_state_to(obs, s2, e2));
+}
+
+fn check_conflict(obs: string) -> bool {
+    var s : usize = 0;
+    while (s < obs.len) {
+        const e : usize = line_end(obs, s);
+        if (line_kind(obs, s, e) == K_CHECK) {
+            var s2 : usize = e + 1;
+            while (s2 < obs.len) {
+                const e2 : usize = line_end(obs, s2);
+                if (line_kind(obs, s2, e2) == K_CHECK and clash(obs, s, e, s2, e2)) { return true; }
+                s2 = e2 + 1;
+            }
+        }
+        s = e + 1;
+    }
+    return false;
+}
+
+/// What the observation does not establish, as a mask of the G_ bits; 0 for an unreadable text.
+pub fn gaps(obs: string) -> u64 {
+    if (well_formed(obs) == false) { return 0; }
+    var g : u64 = 0;
+    if (count_kind(obs, K_HEAD) == 0) { g = g + G_NO_HEAD; }
+    if (list_state(obs) != L_COMPLETE) { g = g + G_LIST; }
+    if (count_checks(obs, B_NONE, ST_NONE) > 0) { g = g + G_UNBOUND; }
+    if (count_checks(obs, B_CUR, ST_PASS) == 0) { g = g + G_NO_PASS; }
+    if (count_checks(obs, B_OTHER, ST_NONE) > 0) { g = g + G_OTHER; }
+    if (count_kind(obs, K_EXPECT) == 0) { g = g + G_NO_EXPECT; }
+    return g;
+}
+
+/// The class of one observation. The highest class that applies wins.
+pub fn classify(obs: string) -> u8 {
+    if (well_formed(obs) == false) { return C_UNREAD; }
+    if (head_changed(obs)) { return C_HEAD_CHANGED; }
+    if (heads_agree(obs) == false or check_conflict(obs) or cause_conflict(obs)) { return C_CONFLICT; }
+    if (count_checks(obs, B_CUR, ST_FAIL) + count_checks(obs, B_NONE, ST_FAIL) > 0) { return C_FAILING; }
+    if (gaps(obs) % 16 != 0) { return C_INCOMPLETE; }
+    if (count_checks(obs, B_CUR, ST_PEND) > 0) { return C_PENDING; }
+    if (count_checks(obs, B_OTHER, ST_NONE) > 0) { return C_STALE_IGNORED; }
+    return C_NO_BLOCKER_SEEN;
+}
+
+fn span_kind(id: u8) -> u8 {
+    if (id == S_AT) { return K_AT; }
+    if (id == S_HEAD) { return K_HEAD; }
+    if (id == S_EXPECT) { return K_EXPECT; }
+    return K_PR;
+}
+
+/// Where the text field `id` starts in a well-formed observation; 0 when absent or unreadable.
+pub fn span_from(obs: string, id: u8) -> usize {
+    if (well_formed(obs) == false) { return 0; }
+    const s : usize = first_of(obs, span_kind(id));
+    if (s >= obs.len) { return 0; }
+    if (id == S_HEAD) { return head_ref_from(obs, s); }
+    return rest_from(obs, s, line_end(obs, s));
+}
+
+/// Where the text field `id` ends; 0 when absent or unreadable (then span_from is 0 as well).
+pub fn span_to(obs: string, id: u8) -> usize {
+    if (well_formed(obs) == false) { return 0; }
+    const s : usize = first_of(obs, span_kind(id));
+    if (s >= obs.len) { return 0; }
+    return line_end(obs, s);
+}
+
+/// The class of the second observation, given the one read before it. A different pull request or
+/// an older time is UNREAD; a different head commit is HEAD_CHANGED; otherwise the second one alone.
+pub fn observe_pair(first: string, second: string) -> u8 {
+    if (well_formed(second) == false) { return C_UNREAD; }
+    if (well_formed(first) == false) { return classify(second); }
+    if (span_eq(first, span_from(first, S_PR), span_to(first, S_PR), second, span_from(second, S_PR), span_to(second, S_PR)) == false) { return C_UNREAD; }
+    if (at_unix(second) < at_unix(first)) { return C_UNREAD; }
+    if (span_to(first, S_HEAD) > 0 and span_to(second, S_HEAD) > 0) {
+        if (oid_match(first, span_from(first, S_HEAD), span_to(first, S_HEAD), second, span_from(second, S_HEAD), span_to(second, S_HEAD)) == false) { return C_HEAD_CHANGED; }
+    }
+    return classify(second);
+}
+
+pub fn class_name(c: u8) -> string {
+    if (c == C_NO_BLOCKER_SEEN) { return "NO_BLOCKER_SEEN"; }
+    if (c == C_STALE_IGNORED) { return "STALE_IGNORED"; }
+    if (c == C_PENDING) { return "PENDING"; }
+    if (c == C_INCOMPLETE) { return "INCOMPLETE"; }
+    if (c == C_FAILING) { return "FAILING"; }
+    if (c == C_CONFLICT) { return "CONFLICT"; }
+    if (c == C_HEAD_CHANGED) { return "HEAD_CHANGED"; }
+    return "UNREAD";
+}
+
+pub fn class_why(c: u8) -> string {
+    if (c == C_NO_BLOCKER_SEEN) { return "no blocker seen in what was read; this is not a statement that the pull request is ready"; }
+    if (c == C_STALE_IGNORED) { return "only results bound to another head commit differ; they were counted and ignored"; }
+    if (c == C_PENDING) { return "a check bound to this head is still pending"; }
+    if (c == C_INCOMPLETE) { return "the text leaves out a head, a full check list, a bound result or a passing check"; }
+    if (c == C_FAILING) { return "a check bound to this head, or an unbound one, failed"; }
+    if (c == C_CONFLICT) { return "the sources disagree about the head, a check state or a cause"; }
+    if (c == C_HEAD_CHANGED) { return "the head commit read is not the commit the caller expected"; }
+    return "the text is not one well-formed observation";
+}
+
+/// The exit code a caller may use. It reports the diagnostic, never merge permission.
+pub fn exit_code(c: u8) -> u8 {
+    if (c == C_NO_BLOCKER_SEEN or c == C_STALE_IGNORED) { return 0; }
+    if (c == C_FAILING) { return 1; }
+    if (c == C_HEAD_CHANGED) { return 3; }
+    return 2;
+}
+
+/// The key the host prints for package field k.
+pub fn pkg_key(k: u8) -> string {
+    if (k == P_CLASS) { return "class"; }
+    if (k == P_EXIT) { return "exit"; }
+    if (k == P_GAPS) { return "gaps"; }
+    if (k == P_CUR_PASS) { return "cur_pass"; }
+    if (k == P_CUR_FAIL) { return "cur_fail"; }
+    if (k == P_CUR_PEND) { return "cur_pend"; }
+    if (k == P_OTHER) { return "other"; }
+    if (k == P_UNBOUND) { return "unbound"; }
+    if (k == P_FAIL_PRE) { return "fail_pre"; }
+    if (k == P_FAIL_PR) { return "fail_pr"; }
+    if (k == P_FAIL_UNK) { return "fail_unk"; }
+    if (k == P_AT_UNIX) { return "at_unix"; }
+    if (k == P_HEADS) { return "heads"; }
+    return "";
+}
+
+/// The number for package field k; every field after P_EXIT is 0 for an unreadable text.
+pub fn pkg_num(obs: string, k: u8) -> u64 {
+    const c : u8 = classify(obs);
+    if (k == P_CLASS) { return c as u64; }
+    const x : u8 = exit_code(c);
+    if (k == P_EXIT) { return x as u64; }
+    if (well_formed(obs) == false) { return 0; }
+    if (k == P_GAPS) { return gaps(obs); }
+    if (k == P_CUR_PASS) { return count_checks(obs, B_CUR, ST_PASS); }
+    if (k == P_CUR_FAIL) { return count_checks(obs, B_CUR, ST_FAIL); }
+    if (k == P_CUR_PEND) { return count_checks(obs, B_CUR, ST_PEND); }
+    if (k == P_OTHER) { return count_checks(obs, B_OTHER, ST_NONE); }
+    if (k == P_UNBOUND) { return count_checks(obs, B_NONE, ST_NONE); }
+    if (k == P_FAIL_PRE) { return fail_by_cause(obs, CA_PRE); }
+    if (k == P_FAIL_PR) { return fail_by_cause(obs, CA_PR); }
+    if (k == P_FAIL_UNK) { return fail_by_cause(obs, CA_UNK); }
+    if (k == P_AT_UNIX) { return at_unix(obs); }
+    if (k == P_HEADS) { return count_kind(obs, K_HEAD); }
+    return 0;
+}
+
+// Fixtures. FX_GREEN is synthetic. FX_13061 and FX_13065 are dated inputs (see the header).
+const FX_GREEN : string = "pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nhead api 3f9c1e7a52b8\nexpect 3f9c1e7a52b8\nlist complete\ncheck 3f9c1e7a52b8 pass build\ncheck 3f9c1e7a52b8 pass test\ncheck 3f9c1e7a52b8 skip docs\n";
+const FX_NO_EXPECT : string = "pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nhead api 3f9c1e7a52b8\nlist complete\ncheck 3f9c1e7a52b8 pass build\ncheck 3f9c1e7a52b8 pass test\n";
+const FX_EXPECT_OTHER : string = "pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nhead api 3f9c1e7a52b8\nexpect a1b2c3d4e5f6\nlist complete\ncheck 3f9c1e7a52b8 pass build\ncheck 3f9c1e7a52b8 pass test\n";
+const FX_EXPECT_PREFIX : string = "pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nhead api 3f9c1e7a52b8\nexpect 3f9c1e7a52\nlist complete\ncheck 3f9c1e7a52b8 pass build\n";
+const FX_STALE_MIX : string = "pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nhead api 3f9c1e7a52b8\nexpect 3f9c1e7a52b8\nlist complete\ncheck 3f9c1e7a52b8 pass build\ncheck 3f9c1e7a52b8 pass test\ncheck 7e00aa11bb22 fail build\ncheck 7e00aa11bb22 pass test\n";
+const FX_STALE_ONLY : string = "pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nhead api 3f9c1e7a52b8\nexpect 3f9c1e7a52b8\nlist complete\ncheck 7e00aa11bb22 pass build\ncheck 7e00aa11bb22 pass test\n";
+const FX_PARTIAL : string = "pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nhead api 3f9c1e7a52b8\nexpect 3f9c1e7a52b8\nlist partial\ncheck 3f9c1e7a52b8 pass build\ncheck 3f9c1e7a52b8 pass test\n";
+const FX_UNAVAIL : string = "pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nhead api 3f9c1e7a52b8\nexpect 3f9c1e7a52b8\nlist unavailable\n";
+const FX_NO_CHECKS : string = "pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nhead api 3f9c1e7a52b8\nexpect 3f9c1e7a52b8\nlist complete\n";
+const FX_UNBOUND_PASS : string = "pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nhead api 3f9c1e7a52b8\nexpect 3f9c1e7a52b8\nlist complete\ncheck - pass build\ncheck - pass test\n";
+const FX_PENDING : string = "pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nhead api 3f9c1e7a52b8\nexpect 3f9c1e7a52b8\nlist complete\ncheck 3f9c1e7a52b8 pass build\ncheck 3f9c1e7a52b8 pending lint\n";
+const FX_HEADS_DISAGREE : string = "pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nhead api 3f9c1e7a52b8\nhead web 55aa55aa55aa\nlist complete\ncheck 3f9c1e7a52b8 pass build\n";
+const FX_CLASH : string = "pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nhead api 3f9c1e7a52b8\nlist complete\ncheck 3f9c1e7a52b8 pass build\ncheck 3f9c1e7a52b8 fail build\n";
+const FX_CAUSE_CLASH : string = "pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nhead api 3f9c1e7a52b8\nlist complete\ncheck 3f9c1e7a52b8 pass build\ncheck 3f9c1e7a52b8 fail coverage\ncause pr coverage\ncause preexisting coverage\n";
+const FX_FAIL_NO_CAUSE : string = "pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nhead api 3f9c1e7a52b8\nlist complete\ncheck 3f9c1e7a52b8 pass build\ncheck 3f9c1e7a52b8 fail coverage\n";
+const FX_FAIL_UNKNOWN : string = "pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nhead api 3f9c1e7a52b8\nlist complete\ncheck 3f9c1e7a52b8 pass build\ncheck 3f9c1e7a52b8 fail coverage\ncause unknown coverage\n";
+const FX_NAME_MISLEADS : string = "pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nhead api 3f9c1e7a52b8\nlist complete\ncheck 3f9c1e7a52b8 pass build\ncheck 3f9c1e7a52b8 fail preexisting-gate\ncheck 3f9c1e7a52b8 fail gitleaks\ncause pr preexisting-gate\ncause preexisting gitleaks\n";
+const FX_MOVED : string = "pr gHashTag/t27 99001\nat 2026-11-01T12:05:00Z\nhead api 55aa55aa55aa\nlist complete\ncheck 55aa55aa55aa pass build\ncheck 55aa55aa55aa pass test\n";
+const FX_EARLIER : string = "pr gHashTag/t27 99001\nat 2026-11-01T11:00:00Z\nhead api 3f9c1e7a52b8\nlist complete\ncheck 3f9c1e7a52b8 pass build\n";
+const FX_OTHER_PR : string = "pr gHashTag/t27 99002\nat 2026-11-01T12:05:00Z\nhead api 3f9c1e7a52b8\nlist complete\ncheck 3f9c1e7a52b8 pass build\n";
+const FX_13061 : string = "pr gHashTag/t27 13061\nat 2026-11-01T13:07:32Z\nhead relayed 175389614a\nlist partial\ncheck - fail Corpus ratchet (expected-failure ledger)\ncheck - fail coverage\ncheck - fail spec-guards\ncause preexisting Corpus ratchet (expected-failure ledger)\ncause pr coverage\ncause preexisting spec-guards\n";
+const FX_13065 : string = "pr gHashTag/t27 13065\nat 2026-11-01T13:08:46Z\nlist partial\ncheck - fail Check L1 TRACEABILITY\ncheck - fail Corpus ratchet (expected-failure ledger)\ncheck - fail budget\ncheck - fail coverage\ncheck - fail gate-topology\ncheck - fail gitleaks\ncheck - fail own-language\ncheck - fail spec-guards\ncause pr Check L1 TRACEABILITY\ncause preexisting Corpus ratchet (expected-failure ledger)\ncause preexisting budget\ncause pr coverage\ncause preexisting gate-topology\ncause preexisting gitleaks\ncause pr own-language\ncause preexisting spec-guards\n";
+
+// Case 1: a full data set for one head.
+test a_full_observation_of_one_head_has_no_blocker_seen {
+    assert well_formed(FX_GREEN);
+    assert_eq(classify(FX_GREEN), C_NO_BLOCKER_SEEN);
+    assert_eq(gaps(FX_GREEN), 0);
+    assert_eq(pkg_num(FX_GREEN, P_CUR_PASS), 2);
+    assert_eq(pkg_num(FX_GREEN, P_CUR_FAIL), 0);
+    assert_eq(pkg_num(FX_GREEN, P_UNBOUND), 0);
+    assert_eq(pkg_num(FX_GREEN, P_HEADS), 1);
+    assert_eq(pkg_num(FX_GREEN, P_AT_UNIX), 1793534400);
+    assert_eq(pkg_num(FX_GREEN, P_EXIT), 0);
+}
+
+test a_skipped_check_is_not_a_pass {
+    assert_eq(count_checks(FX_GREEN, B_CUR, ST_SKIP), 1);
+    assert_eq(count_checks(FX_GREEN, B_CUR, ST_PASS), 2);
+    assert_eq(count_checks(FX_GREEN, B_CUR, ST_NONE), 3);
+}
+
+test a_missing_expect_is_only_a_note_not_a_gap_that_blocks {
+    assert_eq(gaps(FX_NO_EXPECT), 32);
+    assert_eq(classify(FX_NO_EXPECT), C_NO_BLOCKER_SEEN);
+}
+
+// Case 2: the expected commit differs from the head that was read.
+test an_expected_sha_that_differs_is_head_changed {
+    assert_eq(classify(FX_EXPECT_OTHER), C_HEAD_CHANGED);
+    assert_eq(exit_code(classify(FX_EXPECT_OTHER)), 3);
+    assert_eq(pkg_num(FX_EXPECT_OTHER, P_CLASS), 6);
+}
+
+test an_expected_prefix_of_ten_characters_matches_the_head {
+    assert_eq(classify(FX_EXPECT_PREFIX), C_NO_BLOCKER_SEEN);
+}
+
+// Case 3: checks that belong to another head.
+test results_bound_to_another_head_are_counted_and_ignored {
+    assert_eq(classify(FX_STALE_MIX), C_STALE_IGNORED);
+    assert_eq(gaps(FX_STALE_MIX), 16);
+    assert_eq(pkg_num(FX_STALE_MIX, P_CUR_PASS), 2);
+    assert_eq(pkg_num(FX_STALE_MIX, P_CUR_FAIL), 0);
+    assert_eq(pkg_num(FX_STALE_MIX, P_OTHER), 2);
+    assert_eq(exit_code(classify(FX_STALE_MIX)), 0);
+}
+
+test passes_bound_to_another_head_never_stand_in_for_this_one {
+    assert_eq(classify(FX_STALE_ONLY), C_INCOMPLETE);
+    assert_eq(gaps(FX_STALE_ONLY), 24);
+    assert_eq(pkg_num(FX_STALE_ONLY, P_CUR_PASS), 0);
+    assert_eq(exit_code(classify(FX_STALE_ONLY)), 2);
+}
+
+// Case 4: the check list is incomplete or unavailable.
+test a_partial_or_unavailable_list_is_incomplete {
+    assert_eq(classify(FX_PARTIAL), C_INCOMPLETE);
+    assert_eq(gaps(FX_PARTIAL), 2);
+    assert_eq(classify(FX_UNAVAIL), C_INCOMPLETE);
+    assert_eq(gaps(FX_UNAVAIL), 10);
+}
+
+test no_checks_or_only_unbound_checks_establish_nothing {
+    assert_eq(classify(FX_NO_CHECKS), C_INCOMPLETE);
+    assert_eq(gaps(FX_NO_CHECKS), 8);
+    assert_eq(classify(FX_UNBOUND_PASS), C_INCOMPLETE);
+    assert_eq(gaps(FX_UNBOUND_PASS), 12);
+}
+
+test a_pending_check_bound_to_this_head_is_pending {
+    assert_eq(classify(FX_PENDING), C_PENDING);
+    assert_eq(pkg_num(FX_PENDING, P_CUR_PEND), 1);
+    assert_eq(exit_code(classify(FX_PENDING)), 2);
+}
+
+// Case 5: contradictory sources.
+test sources_that_disagree_are_a_conflict {
+    assert_eq(classify(FX_HEADS_DISAGREE), C_CONFLICT);
+    assert_eq(classify(FX_CLASH), C_CONFLICT);
+    assert_eq(classify(FX_CAUSE_CLASH), C_CONFLICT);
+    assert_eq(exit_code(classify(FX_CLASH)), 2);
+}
+
+// Case 6: a failure whose cause is not known.
+test a_failure_without_a_cause_line_is_unknown {
+    assert_eq(classify(FX_FAIL_NO_CAUSE), C_FAILING);
+    assert_eq(exit_code(classify(FX_FAIL_NO_CAUSE)), 1);
+    assert_eq(pkg_num(FX_FAIL_NO_CAUSE, P_FAIL_UNK), 1);
+    assert_eq(pkg_num(FX_FAIL_NO_CAUSE, P_FAIL_PRE), 0);
+    assert_eq(pkg_num(FX_FAIL_NO_CAUSE, P_FAIL_PR), 0);
+    assert_eq(pkg_num(FX_FAIL_UNKNOWN, P_FAIL_UNK), 1);
+}
+
+test the_cause_comes_from_a_cause_line_never_from_the_name {
+    assert_eq(classify(FX_NAME_MISLEADS), C_FAILING);
+    assert_eq(pkg_num(FX_NAME_MISLEADS, P_FAIL_PR), 1);
+    assert_eq(pkg_num(FX_NAME_MISLEADS, P_FAIL_PRE), 1);
+    assert_eq(pkg_num(FX_NAME_MISLEADS, P_FAIL_UNK), 0);
+}
+
+// Case 7: the head moves between two observations.
+test a_head_that_moves_between_two_observations_is_head_changed {
+    assert_eq(observe_pair(FX_GREEN, FX_GREEN), C_NO_BLOCKER_SEEN);
+    assert_eq(observe_pair(FX_GREEN, FX_MOVED), C_HEAD_CHANGED);
+    assert_eq(exit_code(observe_pair(FX_GREEN, FX_MOVED)), 3);
+    assert_eq(classify(FX_MOVED), C_NO_BLOCKER_SEEN);
+}
+
+test two_observations_of_different_pulls_or_in_the_wrong_order_are_unread {
+    assert_eq(observe_pair(FX_GREEN, FX_OTHER_PR), C_UNREAD);
+    assert_eq(observe_pair(FX_GREEN, FX_EARLIER), C_UNREAD);
+    assert_eq(observe_pair(FX_GREEN, ""), C_UNREAD);
+    assert_eq(observe_pair("", FX_GREEN), C_NO_BLOCKER_SEEN);
+}
+
+// The dated inputs.
+test the_dated_input_for_13061_is_failing_with_two_preexisting_and_one_pr_failure {
+    assert_eq(classify(FX_13061), C_FAILING);
+    assert_eq(pkg_num(FX_13061, P_EXIT), 1);
+    assert_eq(pkg_num(FX_13061, P_GAPS), 46);
+    assert_eq(pkg_num(FX_13061, P_UNBOUND), 3);
+    assert_eq(pkg_num(FX_13061, P_CUR_PASS), 0);
+    assert_eq(pkg_num(FX_13061, P_FAIL_PRE), 2);
+    assert_eq(pkg_num(FX_13061, P_FAIL_PR), 1);
+    assert_eq(pkg_num(FX_13061, P_FAIL_UNK), 0);
+    assert_eq(pkg_num(FX_13061, P_AT_UNIX), 1793538452);
+    assert_eq(pkg_num(FX_13061, P_HEADS), 1);
+    assert span_is(FX_13061, span_from(FX_13061, S_HEAD), span_to(FX_13061, S_HEAD), "175389614a");
+    assert span_is(FX_13061, span_from(FX_13061, S_PR), span_to(FX_13061, S_PR), "gHashTag/t27 13061");
+}
+
+test the_dated_input_for_13065_has_no_head_and_eight_unbound_failures {
+    assert_eq(classify(FX_13065), C_FAILING);
+    assert_eq(pkg_num(FX_13065, P_EXIT), 1);
+    assert_eq(pkg_num(FX_13065, P_GAPS), 47);
+    assert_eq(pkg_num(FX_13065, P_UNBOUND), 8);
+    assert_eq(pkg_num(FX_13065, P_FAIL_PRE), 5);
+    assert_eq(pkg_num(FX_13065, P_FAIL_PR), 3);
+    assert_eq(pkg_num(FX_13065, P_FAIL_UNK), 0);
+    assert_eq(pkg_num(FX_13065, P_AT_UNIX), 1793538526);
+    assert_eq(pkg_num(FX_13065, P_HEADS), 0);
+    assert_eq(span_from(FX_13065, S_HEAD), 0);
+    assert_eq(span_to(FX_13065, S_HEAD), 0);
+}
+
+// Fail closed: every one of these is UNREAD, and an unreadable text yields no counts.
+test texts_of_the_wrong_shape_are_unread {
+    assert_eq(classify(""), C_UNREAD);
+    assert_eq(classify("pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nlist complete"), C_UNREAD);
+    assert_eq(classify("pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nlist complete\nwhat is this\n"), C_UNREAD);
+    assert_eq(classify("pr gHashTag/t27 99001\n\nat 2026-11-01T12:00:00Z\nlist complete\n"), C_UNREAD);
+    assert_eq(classify("pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nat 2026-11-01T12:00:00Z\nlist complete\n"), C_UNREAD);
+    assert_eq(classify("pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\n"), C_UNREAD);
+    assert_eq(classify("pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nlist complete\nexpect 3f9c1e7a52b8\nexpect 3f9c1e7a52b8\n"), C_UNREAD);
+}
+
+test fields_of_the_wrong_shape_are_unread {
+    assert_eq(classify("pr gHashTag/t27 #99001\nat 2026-11-01T12:00:00Z\nlist complete\n"), C_UNREAD);
+    assert_eq(classify("pr gHashTag/t27 0\nat 2026-11-01T12:00:00Z\nlist complete\n"), C_UNREAD);
+    assert_eq(classify("pr t27 99001\nat 2026-11-01T12:00:00Z\nlist complete\n"), C_UNREAD);
+    assert_eq(classify("pr gHashTag/t27 99001\nat 2026-11-01 12:00:00\nlist complete\n"), C_UNREAD);
+    assert_eq(classify("pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nhead api 3F9C1E7A52B8\nlist complete\n"), C_UNREAD);
+    assert_eq(classify("pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nhead api 3f9c1e7a5\nlist complete\n"), C_UNREAD);
+    assert_eq(classify("pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nlist done\n"), C_UNREAD);
+    assert_eq(classify("pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nlist complete\ncheck - passed build\n"), C_UNREAD);
+    assert_eq(classify("pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nlist complete\ncheck - pass \n"), C_UNREAD);
+    assert_eq(classify("pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nlist complete\ncause maybe build\n"), C_UNREAD);
+}
+
+test a_bound_check_without_a_head_line_is_unread {
+    assert_eq(classify("pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nlist complete\ncheck 3f9c1e7a52b8 pass build\n"), C_UNREAD);
+    assert_eq(classify("pr gHashTag/t27 99001\nat 2026-11-01T12:00:00Z\nlist complete\n"), C_INCOMPLETE);
+}
+
+test an_unreadable_text_yields_class_exit_and_no_counts {
+    assert_eq(pkg_num("", P_CLASS), 7);
+    assert_eq(pkg_num("", P_EXIT), 2);
+    assert_eq(pkg_num("", P_GAPS), 0);
+    assert_eq(pkg_num("", P_CUR_PASS), 0);
+    assert_eq(pkg_num("", P_AT_UNIX), 0);
+    assert_eq(gaps(""), 0);
+    assert_eq(at_unix(""), 0);
+    assert_eq(span_from("", S_PR), 0);
+}
+
+test the_worst_class_wins {
+    assert_eq(classify(FX_CLASH), C_CONFLICT);
+    assert_eq(classify(FX_PARTIAL), C_INCOMPLETE);
+    assert_eq(classify(FX_13061), C_FAILING);
+    assert C_FAILING < C_CONFLICT;
+    assert C_CONFLICT < C_HEAD_CHANGED;
+    assert C_HEAD_CHANGED < C_UNREAD;
+}
+
+test the_name_and_id_shapes_are_strict {
+    assert repo_ok("gHashTag/t27", 0, 12);
+    assert repo_ok("a/b", 0, 3);
+    assert repo_ok("t27", 0, 3) == false;
+    assert repo_ok("/t27", 0, 4) == false;
+    assert repo_ok("t27/", 0, 4) == false;
+    assert repo_ok("a/b/c", 0, 5) == false;
+    assert repo_ok("a/b#", 0, 4) == false;
+    assert oid_ok("3f9c1e7a52", 0, 10);
+    assert oid_ok("3f9c1e7a5", 0, 9) == false;
+    assert oid_ok("3F9C1E7A52", 0, 10) == false;
+    assert oid_ok("3f9c1e7a5g", 0, 10) == false;
+    assert oid_ok("3f9c1e7a523f9c1e7a523f9c1e7a523f9c1e7a52", 0, 40);
+    assert oid_ok("3f9c1e7a523f9c1e7a523f9c1e7a523f9c1e7a52b", 0, 41) == false;
+}
+
+test commit_ids_match_by_prefix_of_the_shorter {
+    const a : string = "3f9c1e7a52b8";
+    const b : string = "3f9c1e7a52";
+    const c : string = "3f9c1e7a53b8";
+    assert oid_match(a, 0, 12, b, 0, 10);
+    assert oid_match(b, 0, 10, a, 0, 12);
+    assert oid_match(a, 0, 12, c, 0, 12) == false;
+}
+
+test classes_have_names_reasons_and_exit_codes {
+    const n : string = class_name(C_HEAD_CHANGED);
+    assert span_is(n, 0, n.len, "HEAD_CHANGED");
+    const m : string = class_name(C_NO_BLOCKER_SEEN);
+    assert span_is(m, 0, m.len, "NO_BLOCKER_SEEN");
+    const u : string = class_name(C_UNREAD);
+    assert span_is(u, 0, u.len, "UNREAD");
+    assert class_why(C_FAILING).len > 0;
+    assert_eq(exit_code(C_NO_BLOCKER_SEEN), 0);
+    assert_eq(exit_code(C_STALE_IGNORED), 0);
+    assert_eq(exit_code(C_PENDING), 2);
+    assert_eq(exit_code(C_INCOMPLETE), 2);
+    assert_eq(exit_code(C_FAILING), 1);
+    assert_eq(exit_code(C_CONFLICT), 2);
+    assert_eq(exit_code(C_HEAD_CHANGED), 3);
+    assert_eq(exit_code(C_UNREAD), 2);
+}
+
+test package_keys_are_named_in_order {
+    const k0 : string = pkg_key(P_CLASS);
+    assert span_is(k0, 0, k0.len, "class");
+    const k2 : string = pkg_key(P_GAPS);
+    assert span_is(k2, 0, k2.len, "gaps");
+    const k10 : string = pkg_key(P_FAIL_UNK);
+    assert span_is(k10, 0, k10.len, "fail_unk");
+    const k12 : string = pkg_key(P_HEADS);
+    assert span_is(k12, 0, k12.len, "heads");
+    assert_eq(pkg_key(P_COUNT).len, 0);
+}
+
+invariant the_classes_fields_and_gaps_are_numbered {
+    assert C_NO_BLOCKER_SEEN == 0 and C_UNREAD == 7 and C_STALE_IGNORED < C_PENDING and C_PENDING < C_INCOMPLETE and C_INCOMPLETE < C_FAILING and P_COUNT == 13 and G_OTHER == 16 and G_NO_EXPECT == 32;
+}
