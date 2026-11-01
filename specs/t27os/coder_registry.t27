@@ -1,0 +1,608 @@
+// SPDX-License-Identifier: Apache-2.0
+// specs/t27os/coder_registry.t27 -- which coding agents T27 OS can drive, over which route,
+// with what proof, and the shared rules for sessions, errands, permissions and recovery.
+// Refs gHashTag/t27#13078 (this contract), #13068 (errand states on the pane), #12945.
+//
+// One registry, not one interface per coder. A route is a (provider, transport) pair and
+// carries an evidence level; nothing below LV_WIRED is usable, and a capability is never
+// inferred from a provider's name: it is SUPPORTED or UNSUPPORTED only where an installed
+// executable's own help showed it (dated below), UNKNOWN otherwise.
+//
+// Measured read-only on this Mac, 2026-11-01 (installed --help of each executable):
+//   claude 2.1.310        --session-id <uuid>, --resume <id>, --fork-session; with --print:
+//                         --output-format stream-json, --include-partial-messages,
+//                         --permission-prompts host|none.
+//   dsh 0.1.0-rc.8        --profile, web, plugin. The profile "acp" does not exist here, so
+//                         the documented ACP route is not installed. Not an MCP server.
+//   codex 0.1.2504301751  old CLI: "codex [options] <prompt>", -q, -a, -v <rollout>. No exec,
+//                         app-server, resume or JSON mode, so no ACP adapter can wrap it.
+//   gemini 0.65.0         --acp, -o stream-json, --session-id <uuid>, -r latest|<index>.
+//
+// Evidence levels:
+//   LV_NONE       no route on this machine.
+//   LV_DESCRIBED  a document names it; nothing measured here.
+//   LV_PRESENT    the installed executable's help shows it; T27 OS does not drive it.
+//   LV_WIRED      T27 OS launches or drives it today.
+//   LV_VERIFIED   a dated execution receipt covers the whole route.
+//
+// ACP here is the Agent Client Protocol (JSON-RPC over a subprocess's stdio); it is not MCP
+// and not any other project that shares the letters.
+//
+// The allowed-root check for a workspace lives in specs/t27os/dsh_scope.t27 (path_in_root);
+// that module is not on master yet, so its verdict arrives here as the WS_* argument.
+// No key, token or credential value appears in this file or in any test.
+
+module T27osCoderRegistry;
+
+use t27os::agents::AGENT_COUNT;
+use t27os::agents::RESUME_KIND;
+use t27os::agents::RESUME_BY_ID;
+
+// ---------------------------------------------------------------------------------------
+// 1. Providers, transports, evidence
+// ---------------------------------------------------------------------------------------
+
+pub const P_CLAUDE : u32 = 0;
+pub const P_DSH : u32 = 1;
+pub const P_CODEX : u32 = 2;
+pub const P_GEMINI : u32 = 3;
+pub const PROVIDER_COUNT : u32 = 4;
+
+pub const PROVIDER_NAMES : [4]str = ["claude", "dsh", "codex", "gemini"];
+
+/// Executable version seen by --version or --help on SEEN_ON. Identity, not a promise.
+pub const EXE_SEEN : [4]str = ["2.1.310", "0.1.0-rc.8", "0.1.2504301751", "0.65.0"];
+pub const SEEN_ON : str = "2026-11-01";
+
+/// The pane cell of a provider in agents.t27, or NO_CELL. DSH is not a cell.
+pub const NO_CELL : u32 = 255;
+pub const CELL_OF : [4]u32 = [0, 255, 1, 2];
+
+pub const TR_PTY : u32 = 0;
+pub const TR_ACP : u32 = 1;
+pub const TR_JSON : u32 = 2;
+pub const TRANSPORT_COUNT : u32 = 3;
+
+pub const LV_NONE : u32 = 0;
+pub const LV_DESCRIBED : u32 = 1;
+pub const LV_PRESENT : u32 = 2;
+pub const LV_WIRED : u32 = 3;
+pub const LV_VERIFIED : u32 = 4;
+
+/// Level per route, index = provider * 3 + transport (PTY, ACP, JSON).
+/// Claude PTY is wired: launch, hooks, state bytes, --resume <sid> on restore.
+/// Claude ACP is only described (an adapter is named in docs, not measured here).
+/// DSH ACP is described and not installed; DSH has no PTY route here.
+/// Codex ACP/JSON are none: the installed CLI has neither interface.
+pub const ROUTE_LEVEL : [12]u32 = [
+    3, 1, 2,
+    0, 1, 0,
+    2, 0, 0,
+    2, 2, 2
+];
+
+pub fn route_level(p: u32, t: u32) -> u32 {
+    if (p >= PROVIDER_COUNT or t >= TRANSPORT_COUNT) { return LV_NONE; }
+    return ROUTE_LEVEL[@as(usize, p * 3 + t)];
+}
+
+/// Usable means T27 OS drives it today. PRESENT is not usable.
+pub fn route_usable(p: u32, t: u32) -> bool {
+    return route_level(p, t) >= LV_WIRED;
+}
+
+// ---------------------------------------------------------------------------------------
+// 2. Capabilities: supported / unsupported / unknown, never inferred
+// ---------------------------------------------------------------------------------------
+
+pub const CAP_START : u32 = 1;
+pub const CAP_RESUME : u32 = 2;
+pub const CAP_STREAM : u32 = 4;
+pub const CAP_TOOLS : u32 = 8;
+pub const CAP_PERMS : u32 = 16;
+pub const CAP_CANCEL : u32 = 32;
+pub const CAP_SUBAGENTS : u32 = 64;
+pub const CAP_ACCEPT : u32 = 128;
+
+pub const CS_UNSUPPORTED : u32 = 0;
+pub const CS_UNKNOWN : u32 = 1;
+pub const CS_SUPPORTED : u32 = 2;
+
+/// What a route delivers to T27 OS code as a structured event or control, as seen in help.
+/// Index = provider * 3 + transport. Rows below LV_PRESENT stay 0 in both tables.
+/// A PTY route delivers bytes: stream, tools, permissions and subagents stay inside the
+/// terminal, and no route has an acceptance verb yet (#13068).
+pub const CAPS_YES : [12]u32 = [
+    35, 0, 23,
+    0, 0, 0,
+    1, 0, 0,
+    3, 1, 5
+];
+
+/// Measured absent. Anything in neither table is UNKNOWN.
+pub const CAPS_NO : [12]u32 = [
+    220, 0, 0,
+    0, 0, 0,
+    222, 0, 0,
+    220, 0, 0
+];
+
+fn bit_has(mask: u32, bit: u32) -> bool {
+    return (mask / bit) % 2 == 1;
+}
+
+pub fn cap_state(p: u32, t: u32, bit: u32) -> u32 {
+    var lv : u32 = route_level(p, t);
+    if (lv == LV_NONE) { return CS_UNSUPPORTED; }
+    if (lv < LV_PRESENT) { return CS_UNKNOWN; }
+    var i : usize = @as(usize, p * 3 + t);
+    if (bit_has(CAPS_YES[i], bit)) { return CS_SUPPORTED; }
+    if (bit_has(CAPS_NO[i], bit)) { return CS_UNSUPPORTED; }
+    return CS_UNKNOWN;
+}
+
+// ---------------------------------------------------------------------------------------
+// 3. Events: what the native chat and graph can see over a route
+// ---------------------------------------------------------------------------------------
+
+pub const EK_STATE : u32 = 0;
+pub const EK_MESSAGE : u32 = 1;
+pub const EK_TOOL : u32 = 2;
+pub const EK_PERMISSION : u32 = 3;
+pub const EK_RESULT : u32 = 4;
+pub const EVENT_KINDS : u32 = 5;
+
+fn event_bit(ek: u32) -> u32 {
+    if (ek == EK_MESSAGE) { return CAP_STREAM; }
+    if (ek == EK_TOOL) { return CAP_TOOLS; }
+    if (ek == EK_PERMISSION) { return CAP_PERMS; }
+    if (ek == EK_RESULT) { return CAP_STREAM; }
+    return 0;
+}
+
+/// True when the native view receives this event kind over a usable route. The pane state
+/// is the only event a PTY route carries; the rest stay in the terminal until a structured
+/// route is wired and shows the matching capability.
+pub fn event_native(p: u32, t: u32, ek: u32) -> bool {
+    if (route_usable(p, t) == false) { return false; }
+    if (ek == EK_STATE) { return true; }
+    if (ek >= EVENT_KINDS) { return false; }
+    return cap_state(p, t, event_bit(ek)) == CS_SUPPORTED;
+}
+
+// ---------------------------------------------------------------------------------------
+// 4. Session identity: how a session is continued
+// ---------------------------------------------------------------------------------------
+
+pub const SK_ID : u32 = 0;
+pub const SK_HISTORY : u32 = 1;
+pub const SK_NONE : u32 = 2;
+pub const SK_UNKNOWN : u32 = 3;
+
+/// Claude: --session-id names it and --resume <id> continues it.
+/// DSH: ACP session/new returns an id and session/resume takes it, but that is documented,
+///      not measured here.
+/// Codex 0.1.2504301751: no resume at all.
+/// Gemini 0.65.0: --session-id names a new session, but -r takes "latest" or an index.
+pub const SESSION_KIND : [4]u32 = [0, 3, 2, 1];
+
+pub fn session_kind(p: u32) -> u32 {
+    if (p >= PROVIDER_COUNT) { return SK_UNKNOWN; }
+    return SESSION_KIND[@as(usize, p)];
+}
+
+fn resumable(sk: u32) -> bool {
+    return sk == SK_ID or sk == SK_HISTORY;
+}
+
+/// True where agents.t27 promises resume by id and this registry could not confirm it.
+pub fn agents_overpromise(p: u32) -> bool {
+    if (p >= PROVIDER_COUNT) { return false; }
+    var cell : u32 = CELL_OF[@as(usize, p)];
+    if (cell >= AGENT_COUNT) { return false; }
+    return RESUME_KIND[@as(usize, cell)] == RESUME_BY_ID and session_kind(p) != SK_ID;
+}
+
+// ---------------------------------------------------------------------------------------
+// 5. Errand lifecycle: send, accept, run, return; never a blind resend
+// ---------------------------------------------------------------------------------------
+
+pub const ER_NONE : u32 = 0;
+pub const ER_SENT : u32 = 1;
+pub const ER_ACCEPTED : u32 = 2;
+pub const ER_RUNNING : u32 = 3;
+pub const ER_RETURNED : u32 = 4;
+pub const ER_FAILED : u32 = 5;
+pub const ER_UNKNOWN : u32 = 6;
+
+pub const EV_SEND : u32 = 0;
+pub const EV_ACK : u32 = 1;
+pub const EV_START : u32 = 2;
+pub const EV_RESULT : u32 = 3;
+pub const EV_ERROR : u32 = 4;
+pub const EV_LOST : u32 = 5;
+pub const EV_SEEN_DONE : u32 = 6;
+pub const EV_SEEN_NOT_DONE : u32 = 7;
+
+/// Next errand state. RETURNED and FAILED are final; UNKNOWN leaves only by reconciling.
+pub fn errand_next(s: u32, e: u32) -> u32 {
+    if (s == ER_NONE) {
+        if (e == EV_SEND) { return ER_SENT; }
+        return s;
+    }
+    if (s == ER_SENT or s == ER_ACCEPTED or s == ER_RUNNING) {
+        if (e == EV_RESULT) { return ER_RETURNED; }
+        if (e == EV_ERROR) { return ER_FAILED; }
+        if (e == EV_LOST) { return ER_UNKNOWN; }
+        if (s == ER_SENT and e == EV_ACK) { return ER_ACCEPTED; }
+        if (s == ER_ACCEPTED and e == EV_START) { return ER_RUNNING; }
+        return s;
+    }
+    if (s == ER_UNKNOWN) {
+        if (e == EV_SEEN_DONE) { return ER_RETURNED; }
+        if (e == EV_SEEN_NOT_DONE) { return ER_NONE; }
+        return s;
+    }
+    return s;
+}
+
+pub const SD_SEND : u32 = 0;
+pub const SD_WAIT : u32 = 1;
+pub const SD_REFUSE : u32 = 2;
+pub const SD_NEW_ERRAND : u32 = 3;
+pub const SD_RECONCILE : u32 = 4;
+
+/// May the same errand be sent now? A returned errand is never sent again, an unknown one
+/// is reconciled first, a failed one may go out only as a new errand with a new id.
+pub fn send_decision(s: u32) -> u32 {
+    if (s == ER_NONE) { return SD_SEND; }
+    if (s == ER_SENT or s == ER_ACCEPTED or s == ER_RUNNING) { return SD_WAIT; }
+    if (s == ER_RETURNED) { return SD_REFUSE; }
+    if (s == ER_FAILED) { return SD_NEW_ERRAND; }
+    return SD_RECONCILE;
+}
+
+fn in_flight(s: u32) -> bool {
+    return s == ER_SENT or s == ER_ACCEPTED or s == ER_RUNNING or s == ER_UNKNOWN;
+}
+
+// ---------------------------------------------------------------------------------------
+// 6. Permission flow and tool states
+// ---------------------------------------------------------------------------------------
+
+pub const PS_USER : u32 = 0;
+pub const PS_POLICY : u32 = 1;
+pub const PS_NEIGHBOUR : u32 = 2;
+pub const PS_UNRECORDED : u32 = 3;
+pub const PS_AUTO : u32 = 4;
+
+/// Only the user, or a policy recorded for this request, answers a permission prompt. A
+/// neighbouring pane, an unrecorded source and auto-approve never do (auto-approve is the
+/// owner's switch, not a default).
+pub fn may_answer(source: u32, policy_recorded: bool) -> bool {
+    if (source == PS_USER) { return true; }
+    if (source == PS_POLICY) { return policy_recorded; }
+    return false;
+}
+
+/// A grant covers the pane that was asked and no other.
+pub fn grant_applies(granted_pane: u32, asking_pane: u32) -> bool {
+    return granted_pane == asking_pane;
+}
+
+pub const TS_PROPOSED : u32 = 0;
+pub const TS_AWAITING : u32 = 1;
+pub const TS_RUNNING : u32 = 2;
+pub const TS_DONE : u32 = 3;
+pub const TS_FAILED : u32 = 4;
+pub const TS_DENIED : u32 = 5;
+
+pub const TE_NEEDS_PERM : u32 = 0;
+pub const TE_START : u32 = 1;
+pub const TE_ALLOW : u32 = 2;
+pub const TE_DENY : u32 = 3;
+pub const TE_OK : u32 = 4;
+pub const TE_ERR : u32 = 5;
+
+/// Next tool state. DONE, FAILED and DENIED are final; only an allowed tool ever runs.
+pub fn tool_next(s: u32, e: u32) -> u32 {
+    if (s == TS_PROPOSED) {
+        if (e == TE_NEEDS_PERM) { return TS_AWAITING; }
+        if (e == TE_START) { return TS_RUNNING; }
+        return s;
+    }
+    if (s == TS_AWAITING) {
+        if (e == TE_ALLOW) { return TS_RUNNING; }
+        if (e == TE_DENY) { return TS_DENIED; }
+        return s;
+    }
+    if (s == TS_RUNNING) {
+        if (e == TE_OK) { return TS_DONE; }
+        if (e == TE_ERR) { return TS_FAILED; }
+        return s;
+    }
+    return s;
+}
+
+// ---------------------------------------------------------------------------------------
+// 7. Session lifecycle, recovery and view switching
+// ---------------------------------------------------------------------------------------
+
+pub const LC_NEW : u32 = 0;
+pub const LC_RUNNING : u32 = 1;
+pub const LC_DETACHED : u32 = 2;
+pub const LC_LOST : u32 = 3;
+pub const LC_FINISHED : u32 = 4;
+
+pub const RA_NONE : u32 = 0;
+pub const RA_REATTACH : u32 = 1;
+pub const RA_RESUME : u32 = 2;
+pub const RA_FRESH : u32 = 3;
+pub const RA_REFUSE : u32 = 4;
+
+/// What to do after a disconnect. A live process is reattached; a dead one is resumed by its
+/// identity when the coder supports that; with no identity the session starts fresh only
+/// when no errand is in flight, otherwise recovery is refused until the errand is reconciled.
+/// Resuming never touches the errand state, so send_decision still guards the resend.
+pub fn recover_action(lc: u32, alive: bool, sk: u32, er: u32) -> u32 {
+    if (lc == LC_NEW or lc == LC_RUNNING) { return RA_NONE; }
+    if (alive and lc != LC_FINISHED) { return RA_REATTACH; }
+    if (resumable(sk)) { return RA_RESUME; }
+    if (in_flight(er)) { return RA_REFUSE; }
+    return RA_FRESH;
+}
+
+pub const SW_SAME_SESSION : u32 = 0;
+pub const SW_NEW_SESSION : u32 = 1;
+pub const SW_REFUSED : u32 = 2;
+
+/// Whether a coder's terminal view and structured view attach to one live session. Nothing
+/// measured on this Mac says so for any provider, so every entry is 0.
+pub const SAME_SESSION_ACROSS_VIEWS : [4]u32 = [0, 0, 0, 0];
+
+/// Switching to a route that is not usable is refused. Otherwise it is the same session only
+/// where that is known; else an explicitly different session, with no promise of continuity.
+pub fn switch_decision(to_level: u32, portable: bool) -> u32 {
+    if (to_level < LV_WIRED) { return SW_REFUSED; }
+    if (portable) { return SW_SAME_SESSION; }
+    return SW_NEW_SESSION;
+}
+
+pub fn view_switch(p: u32, to_t: u32) -> u32 {
+    if (p >= PROVIDER_COUNT) { return SW_REFUSED; }
+    return switch_decision(route_level(p, to_t), SAME_SESSION_ACROSS_VIEWS[@as(usize, p)] == 1);
+}
+
+// ---------------------------------------------------------------------------------------
+// 8. Workspace binding
+// ---------------------------------------------------------------------------------------
+
+pub const WS_UNCHECKED : u32 = 0;
+pub const WS_ALLOWED : u32 = 1;
+pub const WS_ISOLATED : u32 = 2;
+
+/// A writer starts only in a checked workspace. ALLOWED means inside the allowed roots and
+/// not isolated, so it needs the workspace to itself; ISOLATED means its own worktree or
+/// virtual branch. A second tab on the same checkout is not isolation.
+pub fn may_start_writer(ws: u32, other_writers: u32) -> bool {
+    if (ws == WS_ISOLATED) { return true; }
+    if (ws == WS_ALLOWED) { return other_writers == 0; }
+    return false;
+}
+
+// ---------------------------------------------------------------------------------------
+// Tests. The route tables are dated facts (SEEN_ON): a new measurement edits the table and
+// the test that pins it in the same change.
+// ---------------------------------------------------------------------------------------
+
+test registry_sizes_and_identity {
+    var n : u32 = PROVIDER_COUNT;
+    assert n == 4;
+    var m : u32 = TRANSPORT_COUNT;
+    assert m == 3;
+    assert PROVIDER_NAMES.len == 4;
+    assert EXE_SEEN.len == 4;
+    assert ROUTE_LEVEL.len == 12;
+    assert CAPS_YES.len == 12;
+    assert CAPS_NO.len == 12;
+    var cells : u32 = AGENT_COUNT;
+    assert cells == 9;
+    assert CELL_OF[0] == 0;
+    assert CELL_OF[1] == 255;
+    assert CELL_OF[2] == 1;
+    assert CELL_OF[3] == 2;
+}
+
+test route_levels_measured_2026_11_01 {
+    assert route_level(P_CLAUDE, TR_PTY) == LV_WIRED;
+    assert route_level(P_CLAUDE, TR_ACP) == LV_DESCRIBED;
+    assert route_level(P_CLAUDE, TR_JSON) == LV_PRESENT;
+    assert route_level(P_DSH, TR_PTY) == LV_NONE;
+    assert route_level(P_DSH, TR_ACP) == LV_DESCRIBED;
+    assert route_level(P_DSH, TR_JSON) == LV_NONE;
+    assert route_level(P_CODEX, TR_PTY) == LV_PRESENT;
+    assert route_level(P_CODEX, TR_ACP) == LV_NONE;
+    assert route_level(P_CODEX, TR_JSON) == LV_NONE;
+    assert route_level(P_GEMINI, TR_PTY) == LV_PRESENT;
+    assert route_level(P_GEMINI, TR_ACP) == LV_PRESENT;
+    assert route_level(P_GEMINI, TR_JSON) == LV_PRESENT;
+    assert route_level(9, TR_PTY) == LV_NONE;
+    assert route_level(P_CLAUDE, 9) == LV_NONE;
+}
+
+test only_claude_pty_is_usable_today {
+    var usable : u32 = 0;
+    var p : u32 = 0;
+    while (p < PROVIDER_COUNT) {
+        var t : u32 = 0;
+        while (t < TRANSPORT_COUNT) {
+            if (route_usable(p, t)) { usable = usable + 1; }
+            t = t + 1;
+        }
+        p = p + 1;
+    }
+    assert usable == 1;
+    assert route_usable(P_CLAUDE, TR_PTY);
+    assert route_usable(P_DSH, TR_ACP) == false;
+    assert route_usable(P_GEMINI, TR_ACP) == false;
+}
+
+test capability_tables_never_claim_below_present_and_never_overlap {
+    var i : u32 = 0;
+    var clash : u32 = 0;
+    var low : u32 = 0;
+    while (i < 12) {
+        var bit : u32 = 1;
+        while (bit <= 128) {
+            if (bit_has(CAPS_YES[@as(usize, i)], bit) and bit_has(CAPS_NO[@as(usize, i)], bit)) { clash = clash + 1; }
+            bit = bit * 2;
+        }
+        if (ROUTE_LEVEL[@as(usize, i)] < LV_PRESENT) {
+            if (CAPS_YES[@as(usize, i)] != 0 or CAPS_NO[@as(usize, i)] != 0) { low = low + 1; }
+        }
+        i = i + 1;
+    }
+    assert clash == 0;
+    assert low == 0;
+}
+
+test capability_states_follow_help_not_names {
+    assert cap_state(P_CLAUDE, TR_PTY, CAP_RESUME) == CS_SUPPORTED;
+    assert cap_state(P_CLAUDE, TR_PTY, CAP_STREAM) == CS_UNSUPPORTED;
+    assert cap_state(P_CLAUDE, TR_PTY, CAP_ACCEPT) == CS_UNSUPPORTED;
+    assert cap_state(P_CLAUDE, TR_JSON, CAP_PERMS) == CS_SUPPORTED;
+    assert cap_state(P_CLAUDE, TR_JSON, CAP_SUBAGENTS) == CS_UNKNOWN;
+    assert cap_state(P_CLAUDE, TR_ACP, CAP_START) == CS_UNKNOWN;
+    assert cap_state(P_DSH, TR_ACP, CAP_PERMS) == CS_UNKNOWN;
+    assert cap_state(P_DSH, TR_PTY, CAP_START) == CS_UNSUPPORTED;
+    assert cap_state(P_CODEX, TR_PTY, CAP_RESUME) == CS_UNSUPPORTED;
+    assert cap_state(P_CODEX, TR_PTY, CAP_CANCEL) == CS_UNKNOWN;
+    assert cap_state(P_CODEX, TR_ACP, CAP_START) == CS_UNSUPPORTED;
+    assert cap_state(P_GEMINI, TR_ACP, CAP_START) == CS_SUPPORTED;
+    assert cap_state(P_GEMINI, TR_ACP, CAP_STREAM) == CS_UNKNOWN;
+    assert cap_state(P_GEMINI, TR_JSON, CAP_STREAM) == CS_SUPPORTED;
+}
+
+test only_the_pane_state_reaches_the_native_view_today {
+    var seen : u32 = 0;
+    var p : u32 = 0;
+    while (p < PROVIDER_COUNT) {
+        var t : u32 = 0;
+        while (t < TRANSPORT_COUNT) {
+            var ek : u32 = 0;
+            while (ek < EVENT_KINDS) {
+                if (event_native(p, t, ek)) { seen = seen + 1; }
+                ek = ek + 1;
+            }
+            t = t + 1;
+        }
+        p = p + 1;
+    }
+    assert seen == 1;
+    assert event_native(P_CLAUDE, TR_PTY, EK_STATE);
+    assert event_native(P_CLAUDE, TR_PTY, EK_TOOL) == false;
+    assert event_native(P_CLAUDE, TR_PTY, EK_PERMISSION) == false;
+    assert event_native(P_GEMINI, TR_JSON, EK_MESSAGE) == false;
+}
+
+test session_identity_and_the_agents_table {
+    assert session_kind(P_CLAUDE) == SK_ID;
+    assert session_kind(P_DSH) == SK_UNKNOWN;
+    assert session_kind(P_CODEX) == SK_NONE;
+    assert session_kind(P_GEMINI) == SK_HISTORY;
+    assert session_kind(9) == SK_UNKNOWN;
+    assert agents_overpromise(P_CLAUDE) == false;
+    assert agents_overpromise(P_DSH) == false;
+    assert agents_overpromise(P_CODEX);
+    assert agents_overpromise(P_GEMINI);
+}
+
+test errand_happy_path_and_final_states {
+    var s : u32 = ER_NONE;
+    s = errand_next(s, EV_SEND);
+    assert s == ER_SENT;
+    s = errand_next(s, EV_ACK);
+    assert s == ER_ACCEPTED;
+    s = errand_next(s, EV_START);
+    assert s == ER_RUNNING;
+    s = errand_next(s, EV_RESULT);
+    assert s == ER_RETURNED;
+    assert errand_next(ER_RETURNED, EV_SEND) == ER_RETURNED;
+    assert errand_next(ER_RETURNED, EV_LOST) == ER_RETURNED;
+    assert errand_next(ER_FAILED, EV_SEND) == ER_FAILED;
+    assert errand_next(ER_NONE, EV_RESULT) == ER_NONE;
+}
+
+test errand_lost_link_is_reconciled_not_resent {
+    assert errand_next(ER_SENT, EV_LOST) == ER_UNKNOWN;
+    assert errand_next(ER_RUNNING, EV_LOST) == ER_UNKNOWN;
+    assert errand_next(ER_UNKNOWN, EV_SEND) == ER_UNKNOWN;
+    assert errand_next(ER_UNKNOWN, EV_ACK) == ER_UNKNOWN;
+    assert errand_next(ER_UNKNOWN, EV_SEEN_DONE) == ER_RETURNED;
+    assert errand_next(ER_UNKNOWN, EV_SEEN_NOT_DONE) == ER_NONE;
+    assert errand_next(ER_SENT, EV_ERROR) == ER_FAILED;
+}
+
+test send_decision_blocks_the_double_errand {
+    assert send_decision(ER_NONE) == SD_SEND;
+    assert send_decision(ER_SENT) == SD_WAIT;
+    assert send_decision(ER_ACCEPTED) == SD_WAIT;
+    assert send_decision(ER_RUNNING) == SD_WAIT;
+    assert send_decision(ER_RETURNED) == SD_REFUSE;
+    assert send_decision(ER_FAILED) == SD_NEW_ERRAND;
+    assert send_decision(ER_UNKNOWN) == SD_RECONCILE;
+}
+
+test permission_answers_come_from_the_user_or_a_recorded_policy {
+    assert may_answer(PS_USER, false);
+    assert may_answer(PS_POLICY, true);
+    assert may_answer(PS_POLICY, false) == false;
+    assert may_answer(PS_NEIGHBOUR, true) == false;
+    assert may_answer(PS_UNRECORDED, true) == false;
+    assert may_answer(PS_AUTO, true) == false;
+    assert grant_applies(3, 3);
+    assert grant_applies(3, 4) == false;
+}
+
+test tool_runs_only_when_allowed {
+    assert tool_next(TS_PROPOSED, TE_NEEDS_PERM) == TS_AWAITING;
+    assert tool_next(TS_AWAITING, TE_ALLOW) == TS_RUNNING;
+    assert tool_next(TS_AWAITING, TE_DENY) == TS_DENIED;
+    assert tool_next(TS_AWAITING, TE_START) == TS_AWAITING;
+    assert tool_next(TS_AWAITING, TE_OK) == TS_AWAITING;
+    assert tool_next(TS_RUNNING, TE_OK) == TS_DONE;
+    assert tool_next(TS_RUNNING, TE_ERR) == TS_FAILED;
+    assert tool_next(TS_DENIED, TE_ALLOW) == TS_DENIED;
+    assert tool_next(TS_DONE, TE_START) == TS_DONE;
+}
+
+test recovery_resumes_by_identity_and_never_resends {
+    assert recover_action(LC_RUNNING, true, SK_ID, ER_RUNNING) == RA_NONE;
+    assert recover_action(LC_DETACHED, true, SK_ID, ER_RUNNING) == RA_REATTACH;
+    assert recover_action(LC_LOST, true, SK_NONE, ER_UNKNOWN) == RA_REATTACH;
+    assert recover_action(LC_LOST, false, SK_ID, ER_UNKNOWN) == RA_RESUME;
+    assert recover_action(LC_FINISHED, false, SK_HISTORY, ER_RETURNED) == RA_RESUME;
+    assert recover_action(LC_LOST, false, SK_NONE, ER_RUNNING) == RA_REFUSE;
+    assert recover_action(LC_LOST, false, SK_UNKNOWN, ER_UNKNOWN) == RA_REFUSE;
+    assert recover_action(LC_LOST, false, SK_NONE, ER_RETURNED) == RA_FRESH;
+    assert recover_action(LC_FINISHED, false, SK_NONE, ER_NONE) == RA_FRESH;
+    assert send_decision(errand_next(ER_RUNNING, EV_LOST)) == SD_RECONCILE;
+}
+
+test view_switch_promises_no_continuity_it_cannot_show {
+    assert view_switch(P_CLAUDE, TR_PTY) == SW_NEW_SESSION;
+    assert view_switch(P_CLAUDE, TR_JSON) == SW_REFUSED;
+    assert view_switch(P_DSH, TR_ACP) == SW_REFUSED;
+    assert view_switch(9, TR_PTY) == SW_REFUSED;
+    assert switch_decision(LV_WIRED, true) == SW_SAME_SESSION;
+    assert switch_decision(LV_WIRED, false) == SW_NEW_SESSION;
+    assert switch_decision(LV_PRESENT, true) == SW_REFUSED;
+}
+
+test writer_needs_a_checked_workspace {
+    assert may_start_writer(WS_UNCHECKED, 0) == false;
+    assert may_start_writer(WS_ALLOWED, 0);
+    assert may_start_writer(WS_ALLOWED, 1) == false;
+    assert may_start_writer(WS_ISOLATED, 0);
+    assert may_start_writer(WS_ISOLATED, 3);
+}
