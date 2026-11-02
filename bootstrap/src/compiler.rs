@@ -9777,7 +9777,7 @@ impl Codegen {
             // and no bench_* fn is ever called; say the budget was not lowered, as for a bare `;`.
             if mentions_clock(stmt) {
                 self.write_indent();
-                self.write_line("// bench budget not lowered: elapsed_time_* has no clock here (#8980)");
+                self.write_line("// bench budget not lowered: elapsed_time_*/latency_ms has no clock here (#8980)");
                 continue;
             }
             let fresh_binding = self.block_fresh_binding(stmt, &mut bound);
@@ -24744,7 +24744,7 @@ fn rust_ident(name: &str) -> String {
 /// `TritCell` and `Vec<Trit>`, and adding `<T>` to every function mentioning any
 /// of those would break signatures that were already correct.
 fn mentions_clock(n: &Node) -> bool {
-    (n.kind == NodeKind::ExprIdentifier && n.name.starts_with("elapsed_time_")) || n.children.iter().any(mentions_clock)
+    (n.kind == NodeKind::ExprIdentifier && (n.name.starts_with("elapsed_time_") || n.name == "latency_ms")) || n.children.iter().any(mentions_clock)
 }
 
 fn mentions_type(hay: &str, name: &str) -> bool {
