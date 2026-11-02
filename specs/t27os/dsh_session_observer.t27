@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: Apache-2.0
+// specs/t27os/dsh_session_observer.t27 -- the observer contract for a DSH session
+// (owner order 2026-11-02, Refs #13046): T27OS/DSH is the ONLY writer of a session,
+// Web is an OBSERVER of the same session, and opening, refreshing or closing Web
+// never changes the session history.
+// --
+// Why a contract. Measured 2026-11-02 on harness 0.2.2 (HEAD ce7073d512): opening a
+// finished session in Web took session.lock and appended one `session/end-seed`
+// entry (seq 22), 21982 -> 22063 bytes (+81) on session c1dfe8f7. Cause read from
+// the code, not from a test run: the Web client asks every follow with
+// `activate: true` (deepseek-harness packages/api/session-controller/src/client/
+// transport.ts, SessionEventStream.follow), the server then promotes the session
+// (web/controller.ts, the `request.activate === true` block) through
+// resolveObservedAgent -> resume, which opens the persistence in WRITE mode (the
+// flock on session.lock) and appends the end-seed once. A follow without
+// `activate` takes no lock and writes nothing (cold read, lock-free).
+// --
+// What this file is. A pure model of the seven acceptance checks, so that the
+// harness fixtures (transport.host.spec.ts style) and a later live run have one
+// agreed answer to compare with. It does NOT claim the harness already behaves
+// this way: today the Web client activates, which is exactly the defect. The
+// write lock is never bypassed and never relaxed (lock_acquire below): a held
+// lock denies every caller, the observer simply never asks for it.
+// --
+// Not modelled (a gap, not a pass): live updates from an out-of-process writer.
+// The in-process listeners only see the host's own events, and nothing in
+// session-query or session-persistence-jsonl tails the file from another process.
+// So today an observer sees the opening snapshot and a re-follow shows later
+// history; a live tail source is a separate change in the harness.
+// ASCII only (L3). phi^2 + 1/phi^2 = 3 | TRINITY
+
+module T27OsDshSessionObserver;
+
+// ---------------------------------------------------------------------------------------
+// 1. Roles, open modes, the measured cost of an activating open
+// ---------------------------------------------------------------------------------------
+
+pub const ROLE_WRITER : u32 = 1;
+pub const ROLE_OBSERVER : u32 = 2;
+
+/// The `activate` flag of a follow request. PASSIVE is a lock-free read; ACTIVATE
+/// promotes the session to a live agent, which means a write-open and a lock.
+pub const OPEN_PASSIVE : u32 = 0;
+pub const OPEN_ACTIVATE : u32 = 1;
+
+/// Bytes added by one `session/end-seed` entry (21982 -> 22063 on session c1dfe8f7).
+pub const END_SEED_BYTES : u32 = 81;
+
+/// Does opening in this mode try to take the writer lock?
+pub fn open_takes_lock(mode : u32) -> bool {
+    return mode == OPEN_ACTIVATE;
+}
+
+/// Journal entries an open appends. The end-seed append is idempotent: a journal
+/// whose last entry already is an end-seed gets none.
+pub fn open_appends_entries(mode : u32, last_is_end_seed : bool) -> u32 {
+    if (mode != OPEN_ACTIVATE) { return 0; }
+    if (last_is_end_seed) { return 0; }
+    return 1;
+}
+
+/// Bytes an open adds to the journal file (the +81 B of the 2026-11-02 run).
+pub fn open_appends_bytes(mode : u32, last_is_end_seed : bool) -> u32 {
+    return open_appends_entries(mode, last_is_end_seed) * END_SEED_BYTES;
+}
+
+// ---------------------------------------------------------------------------------------
+// 2. The writer lock: one holder, no bypass, no expiry
+// ---------------------------------------------------------------------------------------
+
+pub const LOCK_NOT_ASKED : u32 = 0;
+pub const LOCK_GRANTED : u32 = 1;
+pub const LOCK_DENIED : u32 = 2;
+
+/// What happens when `role` asks for the session lock while `holder_present` says
+/// another process holds it. A held lock denies every caller; an observer never asks.
+pub fn lock_acquire(role : u32, holder_present : bool) -> u32 {
+    if (role == ROLE_OBSERVER) { return LOCK_NOT_ASKED; }
+    if (holder_present) { return LOCK_DENIED; }
+    return LOCK_GRANTED;
+}
+
+/// What the lock outcome of an OPEN looks like for one mode: the observer's passive
+/// open never reaches the lock, an activating open does.
+pub fn open_lock_outcome(mode : u32, holder_present : bool) -> u32 {
+    if (mode == OPEN_PASSIVE) { return LOCK_NOT_ASKED; }
+    return lock_acquire(ROLE_WRITER, holder_present);
+}
+
+// ---------------------------------------------------------------------------------------
+// 3. The cursor law: order, duplicates, gaps (mirrors the client's seq check)
+// ---------------------------------------------------------------------------------------
+
+pub const CUR_APPLY : u32 = 0;
+pub const CUR_DROP : u32 = 1;
+pub const CUR_GAP : u32 = 2;
+
+/// `next` is the seq the stream expects (cursor + 1). A seq below it is a replay
+/// and is dropped; the expected one is applied; a larger one is a gap and fails the
+/// stream so the client re-opens with a fresh snapshot.
+pub fn cursor_step(next : u32, seq : u32) -> u32 {
+    if (seq < next) { return CUR_DROP; }
+    if (seq == next) { return CUR_APPLY; }
+    return CUR_GAP;
+}
+
+/// The expected seq after one event: it moves only when the event was applied.
+pub fn cursor_next(next : u32, seq : u32) -> u32 {
+    if (cursor_step(next, seq) == CUR_APPLY) { return next + 1; }
+    return next;
+}
+
+// ---------------------------------------------------------------------------------------
+// 4. What an observer may do
+// ---------------------------------------------------------------------------------------
+
+pub const A_READ : u32 = 0;
+pub const A_PROMPT : u32 = 1;
+pub const A_COMMAND : u32 = 2;
+pub const A_PERMISSION : u32 = 3;
+pub const A_QUEUE : u32 = 4;
+pub const A_ABORT : u32 = 5;
+pub const A_CLOSE : u32 = 6;
+
+/// The writer may do all of it. The observer reads and detaches, nothing else: no
+/// instruction, no command, no permission answer, no queue edit, no abort.
+pub fn action_allowed(role : u32, kind : u32) -> bool {
+    if (role == ROLE_WRITER) { return true; }
+    if (role == ROLE_OBSERVER) { return kind == A_READ or kind == A_CLOSE; }
+    return false;
+}
+
+pub const CLOSE_DETACH_ONLY : u32 = 0;
+pub const CLOSE_ENDS_AGENT : u32 = 1;
+
+/// What closing a viewer does. An observer's close detaches it; only the writer's own
+/// close ends the agent it runs.
+pub fn close_effect(role : u32) -> u32 {
+    if (role == ROLE_OBSERVER) { return CLOSE_DETACH_ONLY; }
+    return CLOSE_ENDS_AGENT;
+}
+
+// ---------------------------------------------------------------------------------------
+// 5. Before/after accounting: a writer's append is not the observer's
+// ---------------------------------------------------------------------------------------
+
+/// Bytes the observer is answerable for: the growth of the journal between two
+/// stats minus what the active writer legitimately appended in between. Zero means
+/// the observer changed nothing; any other value (also a shrink) is a violation.
+pub fn observer_delta(before : u32, after : u32, writer_bytes : u32) -> u32 {
+    var expected : u32 = before + writer_bytes;
+    if (after >= expected) { return after - expected; }
+    return expected - after;
+}
+
+// ---------------------------------------------------------------------------------------
+// Tests: the seven acceptance checks, plus the measured defect they exist to catch.
+// ---------------------------------------------------------------------------------------
+
+test the_measured_defect_is_an_activating_open {
+    // Web today: activate true, last entry is turn/end (not an end-seed).
+    assert open_takes_lock(OPEN_ACTIVATE);
+    assert open_appends_entries(OPEN_ACTIVATE, false) == 1;
+    assert open_appends_bytes(OPEN_ACTIVATE, false) == 81;
+    assert observer_delta(21982, 22063, 0) == 81;
+}
+
+test check1_observer_opens_while_a_writer_is_active {
+    // A passive open does not depend on who holds the lock.
+    assert open_lock_outcome(OPEN_PASSIVE, true) == LOCK_NOT_ASKED;
+    assert open_lock_outcome(OPEN_PASSIVE, false) == LOCK_NOT_ASKED;
+    // An activating open collides with the active writer: not an observer's open.
+    assert open_lock_outcome(OPEN_ACTIVATE, true) == LOCK_DENIED;
+}
+
+test check2_observer_does_not_take_the_writer_lock {
+    assert !open_takes_lock(OPEN_PASSIVE);
+    assert lock_acquire(ROLE_OBSERVER, false) == LOCK_NOT_ASKED;
+    assert lock_acquire(ROLE_OBSERVER, true) == LOCK_NOT_ASKED;
+    // An activating open on an idle session would make Web the writer.
+    assert open_lock_outcome(OPEN_ACTIVATE, false) == LOCK_GRANTED;
+}
+
+test the_lock_is_never_bypassed_or_stolen {
+    assert lock_acquire(ROLE_WRITER, true) == LOCK_DENIED;
+    assert lock_acquire(ROLE_OBSERVER, true) != LOCK_GRANTED;
+    assert lock_acquire(ROLE_WRITER, false) == LOCK_GRANTED;
+}
+
+test check3_observer_does_not_change_the_session_journal {
+    assert open_appends_entries(OPEN_PASSIVE, false) == 0;
+    assert open_appends_entries(OPEN_PASSIVE, true) == 0;
+    assert open_appends_bytes(OPEN_PASSIVE, false) == 0;
+    // Idempotent end-seed: a second activating open adds nothing more.
+    assert open_appends_entries(OPEN_ACTIVATE, true) == 0;
+    assert observer_delta(21982, 21982, 0) == 0;
+}
+
+test a_legitimate_writer_append_is_not_charged_to_the_observer {
+    // The writer appended 300 bytes while Web watched: observer owes nothing.
+    assert observer_delta(22063, 22363, 300) == 0;
+    // Same growth plus 81 bytes the writer did not account for: the observer wrote.
+    assert observer_delta(22063, 22444, 300) == 81;
+    // A shrink is a violation too.
+    assert observer_delta(22063, 22000, 0) == 63;
+}
+
+test check4_new_messages_arrive_in_order {
+    var n : u32 = 22;
+    assert cursor_step(n, 22) == CUR_APPLY;
+    n = cursor_next(n, 22);
+    assert n == 23;
+    assert cursor_step(n, 23) == CUR_APPLY;
+    n = cursor_next(n, 23);
+    assert n == 24;
+    // Out of order is a gap, never silently applied.
+    assert cursor_step(n, 26) == CUR_GAP;
+    assert cursor_next(n, 26) == 24;
+}
+
+test check5_reconnect_does_not_duplicate {
+    // Applied 22 and 23, so 24 is expected. A reconnect replays 23: dropped.
+    var n : u32 = 24;
+    assert cursor_step(n, 22) == CUR_DROP;
+    assert cursor_step(n, 23) == CUR_DROP;
+    assert cursor_next(n, 23) == 24;
+    // The first new event after the replay is applied exactly once.
+    assert cursor_step(n, 24) == CUR_APPLY;
+    n = cursor_next(n, 24);
+    assert cursor_step(n, 24) == CUR_DROP;
+    assert n == 25;
+}
+
+test check6_observer_sends_no_instruction_and_answers_no_permission {
+    assert !action_allowed(ROLE_OBSERVER, A_PROMPT);
+    assert !action_allowed(ROLE_OBSERVER, A_COMMAND);
+    assert !action_allowed(ROLE_OBSERVER, A_PERMISSION);
+    assert !action_allowed(ROLE_OBSERVER, A_QUEUE);
+    assert !action_allowed(ROLE_OBSERVER, A_ABORT);
+    assert action_allowed(ROLE_OBSERVER, A_READ);
+    assert action_allowed(ROLE_WRITER, A_PROMPT);
+    assert action_allowed(ROLE_WRITER, A_PERMISSION);
+}
+
+test check7_closing_web_does_not_stop_the_agent {
+    assert action_allowed(ROLE_OBSERVER, A_CLOSE);
+    assert close_effect(ROLE_OBSERVER) == CLOSE_DETACH_ONLY;
+    assert close_effect(ROLE_WRITER) == CLOSE_ENDS_AGENT;
+}
