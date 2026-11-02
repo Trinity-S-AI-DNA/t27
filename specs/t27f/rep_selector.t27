@@ -1,0 +1,436 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/t27f/rep_selector.t27 -- the deterministic representation selector for T27F.
+; FACTORY step 2. It replaces the per-petal hardcoded PVP_REPS of
+; specs/t27f/petal_viz_plan.t27 with one rule: rep_for(intent, shape) -> the rep bit set a
+; VizHost (specs/t27f/viz_contract.t27, L7) draws for what a caller wants (the 12 intents of
+; specs/t27f/frontend.t27) and what the model looks like (shape).
+; --
+; What this file decides, deterministically and without a language model:
+;   - shape_for(count, depth): the shape of a model from how many items it holds and how deep
+;     its hierarchy is, under the composition-not-scale law: past the node cap a wide model is
+;     never given a node-link graph, it is composed from list, matrix and inspector views;
+;   - the rule table RS_RULES: (intent, shape) -> rep bit set, as data, one row per legal pair;
+;   - rep_for: the total lookup. Every legal intent and shape returns a set that passes the
+;     contract's viz_plan_ok (a truth badge and at least one view); anything illegal returns 0;
+;   - rep_for_labeled: the provenance gate. A model whose provenance labels (the EXACT /
+;     DERIVED / SUGGESTED vocabulary of specs/t27f/spec_graph.t27) must survive cannot be drawn
+;     in a rep set that cannot show a per-entity label; such a set is refused (0), never
+;     downgraded silently;
+;   - host_for: the VizHost that lays the chosen set out, built only from the contract's own
+;     vh_blank / vh_add, so no state of viz_contract is copied here.
+; What this file does not do: it draws nothing, it holds no VizState (petals own theirs and
+; drive it through viz_apply, as the tests here do), and it does not restate ui_plan's widget
+; catalog: reps are view kinds inside one petal (viz_contract L6), widgets are another layer.
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module T27fRepSelector;
+
+use t27f::frontend::route;
+use t27f::frontend::I_SPEC_SHAPE;
+use t27f::frontend::I_SPEC_WORDS;
+use t27f::frontend::I_TOPIC_MAP;
+use t27f::frontend::I_LESSON;
+use t27f::frontend::I_REPORT;
+use t27f::frontend::I_PR;
+use t27f::frontend::I_EDITING;
+use t27f::frontend::I_HEALTH;
+use t27f::frontend::I_LIVE_AGENT;
+use t27f::frontend::I_APP;
+use t27f::frontend::I_OS_HOME;
+use t27f::frontend::I_WIDGET;
+use t27f::frontend::I_COUNT;
+use t27f::reel::HOST_CLAUDE_CODE_DESKTOP;
+use t27f::reel::HOST_SITE;
+use t27f::viz_contract::viz_rep_bit;
+use t27f::viz_contract::viz_plan_ok;
+use t27f::viz_contract::viz_view_count;
+use t27f::viz_contract::viz_init;
+use t27f::viz_contract::viz_apply;
+use t27f::viz_contract::viz_may_claim;
+use t27f::viz_contract::VIZ_EV_LOAD;
+use t27f::viz_contract::VIZ_EV_LOADED;
+use t27f::viz_contract::VIZ_TRUTH_DEMO;
+use t27f::viz_contract::VIZ_TRUTH_VERIFIED;
+use t27f::viz_contract::VIZ_REP_BADGE;
+use t27f::viz_contract::VizHost;
+use t27f::viz_contract::VizState;
+use t27f::viz_contract::vh_blank;
+use t27f::viz_contract::vh_add;
+use t27f::viz_contract::vh_validate;
+use t27f::viz_contract::VH_OK;
+use t27f::viz_contract::VH_ROOT;
+use t27f::spec_graph::LABEL_EXACT;
+use t27f::spec_graph::LABEL_DERIVED;
+use t27f::spec_graph::LABEL_SUGGESTED;
+use t27f::spec_graph::LABEL_UNKNOWN;
+use t27f::spec_graph::LABEL_KINDS;
+use t27f::petal_specs_viz::psv_reps;
+
+; ---------------------------------------------------------------- L1 shapes
+
+/// The shape of the model an intent wants shown, from how many items it holds and how deep its
+/// hierarchy is. The selector composes views for a shape; it never scales one past its cap.
+pub const SH_EMPTY : u8 = 0;   // nothing to draw
+pub const SH_SINGLE : u8 = 1;  // one item
+pub const SH_SMALL : u8 = 2;   // 2..RS_NODE_CAP items, shallow
+pub const SH_WIDE : u8 = 3;    // more than RS_NODE_CAP items, shallow
+pub const SH_DEEP : u8 = 4;    // a hierarchy deeper than RS_DEEP_DEPTH
+pub const SH_KINDS : u8 = 5;
+
+/// Composition, not scale: past this many items a node-link graph is refused and the wide model
+/// is composed from list, matrix and inspector views instead.
+pub const RS_NODE_CAP : u32 = 32;
+/// Deeper than this, the hierarchy dominates and the deep shape is chosen even for a wide model.
+pub const RS_DEEP_DEPTH : u32 = 8;
+
+pub fn shape_ok(s: u8) -> bool {
+    return s < SH_KINDS;
+}
+
+/// The shape of a model of `count` items and hierarchy depth `depth`. Deterministic and total:
+/// 0 items is EMPTY whatever the depth; one item is SINGLE; a hierarchy deeper than
+/// RS_DEEP_DEPTH is DEEP even past the cap (the hierarchy dominates); more items than the cap
+/// is WIDE; the rest is SMALL.
+pub fn shape_for(count: u32, depth: u32) -> u8 {
+    if (count == 0) { return SH_EMPTY; }
+    if (count == 1) { return SH_SINGLE; }
+    if (depth > RS_DEEP_DEPTH) { return SH_DEEP; }
+    if (count > RS_NODE_CAP) { return SH_WIDE; }
+    return SH_SMALL;
+}
+
+; ---------------------------------------------------------------- L2 the rule table
+
+/// The rep bit sets, as data: RS_RULES[intent * SH_KINDS + shape]. Every set carries the truth
+/// badge (256). Rep bits, from viz_contract L6: graph 1, matrix 2, list 4, source 8, trace 16,
+/// inspector 32, stepper 64, choice 128, badge 256, timeline 512, chart 1024, map 2048,
+/// text 4096.
+pub const RS_RULES : [60]u32 = [
+    // I_SPEC_SHAPE: the structure of one spec. SMALL is the reference petal's own set
+    // (psv_reps): the selector generalizes the hardcoded row, it does not replace its answer.
+    // WIDE drops the graph (composition, not scale) and keeps matrix + list + inspector.
+    4352,  289,  4599,  294,  277,
+    // I_SPEC_WORDS: a spec's decisions in a few lines -- list + source + badge.
+    4352,  268,   268,  268,  268,
+    // I_TOPIC_MAP: the 27-cell map; past the map's own capacity it composes list + chart.
+    4352, 2304,  2308, 1284,  262,
+    // I_LESSON: a stepper over a timeline; the wide lesson composes timeline + chart.
+    4352,  832,   832, 1792,  832,
+    // I_REPORT: one still -- chart + text; the wide report becomes list + chart.
+    4352, 5376,  5376, 1284, 1296,
+    // I_PR: list + trace + inspector + badge, the pulls row of the old plan.
+    4352,  308,   308,  308,  308,
+    // I_EDITING: the hot redraw -- graph for a small spec, list + text past the cap.
+    4352, 4353,   261, 4356,  273,
+    // I_HEALTH: matrix + list + badge, the dashboard row of the old plan.
+    4352,  262,   262,  262,  262,
+    // I_LIVE_AGENT: a particle field -- chart alone for one agent, timeline + chart for more.
+    4352, 1280,  1792, 1792,  769,
+    // I_APP: trusted widgets -- inspector for one, the frontend row's set for a wide app.
+    4352,  288,   262,  390,  276,
+    // I_OS_HOME: the petal triangle is a map; past the map's 27 cells it is a list.
+    4352, 2304,  2308,  260, 2308,
+    // I_WIDGET: the widget census -- inspector for one, matrix + list for a catalog.
+    4352,  288,   262, 1284,  262,
+];
+
+/// Reps that can show a per-entity provenance label: graph, matrix, list, source, inspector,
+/// text (1 | 2 | 4 | 8 | 32 | 4096 = 4143, rebuilt from the named bits by an invariant). A
+/// chart, a map, a timeline, a stepper or a choice shows values, not where each value was read
+/// from, so a provenance-bearing model is never drawn in one of those alone.
+pub const RS_PROV_REPS : u32 = 4143;
+
+/// Which intents are provenance-bearing by their nature (the spec vocabulary, the spec's words,
+/// a pull request that touches .t27, a spec redrawn live). For every other intent the caller
+/// still decides through rep_for_labeled when the model carries labels.
+pub const RS_PROV_INTENTS : [12]u8 = [1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0];
+
+pub fn rep_allows_provenance(reps: u32) -> bool {
+    return (reps & RS_PROV_REPS) != 0;
+}
+
+pub fn intent_is_provenance_bearing(intent: u32) -> bool {
+    if (intent >= I_COUNT) { return false; }
+    return RS_PROV_INTENTS[intent as usize] == 1;
+}
+
+; ---------------------------------------------------------------- L3 the lookup
+
+/// The rep set for a legal intent and shape; 0 for anything illegal. Total over the legal
+/// domain: every pair inside (intent < I_COUNT, shape < SH_KINDS) returns a set that passes
+/// viz_plan_ok, whatever the shape, including the empty one (badge + text).
+pub fn rep_for(intent: u32, shape: u8) -> u32 {
+    if (intent >= I_COUNT or shape_ok(shape) == false) { return 0; }
+    return RS_RULES[(intent * (SH_KINDS as u32) + (shape as u32)) as usize];
+}
+
+/// rep_for with the provenance gate. `label` is the strongest provenance label the model
+/// carries (spec_graph's vocabulary). A model that carries provenance (label < LABEL_UNKNOWN)
+/// is refused any set that cannot show a per-entity label: it returns 0, never a set that
+/// would drop the labels silently. A model whose labels are UNKNOWN, or an illegal pair, is
+/// judged by rep_for alone.
+pub fn rep_for_labeled(intent: u32, shape: u8, label: u8) -> u32 {
+    let reps : u32 = rep_for(intent, shape);
+    if (reps == 0) { return 0; }
+    if (label < LABEL_UNKNOWN and rep_allows_provenance(reps) == false) { return 0; }
+    return reps;
+}
+
+/// Determinism, spelled out: two calls, one answer.
+pub fn rep_for_stable(intent: u32, shape: u8) -> bool {
+    return rep_for(intent, shape) == rep_for(intent, shape);
+}
+
+; ---------------------------------------------------------------- L4 the host
+
+/// The VizHost that lays the chosen set out: one root text frame and one slot per rep of the
+/// set, two per row, in bit order. Built only from the contract's own vh_blank and vh_add, so
+/// no state of viz_contract is copied here. An illegal pair returns an empty host.
+pub fn host_for(intent: u32, shape: u8) -> VizHost {
+    var h : VizHost = vh_blank();
+    let reps : u32 = rep_for(intent, shape);
+    if (reps == 0) { return h; }
+    h = vh_add(h, 12, VH_ROOT, 0, 0, 800, 600);
+    var k : u8 = 0;
+    while (k < 13) {
+        if ((reps & viz_rep_bit(k)) != 0) {
+            let i : u32 = h.count;
+            let col : u32 = i - 1;
+            h = vh_add(h, k, 0, (col % 2) * 400 + 5, (col / 2) * 100 + 10, 390, 90);
+        }
+        k = k + 1;
+    }
+    return h;
+}
+
+; ---------------------------------------------------------------- L5 tests
+
+test every_legal_intent_and_shape_returns_a_plan_ok_set {
+    var intent : u32 = 0;
+    while (intent < I_COUNT) {
+        var shape : u8 = 0;
+        while (shape < SH_KINDS) {
+            let reps : u32 = rep_for(intent, shape);
+            assert reps != 0;
+            assert viz_plan_ok(reps);
+            // the truth law: the badge is in every set, so the view always shows what is live,
+            // verified, cached, demo or unknown
+            assert (reps & viz_rep_bit(VIZ_REP_BADGE)) != 0;
+            assert rep_for_stable(intent, shape);
+            shape = shape + 1;
+        }
+        intent = intent + 1;
+    }
+}
+
+test every_illegal_intent_and_shape_is_refused {
+    assert rep_for(I_COUNT, SH_SMALL) == 0;
+    assert rep_for(I_COUNT + 7, SH_SMALL) == 0;
+    assert rep_for(I_SPEC_SHAPE, SH_KINDS) == 0;
+    assert rep_for(I_SPEC_SHAPE, 200) == 0;
+    assert rep_for(I_COUNT, SH_KINDS) == 0;
+    assert rep_for(I_COUNT, SH_EMPTY) == 0;
+    // an illegal pair yields an empty host, and the empty host itself validates as empty
+    assert host_for(I_COUNT, SH_SMALL).count == 0;
+    assert vh_validate(host_for(I_COUNT, SH_SMALL)) == VH_OK;
+}
+
+test every_route_intent_is_covered {
+    // every intent frontend.route() answers also answers here, on both hosts route knows
+    var intent : u32 = 0;
+    var covered : u32 = 0;
+    while (intent < I_COUNT) {
+        assert route(intent, HOST_CLAUDE_CODE_DESKTOP) < 15;
+        assert route(intent, HOST_SITE) < 15;
+        let reps : u32 = rep_for(intent, SH_SMALL);
+        assert viz_view_count(reps) >= 1;
+        covered = covered + 1;
+        intent = intent + 1;
+    }
+    assert covered == 12;
+    // and each intent has its own named row in the table
+    assert rep_for(I_SPEC_SHAPE, SH_SMALL) != rep_for(I_SPEC_WORDS, SH_SMALL);
+    assert rep_for(I_TOPIC_MAP, SH_SMALL) != rep_for(I_LESSON, SH_SMALL);
+    assert rep_for(I_REPORT, SH_SMALL) != rep_for(I_PR, SH_SMALL);
+    assert rep_for(I_EDITING, SH_SMALL) != rep_for(I_HEALTH, SH_SMALL);
+    assert rep_for(I_LIVE_AGENT, SH_SMALL) != rep_for(I_APP, SH_SMALL);
+    assert rep_for(I_OS_HOME, SH_SMALL) != rep_for(I_WIDGET, SH_SMALL);
+}
+
+test shape_edges_empty_single_cap_and_deep {
+    assert shape_for(0, 0) == SH_EMPTY;
+    assert shape_for(0, 99) == SH_EMPTY;
+    assert shape_for(1, 0) == SH_SINGLE;
+    // the cap is inclusive: 32 items is still SMALL, 33 is WIDE
+    assert shape_for(RS_NODE_CAP, 0) == SH_SMALL;
+    assert shape_for(RS_NODE_CAP + 1, 0) == SH_WIDE;
+    // the hierarchy dominates the cap: a deep model is DEEP even past the cap
+    assert shape_for(10, RS_DEEP_DEPTH + 1) == SH_DEEP;
+    assert shape_for(RS_NODE_CAP + 1, RS_DEEP_DEPTH + 1) == SH_DEEP;
+    assert shape_for(10, RS_DEEP_DEPTH) == SH_SMALL;
+    // an empty graph of a deep hierarchy is still empty
+    assert shape_for(0, RS_DEEP_DEPTH + 1) == SH_EMPTY;
+}
+
+test composition_not_scale_no_graph_past_the_cap {
+    var intent : u32 = 0;
+    while (intent < I_COUNT) {
+        // a wide model is never handed a node-link graph: it is composed from list, matrix
+        // and inspector views instead
+        assert (rep_for(intent, SH_WIDE) & viz_rep_bit(0)) == 0;
+        // and the wide set still shows a view, so composition does not mean a blank panel
+        assert viz_view_count(rep_for(intent, SH_WIDE)) >= 1;
+        intent = intent + 1;
+    }
+    // the single-node graph keeps its graph: one node cannot overflow anything
+    assert (rep_for(I_SPEC_SHAPE, SH_SINGLE) & viz_rep_bit(0)) != 0;
+    // the 32-node graph keeps its graph too: the cap is the law's boundary, not a guess
+    assert (rep_for(I_SPEC_SHAPE, SH_SMALL) & viz_rep_bit(0)) != 0;
+}
+
+test provenance_survives_every_provenance_bearing_choice {
+    // every intent that is provenance-bearing by nature, at every shape, lands on a set that
+    // can show a per-entity label -- including the empty shape, whose text can carry the note
+    var intent : u32 = 0;
+    while (intent < I_COUNT) {
+        if (intent_is_provenance_bearing(intent)) {
+            var shape : u8 = 0;
+            while (shape < SH_KINDS) {
+                assert rep_allows_provenance(rep_for(intent, shape));
+                shape = shape + 1;
+            }
+        }
+        intent = intent + 1;
+    }
+    // every label of spec_graph's vocabulary is answered; EXACT is the strongest claim
+    var label : u8 = LABEL_EXACT;
+    while (label < LABEL_KINDS) {
+        assert rep_for_labeled(I_SPEC_SHAPE, SH_SMALL, label) == rep_for(I_SPEC_SHAPE, SH_SMALL);
+        label = label + 1;
+    }
+    // the gate refuses, it does not downgrade: a chart-only set (the single live-agent view)
+    // cannot show provenance, so a labeled model gets 0, never the chart
+    assert rep_allows_provenance(rep_for(I_LIVE_AGENT, SH_SINGLE)) == false;
+    assert rep_for_labeled(I_LIVE_AGENT, SH_SINGLE, LABEL_EXACT) == 0;
+    assert rep_for_labeled(I_LIVE_AGENT, SH_SINGLE, LABEL_DERIVED) == 0;
+    assert rep_for_labeled(I_LIVE_AGENT, SH_SINGLE, LABEL_SUGGESTED) == 0;
+    // the same shape without provenance keeps its chart
+    assert rep_for_labeled(I_LIVE_AGENT, SH_SINGLE, LABEL_UNKNOWN) == rep_for(I_LIVE_AGENT, SH_SINGLE);
+}
+
+test the_selector_generalizes_the_reference_petal_not_a_second_copy {
+    // the selector's answer for a small spec structure is the reference petal's own set:
+    // the hardcoded PVP_REPS row is the special case this table generalizes
+    assert rep_for(I_SPEC_SHAPE, SH_SMALL) == psv_reps();
+    assert rep_for(I_SPEC_SHAPE, SH_SMALL) == 4599;
+    // and the old plan's own gate accepts every set the table holds (no state copied: both
+    // sides call viz_contract's viz_plan_ok)
+    var intent : u32 = 0;
+    while (intent < I_COUNT) {
+        var shape : u8 = 0;
+        while (shape < SH_KINDS) {
+            assert viz_plan_ok(rep_for(intent, shape));
+            shape = shape + 1;
+        }
+        intent = intent + 1;
+    }
+}
+
+fn ready_via_viz_apply(truth: u32) -> VizState {
+    // petals build state through viz_apply; so does this spec -- no VizState literal here
+    var s : VizState = viz_init(4, 3);
+    s = viz_apply(s, VIZ_EV_LOAD, 0, 0);
+    s = viz_apply(s, VIZ_EV_LOADED, 5, truth);
+    return s;
+}
+
+test the_truth_badge_reports_what_viz_apply_recorded {
+    // a demo load through the one reducer is a demo, and the selector's badge is what shows it
+    let demo : VizState = ready_via_viz_apply(VIZ_TRUTH_DEMO as u32);
+    assert demo.lifecycle == 2;
+    assert viz_may_claim(demo.truth) == false;
+    let verified : VizState = ready_via_viz_apply(VIZ_TRUTH_VERIFIED as u32);
+    assert viz_may_claim(verified.truth);
+    // the badge is present in the set the selector chose, so the state's truth is always drawn
+    let reps : u32 = rep_for(I_SPEC_SHAPE, SH_SMALL);
+    assert (reps & viz_rep_bit(VIZ_REP_BADGE)) != 0;
+}
+
+test every_chosen_set_lays_out_into_a_valid_host {
+    var intent : u32 = 0;
+    while (intent < I_COUNT) {
+        var shape : u8 = 0;
+        while (shape < SH_KINDS) {
+            let h : VizHost = host_for(intent, shape);
+            assert h.count >= 2;
+            assert vh_validate(h) == VH_OK;
+            shape = shape + 1;
+        }
+        intent = intent + 1;
+    }
+    // the widest set (the small spec structure, 9 reps) fills the frame without overflow
+    let wide : VizHost = host_for(I_SPEC_SHAPE, SH_SMALL);
+    assert wide.count == 10;
+    assert vh_validate(wide) == VH_OK;
+}
+
+invariant every_rule_is_a_plan_with_a_badge {
+    // viz_plan_ok is: the badge bit is set and at least one view bit is set. The view mask is
+    // every rep except the controls (stepper 64, choice 128) and the badge (256): spelled as
+    // constants so this comptime proof stays inside the branch budget (viz_rep_bit loops).
+    const BADGE_BIT : u32 = 256;
+    const VIEW_MASK : u32 = 7743;
+    var intent : u32 = 0;
+    while (intent < I_COUNT) {
+        var shape : u8 = 0;
+        while (shape < SH_KINDS) {
+            const reps : u32 = rep_for(intent, shape);
+            assert (reps & BADGE_BIT) != 0;
+            assert (reps & VIEW_MASK) != 0;
+            shape = shape + 1;
+        }
+        intent = intent + 1;
+    }
+    // the mask is the real one: badge, stepper and choice are out, graph and text are in
+    assert (VIEW_MASK & BADGE_BIT) == 0;
+    assert (VIEW_MASK & 64) == 0;
+    assert (VIEW_MASK & 128) == 0;
+    assert (VIEW_MASK & 1) != 0;
+    assert (VIEW_MASK & 4096) != 0;
+    // and the runtime gate agrees with the mask spelling on one row
+    assert viz_plan_ok(rep_for(I_SPEC_SHAPE, SH_SMALL));
+    assert viz_plan_ok(256) == false;
+    assert viz_plan_ok(64) == false;
+}
+
+invariant a_provenance_bearing_intent_never_loses_its_labels {
+    var intent : u32 = 0;
+    while (intent < I_COUNT) {
+        if (intent_is_provenance_bearing(intent)) {
+            var shape : u8 = 0;
+            while (shape < SH_KINDS) {
+                assert rep_allows_provenance(rep_for(intent, shape));
+                shape = shape + 1;
+            }
+        }
+        intent = intent + 1;
+    }
+    assert rep_allows_provenance(RS_PROV_REPS);
+    // the literal is the named bits, spelled out and rebuilt here so it cannot drift
+    assert RS_PROV_REPS == viz_rep_bit(0) | viz_rep_bit(1) | viz_rep_bit(2) | viz_rep_bit(3) | viz_rep_bit(5) | viz_rep_bit(12);
+    assert rep_allows_provenance(viz_rep_bit(10)) == false;
+    assert rep_allows_provenance(viz_rep_bit(11)) == false;
+    assert rep_allows_provenance(viz_rep_bit(6)) == false;
+    assert rep_allows_provenance(viz_rep_bit(7)) == false;
+    assert rep_allows_provenance(viz_rep_bit(8)) == false;
+    assert rep_allows_provenance(viz_rep_bit(9)) == false;
+}
+
+invariant the_shape_boundaries_are_where_the_law_says {
+    assert RS_NODE_CAP == 32;
+    assert shape_for(1, 0) == SH_SINGLE;
+    assert shape_for(RS_NODE_CAP, 0) == SH_SMALL;
+    assert shape_for(RS_NODE_CAP + 1, 0) == SH_WIDE;
+    assert (rep_for(I_SPEC_SHAPE, SH_WIDE) & viz_rep_bit(0)) == 0;
+    assert LABEL_UNKNOWN < LABEL_KINDS;
+}
