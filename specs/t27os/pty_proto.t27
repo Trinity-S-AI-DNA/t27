@@ -8,7 +8,8 @@
 ;   [op u8][pane u8][len u16 little-endian][payload, len bytes]      len <= MAX_PAYLOAD
 ; Requests (client to server): LIST, SPAWN, ATTACH, DETACH, KEYS, RESIZE, READ, KILL, HOOK.
 ; Replies (server to client) carry bit 7: OK, ERR, DATA, LISTING.
-;   SPAWN  payload: [agent u8][space u8][slot u8] then the cwd bytes. Reply OK with the new pane in `pane`.
+;   SPAWN  payload: [agent u8][space u8][slot u8] then the cwd bytes. Reply OK with the new pane in `pane`;
+;          ERR with SPAWN_FULL in `pane` when every slot is taken, ERR with 0 for any other refusal (spawn_reply).
 ;   KEYS   payload: the bytes to write to the pane's PTY.
 ;   RESIZE payload: [cols u16 LE][rows u16 LE].
 ;   READ   payload: [cursor u64 LE]. Reply DATA: [new cursor u64 LE] then the bytes since `cursor`; a cursor
@@ -177,6 +178,30 @@ pub fn spawn_ok(payload: []const u8) -> bool {
         i = i + 1;
     }
     return payload[3] == 47;
+}
+
+/// The pane byte of the ERR a SPAWN gets when the table is full: the slot pane_alloc answered, one past the last.
+/// Any other refusal (payload, cwd, agent, editor path) carries 0, which is all a server before this sent.
+pub const SPAWN_FULL : u32 = MAX_PANES;
+/// What spawn_reply answers for a refusal that is not a full table, and for a reply too short or bent to trust.
+pub const SPAWN_REFUSED : u32 = MAX_PANES + 1;
+
+/// What the SPAWN reply frame `r` says: the new pane (below MAX_PANES) for an OK, SPAWN_FULL for the ERR of a
+/// full table, SPAWN_REFUSED for anything else -- another ERR, an OK whose pane byte is out of range, an op that
+/// is not OK or ERR, a header the frame does not complete, no bytes at all. A caller uses the pane only when the
+/// answer is below MAX_PANES (on 2026-11-02 a client that printed out[1] of a full-table ERR named pane 0).
+pub fn spawn_reply(r: []const u8) -> u32 {
+    if (!frame_complete(r)) { return SPAWN_REFUSED; }
+    const pane : u32 = @as(u32, r[1]);
+    if (r[0] == RE_OK and pane < MAX_PANES) { return pane; }
+    if (r[0] == RE_ERR and pane == SPAWN_FULL) { return SPAWN_FULL; }
+    return SPAWN_REFUSED;
+}
+
+/// True only when `r` is a whole OK frame: a KILL of a pane the server does not hold answers ERR, and a
+/// client that printed `killed` without this read a refusal as done.
+pub fn reply_ok(r: []const u8) -> bool {
+    return frame_complete(r) and r[0] == RE_OK;
 }
 
 /// RESIZE bounds. A pane narrower than 2 or wider than RS_COLS_MAX is a broken client, not a window.
@@ -385,6 +410,60 @@ test spawn_payloads_are_checked_before_use {
     p[6] = 120;
     p[3] = 114;
     assert spawn_ok(p[0..10]) == false;
+}
+
+test a_spawn_reply_names_a_pane_only_when_one_was_granted {
+    var r : [8]u8 = undefined;
+    var z : usize = 0;
+    while (z < 8) { r[z] = 0; z = z + 1; }
+    // a granted slot N gives N, the first and the last slot included
+    put_header(r[0..8], RE_OK, 5, 0);
+    assert spawn_reply(r[0..HEADER]) == 5;
+    put_header(r[0..8], RE_OK, 0, 0);
+    assert spawn_reply(r[0..HEADER]) == 0;
+    put_header(r[0..8], RE_OK, 15, 0);
+    assert spawn_reply(r[0..HEADER]) == 15;
+    // a full table is a refusal of its own, never pane 0
+    put_header(r[0..8], RE_ERR, @as(u8, @intCast(SPAWN_FULL)), 0);
+    assert spawn_reply(r[0..HEADER]) == SPAWN_FULL;
+    assert spawn_reply(r[0..HEADER]) >= MAX_PANES;
+    // any other refusal, and what an older server sends for a full table too
+    put_header(r[0..8], RE_ERR, 0, 0);
+    assert spawn_reply(r[0..HEADER]) == SPAWN_REFUSED;
+    // short: no answer at all, half a header
+    assert spawn_reply(r[0..0]) == SPAWN_REFUSED;
+    put_header(r[0..8], RE_OK, 3, 0);
+    assert spawn_reply(r[0..3]) == SPAWN_REFUSED;
+    // bent: an OK naming a slot that does not exist, a payload the frame does not hold, an op that is no reply
+    put_header(r[0..8], RE_OK, 16, 0);
+    assert spawn_reply(r[0..HEADER]) == SPAWN_REFUSED;
+    put_header(r[0..8], RE_OK, 2, 4);
+    assert spawn_reply(r[0..HEADER]) == SPAWN_REFUSED;
+    assert spawn_reply(r[0..8]) == 2;
+    put_header(r[0..8], OP_SPAWN, 2, 0);
+    assert spawn_reply(r[0..HEADER]) == SPAWN_REFUSED;
+    put_header(r[0..8], RE_DATA, 2, 0);
+    assert spawn_reply(r[0..HEADER]) == SPAWN_REFUSED;
+    // the two refusals are distinct and neither is a pane
+    assert SPAWN_FULL != SPAWN_REFUSED;
+    assert SPAWN_REFUSED > MAX_PANES;
+}
+
+test a_refused_reply_is_never_read_as_done {
+    var r : [8]u8 = undefined;
+    var z : usize = 0;
+    while (z < 8) { r[z] = 0; z = z + 1; }
+    put_header(r[0..8], RE_OK, 3, 0);
+    assert reply_ok(r[0..HEADER]);
+    assert reply_ok(r[0..HEADER - 1]) == false;
+    assert reply_ok(r[0..0]) == false;
+    put_header(r[0..8], RE_OK, 3, 4);
+    assert reply_ok(r[0..HEADER]) == false;
+    assert reply_ok(r[0..8]);
+    put_header(r[0..8], RE_ERR, 3, 0);
+    assert reply_ok(r[0..HEADER]) == false;
+    put_header(r[0..8], RE_DATA, 3, 0);
+    assert reply_ok(r[0..HEADER]) == false;
 }
 
 test the_socket_path_fits_sun_path {
