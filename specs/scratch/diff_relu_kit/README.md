@@ -48,3 +48,15 @@ either matches the mathematical spec beyond these 6 vectors.
 Committed copies carry a .txt suffix: the own-language gate is
 bypass-less for hand .v paths and reads exceptions from origin/master
 only. Regenerate with the commands above to get the canonical .v names.
+
+## Subject 2 (2026-11-02): the contract law itself
+
+specs/fpga/synth_receipt.t27 as a differential subject: both backends run
+its 4 tests and 2 invariants (files subject2_t27c.txt / subject2_t27b.txt,
+captured 2026-11-02). This covers generated-Rust equivalence for the
+admission law consumed by tri (fpga_receipt.rs). One historical note is
+recorded by this subject: t27b once REJECTED the amended 4-arg
+verilog_match_of test calls while t27c accepted them ("unsupported
+construct ExprCall ... takes 4 arguments, 3 given") until the spec's own
+test was fixed to pass 4 args -- a real backend-support difference the
+differential track exists to catch.
