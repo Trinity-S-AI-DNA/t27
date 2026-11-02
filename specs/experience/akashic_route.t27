@@ -1,48 +1,49 @@
 // SPDX-License-Identifier: Apache-2.0
 ; specs/experience/akashic_route.t27 -- the host READ ROUTE for the akashic log (E petal's feed).
-; Owner order (first live-path slice): the producer is `tri experience save` appending
-; ~/.trinity/events/akashic-log.jsonl (the row shape is pipeline/experience_save.t27's
-; ExperienceRecord); the adapter is specs/experience/akashic_adapter.t27. The missing link this
-; card closes is the read: a .t27-embedded host job snapshotting new jsonl rows into the store,
-; the same idiom as lanes_view.t27's LV_FEED_CMD (a command string the host runs; no standalone
-; scripts, no new shell files -- L7). The parse law below turns snapshot lines into adapter rows.
-; LAWS (owner acceptance refinement): freshness is confirmed RECEIPT freshness by the pinned rule
-; never content truth; duplicate delivery is idempotent (one row identity, one record); a
-; corrupted jsonl row is refused and marked, never invented; the snapshot is for LOCAL display
-; only -- journal content is never auto-fed to any external model. Controlled fixtures and real
-; observations stay separate: the petal takes the snapshot as input and never mixes the two.
+; CHAIN A REAL-DATA FIX: the log EXISTS at the REPO root -- .trinity/events/akashic-log.jsonl
+; (root = the repository directory, not HOME; the feed job reads $R, the host head provides it).
+; The real row grammar is {"ts","event","agent_id","task_id","spec_path","message","priority"}
+; with the six real producer verbs (skill.begin/skill.commit/task.intent/policy.created/
+; state.created/agent.predict_issue); the adapter (akashic_adapter.t27) carries that vocabulary.
+; The idiom is unchanged: a .t27-embedded host job snapshotting rows into the store
+; (lanes_view.t27's LV_FEED_CMD precedent; no standalone scripts -- L7), and the parse law below
+; turns snapshot lines into adapter rows.
+; LAWS: freshness is receipt recency by the pinned DAY rule -- a row is fresh when its receipt
+; day (the ISO ts's first ten bytes) equals the newest receipt's day -- never content truth;
+; duplicate delivery is idempotent (one receipt identity, one record); a corrupted row is refused
+; and counted, never invented; the snapshot is for LOCAL display only, never auto-fed to an
+; external model. Fixtures and real observations stay separate.
 ; ASCII only (L3). phi^2 + 1/phi^2 = 3 | TRINITY
 
 module ExperienceAkashicRoute;
 
-use experience::akashic_adapter::AK_VERDICT_PASS;
-use experience::akashic_adapter::AK_VERDICT_FAIL;
-use experience::akashic_adapter::AK_VERDICT_SKIP;
-use experience::akashic_adapter::ak_entry_ok;
-use experience::akashic_adapter::ak_reference_poor;
+use experience::akashic_adapter::AK_EV_COUNT;
+use experience::akashic_adapter::AK_DAY_LEN;
+use experience::akashic_adapter::AKF_ROW_1;
+use experience::akashic_adapter::AKF_ROW_2;
+use experience::akashic_adapter::AKF_ROW_3;
+use experience::akashic_adapter::ak_event_ok;
 
 ; --- 1. Where the log lives and where the snapshot lands ---------------------------------------------
 
-/// The producer's append-only log (the host expands $HOME; nothing here reads it directly).
+/// The producer's log, from the REPOSITORY root (the host head provides $R = the repo dir).
 pub const AK_LOG_PATH : str = ".trinity/events/akashic-log.jsonl";
 
 /// The snapshot the drawer reads: the store dir and file, the lanes idiom.
 pub const AK_DIR : str = ".t27os/experience/";
 pub const AK_SNAP : str = "akashic.txt";
 
-/// The feed job (after the host's export HOME=".." head, which provides $H; $D is the store dir):
+/// The feed job (after the host head, which provides $R = repo root and $D = the store dir):
 /// make sure the log exists (an absent log is the honest not-connected state, not an error),
-/// snapshot the newest rows, and swap the part into place. The parser sees an empty file when
-/// the log is absent -- source not connected -- never a fabricated row.
-pub const AK_FEED_CMD : str = "mkdir -p \"$D\" 2>/dev/null; touch \"$H/.trinity/events/akashic-log.jsonl\" 2>/dev/null; tail -n 64 \"$H/.trinity/events/akashic-log.jsonl\" > \"$D/akashic.part\" 2>/dev/null; mv \"$D/akashic.part\" \"$D/akashic.txt\"";
+/// snapshot the newest rows, swap the part into place. An empty snapshot means the log is
+/// absent -- source not connected -- never a fabricated row.
+pub const AK_FEED_CMD : str = "mkdir -p \"$D\" 2>/dev/null; touch \"$R/.trinity/events/akashic-log.jsonl\" 2>/dev/null; tail -n 64 \"$R/.trinity/events/akashic-log.jsonl\" > \"$D/akashic.part\" 2>/dev/null; mv \"$D/akashic.part\" \"$D/akashic.txt\"";
 
-/// The route snapshots for LOCAL display only. Journal content is never auto-fed to any external
-/// model: this is a law word, and a test holds it.
+/// Local display only: journal content is never auto-fed to any external model.
 pub const AK_NO_AUTO_FEED : u8 = 1;
 
-; --- 2. The field scan -------------------------------------------------------------------------------
+; --- 2. The field scan (tolerant of both real shapes: spaced and compact json) -----------------------
 
-/// End of the field starting at `at`: the next quote or brace or comma, or the row's end.
 fn akr_field_end(row : []const u8, at : usize) -> usize {
     var i : usize = at;
     while (i < row.len and row[i] != 34 and row[i] != 92 and row[i] != 125 and row[i] != 44) { i = i + 1; }
@@ -56,7 +57,9 @@ fn akr_val_start(row : []const u8, at : usize) -> usize {
     return at;
 }
 
-/// Find the value start of `"key":` in the row, or the row's length when absent.
+/// Find the value start of `"key"` or `"key":` in the row (the real log mixes both shapes), or
+/// the row's length when the key is absent. The scan walks forward past whatever separator
+/// shape sits between the key and the value.
 fn akr_key(row : []const u8, key : str) -> usize {
     var i : usize = 0;
     while (i < row.len) {
@@ -71,8 +74,11 @@ fn akr_key(row : []const u8, key : str) -> usize {
                     if (row[a + k] != key[k]) { hit = false; }
                     k = k + 1;
                 }
-                if (hit and j + 1 < row.len and row[j + 1] == 58) { return akr_val_start(row, j + 2); }
-                if (hit and j + 2 < row.len and row[j + 1] == 92 and row[j + 2] == 58) { return akr_val_start(row, j + 3); }
+                if (hit) {
+                    var p : usize = j + 1;
+                    while (p < row.len and (row[p] == 58 or row[p] == 32 or row[p] == 92 or row[p] == 34)) { p = p + 1; }
+                    return p;
+                }
             }
             i = j + 1;
         } else {
@@ -82,48 +88,51 @@ fn akr_key(row : []const u8, key : str) -> usize {
     return row.len;
 }
 
-/// The digits from `at` until the field ends, as a number; 0 when the field is not a number.
-pub fn akr_num_at(row : []const u8, at : usize) -> u64 {
-    if (at >= row.len or row[at] < 48 or row[at] > 57) { return 0; }
-    var v : u64 = 0;
-    var i : usize = at;
-    while (i < row.len and row[i] >= 48 and row[i] <= 57) {
-        v = v * 10 + row[i] - 48;
+/// The bytes of the value at `at` until the field ends.
+fn akr_val_end(row : []const u8, at : usize) -> usize {
+    return akr_field_end(row, at);
+}
+
+/// Does the value at `at` equal the word (a string comparison over the field's bytes)?
+fn akr_word_is(row : []const u8, at : usize, w : str) -> bool {
+    const b : usize = akr_field_end(row, at);
+    if (b - at != w.len) { return false; }
+    var i : usize = 0;
+    while (i < w.len) {
+        if (row[at + i] != w[i]) { return false; }
         i = i + 1;
     }
-    return v;
+    return true;
 }
 
-/// `"verdict":"<word>"` -> the adapter's verdict code; 255 when the word is none of the three
-/// (the row is corrupt -- never guessed into an experience).
-pub fn akr_verdict(row : []const u8) -> u8 {
-    const a : usize = akr_key(row, "verdict");
-    const b : usize = akr_field_end(row, a);
-    if (b - a == 4 and row[a] == 112 and row[a + 1] == 97 and row[a + 2] == 115 and row[a + 3] == 115) { return AK_VERDICT_PASS; }
-    if (b - a == 4 and row[a] == 102 and row[a + 1] == 97 and row[a + 2] == 105 and row[a + 3] == 108) { return AK_VERDICT_FAIL; }
-    if (b - a == 4 and row[a] == 115 and row[a + 1] == 107 and row[a + 2] == 105 and row[a + 3] == 112) { return AK_VERDICT_SKIP; }
+/// Does the row carry a non-empty value for `"key"`? (a bare null or an absent key does not)
+pub fn akr_has(row : []const u8, key : str) -> bool {
+    const a : usize = akr_key(row, key);
+    if (a >= row.len) { return false; }
+    if (akr_val_end(row, a) > a) { return true; }
+    return false;
+}
+
+/// The value of `"key"` written into out (its bytes, no quotes); returns the length written.
+pub fn akr_value(row : []const u8, key : str, out : []u8) -> usize {
+    const a : usize = akr_key(row, key);
+    const b : usize = akr_val_end(row, a);
+    var n : usize = 0;
+    var i : usize = a;
+    while (i < b and n < out.len) { out[n] = row[i]; n = n + 1; i = i + 1; }
+    return n;
+}
+
+/// The event word -> the adapter's verb code; 255 when the word is none of the six (corrupt).
+pub fn akr_event(row : []const u8) -> u8 {
+    const a : usize = akr_key(row, "event");
+    if (akr_word_is(row, a, "agent.predict_issue")) { return 0; }
+    if (akr_word_is(row, a, "policy.created")) { return 1; }
+    if (akr_word_is(row, a, "skill.begin")) { return 2; }
+    if (akr_word_is(row, a, "skill.commit")) { return 3; }
+    if (akr_word_is(row, a, "state.created")) { return 4; }
+    if (akr_word_is(row, a, "task.intent")) { return 5; }
     return 255;
-}
-
-pub fn akr_skill_len(row : []const u8) -> u64 {
-    return akr_num_at(row, akr_key(row, "skill_len"));
-}
-
-pub fn akr_notes_len(row : []const u8) -> u64 {
-    return akr_num_at(row, akr_key(row, "notes_len"));
-}
-
-pub fn akr_timestamp_ns(row : []const u8) -> u64 {
-    return akr_num_at(row, akr_key(row, "timestamp_ns"));
-}
-
-/// `"commit_hash":"<hex>"` -> 1 when a non-empty hash is present (the adapter keys reference
-/// presence on a non-zero commit), else 0.
-pub fn akr_commit_present(row : []const u8) -> u64 {
-    const a : usize = akr_key(row, "commit_hash");
-    const b : usize = akr_field_end(row, a);
-    if (b > a) { return 1; }
-    return 0;
 }
 
 ; --- 3. The row law ----------------------------------------------------------------------------------
@@ -133,44 +142,56 @@ pub fn akr_line_ok(row : []const u8) -> bool {
     return row.len > 1 and row[0] == 123;
 }
 
-/// The row through the adapter's gate: a known verdict that is not SKIP, the lengths legal, the
-/// value law held. A reference-poor row FAILS this gate on purpose -- the petal marks it
-/// reference-poor instead of silently dropping or silently keeping it.
+/// The row through the adapter's gate: a known verb and a work reference.
 pub fn akr_record_ok(row : []const u8) -> bool {
     if (akr_line_ok(row) == false) { return false; }
-    const v : u8 = akr_verdict(row);
-    if (v == 255 or v == AK_VERDICT_SKIP) { return false; }
-    return ak_entry_ok(v, akr_skill_len(row), akr_notes_len(row), akr_commit_present(row));
+    const ev : u8 = akr_event(row);
+    if (ak_event_ok(ev) == false) { return false; }
+    return akr_has(row, "task_id") or akr_has(row, "spec_path");
 }
 
-/// The reference-poor mark of a parseable row (a verdict line whose reference fields are absent).
+/// Reference-poor: a known verb, but the row names no work reference -- seen, marked, not shown.
 pub fn akr_reference_poor(row : []const u8) -> bool {
     if (akr_line_ok(row) == false) { return false; }
-    const v : u8 = akr_verdict(row);
-    if (v == 255 or v == AK_VERDICT_SKIP) { return false; }
-    return ak_reference_poor(akr_skill_len(row), akr_commit_present(row));
+    if (ak_event_ok(akr_event(row)) == false) { return false; }
+    return (akr_has(row, "task_id") or akr_has(row, "spec_path")) == false;
 }
 
-/// CORRUPT: a brace line that is neither a record nor reference-poor nor a skip -- bad verdict
-/// word, missing fields, broken jsonl. Corrupt rows are refused AND counted, never invented.
+/// CORRUPT: a brace line that is neither a record nor reference-poor -- an unknown verb, or no
+/// event at all. Refused AND counted, never invented.
 pub fn akr_corrupt(row : []const u8) -> bool {
     if (akr_line_ok(row) == false) { return false; }
     if (akr_record_ok(row)) { return false; }
     if (akr_reference_poor(row)) { return false; }
-    const v : u8 = akr_verdict(row);
-    if (v == AK_VERDICT_SKIP) { return false; }
     return true;
 }
 
-/// The row's identity, for IDEMPOTENT delivery: the producer's timestamp when it has one, else
-/// the verdict+lengths triple. The same row delivered twice packs the same identity, so the petal
-/// keeps one record, never two.
+/// The receipt identity of a row: its ts bytes folded deterministically (mod a prime, no
+/// overflow -- this language traps). The same row delivered twice packs the same identity.
 pub fn akr_row_identity(row : []const u8) -> u64 {
-    const ts : u64 = akr_timestamp_ns(row);
-    if (ts > 0) { return ts; }
-    const v : u64 = akr_verdict(row) as u64;
-    const sk : u64 = akr_skill_len(row) as u64;
-    return v * 1000000000000 + sk * 1000000 + akr_notes_len(row);
+    const a : usize = akr_key(row, "ts");
+    const b : usize = akr_val_end(row, a);
+    var h : u64 = 7;
+    var i : usize = a;
+    while (i < b) {
+        h = (h * 131 + row[i]) % 1000000007;
+        i = i + 1;
+    }
+    return h;
+}
+
+/// The receipt day of a row copied into out (the ts's first ten bytes, YYYY-MM-DD); returns the
+/// length copied -- fewer than ten when the ts is absent or malformed (never fresh, then).
+pub fn akr_day(row : []const u8, out : []u8) -> usize {
+    const a : usize = akr_key(row, "ts");
+    if (a + AK_DAY_LEN > row.len) { return 0; }
+    var i : usize = 0;
+    while (i < AK_DAY_LEN) {
+        if (row[a + i] != 45 and (row[a + i] < 48 or row[a + i] > 57)) { return 0; }
+        out[i] = row[a + i];
+        i = i + 1;
+    }
+    return AK_DAY_LEN;
 }
 
 /// How many DISTINCT records the snapshot carries (duplicates collapse into one).
@@ -199,7 +220,7 @@ pub fn akr_row_count(snap : []const u8) -> u32 {
     return n;
 }
 
-/// Seen-but-not-shown: parseable rows the gate refuses as reference-poor.
+/// Seen-but-not-shown: rows the gate refused as reference-poor.
 pub fn akr_ref_poor_count(snap : []const u8) -> u32 {
     var n : u32 = 0;
     var i : usize = 0;
@@ -212,7 +233,7 @@ pub fn akr_ref_poor_count(snap : []const u8) -> u32 {
     return n;
 }
 
-/// Corrupted rows in the snapshot: refused and counted, never invented into records.
+/// Corrupted rows: refused and counted, never invented.
 pub fn akr_corrupt_count(snap : []const u8) -> u32 {
     var n : u32 = 0;
     var i : usize = 0;
@@ -225,106 +246,106 @@ pub fn akr_corrupt_count(snap : []const u8) -> u32 {
     return n;
 }
 
-; --- 4. Freshness: receipt, never content -----------------------------------------------------------
+; --- 4. Freshness: receipt day, never content --------------------------------------------------------
 
-/// FRESH means the receipt is recent by this pinned rule: the row's receipt timestamp sits within
-/// AK_FRESH_WINDOW_NS of the newest receipt in the snapshot. It says nothing about the CONTENT
-/// being true, current or complete -- that is the source's to say, and the petal never claims it.
-pub const AK_FRESH_WINDOW_NS : u64 = 3600000000000;
-
-pub fn akr_is_fresh(row_ts : u64, newest_ts : u64) -> bool {
-    if (row_ts == 0 or newest_ts == 0) { return false; }
-    if (newest_ts < row_ts) { return false; }
-    return newest_ts - row_ts <= AK_FRESH_WINDOW_NS;
+/// FRESH means the receipt is recent by this pinned rule: the row's receipt DAY equals the
+/// newest receipt's day in the snapshot. Month-old rows (the real log's newest receipt is
+/// 2026-10-11) are STALE: the page shows connected and stale, honestly -- that is the
+/// acceptance demo, source present and not faked fresh. Never a claim about content truth.
+pub fn akr_day_eq(row : []const u8, newest : []const u8) -> bool {
+    var rd : [10]u8 = [0; 10];
+    var nd : [10]u8 = [0; 10];
+    const rl : usize = akr_day(row, rd[0..]);
+    const nl : usize = akr_day(newest, nd[0..]);
+    if (rl != AK_DAY_LEN or nl != AK_DAY_LEN) { return false; }
+    var i : usize = 0;
+    while (i < AK_DAY_LEN) {
+        if (rd[i] != nd[i]) { return false; }
+        i = i + 1;
+    }
+    return true;
 }
 
 // ---------------------------------------------------------------- tests
+// The fixture rows are the adapter's VERBATIM copies of real log rows: FIXTURE truth, never
+// publishable as live-fresh (their receipts are months old by the pinned day rule).
 
-test the_feed_job_is_the_lanes_idiom_snapshotting_the_real_log {
-    // the route names the producer's log and the store snapshot; the job makes the log exist
-    // (an absent log is the honest not-connected state), tails it, swaps the part into place
-    assert(AK_LOG_PATH == ".trinity/events/akashic-log.jsonl");
-    assert(AK_SNAP == "akashic.txt");
-    // the journal is for local display only: never auto-fed to an external model
-    assert(AK_NO_AUTO_FEED == 1);
+test the_field_scan_reads_both_real_shapes {
+    // row 1: compact json, a policy row with a task and a spec path
+    assert(akr_has(AKF_ROW_1[0..AKF_ROW_1.len], "task_id"));
+    assert(akr_has(AKF_ROW_1[0..AKF_ROW_1.len], "spec_path"));
+    assert(akr_event(AKF_ROW_1[0..AKF_ROW_1.len]) == 1);
+    // row 2: spaced json (": "), the newest real receipt
+    assert(akr_event(AKF_ROW_2[0..AKF_ROW_2.len]) == 5);
+    assert(akr_has(AKF_ROW_2[0..AKF_ROW_2.len], "message"));
+    // row 3: a prediction with neither task nor spec
+    assert(akr_has(AKF_ROW_3[0..AKF_ROW_3.len], "agent_id"));
+    assert(akr_has(AKF_ROW_3[0..AKF_ROW_3.len], "task_id") == false);
+    // an absent key reads as absent
+    const probe : str = "{\"ts\":\"2026-10-11T08:31:46Z\"}";
+    assert(akr_has(probe[0..probe.len], "event") == false);
 }
 
-test the_field_scan_reads_the_producers_row_shape {
-    // the producer row, field for field the ExperienceRecord of experience_save.t27
-    const row : str = "{\"verdict\":\"pass\",\"skill_len\":22,\"notes_len\":140,\"timestamp_ns\":1730000000000000000,\"commit_hash\":\"abc123\"}";
-    assert(akr_verdict(row[0..row.len]) == AK_VERDICT_PASS);
-    assert(akr_skill_len(row[0..row.len]) == 22);
-    assert(akr_notes_len(row[0..row.len]) == 140);
-    assert(akr_timestamp_ns(row[0..row.len]) == 1730000000000000000);
-    assert(akr_commit_present(row[0..row.len]) == 1);
-    // fail and skip map to their codes; an unknown verdict word is the corrupt marker
-    const frow : str = "{\"verdict\":\"fail\",\"skill_len\":31,\"notes_len\":0}";
-    assert(akr_verdict(frow[0..frow.len]) == AK_VERDICT_FAIL);
-    const srow : str = "{\"verdict\":\"skip\",\"skill_len\":0,\"notes_len\":0}";
-    assert(akr_verdict(srow[0..srow.len]) == AK_VERDICT_SKIP);
-    const urow : str = "{\"verdict\":\"meh\",\"skill_len\":1,\"notes_len\":1}";
-    assert(akr_verdict(urow[0..urow.len]) == 255);
-}
-
-test the_row_gate_refuses_reference_poor_skip_and_corrupt {
-    const good : str = "{\"verdict\":\"pass\",\"skill_len\":22,\"notes_len\":140,\"commit_hash\":\"abc123\"}";
-    assert(akr_record_ok(good[0..good.len]));
-    // reference-poor: refused, but MARKED, not silently dropped
-    const poor : str = "{\"verdict\":\"pass\",\"skill_len\":0,\"notes_len\":55}";
-    assert(akr_record_ok(poor[0..poor.len]) == false);
-    assert(akr_reference_poor(poor[0..poor.len]) and akr_corrupt(poor[0..poor.len]) == false);
-    // a skip row: dropped by the adapter's law, not corrupt
-    const skip : str = "{\"verdict\":\"skip\",\"skill_len\":4,\"notes_len\":4,\"commit_hash\":\"a\"}";
-    assert(akr_record_ok(skip[0..skip.len]) == false and akr_corrupt(skip[0..skip.len]) == false);
-    // a CORRUPT row (unknown verdict word): refused AND marked corrupt, never invented
-    const bad : str = "{\"verdict\":\"meh\",\"skill_len\":1,\"notes_len\":1}";
+test the_row_gate_names_records_reference_poor_and_corrupt {
+    // rows 1 and 2: records (known verbs, work references)
+    assert(akr_record_ok(AKF_ROW_1[0..AKF_ROW_1.len]));
+    assert(akr_record_ok(AKF_ROW_2[0..AKF_ROW_2.len]));
+    // row 3: reference-poor -- seen and marked, not dropped, not invented
+    assert(akr_record_ok(AKF_ROW_3[0..AKF_ROW_3.len]) == false);
+    assert(akr_reference_poor(AKF_ROW_3[0..AKF_ROW_3.len]));
+    // corrupt: a brace line with an unknown verb -- refused AND marked
+    const bad : str = "{\"ts\":\"2026-04-05T06:41:12Z\",\"event\":\"quantum.heal\",\"agent_id\":\"x\"}";
+    assert(akr_record_ok(bad[0..bad.len]) == false);
+    assert(akr_reference_poor(bad[0..bad.len]) == false);
     assert(akr_corrupt(bad[0..bad.len]));
-    // not a jsonl row at all: refused, and not counted as corrupt (it is not a row)
+    // not a jsonl row at all: refused, not corrupt
     const junk : str = "oops";
-    assert(akr_record_ok(junk[0..junk.len]) == false and akr_corrupt(junk[0..junk.len]) == false);
+    assert(akr_corrupt(junk[0..junk.len]) == false);
 }
 
 test the_counts_name_every_row_honestly {
-    // pass+commit = record; fail with a skill = record; reference-poor = seen-not-shown;
-    // corrupt verdict = corrupt; the empty snapshot is the not-connected shape
-    var snap : str = "{\"verdict\":\"pass\",\"skill_len\":22,\"notes_len\":140,\"commit_hash\":\"a\"}\n{\"verdict\":\"fail\",\"skill_len\":31,\"notes_len\":0}\n{\"verdict\":\"pass\",\"skill_len\":0,\"notes_len\":55}\n{\"verdict\":\"meh\",\"skill_len\":1,\"notes_len\":1}\n";
-    assert(akr_row_count(snap[0..snap.len]) == 2);
-    assert(akr_ref_poor_count(snap[0..snap.len]) == 1);
-    assert(akr_corrupt_count(snap[0..snap.len]) == 1);
     const empty : str = "";
     assert(akr_row_count(empty[0..empty.len]) == 0);
-    assert(akr_ref_poor_count(empty[0..empty.len]) == 0 and akr_corrupt_count(empty[0..empty.len]) == 0);
+    // the real three rows: two records, one reference-poor, zero corrupt
+    const three : str = "{\"ts\":\"2026-04-05T06:41:12Z\",\"event\":\"policy.created\",\"agent_id\":\"c\",\"task_id\":\"PHI-LOOP-001\",\"spec_path\":\"docs/PHI_LOOP_CONTRACT.md\"}\n{\"ts\": \"2026-10-11T08:31:46Z\", \"event\": \"task.intent\", \"agent_id\": \"c\", \"task_id\": \"8951\", \"spec_path\": \"specs/tri/t27b/\"}\n{\"ts\":\"2026-04-04T14:30:00Z\",\"event\":\"agent.predict_issue\",\"agent_id\":\"agent-techtree-scientist\"}\n";
+    assert(akr_row_count(three[0..three.len]) == 2);
+    assert(akr_ref_poor_count(three[0..three.len]) == 1);
+    assert(akr_corrupt_count(three[0..three.len]) == 0);
+    // a corrupt row joins: refused and counted
+    const with_bad : str = "{\"ts\":\"2026-04-05T06:41:12Z\",\"event\":\"policy.created\",\"agent_id\":\"c\",\"task_id\":\"PHI-LOOP-001\",\"spec_path\":\"docs/P\"}\n{\"ts\":\"2026-04-05T06:41:12Z\",\"event\":\"quantum.heal\",\"agent_id\":\"x\"}\n";
+    assert(akr_corrupt_count(with_bad[0..with_bad.len]) == 1);
+    assert(akr_row_count(with_bad[0..with_bad.len]) == 1);
 }
 
-test duplicate_delivery_is_idempotent {
-    // the same row delivered twice (a retried producer write, a re-read snapshot): ONE record
-    const row : str = "{\"verdict\":\"pass\",\"skill_len\":22,\"notes_len\":140,\"timestamp_ns\":9000000000000,\"commit_hash\":\"a\"}\n{\"verdict\":\"pass\",\"skill_len\":22,\"notes_len\":140,\"timestamp_ns\":9000000000000,\"commit_hash\":\"a\"}\n";
-    assert(akr_row_count(row[0..row.len]) == 1);
-    // identity comes from the receipt timestamp
-    const one : str = "{\"verdict\":\"pass\",\"skill_len\":22,\"notes_len\":140,\"timestamp_ns\":9000000000000,\"commit_hash\":\"a\"}";
-    assert(akr_row_identity(one[0..one.len]) == 9000000000000);
-    // a row without a timestamp falls back to the verdict+lengths triple
-    const nts : str = "{\"verdict\":\"fail\",\"skill_len\":31,\"notes_len\":0}";
-    assert(akr_row_identity(nts[0..nts.len]) == 1000000000000 + 31000000);
-    // a genuinely different row is a different record
-    const mixed : str = "{\"verdict\":\"pass\",\"skill_len\":22,\"notes_len\":140,\"timestamp_ns\":9000000000000,\"commit_hash\":\"a\"}\n{\"verdict\":\"pass\",\"skill_len\":9,\"notes_len\":9,\"timestamp_ns\":9000000000001,\"commit_hash\":\"b\"}\n";
-    assert(akr_row_count(mixed[0..mixed.len]) == 2);
+test duplicate_delivery_is_idempotent_by_receipt_identity {
+    // the same real row delivered twice (a retried write, a re-read snapshot): ONE record
+    const twice : str = "{\"ts\": \"2026-10-11T08:31:46Z\", \"event\": \"task.intent\", \"agent_id\": \"c\", \"task_id\": \"8951\"}\n{\"ts\": \"2026-10-11T08:31:46Z\", \"event\": \"task.intent\", \"agent_id\": \"c\", \"task_id\": \"8951\"}\n";
+    assert(akr_row_count(twice[0..twice.len]) == 1);
+    // identity is the ts bytes folded: the same ts, the same identity
+    const one : str = "{\"ts\": \"2026-10-11T08:31:46Z\", \"event\": \"task.intent\"}";
+    assert(akr_row_identity(one[0..one.len]) == akr_row_identity(one[0..one.len]));
+    // a different ts is a different record
+    const other : str = "{\"ts\": \"2026-10-12T08:31:46Z\", \"event\": \"task.intent\"}";
+    assert(akr_row_identity(one[0..one.len]) != akr_row_identity(other[0..other.len]));
 }
 
-test freshness_is_receipt_recency_by_the_pinned_rule {
-    // within the pinned window of the newest receipt: fresh
-    assert(akr_is_fresh(9000000000000, 9000000000000 + AK_FRESH_WINDOW_NS));
-    // past the window: not fresh -- and that says nothing about the content's truth
-    assert(akr_is_fresh(9000000000000, 9000000000000 + AK_FRESH_WINDOW_NS + 1) == false);
-    // a receipt from the future is not trusted as fresh
-    assert(akr_is_fresh(9000000000001, 9000000000000) == false);
-    // an unmeasured receipt (0) is never fresh
-    assert(akr_is_fresh(0, 9000000000000) == false);
-    assert(AK_FRESH_WINDOW_NS == 3600000000000);
+test freshness_is_the_receipt_day_of_the_newest_receipt {
+    // a row received the same day as the newest receipt is fresh
+    const old : str = AKF_ROW_1[0..AKF_ROW_1.len];
+    const new : str = AKF_ROW_2[0..AKF_ROW_2.len];
+    assert(akr_day_eq(new, new));
+    // the real log: the newest receipt is 2026-10-11, so the April rows are STALE -- honestly
+    assert(akr_day_eq(old, new) == false);
+    // malformed ts: never fresh
+    const broken : str = "{\"ts\":\"not-a-date\",\"event\":\"task.intent\"}";
+    assert(akr_day_eq(broken[0..broken.len], new) == false);
+    // and a missing ts: never fresh
+    const nots : str = "{\"event\":\"task.intent\",\"agent_id\":\"c\"}";
+    assert(akr_day_eq(nots[0..nots.len], new) == false);
 }
 
-invariant the_route_adds_no_second_row_law {
-    assert(AK_VERDICT_PASS == 0 and AK_VERDICT_SKIP == 2 and AK_NO_AUTO_FEED == 1);
-    var none : [1]u8 = [0];
-    assert(akr_num_at(none[0..], 0) == 0);
+invariant the_route_reads_the_real_grammar_and_stays_local {
+    assert(AK_LOG_PATH == ".trinity/events/akashic-log.jsonl");
+    assert(AK_SNAP == "akashic.txt" and AK_NO_AUTO_FEED == 1);
+    assert(AK_EV_COUNT == 6);
 }

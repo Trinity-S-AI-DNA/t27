@@ -1,184 +1,110 @@
 // SPDX-License-Identifier: Apache-2.0
-; specs/experience/akashic_adapter.t27 -- the akashic-log row -> experience record adapter
-; Owner directive (E/R/Y read-route wave): the E EXPERIENCE petal reads records.t27 entries, but
-; the only writer so far is the host route (pipeline/experience_save.t27), which stays the named
-; missing link. This card is the pure transformation between the two row shapes, so the petal can
-; read an akashic-log dump without the host. No host I/O here: rows arrive as fixture words.
-; ---
-; WHAT IS DECIDED HERE: the akashic row shape (verdict, skill_len, notes_len, timestamp_ns,
-; commit_hash -- the ExperienceRecord fields of experience_save.t27), the verdict -> record kind
-; mapping (identity for pass/fail, exactly as experience_save's verdict_to_code does), the law
-; that a SKIP row is dropped (a skip is not experience; converting it invents one), the honest
-; reference-poor marking when both reference fields are absent (records.t27 demands at least one
-; source; the adapter marks the row rather than inventing a citation), and the notes_len ->
-; measured/unmeasured value law (records.t27: a number needs a measurement).
-; Fixture-fed only: the pinned rows below are FIXTURE truth and never publishable as live.
+; specs/experience/akashic_adapter.t27 -- the akashic-log row -> experience record adapter.
+; CHAIN A REAL-DATA FIX (lead, real log found): the producer's log lives at the REPO root,
+; .trinity/events/akashic-log.jsonl, and its row grammar is the REAL one --
+;   {"ts": "<iso8601>", "event": "<dotted verb>", "agent_id", "task_id", "spec_path",
+;    "message", "priority"} -- field for field what `tri skill begin/end` and the other
+; append_akashic callers write, NOT the ExperienceRecord shape of experience_save.t27 this card
+; modelled before. This version is re-pointed to the real grammar; the fixture rows are copied
+; VERBATIM from the real log and are marked FIXTURE: they prove the parse, and because they are
+; months old they are never publishable as live-fresh (the freshness law lives in the route).
+; Laws: a known dotted verb is a record; a row that names no work reference (no task_id AND no
+; spec_path) is REFERENCE-POOR -- marked, never silently dropped, never invented; a message-less
+; row carries the explicit not-measured word; the petal consumes these through the route.
 ; ASCII only (L3). phi^2 + 1/phi^2 = 3 | TRINITY
 
 module ExperienceAkashicAdapter;
 
-use experience::records::XK_LESSON;
-use experience::records::XK_DECISION;
-use experience::records::XK_MEASUREMENT;
-use experience::records::RECORD_KINDS;
-use experience::records::xr_kind_ok;
-use experience::records::xr_references_ok;
-use experience::records::xr_value_ok;
-use experience::records::xr_source_value_ok;
-use experience::records::xr_publishable;
 use experience::records::NOT_MEASURED;
-use experience::records::TOKEN_MAX;
-use experience::records::XS_SPEC;
-use experience::records::XS_COMMAND;
-use queen::actor_semantics::TRUTH_FIXTURE;
-use queen::actor_semantics::TRUTH_LIVE;
 
-; --- 1. The akashic row ------------------------------------------------------------------------------
+; --- 1. The event vocabulary (the real producer verbs, as found in the real log) ---------------------
 
-/// The akashic-log row, field for field the ExperienceRecord of pipeline/experience_save.t27.
-/// The verdict values are pinned here because experience_save's constants are private to its
-/// card; the values are its VERDICT_PASS/FAIL/SKIP.
-pub const AK_VERDICT_PASS : u8 = 0;
-pub const AK_VERDICT_FAIL : u8 = 1;
-pub const AK_VERDICT_SKIP : u8 = 2;
-pub const AK_VERDICTS : u8 = 3;
+pub const AK_EV_PREDICT : u8 = 0;       // agent.predict_issue
+pub const AK_EV_POLICY : u8 = 1;        // policy.created
+pub const AK_EV_SKILL_BEGIN : u8 = 2;   // skill.begin  (tri skill begin)
+pub const AK_EV_SKILL_COMMIT : u8 = 3;  // skill.commit (tri skill end)
+pub const AK_EV_STATE : u8 = 4;         // state.created
+pub const AK_EV_TASK : u8 = 5;          // task.intent
+pub const AK_EV_COUNT : u8 = 6;
 
-pub fn ak_verdict_ok(verdict : u8) -> bool {
-    return verdict < AK_VERDICTS;
+pub const AK_EV_NAMES : [6]str = ["agent.predict_issue", "policy.created", "skill.begin", "skill.commit", "state.created", "task.intent"];
+
+pub fn ak_event_ok(ev : u8) -> bool {
+    return ev < AK_EV_COUNT;
 }
 
-/// A SKIP row is not experience: the adapter drops it, never converts it into a record.
-pub fn ak_is_record(verdict : u8) -> bool {
-    return verdict != AK_VERDICT_SKIP;
+; --- 2. The row law ----------------------------------------------------------------------------------
+
+/// A row names its work reference through task_id or spec_path. A row with neither is
+/// REFERENCE-POOR: the adapter says so instead of inventing a citation (records.t27 demands at
+/// least one source).
+pub fn ak_reference_poor(has_task_id : bool, has_spec_path : bool) -> bool {
+    return has_task_id == false and has_spec_path == false;
 }
 
-/// The verdict passes through as the record kind (identity, like verdict_to_code upstream):
-/// pass writes a lesson, fail writes a decision, and the third slot stays out of the mapping
-/// because skips never reach this function.
-pub fn ak_kind(verdict : u8) -> u8 {
-    return verdict;
+/// A row with a known verb and a work reference is a record.
+pub fn ak_record_ok(ev : u8, has_task_id : bool, has_spec_path : bool) -> bool {
+    if (ak_event_ok(ev) == false) { return false; }
+    return ak_reference_poor(has_task_id, has_spec_path) == false;
 }
 
-; --- 2. References ----------------------------------------------------------------------------------
-
-/// A row cites its sources through its reference fields: a non-empty skill (a spec token) and a
-/// non-zero commit (a command receipt). A row with neither is REFERENCE-POOR: the adapter says so
-/// instead of inventing a citation, and records.t27 refuses it as an entry.
-pub fn ak_reference_poor(skill_len : u64, commit_hash : u64) -> bool {
-    return skill_len == 0 and commit_hash == 0;
+/// The message is the row's only value: present, or the explicit not-measured.
+pub fn ak_message_measured(has_message : bool) -> bool {
+    return has_message;
 }
 
-/// How many sources the row carries.
-pub fn ak_reference_count(skill_len : u64, commit_hash : u64) -> u32 {
-    var n : u32 = 0;
-    if (skill_len > 0) { n = n + 1; }
-    if (commit_hash != 0) { n = n + 1; }
-    return n;
-}
-
-/// The skill token length must fit the records token law (a spec path, bounded).
-pub fn ak_skill_ok(skill_len : u64) -> bool {
-    return skill_len == 0 or (skill_len <= TOKEN_MAX as u64 and xr_source_value_ok(XS_SPEC, 0, skill_len as usize));
-}
-
-/// The commit hash rides as a command receipt (a bounded non-empty token stands in for it).
-pub fn ak_commit_ok(commit_hash : u64) -> bool {
-    return commit_hash == 0 or xr_source_value_ok(XS_COMMAND, 0, 8);
-}
-
-; --- 3. The value -----------------------------------------------------------------------------------
-
-/// notes_len is the only number the row carries. Measured when the notes exist, otherwise the
-/// explicit nothing -- records.t27 refuses a number without its measurement.
-pub fn ak_value_measured(notes_len : u64) -> bool {
-    return notes_len > 0;
-}
-
-pub fn ak_value(notes_len : u64) -> u64 {
-    if (ak_value_measured(notes_len)) { return notes_len; }
+pub fn ak_message_value(has_message : bool) -> u64 {
+    if (has_message) { return 1; }
     return NOT_MEASURED;
 }
 
-; --- 4. The entry -----------------------------------------------------------------------------------
+/// The receipt day: the first ten bytes of an ISO-8601 ts are YYYY-MM-DD -- the date a row was
+/// received on, which the route's freshness law compares by receipt, never by content truth.
+pub const AK_DAY_LEN : usize = 10;
 
-/// The whole row against the records law: a real verdict, a legal kind, at least one reference
-/// (never reference-poor), and the value law. This is the gate the petal reads through.
-pub fn ak_entry_ok(verdict : u8, skill_len : u64, notes_len : u64, commit_hash : u64) -> bool {
-    if (ak_is_record(verdict) == false) { return false; }
-    if (xr_kind_ok(ak_kind(verdict)) == false) { return false; }
-    if (ak_reference_poor(skill_len, commit_hash)) { return false; }
-    if (xr_references_ok(ak_reference_count(skill_len, commit_hash)) == false) { return false; }
-    if (ak_skill_ok(skill_len) == false) { return false; }
-    if (ak_commit_ok(commit_hash) == false) { return false; }
-    return xr_value_ok(ak_value_measured(notes_len), ak_value(notes_len));
-}
+; --- 3. The fixture (VERBATIM rows from the real log; FIXTURE, never publishable as live-fresh) ------
 
-; --- 5. The fixture ---------------------------------------------------------------------------------
-
-/// The pinned fixture rows: four akashic rows replayed for the petal's tests -- a clean pass, a
-/// clean fail, a reference-poor row, and a skip. FIXTURE truth, never published as live.
-pub const FK_VERDICT : [4]u8 = [AK_VERDICT_PASS, AK_VERDICT_FAIL, AK_VERDICT_PASS, AK_VERDICT_SKIP];
-pub const FK_SKILL : [4]u64 = [22, 31, 0, 0];
-pub const FK_NOTES : [4]u64 = [140, 0, 55, 0];
-pub const FK_COMMIT : [4]u64 = [16993466740395317137, 0, 0, 0];
+/// Real row 1: the compact shape, a policy row with a task and a spec path.
+pub const AKF_ROW_1 : str = "{\"ts\":\"2026-04-05T06:41:12Z\",\"event\":\"policy.created\",\"agent_id\":\"claude-code\",\"task_id\":\"PHI-LOOP-001\",\"spec_path\":\"docs/PHI_LOOP_CONTRACT.md\",\"priority\":\"P0\"}";
+/// Real row 2: the spaced shape, a task intent with a spec path and a message (the newest receipt, 2026-10-11).
+pub const AKF_ROW_2 : str = "{\"ts\": \"2026-10-11T08:31:46Z\", \"event\": \"task.intent\", \"agent_id\": \"claude-code\", \"task_id\": \"8951\", \"spec_path\": \"specs/tri/t27b/\", \"message\": \"open the PHI LOOP cell on epic #8951\", \"priority\": \"P1\"}";
+/// Real row 3: an agent prediction with neither task nor spec: the reference-poor shape.
+pub const AKF_ROW_3 : str = "{\"ts\":\"2026-04-04T14:30:00Z\",\"event\":\"agent.predict_issue\",\"agent_id\":\"agent-techtree-scientist\"}";
 
 // ---------------------------------------------------------------- tests
 
-test the_row_shape_carries_the_experience_save_verdicts {
-    assert(AK_VERDICT_PASS == 0 and AK_VERDICT_FAIL == 1 and AK_VERDICT_SKIP == 2);
-    assert(ak_verdict_ok(AK_VERDICT_PASS) and ak_verdict_ok(AK_VERDICT_SKIP));
-    assert(ak_verdict_ok(AK_VERDICTS) == false);
+test the_event_vocabulary_is_the_real_producer_verbs {
+    assert(AK_EV_COUNT == 6);
+    assert(ak_event_ok(AK_EV_PREDICT) and ak_event_ok(AK_EV_TASK));
+    assert(ak_event_ok(AK_EV_COUNT) == false);
+    assert(AK_EV_NAMES[AK_EV_SKILL_BEGIN] == "skill.begin");
+    assert(AK_EV_NAMES[AK_EV_SKILL_COMMIT] == "skill.commit");
+    assert(AK_EV_NAMES[AK_EV_TASK] == "task.intent");
 }
 
-test a_skip_row_is_dropped_never_converted {
-    assert(ak_is_record(AK_VERDICT_PASS) and ak_is_record(AK_VERDICT_FAIL));
-    assert(ak_is_record(AK_VERDICT_SKIP) == false);
-    // and the gate refuses the whole row for it
-    assert(ak_entry_ok(AK_VERDICT_SKIP, 22, 140, 1) == false);
+test the_reference_law_marks_rows_without_a_work_reference {
+    // real row 3 (a prediction): no task_id, no spec_path -> reference-poor, marked not dropped
+    assert(ak_reference_poor(false, false));
+    assert(ak_reference_poor(true, false) == false);
+    assert(ak_reference_poor(false, true) == false);
+    // real rows 1 and 2 carry task_id and spec_path: records
+    assert(ak_record_ok(AK_EV_POLICY, true, true));
+    assert(ak_record_ok(AK_EV_TASK, true, true));
+    // the prediction event itself is a known verb; only its references are missing
+    assert(ak_event_ok(AK_EV_PREDICT) and ak_record_ok(AK_EV_PREDICT, false, false) == false);
 }
 
-test the_verdict_passes_through_as_the_kind {
-    assert(ak_kind(AK_VERDICT_PASS) == XK_LESSON);
-    assert(ak_kind(AK_VERDICT_FAIL) == XK_DECISION);
-    // the kind must be legal against the records law
-    assert(xr_kind_ok(ak_kind(AK_VERDICT_PASS)) and xr_kind_ok(ak_kind(AK_VERDICT_FAIL)));
+test the_message_carries_the_not_measured_word {
+    assert(ak_message_measured(true) and ak_message_value(true) == 1);
+    assert(ak_message_measured(false) == false and ak_message_value(false) == NOT_MEASURED);
 }
 
-test a_row_without_references_is_marked_reference_poor {
-    assert(ak_reference_poor(0, 0));
-    assert(ak_reference_poor(22, 0) == false);
-    assert(ak_reference_poor(0, 7) == false);
-    // the fixture's third row is the reference-poor one, and the gate refuses it honestly
-    assert(ak_reference_poor(FK_SKILL[2], FK_COMMIT[2]));
-    assert(ak_entry_ok(FK_VERDICT[2], FK_SKILL[2], FK_NOTES[2], FK_COMMIT[2]) == false);
-    // a cited row carries its count against the records reference law
-    assert(ak_reference_count(22, 7) == 2 and xr_references_ok(2));
-    assert(ak_reference_count(22, 0) == 1 and xr_references_ok(1));
+test the_fixture_rows_are_verbatim_and_reference_honest {
+    // FIXTURE truth: real rows replayed for the parse tests, never publishable as live-fresh
+    assert(AKF_ROW_1.len > 40 and AKF_ROW_2.len > 60 and AKF_ROW_3.len > 40);
 }
 
-test the_notes_number_needs_its_measurement {
-    // measured: the notes length rides as the value
-    assert(ak_value_measured(140) and ak_value(140) == 140);
-    // unmeasured: the explicit nothing, never a guessed number
-    assert(ak_value_measured(0) == false and ak_value(0) == NOT_MEASURED);
-    assert(xr_value_ok(ak_value_measured(FK_NOTES[0]), ak_value(FK_NOTES[0])));
-    assert(xr_value_ok(ak_value_measured(FK_NOTES[1]), ak_value(FK_NOTES[1])));
-    // the skill token obeys the records token bound
-    assert(ak_skill_ok(22) and ak_skill_ok(0) and ak_skill_ok(TOKEN_MAX as u64 + 1) == false);
-}
-
-test the_fixture_rows_read_as_the_records_law_says {
-    // row 0: a clean pass with both references -- a full record
-    assert(ak_entry_ok(FK_VERDICT[0], FK_SKILL[0], FK_NOTES[0], FK_COMMIT[0]));
-    // row 1: a fail with a skill but no commit -- still cited, still a record
-    assert(ak_entry_ok(FK_VERDICT[1], FK_SKILL[1], FK_NOTES[1], FK_COMMIT[1]));
-    // row 2: reference-poor -- refused above; row 3: skip -- dropped above
-    assert(ak_entry_ok(FK_VERDICT[3], FK_SKILL[3], FK_NOTES[3], FK_COMMIT[3]) == false);
-    // the fixture is fixture truth: never publishable as the experience of real work
-    assert(xr_publishable(TRUTH_FIXTURE) == false and xr_publishable(TRUTH_LIVE));
-}
-
-invariant the_adapter_adds_no_second_record_law {
-    assert(RECORD_KINDS == 4 and AK_VERDICTS == 3);
-    assert(ak_reference_poor(0, 0) and ak_reference_poor(1, 1) == false);
+invariant the_adapter_carries_one_vocabulary {
+    assert(AK_EV_COUNT == 6 and AK_DAY_LEN == 10);
+    assert(ak_reference_poor(false, false) and ak_reference_poor(true, true) == false);
 }
