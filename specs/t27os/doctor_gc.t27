@@ -1,0 +1,1352 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/t27os/doctor_gc.t27 -- the DOCTOR's garbage collector for clones, worktrees, build trees and temp
+; trees: the record each tree gets, the state it is in, the reason it is kept and what lifts that reason,
+; the events that start a check, the proof a removal needs, and the two-stage removal with its ledger.
+; Owner, 2026-11-02: the DOCTOR listed rows of "keep: unpushed commits" that never went away.
+; Measured the same day (git 2.52.0, ~/t27): 69 worktrees share one repository with 1966 local branches, and
+; doctor.t27 JOB_UNPUSHED asks `git log HEAD --branches --not --remotes`, which is repository-wide, so every
+; worktree of ~/t27 reads "unpushed" whatever its own HEAD holds; parking work as rescue/wt-* refs adds more
+; local branches, so the list could only grow. Here a worktree is judged by its own HEAD and its own files,
+; a clone by all of its branches, and "unpushed" is no veto when the base already holds the result.
+; The rules (owner order of 2026-11-02, in this spec's words):
+;   - an event (task done or cancelled, PR merged or closed, worktree released, build done, retention over,
+;     the periodic sweep, low disk) only starts a check; no event removes anything (trigger_action);
+;   - removal goes candidate -> checked -> locked -> quarantine -> re-check -> removed -> recorded
+;     (next_stage); quarantine is a move on the same volume, so it can be undone (restore);
+;   - the proof: no lease, process, pane, session or foreign lock; no uncommitted, untracked or
+;     non-reproducible ignored file; no commit only this tree holds (a worktree whose HEAD is on a remote, or
+;     whose result the base already holds by tree, which survives a squash merge, holds none); the path is
+;     strictly below an allowed root, has no "." or ".." or empty segment and is its own realpath;
+;   - a main checkout, user data, a pinned tree and a tree whose owner is unknown are never eligible;
+;   - low disk shortens only the windows of reproducible kinds (build, temp); it never touches a protection.
+; This spec is the decisions. doctor_gc_host.t27 runs git, lsof and rename(2) and keeps the ledger;
+; doctor_gc_main.t27 is the command line and the self-test on purpose-made repositories.
+
+module T27osDoctorGc;
+
+use t27os::editors::same_bytes;
+use t27os::keys::begins_with;
+use t27os::keys::csv_fields;
+use t27os::session_store::csv_field;
+use t27os::session_store::put_bytes;
+use t27os::session_store::put_dec;
+
+/// What a tree is. A main checkout and user data are never collected; a clone, a worktree, a build tree and
+/// a registered temp tree can be.
+pub const K_MAIN : u32 = 0;
+pub const K_CLONE : u32 = 1;
+pub const K_WORKTREE : u32 = 2;
+pub const K_BUILD : u32 = 3;
+pub const K_TEMP : u32 = 4;
+pub const K_USER : u32 = 5;
+pub const KIND_COUNT : u32 = 6;
+pub const KIND_WORDS : str = "main repo,clone,worktree,build,temp,user data";
+
+/// The kind of a tree from what the host found. A temp tree is one some job registered with a retention;
+/// anything else that is neither git nor build output is the user's.
+pub fn kind_of(is_main: bool, is_worktree: bool, is_git: bool, is_build: bool, temp_registered: bool) -> u32 {
+    if (is_main) { return K_MAIN; }
+    if (is_worktree) { return K_WORKTREE; }
+    if (is_git) { return K_CLONE; }
+    if (is_build) { return K_BUILD; }
+    if (temp_registered) { return K_TEMP; }
+    return K_USER;
+}
+
+/// The states the DOCTOR shows, in this order.
+pub const S_UNKNOWN : u32 = 0;
+pub const S_ACTIVE : u32 = 1;
+pub const S_PINNED : u32 = 2;
+pub const S_RESCUE : u32 = 3;
+pub const S_ELIGIBLE : u32 = 4;
+pub const S_QUARANTINE : u32 = 5;
+pub const S_REMOVED : u32 = 6;
+pub const STATE_COUNT : u32 = 7;
+pub const STATE_WORDS : str = "unknown,active,pinned,needs rescue,eligible,quarantine,removed";
+
+/// What the checks found about a tree, one bit each. E_CHECKED: git status and the history check answered;
+/// E_PROC_CHECKED: the process check answered (a failed lsof leaves it unset, so the tree stays unknown).
+pub const E_CHECKED : u32 = 1;
+pub const E_LEASE : u32 = 2;
+pub const E_PROCESS : u32 = 4;
+pub const E_PANE : u32 = 8;
+pub const E_SESSION : u32 = 16;
+pub const E_LOCKED : u32 = 32;
+pub const E_DIRTY : u32 = 64;
+pub const E_UNTRACKED : u32 = 128;
+pub const E_IGNORED_KEEP : u32 = 256;
+pub const E_UNIQUE : u32 = 512;
+pub const E_STASH : u32 = 1024;
+pub const E_PINNED : u32 = 2048;
+pub const E_PATH_OK : u32 = 4096;
+pub const E_HAS_WORKTREES : u32 = 8192;
+pub const E_NESTS : u32 = 16384;
+pub const E_TASK_KNOWN : u32 = 32768;
+pub const E_TASK_DONE : u32 = 65536;
+pub const E_PROC_CHECKED : u32 = 131072;
+pub const E_ALL_CHECKED : u32 = 131073;
+
+pub fn has(ev: u32, bit: u32) -> bool {
+    return (ev / bit) % 2 == 1;
+}
+
+/// Why a tree is kept, the first that applies in this order; R_NONE means eligible.
+pub const R_NONE : u32 = 0;
+pub const R_MAIN : u32 = 1;
+pub const R_USER : u32 = 2;
+pub const R_PATH : u32 = 3;
+pub const R_PINNED : u32 = 4;
+pub const R_UNCHECKED : u32 = 5;
+pub const R_NESTS : u32 = 6;
+pub const R_LEASE : u32 = 7;
+pub const R_PROCESS : u32 = 8;
+pub const R_PANE : u32 = 9;
+pub const R_SESSION : u32 = 10;
+pub const R_LOCKED : u32 = 11;
+pub const R_WORKTREES : u32 = 12;
+pub const R_DIRTY : u32 = 13;
+pub const R_UNTRACKED : u32 = 14;
+pub const R_IGNORED : u32 = 15;
+pub const R_UNIQUE : u32 = 16;
+pub const R_STASH : u32 = 17;
+pub const R_OWNER : u32 = 18;
+pub const R_TASK_OPEN : u32 = 19;
+pub const R_COUNT : u32 = 20;
+pub const REASON_WORDS : str = "eligible,main checkout,user data,path outside the allowed area,pinned,not checked yet,holds other repositories,an active lease,a process uses it,a T27 OS pane works in it,a live agent session,locked by its owner,other worktrees use it,uncommitted changes,untracked files,ignored files that are not build output,commits only this tree holds,a stash,owner unknown,its task is open";
+/// What lifts each reason, in the same order. "never" means the collector never takes it.
+pub const LIFT_WORDS : str = "-,never: a main checkout is not collected,never: user data is not cache,never: only trees below an allowed root,remove its line from pins.txt,the status and process checks answer,collect the nested repositories first,its holder releases the lease or it expires,the process exits,the pane is killed,the session ends or is archived,its owner unlocks it,remove those worktrees first,commit and push or land them,commit them or move them out,move them out (only build output is reproducible),push the branch or land it so the base holds the result,apply or drop the stash,name its task: a lease or a PR for its branch,the task is done or cancelled (PR merged or closed)";
+
+/// The first reason that keeps a tree of kind `kind` with evidence `ev`. It takes no disk state: low disk
+/// changes how soon a quarantine ends (ripe), never whether a tree is protected.
+pub fn keep_reason(kind: u32, ev: u32) -> u32 {
+    if (kind == K_MAIN) { return R_MAIN; }
+    if (kind == K_USER or kind >= KIND_COUNT) { return R_USER; }
+    if (has(ev, E_PATH_OK) == false) { return R_PATH; }
+    if (has(ev, E_PINNED)) { return R_PINNED; }
+    if (has(ev, E_CHECKED) == false or has(ev, E_PROC_CHECKED) == false) { return R_UNCHECKED; }
+    if (has(ev, E_NESTS)) { return R_NESTS; }
+    if (has(ev, E_LEASE)) { return R_LEASE; }
+    if (has(ev, E_PROCESS)) { return R_PROCESS; }
+    if (has(ev, E_PANE)) { return R_PANE; }
+    if (has(ev, E_SESSION)) { return R_SESSION; }
+    if (has(ev, E_LOCKED)) { return R_LOCKED; }
+    if (has(ev, E_HAS_WORKTREES)) { return R_WORKTREES; }
+    if (has(ev, E_DIRTY)) { return R_DIRTY; }
+    if (has(ev, E_UNTRACKED)) { return R_UNTRACKED; }
+    if (has(ev, E_IGNORED_KEEP)) { return R_IGNORED; }
+    if (has(ev, E_UNIQUE)) { return R_UNIQUE; }
+    if (has(ev, E_STASH)) { return R_STASH; }
+    if (has(ev, E_TASK_KNOWN) == false) { return R_OWNER; }
+    if (has(ev, E_TASK_DONE) == false) { return R_TASK_OPEN; }
+    return R_NONE;
+}
+
+/// The state a reason puts a tree in (before the ledger's stage is applied, see row_state).
+pub fn state_of(reason: u32) -> u32 {
+    if (reason == R_NONE) { return S_ELIGIBLE; }
+    if (reason == R_UNCHECKED or reason == R_NESTS or reason == R_OWNER) { return S_UNKNOWN; }
+    if (reason == R_MAIN or reason == R_USER or reason == R_PATH or reason == R_PINNED) { return S_PINNED; }
+    if (reason >= R_DIRTY and reason <= R_STASH) { return S_RESCUE; }
+    if (reason >= R_LEASE and reason <= R_TASK_OPEN) { return S_ACTIVE; }
+    return S_UNKNOWN;
+}
+
+/// Does this tree hold commits that nothing else keeps? A worktree holds none when its HEAD is on a remote,
+/// or when merging HEAD into the base gives the base's own tree (the result is already there: a squash
+/// merge keeps the result, not the SHAs). A clone is judged over all its local branches (local_only: a
+/// branch has a commit on no remote); the host does not yet test a clone's branches against the base, so
+/// it passes subsumed = false and a clone with local-only commits is kept. Build and temp trees hold no git
+/// history of their own.
+pub fn unique_work(kind: u32, on_remote: bool, subsumed: bool, local_only: bool) -> bool {
+    if (kind == K_WORKTREE) { return (on_remote or subsumed) == false; }
+    if (kind == K_CLONE) { return local_only and subsumed == false; }
+    if (kind == K_BUILD or kind == K_TEMP) { return false; }
+    return true;
+}
+
+/// refs/stash belongs to the whole repository: a worktree shares it with its main checkout, which keeps it
+/// after the worktree goes, so only a clone is kept for a stash.
+pub fn stash_blocks(kind: u32, has_stash: bool) -> bool {
+    return kind == K_CLONE and has_stash;
+}
+
+/// Ignored paths that are build output and can be made again. A path is reproducible when one of its
+/// segments is one of these names, or when it is Finder's .DS_Store. Anything else ignored (.env, notes,
+/// a local database) is kept: an ignored file is not a cache just because git does not track it.
+pub const REPRODUCIBLE : str = "target,gen,node_modules,.zig-cache,zig-cache,zig-out,build,dist,__pycache__,.build,DerivedData,.DS_Store";
+
+/// Is segment s[a..b] one of the REPRODUCIBLE names?
+fn segment_reproducible(s: []const u8, a: usize, b: usize) -> bool {
+    var name : [32]u8 = undefined;
+    const count : u32 = csv_fields(REPRODUCIBLE);
+    var k : u32 = 0;
+    while (k < count) {
+        const n : usize = csv_field(REPRODUCIBLE, k, name[0..32]);
+        if (n == b - a and same_bytes(s[a .. b], name[0..n])) { return true; }
+        k = k + 1;
+    }
+    return false;
+}
+
+/// An ignored path as git status prints it (relative, a directory ends with "/").
+pub fn ignored_reproducible(rel: []const u8) -> bool {
+    var a : usize = 0;
+    while (a < rel.len) {
+        var b : usize = a;
+        while (b < rel.len and rel[b] != 47) { b = b + 1; }
+        if (b > a and segment_reproducible(rel, a, b)) { return true; }
+        a = b + 1;
+    }
+    return false;
+}
+
+/// Reading `git status --porcelain=v2 --ignored`: "1 ", "2 " and "u " lines are changes, "? " untracked,
+/// "! " ignored; "# " lines are headers. Returns E_DIRTY / E_UNTRACKED / E_IGNORED_KEEP bits; f[0] and f[1]
+/// are the start and length of the first path that keeps the tree (untracked or non-reproducible ignored),
+/// so the row can name it.
+pub fn status_bits(out: []const u8, f: []u64) -> u32 {
+    f[0] = 0;
+    f[1] = 0;
+    var bits : u32 = 0;
+    var named : bool = false;
+    var i : usize = 0;
+    while (i < out.len) {
+        var e : usize = i;
+        while (e < out.len and out[e] != 10) { e = e + 1; }
+        if (e >= i + 2 and out[i + 1] == 32) {
+            const c : u8 = out[i];
+            var keep_path : bool = false;
+            if (c == 49 or c == 50 or c == 117) {
+                if (has(bits, E_DIRTY) == false) { bits = bits + E_DIRTY; }
+            } else if (c == 63) {
+                if (has(bits, E_UNTRACKED) == false) { bits = bits + E_UNTRACKED; }
+                keep_path = true;
+            } else if (c == 33) {
+                if (ignored_reproducible(out[i + 2 .. e]) == false) {
+                    if (has(bits, E_IGNORED_KEEP) == false) { bits = bits + E_IGNORED_KEEP; }
+                    keep_path = true;
+                }
+            }
+            if (keep_path and named == false) {
+                f[0] = @as(u64, i + 2);
+                f[1] = @as(u64, e - i - 2);
+                named = true;
+            }
+        }
+        i = e + 1;
+    }
+    return bits;
+}
+
+/// Is the first line of a (a tree id from `git merge-tree --write-tree`) the first line of b (the base's
+/// `rev-parse <base>^{tree}`)? An empty line never matches, so a failed command never reads as "subsumed".
+pub fn same_first_line(a: []const u8, b: []const u8) -> bool {
+    var na : usize = 0;
+    while (na < a.len and a[na] != 10) { na = na + 1; }
+    var nb : usize = 0;
+    while (nb < b.len and b[nb] != 10) { nb = nb + 1; }
+    if (na < 40) { return false; }
+    return same_bytes(a[0..na], b[0..nb]);
+}
+
+/// The k-th entry of `git worktree list --porcelain` (entry 0 is the main checkout). f[0..1] path, f[2..3]
+/// HEAD, f[4..5] branch without refs/heads/ (length 0 when detached), f[6] locked, f[7..8] lock reason,
+/// f[9] prunable, f[10] bare. False when there is no k-th entry.
+pub const WT_FIELDS : usize = 11;
+
+pub fn wt_entry(out: []const u8, k: u32, f: []u64) -> bool {
+    var j : usize = 0;
+    while (j < WT_FIELDS) {
+        f[j] = 0;
+        j = j + 1;
+    }
+    var seen : u32 = 0;
+    var mine : bool = false;
+    var i : usize = 0;
+    while (i < out.len) {
+        var e : usize = i;
+        while (e < out.len and out[e] != 10) { e = e + 1; }
+        if (begins_with(out[i .. e], "worktree ")) {
+            if (mine) { return true; }
+            if (seen == k) {
+                mine = true;
+                f[0] = @as(u64, i + 9);
+                f[1] = @as(u64, e - i - 9);
+            }
+            seen = seen + 1;
+        } else if (mine) {
+            if (begins_with(out[i .. e], "HEAD ")) {
+                f[2] = @as(u64, i + 5);
+                f[3] = @as(u64, e - i - 5);
+            } else if (begins_with(out[i .. e], "branch refs/heads/")) {
+                f[4] = @as(u64, i + 18);
+                f[5] = @as(u64, e - i - 18);
+            } else if (begins_with(out[i .. e], "locked")) {
+                f[6] = 1;
+                if (e > i + 7) {
+                    f[7] = @as(u64, i + 7);
+                    f[8] = @as(u64, e - i - 7);
+                }
+            } else if (begins_with(out[i .. e], "prunable")) {
+                f[9] = 1;
+            } else if (begins_with(out[i .. e], "bare")) {
+                f[10] = 1;
+            }
+        }
+        i = e + 1;
+    }
+    return mine;
+}
+
+/// The lock reason this collector writes on a tree it moved to quarantine; any other lock is its owner's.
+pub const LOCK_MARK : str = "doctor-gc ";
+
+pub fn locked_by_other(locked: bool, reason: []const u8) -> bool {
+    return locked and begins_with(reason, LOCK_MARK) == false;
+}
+
+/// Is path p, or a folder below it, the working directory of a process? `out` is `lsof -d cwd -F n`: one
+/// "n<path>" line per process. Equal or below with a "/" between, so /a/b-2 is not inside /a/b.
+pub fn cwd_inside(out: []const u8, p: []const u8) -> bool {
+    var i : usize = 0;
+    while (i < out.len) {
+        var e : usize = i;
+        while (e < out.len and out[e] != 10) { e = e + 1; }
+        if (e > i + 1 and out[i] == 110) {
+            const n : usize = e - i - 1;
+            if (n == p.len and same_bytes(out[i + 1 .. e], p)) { return true; }
+            if (n > p.len and begins_with(out[i + 1 .. e], p) and out[i + 1 + p.len] == 47) { return true; }
+        }
+        i = e + 1;
+    }
+    return false;
+}
+
+/// The state of the newest PR whose head branch is `branch`, from `gh pr list --state all` (non-TTY: number,
+/// title, head, state, date, tab-separated, newest first).
+pub const PR_NONE : u32 = 0;
+pub const PR_OPEN : u32 = 1;
+pub const PR_MERGED : u32 = 2;
+pub const PR_CLOSED : u32 = 3;
+
+/// Start and end of tab field `k` of line s[a..e]; f[0] = start, f[1] = end. False when the line is shorter.
+fn tab_field(s: []const u8, a: usize, e: usize, k: u32, f: []u64) -> bool {
+    var idx : u32 = 0;
+    var from : usize = a;
+    var p : usize = a;
+    while (p <= e) {
+        if (p == e or s[p] == 9) {
+            if (idx == k) {
+                f[0] = @as(u64, from);
+                f[1] = @as(u64, p);
+                return true;
+            }
+            idx = idx + 1;
+            from = p + 1;
+        }
+        p = p + 1;
+    }
+    return false;
+}
+
+/// As pr_state, and f[0], f[1] = start and end of that row's PR number (field 0) when one is found.
+pub fn pr_find(prs: []const u8, branch: []const u8, f: []u64) -> u32 {
+    if (branch.len == 0) { return PR_NONE; }
+    var g : [2]u64 = undefined;
+    var i : usize = 0;
+    while (i < prs.len) {
+        var e : usize = i;
+        while (e < prs.len and prs[e] != 10) { e = e + 1; }
+        if (tab_field(prs, i, e, 2, g[0..2])) {
+            const a : usize = @as(usize, @intCast(g[0]));
+            const b : usize = @as(usize, @intCast(g[1]));
+            if (b - a == branch.len and same_bytes(prs[a .. b], branch)) {
+                if (tab_field(prs, i, e, 3, g[0..2])) {
+                    const sa : usize = @as(usize, @intCast(g[0]));
+                    const sb : usize = @as(usize, @intCast(g[1]));
+                    tab_field(prs, i, e, 0, f);
+                    if (begins_with(prs[sa .. sb], "MERGED")) { return PR_MERGED; }
+                    if (begins_with(prs[sa .. sb], "CLOSED")) { return PR_CLOSED; }
+                    return PR_OPEN;
+                }
+            }
+        }
+        i = e + 1;
+    }
+    return PR_NONE;
+}
+
+pub fn pr_state(prs: []const u8, branch: []const u8) -> u32 {
+    var f : [2]u64 = undefined;
+    return pr_find(prs, branch, f[0..2]);
+}
+
+/// Start and length of space-separated word k of line s[a..e] in f[0], f[1]. False when there is none.
+pub fn word_of(s: []const u8, a: usize, e: usize, k: u32, f: []u64) -> bool {
+    var idx : u32 = 0;
+    var p : usize = a;
+    while (p < e) {
+        while (p < e and s[p] == 32) { p = p + 1; }
+        if (p < e) {
+            var q : usize = p;
+            while (q < e and s[q] != 32) { q = q + 1; }
+            if (idx == k) {
+                f[0] = @as(u64, p);
+                f[1] = @as(u64, q - p);
+                return true;
+            }
+            idx = idx + 1;
+            p = q;
+        }
+    }
+    return false;
+}
+
+/// The decimal value of the digits of s, read left to right until the first byte that is not a digit.
+pub fn digits_value(s: []const u8) -> u64 {
+    var v : u64 = 0;
+    var k : usize = 0;
+    var go : bool = true;
+    while (go and k < s.len) {
+        if (s[k] >= 48 and s[k] <= 57) {
+            v = v * 10 + @as(u64, s[k] - 48);
+            k = k + 1;
+        } else {
+            go = false;
+        }
+    }
+    return v;
+}
+
+/// Is word k of line s[a..e] exactly w?
+fn word_is(s: []const u8, a: usize, e: usize, k: u32, w: []const u8) -> bool {
+    var g : [2]u64 = undefined;
+    if (word_of(s, a, e, k, g[0..2]) == false) { return false; }
+    const st : usize = @as(usize, @intCast(g[0]));
+    const n : usize = @as(usize, @intCast(g[1]));
+    return n == w.len and same_bytes(s[st .. st + n], w);
+}
+
+/// Leases, one record per line, the newest record for a path wins:
+///   lease <until> <holder> <path>    (until = unix seconds, 0 = until released)
+///   release <holder> <path>
+/// A worker takes a lease on the tree it works in and releases it when done; the release is the
+/// "worker released its worktree" event's evidence.
+pub const L_NONE : u32 = 0;
+pub const L_ACTIVE : u32 = 1;
+pub const L_RELEASED : u32 = 2;
+pub const L_EXPIRED : u32 = 3;
+
+/// As lease_state, and f[0], f[1] = start and length of the newest record's holder (f[1] = 0 when none).
+pub fn lease_find(leases: []const u8, p: []const u8, now: u64, f: []u64) -> u32 {
+    var st : u32 = L_NONE;
+    var g : [2]u64 = undefined;
+    f[0] = 0;
+    f[1] = 0;
+    var i : usize = 0;
+    while (i < leases.len) {
+        var e : usize = i;
+        while (e < leases.len and leases[e] != 10) { e = e + 1; }
+        if (word_is(leases, i, e, 0, "lease") and word_is(leases, i, e, 3, p)) {
+            word_of(leases, i, e, 1, g[0..2]);
+            const a : usize = @as(usize, @intCast(g[0]));
+            const until : u64 = digits_value(leases[a .. a + @as(usize, @intCast(g[1]))]);
+            if (until == 0 or until > now) { st = L_ACTIVE; } else { st = L_EXPIRED; }
+            word_of(leases, i, e, 2, f);
+        } else if (word_is(leases, i, e, 0, "release") and word_is(leases, i, e, 2, p)) {
+            st = L_RELEASED;
+            word_of(leases, i, e, 1, f);
+        }
+        i = e + 1;
+    }
+    return st;
+}
+
+pub fn lease_state(leases: []const u8, p: []const u8, now: u64) -> u32 {
+    var f : [2]u64 = undefined;
+    return lease_find(leases, p, now, f[0..2]);
+}
+
+/// Pins, one per line: "pin <path> <why ...>". A pinned tree is never collected. pin_find also gives the
+/// start and end of the why in f[0], f[1] (equal when the line has none).
+pub fn pin_find(pins: []const u8, p: []const u8, f: []u64) -> bool {
+    var g : [2]u64 = undefined;
+    var i : usize = 0;
+    while (i < pins.len) {
+        var e : usize = i;
+        while (e < pins.len and pins[e] != 10) { e = e + 1; }
+        if (word_is(pins, i, e, 0, "pin") and word_is(pins, i, e, 1, p)) {
+            f[0] = @as(u64, e);
+            f[1] = @as(u64, e);
+            if (word_of(pins, i, e, 2, g[0..2])) { f[0] = g[0]; }
+            return true;
+        }
+        i = e + 1;
+    }
+    return false;
+}
+
+pub fn pinned(pins: []const u8, p: []const u8) -> bool {
+    var f : [2]u64 = undefined;
+    return pin_find(pins, p, f[0..2]);
+}
+
+/// Task evidence: a tree's task is known when a lease names a holder or a PR exists for its branch; it is
+/// done when that PR is merged or closed, or, when its branch has no PR, the holder released the lease. An
+/// open PR keeps the task open even after its session is archived: the work may still be revised there.
+pub fn task_bits(pr: u32, lease: u32) -> u32 {
+    var b : u32 = 0;
+    if (pr != PR_NONE or lease != L_NONE) { b = b + E_TASK_KNOWN; }
+    if (pr == PR_MERGED or pr == PR_CLOSED) {
+        b = b + E_TASK_DONE;
+    } else if (pr == PR_NONE and lease == L_RELEASED) {
+        b = b + E_TASK_DONE;
+    }
+    return b;
+}
+
+/// The lease state task_bits sees. For a build or temp tree an expired lease is its retention running out,
+/// which ends its task the way a release does; for any other kind an expired lease names a holder but says
+/// nothing about the work, so it stays expired (task known, not done).
+pub fn task_lease(kind: u32, lease: u32) -> u32 {
+    if ((kind == K_BUILD or kind == K_TEMP) and lease == L_EXPIRED) { return L_RELEASED; }
+    return lease;
+}
+
+/// Where trees may be collected. Below HOME (each root is joined to HOME with "/"); a root ending in a name
+/// prefix ("t27-wt-") catches every folder that starts so. ALLOW_ABS roots are absolute.
+pub const ALLOW_HOME : str = "t27/.claude/worktrees/,t27-lanes/,t27-wt-,.t27os/doctor-gc/quarantine/";
+pub const ALLOW_ABS : str = "/private/tmp/";
+/// Folders that are never collected even when a rule above would allow them (the first entry is HOME itself).
+pub const NEVER_HOME : str = ",t27,trinity,trios,t27os,t27-mcp,IHP-Open-PDK,tools,t27/.claude,t27/.claude/worktrees,t27-lanes,.t27os,.t27os/doctor-gc,.t27os/doctor-gc/quarantine";
+pub const NEVER_ABS : str = "/,/private,/private/tmp,/tmp,/Users,/System,/Applications";
+
+/// A path the collector refuses before looking further: not absolute, a trailing "/", an empty, "." or ".."
+/// segment, or a byte outside printable ASCII without space (the ledger is space-separated).
+pub fn bad_path(p: []const u8) -> bool {
+    if (p.len < 2 or p[0] != 47) { return true; }
+    var i : usize = 0;
+    while (i < p.len) {
+        if (p[i] < 33 or p[i] > 126) { return true; }
+        i = i + 1;
+    }
+    var s : usize = 1;
+    while (s <= p.len) {
+        var e : usize = s;
+        while (e < p.len and p[e] != 47) { e = e + 1; }
+        const n : usize = e - s;
+        if (n == 0) { return true; }
+        if (n == 1 and p[s] == 46) { return true; }
+        if (n == 2 and p[s] == 46 and p[s + 1] == 46) { return true; }
+        s = e + 1;
+    }
+    return false;
+}
+
+/// HOME + "/" + field k of table into out; its length (HOME alone when the field is empty).
+fn home_join(home: []const u8, table: []const u8, k: u32, out: []u8) -> usize {
+    var n : usize = put_bytes(out, 0, home);
+    var name : [64]u8 = undefined;
+    const m : usize = csv_field(table, k, name[0..64]);
+    if (m == 0) { return n; }
+    out[n] = 47;
+    n = put_bytes(out, n + 1, name[0..m]);
+    return n;
+}
+
+pub fn is_never(p: []const u8, home: []const u8) -> bool {
+    var buf : [512]u8 = undefined;
+    const nh : u32 = csv_fields(NEVER_HOME);
+    var k : u32 = 0;
+    while (k < nh) {
+        const n : usize = home_join(home, NEVER_HOME, k, buf[0..512]);
+        if (same_bytes(p, buf[0..n])) { return true; }
+        k = k + 1;
+    }
+    const na : u32 = csv_fields(NEVER_ABS);
+    k = 0;
+    while (k < na) {
+        const n : usize = csv_field(NEVER_ABS, k, buf[0..512]);
+        if (same_bytes(p, buf[0..n])) { return true; }
+        k = k + 1;
+    }
+    return false;
+}
+
+/// Strictly below one of the allowed roots.
+pub fn allowed(p: []const u8, home: []const u8) -> bool {
+    var buf : [512]u8 = undefined;
+    const nh : u32 = csv_fields(ALLOW_HOME);
+    var k : u32 = 0;
+    while (k < nh) {
+        const n : usize = home_join(home, ALLOW_HOME, k, buf[0..512]);
+        if (p.len > n and begins_with(p, buf[0..n])) { return true; }
+        k = k + 1;
+    }
+    const na : u32 = csv_fields(ALLOW_ABS);
+    k = 0;
+    while (k < na) {
+        const n : usize = csv_field(ALLOW_ABS, k, buf[0..512]);
+        if (p.len > n and begins_with(p, buf[0..n])) { return true; }
+        k = k + 1;
+    }
+    return false;
+}
+
+pub const P_OK : u32 = 0;
+pub const P_BAD : u32 = 1;
+pub const P_NEVER : u32 = 2;
+pub const P_OUTSIDE : u32 = 3;
+pub const P_SYMLINK : u32 = 4;
+pub const PATH_WORDS : str = "ok,bad path (relative or a . .. or empty segment),a never-collected folder,outside the allowed area,a symlink or not canonical (realpath differs)";
+
+/// The path verdict; `real` is realpath(p) as the host read it (empty when realpath failed).
+pub fn path_verdict(p: []const u8, real: []const u8, home: []const u8) -> u32 {
+    if (bad_path(p) or bad_path(home)) { return P_BAD; }
+    if (is_never(p, home)) { return P_NEVER; }
+    if (allowed(p, home) == false) { return P_OUTSIDE; }
+    if (same_bytes(p, real) == false) { return P_SYMLINK; }
+    return P_OK;
+}
+
+/// Events. Each one only starts a check (A_CHECK); an event already in the ledger is skipped (A_SKIP).
+/// There is no action that removes: removal is quarantine + ripe window + re-check, run on a tree, never
+/// on an event.
+pub const T_TASK_DONE : u32 = 0;
+pub const T_TASK_CANCELLED : u32 = 1;
+pub const T_PR_MERGED : u32 = 2;
+pub const T_PR_CLOSED : u32 = 3;
+pub const T_RELEASED : u32 = 4;
+pub const T_BUILD_DONE : u32 = 5;
+pub const T_RETENTION : u32 = 6;
+pub const T_SWEEP : u32 = 7;
+pub const T_DISK_LOW : u32 = 8;
+pub const TRIGGER_COUNT : u32 = 9;
+pub const TRIGGER_WORDS : str = "task-done,task-cancelled,pr-merged,pr-closed,released,build-done,retention,sweep,disk-low";
+
+pub const A_SKIP : u32 = 0;
+pub const A_CHECK : u32 = 1;
+
+pub fn trigger_of(w: []const u8) -> u32 {
+    var name : [32]u8 = undefined;
+    var k : u32 = 0;
+    while (k < TRIGGER_COUNT) {
+        const n : usize = csv_field(TRIGGER_WORDS, k, name[0..32]);
+        if (n == w.len and same_bytes(w, name[0..n])) { return k; }
+        k = k + 1;
+    }
+    return TRIGGER_COUNT;
+}
+
+pub fn trigger_action(trigger: u32, seen: bool) -> u32 {
+    if (trigger >= TRIGGER_COUNT or seen) { return A_SKIP; }
+    return A_CHECK;
+}
+
+/// The removal stages of one tree.
+pub const ST_NONE : u32 = 0;
+pub const ST_CANDIDATE : u32 = 1;
+pub const ST_CHECKED : u32 = 2;
+pub const ST_LOCKED : u32 = 3;
+pub const ST_QUARANTINED : u32 = 4;
+pub const ST_RECHECKED : u32 = 5;
+pub const ST_REMOVED : u32 = 6;
+pub const ST_RECORDED : u32 = 7;
+pub const ST_KEPT : u32 = 8;
+pub const ST_RESTORED : u32 = 9;
+pub const ST_UNKNOWN : u32 = 10;
+pub const STAGE_WORDS : str = "none,candidate,checked,locked,quarantined,rechecked,removed,recorded,kept,restored,unknown";
+
+/// The next stage after `stage` when its step succeeded (ok) or failed. A failure before the move keeps the
+/// tree where it is; a failure after it (the re-check found a reason, or the removal refused) moves it back.
+pub fn next_stage(stage: u32, ok: bool) -> u32 {
+    if (stage == ST_NONE) { return ST_CANDIDATE; }
+    if (stage == ST_CANDIDATE) { if (ok) { return ST_CHECKED; } return ST_KEPT; }
+    if (stage == ST_CHECKED) { if (ok) { return ST_LOCKED; } return ST_KEPT; }
+    if (stage == ST_LOCKED) { if (ok) { return ST_QUARANTINED; } return ST_KEPT; }
+    if (stage == ST_QUARANTINED) { if (ok) { return ST_RECHECKED; } return ST_RESTORED; }
+    if (stage == ST_RECHECKED) { if (ok) { return ST_REMOVED; } return ST_RESTORED; }
+    if (stage == ST_REMOVED) { return ST_RECORDED; }
+    return stage;
+}
+
+/// The ledger, append-only, one line per step: "<op> <res> <kind> <t> <src> <dst>". Every move or removal
+/// is written as an intent before it runs and as done after; a crash between the two leaves an intent that
+/// recover() settles from what is on disk.
+pub const OP_NONE : u32 = 0;
+pub const OP_Q_INTENT : u32 = 1;
+pub const OP_Q_DONE : u32 = 2;
+pub const OP_X_INTENT : u32 = 3;
+pub const OP_X_DONE : u32 = 4;
+pub const OP_B_INTENT : u32 = 5;
+pub const OP_B_DONE : u32 = 6;
+pub const OP_COUNT : u32 = 7;
+pub const OP_WORDS : str = "-,qi,qd,xi,xd,bi,bd";
+
+/// The stage a tree is in after the newest ledger op on it, given whether its home (src) and its quarantine
+/// place (dst) exist now. A done op is trusted; an intent is settled by the disk. Both or neither present
+/// after a move intent is ST_UNKNOWN: the collector stops and a person looks.
+pub fn recover(op: u32, src_exists: bool, dst_exists: bool) -> u32 {
+    if (op == OP_NONE) { return ST_NONE; }
+    if (op == OP_Q_DONE) { return ST_QUARANTINED; }
+    if (op == OP_X_DONE) { return ST_RECORDED; }
+    if (op == OP_B_DONE) { return ST_RESTORED; }
+    if (op == OP_Q_INTENT) {
+        if (src_exists and dst_exists == false) { return ST_CHECKED; }
+        if (src_exists == false and dst_exists) { return ST_QUARANTINED; }
+        return ST_UNKNOWN;
+    }
+    if (op == OP_X_INTENT) {
+        if (dst_exists) { return ST_QUARANTINED; }
+        return ST_REMOVED;
+    }
+    if (op == OP_B_INTENT) {
+        if (dst_exists and src_exists == false) { return ST_QUARANTINED; }
+        if (dst_exists == false and src_exists) { return ST_RESTORED; }
+        return ST_UNKNOWN;
+    }
+    return ST_UNKNOWN;
+}
+
+/// The DOCTOR state of a tree: a quarantined or removed tree shows its stage, any other its reason's state.
+pub fn row_state(stage: u32, reason: u32) -> u32 {
+    if (stage == ST_QUARANTINED or stage == ST_RECHECKED) { return S_QUARANTINE; }
+    if (stage == ST_REMOVED or stage == ST_RECORDED) { return S_REMOVED; }
+    return state_of(reason);
+}
+
+/// The op word of op into out.
+pub fn op_word(op: u32, out: []u8) -> usize {
+    return csv_field(OP_WORDS, op, out);
+}
+
+pub fn op_of(w: []const u8) -> u32 {
+    var name : [8]u8 = undefined;
+    var k : u32 = 1;
+    while (k < OP_COUNT) {
+        const n : usize = csv_field(OP_WORDS, k, name[0..8]);
+        if (n == w.len and same_bytes(w, name[0..n])) { return k; }
+        k = k + 1;
+    }
+    return OP_NONE;
+}
+
+/// A ledger line, newline included; its length. dst "-" when there is none.
+pub fn ledger_line(out: []u8, op: u32, res: u64, kind: u32, t: u64, src: []const u8, dst: []const u8) -> usize {
+    var n : usize = op_word(op, out);
+    out[n] = 32;
+    n = put_dec(out, n + 1, res);
+    out[n] = 32;
+    n = put_dec(out, n + 1, @as(u64, kind));
+    out[n] = 32;
+    n = put_dec(out, n + 1, t);
+    out[n] = 32;
+    n = put_bytes(out, n + 1, src);
+    out[n] = 32;
+    if (dst.len == 0) {
+        out[n + 1] = 45;
+        n = n + 2;
+    } else {
+        n = put_bytes(out, n + 1, dst);
+    }
+    out[n] = 10;
+    return n + 1;
+}
+
+/// The newest op on tree `src` in the ledger: returns OP_*; f[0] = its time, f[1..2] = dst start and length,
+/// f[3] = res, f[4] = kind.
+pub fn last_op(ledger: []const u8, src: []const u8, f: []u64) -> u32 {
+    var j : usize = 0;
+    while (j < 5) {
+        f[j] = 0;
+        j = j + 1;
+    }
+    var op : u32 = OP_NONE;
+    var g : [2]u64 = undefined;
+    var i : usize = 0;
+    while (i < ledger.len) {
+        var e : usize = i;
+        while (e < ledger.len and ledger[e] != 10) { e = e + 1; }
+        if (word_of(ledger, i, e, 0, g[0..2])) {
+            const a : usize = @as(usize, @intCast(g[0]));
+            const o : u32 = op_of(ledger[a .. a + @as(usize, @intCast(g[1]))]);
+            if (o != OP_NONE and word_is(ledger, i, e, 4, src)) {
+                op = o;
+                word_of(ledger, i, e, 1, g[0..2]);
+                f[3] = digits_value(ledger[@as(usize, @intCast(g[0])) .. e]);
+                word_of(ledger, i, e, 2, g[0..2]);
+                f[4] = digits_value(ledger[@as(usize, @intCast(g[0])) .. e]);
+                word_of(ledger, i, e, 3, g[0..2]);
+                f[0] = digits_value(ledger[@as(usize, @intCast(g[0])) .. e]);
+                if (word_of(ledger, i, e, 5, g[0..2])) {
+                    f[1] = g[0];
+                    f[2] = g[1];
+                }
+            }
+        }
+        i = e + 1;
+    }
+    return op;
+}
+
+/// An event's key line: "ev <trigger> <id> <ref>", newline included; its length (0 for a bad word).
+pub fn event_line(out: []u8, trigger: u32, id: []const u8, r: []const u8) -> usize {
+    if (trigger >= TRIGGER_COUNT or bad_word(id) or bad_word(r)) { return 0; }
+    out[0] = 101;
+    out[1] = 118;
+    out[2] = 32;
+    var n : usize = csv_field(TRIGGER_WORDS, trigger, out[3 .. out.len]) + 3;
+    out[n] = 32;
+    n = put_bytes(out, n + 1, id);
+    out[n] = 32;
+    n = put_bytes(out, n + 1, r);
+    out[n] = 10;
+    return n + 1;
+}
+
+/// A ledger word must be printable ASCII without space and not empty.
+pub fn bad_word(w: []const u8) -> bool {
+    if (w.len == 0) { return true; }
+    var i : usize = 0;
+    while (i < w.len) {
+        if (w[i] < 33 or w[i] > 126) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Does text hold `line` (newline included) as a whole line? The idempotency test of an event.
+pub fn has_line(text: []const u8, line: []const u8) -> bool {
+    if (line.len == 0) { return false; }
+    var i : usize = 0;
+    while (i + line.len <= text.len) {
+        if ((i == 0 or text[i - 1] == 10) and same_bytes(text[i .. i + line.len], line)) { return true; }
+        var e : usize = i;
+        while (e < text.len and text[e] != 10) { e = e + 1; }
+        i = e + 1;
+    }
+    return false;
+}
+
+/// The id of a tree in the ledger and in its quarantine name: a polynomial hash of its path, mod a prime
+/// below 2^32 (no overflow in u64: h < 2^32, h * 31 + 255 < 2^37).
+pub const HASH_MOD : u64 = 4294967291;
+
+pub fn res_id(p: []const u8) -> u64 {
+    var h : u64 = 7;
+    var i : usize = 0;
+    while (i < p.len) {
+        h = (h * 31 + @as(u64, p[i])) % HASH_MOD;
+        i = i + 1;
+    }
+    return h;
+}
+
+/// The quarantine place of tree src: <qroot>/<res>-<last segment of src>; its length.
+pub fn quarantine_path(out: []u8, qroot: []const u8, src: []const u8) -> usize {
+    var n : usize = put_bytes(out, 0, qroot);
+    out[n] = 47;
+    n = put_dec(out, n + 1, res_id(src));
+    out[n] = 45;
+    var s : usize = src.len;
+    while (s > 0 and src[s - 1] != 47) { s = s - 1; }
+    n = put_bytes(out, n + 1, src[s .. src.len]);
+    return n;
+}
+
+/// Is p strictly below the quarantine root? The final removal runs only on such a path.
+pub fn in_quarantine(p: []const u8, qroot: []const u8) -> bool {
+    if (bad_path(p) or bad_path(qroot)) { return false; }
+    return p.len > qroot.len + 1 and begins_with(p, qroot) and p[qroot.len] == 47;
+}
+
+/// How long a tree waits in quarantine before the re-check may remove it, in seconds. Low disk shortens
+/// only the reproducible kinds; a worktree or a clone waits as long either way.
+pub const WINDOW_WORKTREE_S : u64 = 3600;
+pub const WINDOW_CLONE_S : u64 = 86400;
+pub const WINDOW_TEMP_S : u64 = 3600;
+pub const WINDOW_BUILD_S : u64 = 0;
+pub const WINDOW_NEVER_S : u64 = 9000000000000000000;
+pub const DISK_LOW_GB : u64 = 8;
+
+pub fn window_s(kind: u32, disk_low: bool) -> u64 {
+    if (kind == K_WORKTREE) { return WINDOW_WORKTREE_S; }
+    if (kind == K_CLONE) { return WINDOW_CLONE_S; }
+    if (kind == K_TEMP) { if (disk_low) { return 0; } return WINDOW_TEMP_S; }
+    if (kind == K_BUILD) { return WINDOW_BUILD_S; }
+    return WINDOW_NEVER_S;
+}
+
+pub fn ripe(kind: u32, entered: u64, now: u64, disk_low: bool) -> bool {
+    const w : u64 = window_s(kind, disk_low);
+    if (w == WINDOW_NEVER_S) { return false; }
+    return now >= entered and now - entered >= w;
+}
+
+/// The order a sweep visits kinds: on low disk the reproducible ones first.
+pub fn sweep_rank(kind: u32, disk_low: bool) -> u32 {
+    if (disk_low) {
+        if (kind == K_BUILD) { return 0; }
+        if (kind == K_TEMP) { return 1; }
+        if (kind == K_WORKTREE) { return 2; }
+        return 3;
+    }
+    if (kind == K_WORKTREE) { return 0; }
+    if (kind == K_TEMP) { return 1; }
+    if (kind == K_BUILD) { return 2; }
+    return 3;
+}
+
+/// The four counters the DOCTOR shows: every tree is occupied; eligible ones are freeable; quarantined ones
+/// count apart; removed ones are freed. counter_adds(c, state) says whether a tree in `state` adds to c.
+pub const C_OCCUPIED : u32 = 0;
+pub const C_FREEABLE : u32 = 1;
+pub const C_QUARANTINE : u32 = 2;
+pub const C_FREED : u32 = 3;
+
+pub fn counter_adds(c: u32, state: u32) -> bool {
+    if (c == C_OCCUPIED) { return state != S_REMOVED; }
+    if (c == C_FREEABLE) { return state == S_ELIGIBLE; }
+    if (c == C_QUARANTINE) { return state == S_QUARANTINE; }
+    if (c == C_FREED) { return state == S_REMOVED; }
+    return false;
+}
+
+/// One registry row, newline included: "<state>|<kind>|<reason>|<lift>|<path>|<branch>|<head>|<task>".
+pub fn registry_line(out: []u8, state: u32, kind: u32, reason: u32, p: []const u8, branch: []const u8, head: []const u8, task: []const u8) -> usize {
+    var n : usize = csv_field(STATE_WORDS, state, out);
+    out[n] = 124;
+    n = n + 1;
+    n = n + csv_field(KIND_WORDS, kind, out[n .. out.len]);
+    out[n] = 124;
+    n = n + 1;
+    n = n + csv_field(REASON_WORDS, reason, out[n .. out.len]);
+    out[n] = 124;
+    n = n + 1;
+    n = n + csv_field(LIFT_WORDS, reason, out[n .. out.len]);
+    out[n] = 124;
+    n = put_bytes(out, n + 1, p);
+    out[n] = 124;
+    n = put_bytes(out, n + 1, branch);
+    out[n] = 124;
+    n = put_bytes(out, n + 1, head);
+    out[n] = 124;
+    n = put_bytes(out, n + 1, task);
+    out[n] = 10;
+    return n + 1;
+}
+
+test kinds_come_from_what_the_host_found {
+    assert kind_of(true, true, true, false, false) == K_MAIN;
+    assert kind_of(false, true, true, false, false) == K_WORKTREE;
+    assert kind_of(false, false, true, false, false) == K_CLONE;
+    assert kind_of(false, false, false, true, false) == K_BUILD;
+    assert kind_of(false, false, false, false, true) == K_TEMP;
+    // nothing registered it and it is not git or build output: the user's, never cache
+    assert kind_of(false, false, false, false, false) == K_USER;
+}
+
+test a_clean_finished_worktree_is_eligible {
+    const ok : u32 = E_ALL_CHECKED + E_PATH_OK + E_TASK_KNOWN + E_TASK_DONE;
+    assert keep_reason(K_WORKTREE, ok) == R_NONE;
+    assert state_of(keep_reason(K_WORKTREE, ok)) == S_ELIGIBLE;
+    assert row_state(ST_NONE, R_NONE) == S_ELIGIBLE;
+}
+
+test main_user_pinned_and_outside_are_never_eligible {
+    const ok : u32 = E_ALL_CHECKED + E_PATH_OK + E_TASK_KNOWN + E_TASK_DONE;
+    assert keep_reason(K_MAIN, ok) == R_MAIN;
+    assert keep_reason(K_USER, ok) == R_USER;
+    assert keep_reason(K_WORKTREE, ok + E_PINNED) == R_PINNED;
+    assert keep_reason(K_WORKTREE, ok - E_PATH_OK) == R_PATH;
+    assert state_of(R_MAIN) == S_PINNED;
+    assert state_of(R_USER) == S_PINNED;
+    assert state_of(R_PINNED) == S_PINNED;
+    assert state_of(R_PATH) == S_PINNED;
+    assert keep_reason(KIND_COUNT, ok) == R_USER;
+}
+
+test dirty_untracked_ignored_unique_trees_need_rescue {
+    const ok : u32 = E_ALL_CHECKED + E_PATH_OK + E_TASK_KNOWN + E_TASK_DONE;
+    assert keep_reason(K_WORKTREE, ok + E_DIRTY) == R_DIRTY;
+    assert keep_reason(K_WORKTREE, ok + E_UNTRACKED) == R_UNTRACKED;
+    assert keep_reason(K_WORKTREE, ok + E_IGNORED_KEEP) == R_IGNORED;
+    assert keep_reason(K_WORKTREE, ok + E_UNIQUE) == R_UNIQUE;
+    assert keep_reason(K_CLONE, ok + E_STASH) == R_STASH;
+    assert state_of(R_DIRTY) == S_RESCUE;
+    assert state_of(R_UNTRACKED) == S_RESCUE;
+    assert state_of(R_IGNORED) == S_RESCUE;
+    assert state_of(R_UNIQUE) == S_RESCUE;
+    assert state_of(R_STASH) == S_RESCUE;
+}
+
+test consumers_and_open_tasks_keep_a_tree_active {
+    const ok : u32 = E_ALL_CHECKED + E_PATH_OK + E_TASK_KNOWN + E_TASK_DONE;
+    assert keep_reason(K_WORKTREE, ok + E_LEASE) == R_LEASE;
+    assert keep_reason(K_WORKTREE, ok + E_PROCESS) == R_PROCESS;
+    assert keep_reason(K_WORKTREE, ok + E_PANE) == R_PANE;
+    assert keep_reason(K_WORKTREE, ok + E_SESSION) == R_SESSION;
+    assert keep_reason(K_WORKTREE, ok + E_LOCKED) == R_LOCKED;
+    assert keep_reason(K_CLONE, ok + E_HAS_WORKTREES) == R_WORKTREES;
+    assert keep_reason(K_WORKTREE, ok - E_TASK_DONE) == R_TASK_OPEN;
+    assert state_of(R_LEASE) == S_ACTIVE;
+    assert state_of(R_PROCESS) == S_ACTIVE;
+    assert state_of(R_TASK_OPEN) == S_ACTIVE;
+    // a consumer is named before the data it would lose
+    assert keep_reason(K_WORKTREE, ok + E_LEASE + E_DIRTY) == R_LEASE;
+}
+
+test unchecked_and_ownerless_trees_are_unknown_not_garbage {
+    const ok : u32 = E_PATH_OK + E_TASK_KNOWN + E_TASK_DONE;
+    assert keep_reason(K_WORKTREE, ok) == R_UNCHECKED;
+    assert keep_reason(K_WORKTREE, ok + E_CHECKED) == R_UNCHECKED;
+    assert keep_reason(K_WORKTREE, ok + E_PROC_CHECKED) == R_UNCHECKED;
+    assert keep_reason(K_WORKTREE, E_ALL_CHECKED + E_PATH_OK) == R_OWNER;
+    assert keep_reason(K_WORKTREE, E_ALL_CHECKED + E_PATH_OK + E_NESTS) == R_NESTS;
+    assert state_of(R_UNCHECKED) == S_UNKNOWN;
+    assert state_of(R_OWNER) == S_UNKNOWN;
+    assert state_of(R_NESTS) == S_UNKNOWN;
+}
+
+test every_reason_has_a_word_and_a_lift {
+    var w : [128]u8 = undefined;
+    assert csv_fields(REASON_WORDS) == R_COUNT;
+    assert csv_fields(LIFT_WORDS) == R_COUNT;
+    var r : u32 = 0;
+    while (r < R_COUNT) {
+        assert csv_field(REASON_WORDS, r, w[0..128]) > 0;
+        assert csv_field(LIFT_WORDS, r, w[0..128]) > 0;
+        r = r + 1;
+    }
+    assert csv_fields(STATE_WORDS) == STATE_COUNT;
+    assert csv_fields(KIND_WORDS) == KIND_COUNT;
+    assert csv_fields(TRIGGER_WORDS) == TRIGGER_COUNT;
+    assert csv_fields(OP_WORDS) == OP_COUNT;
+    assert csv_fields(STAGE_WORDS) == 11;
+    assert csv_fields(PATH_WORDS) == 5;
+}
+
+test unpushed_is_no_veto_when_the_base_holds_the_result {
+    // a worktree: its own HEAD decides, not the repository's other branches
+    assert unique_work(K_WORKTREE, true, false, true) == false;
+    assert unique_work(K_WORKTREE, false, true, true) == false;
+    assert unique_work(K_WORKTREE, false, false, false);
+    // a clone: any branch with local-only commits keeps it unless the base holds them
+    assert unique_work(K_CLONE, false, false, true);
+    assert unique_work(K_CLONE, false, false, false) == false;
+    assert unique_work(K_CLONE, false, true, true) == false;
+    assert unique_work(K_BUILD, false, false, true) == false;
+    assert unique_work(K_TEMP, false, false, true) == false;
+    assert unique_work(K_MAIN, true, true, false);
+    assert stash_blocks(K_CLONE, true);
+    assert stash_blocks(K_WORKTREE, true) == false;
+    assert stash_blocks(K_CLONE, false) == false;
+}
+
+test only_build_output_is_reproducible {
+    assert ignored_reproducible("target/");
+    assert ignored_reproducible("bootstrap/target/");
+    assert ignored_reproducible("gen/c/x.c");
+    assert ignored_reproducible("web/node_modules/");
+    assert ignored_reproducible(".zig-cache/");
+    assert ignored_reproducible("a/.DS_Store");
+    assert ignored_reproducible(".env") == false;
+    assert ignored_reproducible("notes/todo.md") == false;
+    assert ignored_reproducible("targets/") == false;
+    assert ignored_reproducible("my-target/x") == false;
+    assert ignored_reproducible("") == false;
+}
+
+test status_lines_become_evidence {
+    var f : [2]u64 = undefined;
+    assert status_bits("# branch.oid abc\n# branch.head x\n", f[0..2]) == 0;
+    assert status_bits("! target/\n! gen/\n", f[0..2]) == 0;
+    assert status_bits("1 .M N... 100644 100644 100644 a b specs/x.t27\n", f[0..2]) == E_DIRTY;
+    assert status_bits("2 R. N... 100644 100644 100644 a b R100 y\tx\n", f[0..2]) == E_DIRTY;
+    assert status_bits("u UU N... 1 2 3 4 a b c d z\n", f[0..2]) == E_DIRTY;
+    const t : []const u8 = "# branch.head x\n? notes.txt\n! target/\n! .env\n";
+    assert status_bits(t, f[0..2]) == E_UNTRACKED + E_IGNORED_KEEP;
+    // the first path that keeps the tree is named
+    assert f[1] == 9;
+    assert t[@as(usize, @intCast(f[0]))] == 110;
+    assert status_bits("! target/\n! .env\n", f[0..2]) == E_IGNORED_KEEP;
+    assert f[0] == 12;
+    assert f[1] == 4;
+}
+
+test subsumption_compares_trees_and_fails_closed {
+    const t1 : []const u8 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904\n";
+    const t2 : []const u8 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904\nCONFLICT x\n";
+    const t3 : []const u8 = "5c825dc642cb6eb9a060e54bf8d69288fbee4904\n";
+    assert same_first_line(t1, t1);
+    assert same_first_line(t2, t1);
+    assert same_first_line(t3, t1) == false;
+    assert same_first_line("", "") == false;
+    assert same_first_line("\n", "\n") == false;
+}
+
+test worktree_list_porcelain_is_read_per_entry {
+    const out : []const u8 = "worktree /r/main\nHEAD aaaa\nbranch refs/heads/master\n\nworktree /r/wt/a\nHEAD bbbb\nbranch refs/heads/claude/a\nlocked doctor-gc 42\n\nworktree /r/wt/b\nHEAD cccc\ndetached\nprunable gitdir file points to non-existent location\n\n";
+    var f : [11]u64 = undefined;
+    assert wt_entry(out, 0, f[0..11]);
+    assert f[1] == 7;
+    assert out[@as(usize, @intCast(f[0])) + 3] == 109;
+    assert f[5] == 6;
+    assert f[6] == 0;
+    assert wt_entry(out, 1, f[0..11]);
+    assert f[1] == 7;
+    assert f[3] == 4;
+    assert f[5] == 8;
+    assert f[6] == 1;
+    assert f[8] == 12;
+    const ra : usize = @as(usize, @intCast(f[7]));
+    assert locked_by_other(true, out[ra .. ra + @as(usize, @intCast(f[8]))]) == false;
+    assert wt_entry(out, 2, f[0..11]);
+    assert f[5] == 0;
+    assert f[9] == 1;
+    assert wt_entry(out, 3, f[0..11]) == false;
+    assert locked_by_other(true, "on a USB disk") == true;
+    assert locked_by_other(false, "on a USB disk") == false;
+}
+
+test a_process_cwd_inside_marks_the_tree_in_use {
+    const out : []const u8 = "p101\nfcwd\nn/r/wt/a/src\np102\nfcwd\nn/r/wt/b-2\n";
+    assert cwd_inside(out, "/r/wt/a");
+    assert cwd_inside(out, "/r/wt/a/src");
+    assert cwd_inside(out, "/r/wt/b") == false;
+    assert cwd_inside(out, "/r/wt/b-2");
+    assert cwd_inside(out, "/r/wt/c") == false;
+    assert cwd_inside("", "/r/wt/a") == false;
+}
+
+test pr_state_reads_the_newest_pr_of_a_branch {
+    const prs : []const u8 = "13097\tfix x\tlane/a\tDRAFT\t2026-11-02\n13096\tseals\tlane/b\tMERGED\t2026-11-02\n13001\told\tlane/a\tCLOSED\t2026-10-30\n13000\tc\tlane/c\tCLOSED\t2026-10-30\n";
+    assert pr_state(prs, "lane/a") == PR_OPEN;
+    assert pr_state(prs, "lane/b") == PR_MERGED;
+    assert pr_state(prs, "lane/c") == PR_CLOSED;
+    assert pr_state(prs, "lane/d") == PR_NONE;
+    assert pr_state(prs, "lane") == PR_NONE;
+    assert pr_state(prs, "") == PR_NONE;
+    var f : [2]u64 = undefined;
+    assert pr_find(prs, "lane/b", f[0..2]) == PR_MERGED;
+    assert same_bytes(prs[@as(usize, @intCast(f[0])) .. @as(usize, @intCast(f[1]))], "13096");
+}
+
+test leases_pins_and_tasks {
+    const l : []const u8 = "lease 0 sess-1 /r/wt/a\nlease 100 bee-2 /r/wt/b\nlease 0 sess-3 /r/wt/c\nrelease sess-3 /r/wt/c\n";
+    assert lease_state(l, "/r/wt/a", 500) == L_ACTIVE;
+    assert lease_state(l, "/r/wt/b", 50) == L_ACTIVE;
+    assert lease_state(l, "/r/wt/b", 500) == L_EXPIRED;
+    assert lease_state(l, "/r/wt/c", 500) == L_RELEASED;
+    assert lease_state(l, "/r/wt/d", 500) == L_NONE;
+    assert pinned("pin /r/wt/a owner keeps the bench tree\n", "/r/wt/a");
+    assert pinned("pin /r/wt/a owner\n", "/r/wt/ab") == false;
+    var h : [2]u64 = undefined;
+    assert lease_find(l, "/r/wt/c", 500, h[0..2]) == L_RELEASED;
+    assert same_bytes(l[@as(usize, @intCast(h[0])) .. @as(usize, @intCast(h[0] + h[1]))], "sess-3");
+    assert lease_find(l, "/r/wt/d", 500, h[0..2]) == L_NONE and h[1] == 0;
+    const pins : []const u8 = "pin /r/wt/a owner keeps it\npin /r/wt/b\n";
+    assert pin_find(pins, "/r/wt/a", h[0..2]);
+    assert same_bytes(pins[@as(usize, @intCast(h[0])) .. @as(usize, @intCast(h[1]))], "owner keeps it");
+    assert pin_find(pins, "/r/wt/b", h[0..2]) and h[0] == h[1];
+    assert task_bits(PR_NONE, L_NONE) == 0;
+    assert task_bits(PR_OPEN, L_NONE) == E_TASK_KNOWN;
+    assert task_bits(PR_MERGED, L_NONE) == E_TASK_KNOWN + E_TASK_DONE;
+    assert task_bits(PR_CLOSED, L_NONE) == E_TASK_KNOWN + E_TASK_DONE;
+    assert task_bits(PR_NONE, L_RELEASED) == E_TASK_KNOWN + E_TASK_DONE;
+    assert task_bits(PR_NONE, L_ACTIVE) == E_TASK_KNOWN;
+    assert task_bits(PR_OPEN, L_RELEASED) == E_TASK_KNOWN;
+    assert digits_value("1730000000 x") == 1730000000;
+    assert digits_value("x1") == 0;
+}
+
+test paths_outside_the_allowed_area_are_refused {
+    const h : []const u8 = "/Users/u";
+    assert path_verdict("/Users/u/t27/.claude/worktrees/a", "/Users/u/t27/.claude/worktrees/a", h) == P_OK;
+    assert path_verdict("/Users/u/t27-wt-news", "/Users/u/t27-wt-news", h) == P_OK;
+    assert path_verdict("/Users/u/t27-lanes/n194", "/Users/u/t27-lanes/n194", h) == P_OK;
+    assert path_verdict("/private/tmp/t27-master", "/private/tmp/t27-master", h) == P_OK;
+    // main checkouts, roots and home are never collected
+    assert path_verdict("/Users/u/t27", "/Users/u/t27", h) == P_NEVER;
+    assert path_verdict("/Users/u", "/Users/u", h) == P_NEVER;
+    assert path_verdict("/Users/u/t27/.claude/worktrees", "/Users/u/t27/.claude/worktrees", h) == P_NEVER;
+    assert path_verdict("/private/tmp", "/private/tmp", h) == P_NEVER;
+    assert path_verdict("/", "/", h) == P_BAD;
+    // outside every root
+    assert path_verdict("/Users/u/projects/app", "/Users/u/projects/app", h) == P_OUTSIDE;
+    assert path_verdict("/Users/u/t27-wt", "/Users/u/t27-wt", h) == P_OUTSIDE;
+    assert path_verdict("/Users/v/t27-wt-x", "/Users/v/t27-wt-x", h) == P_OUTSIDE;
+    // dot segments, empty segments, trailing slash, relative, space
+    assert path_verdict("/Users/u/t27-lanes/../t27", "/Users/u/t27", h) == P_BAD;
+    assert path_verdict("/Users/u/t27-lanes/a/..", "/Users/u/t27-lanes", h) == P_BAD;
+    assert path_verdict("/Users/u/t27-lanes/./a", "/Users/u/t27-lanes/a", h) == P_BAD;
+    assert path_verdict("/Users/u/t27-lanes//a", "/Users/u/t27-lanes/a", h) == P_BAD;
+    assert path_verdict("/Users/u/t27-lanes/a/", "/Users/u/t27-lanes/a", h) == P_BAD;
+    assert path_verdict("Users/u/t27-lanes/a", "/Users/u/t27-lanes/a", h) == P_BAD;
+    assert path_verdict("/Users/u/t27-lanes/a b", "/Users/u/t27-lanes/a b", h) == P_BAD;
+    // a symlink swapped in: realpath differs
+    assert path_verdict("/Users/u/t27-lanes/a", "/Users/u/t27", h) == P_SYMLINK;
+    assert path_verdict("/Users/u/t27-lanes/a", "", h) == P_SYMLINK;
+}
+
+test events_only_start_checks_and_run_once {
+    var k : u32 = 0;
+    while (k < TRIGGER_COUNT) {
+        assert trigger_action(k, false) == A_CHECK;
+        assert trigger_action(k, true) == A_SKIP;
+        k = k + 1;
+    }
+    assert trigger_action(TRIGGER_COUNT, false) == A_SKIP;
+    assert trigger_of("pr-merged") == T_PR_MERGED;
+    assert trigger_of("disk-low") == T_DISK_LOW;
+    assert trigger_of("remove") == TRIGGER_COUNT;
+    var b : [128]u8 = undefined;
+    const n : usize = event_line(b[0..128], T_PR_MERGED, "13095", "lane/a");
+    assert n == 26;
+    const led : []const u8 = "qi 1 2 3 /a /b\nev pr-merged 13095 lane/a\n";
+    assert has_line(led, b[0..n]);
+    const m : usize = event_line(b[0..128], T_PR_MERGED, "13096", "lane/a");
+    assert has_line(led, b[0..m]) == false;
+    assert event_line(b[0..128], T_PR_MERGED, "", "x") == 0;
+    assert event_line(b[0..128], T_PR_MERGED, "a b", "x") == 0;
+    assert event_line(b[0..128], TRIGGER_COUNT, "1", "x") == 0;
+    assert has_line("ev pr-merged 13095 lane/ab\n", "ev pr-merged 13095 lane/a\n") == false;
+    assert has_line("xev pr-merged 1 r\n", "ev pr-merged 1 r\n") == false;
+}
+
+test the_lifecycle_goes_through_quarantine {
+    assert next_stage(ST_NONE, true) == ST_CANDIDATE;
+    assert next_stage(ST_CANDIDATE, true) == ST_CHECKED;
+    assert next_stage(ST_CHECKED, true) == ST_LOCKED;
+    assert next_stage(ST_LOCKED, true) == ST_QUARANTINED;
+    assert next_stage(ST_QUARANTINED, true) == ST_RECHECKED;
+    assert next_stage(ST_RECHECKED, true) == ST_REMOVED;
+    assert next_stage(ST_REMOVED, true) == ST_RECORDED;
+    assert next_stage(ST_RECORDED, true) == ST_RECORDED;
+    // a failed proof keeps the tree in place; a failed re-check brings it back
+    assert next_stage(ST_CANDIDATE, false) == ST_KEPT;
+    assert next_stage(ST_CHECKED, false) == ST_KEPT;
+    assert next_stage(ST_LOCKED, false) == ST_KEPT;
+    assert next_stage(ST_QUARANTINED, false) == ST_RESTORED;
+    assert next_stage(ST_RECHECKED, false) == ST_RESTORED;
+    assert next_stage(ST_KEPT, true) == ST_KEPT;
+    // no path from a fresh tree to removed skips quarantine
+    var s : u32 = ST_NONE;
+    var steps : u32 = 0;
+    var passed_quarantine : bool = false;
+    while (s != ST_REMOVED and steps < 10) {
+        s = next_stage(s, true);
+        if (s == ST_QUARANTINED) { passed_quarantine = true; }
+        steps = steps + 1;
+    }
+    assert s == ST_REMOVED;
+    assert passed_quarantine;
+}
+
+test a_crash_between_intent_and_done_is_settled_by_the_disk {
+    assert recover(OP_NONE, true, false) == ST_NONE;
+    // the move never ran
+    assert recover(OP_Q_INTENT, true, false) == ST_CHECKED;
+    // the move ran, the done line was lost
+    assert recover(OP_Q_INTENT, false, true) == ST_QUARANTINED;
+    assert recover(OP_Q_INTENT, true, true) == ST_UNKNOWN;
+    assert recover(OP_Q_INTENT, false, false) == ST_UNKNOWN;
+    assert recover(OP_Q_DONE, false, true) == ST_QUARANTINED;
+    // a removal cut short leaves the quarantine place: it stays quarantined and is finished later
+    assert recover(OP_X_INTENT, false, true) == ST_QUARANTINED;
+    assert recover(OP_X_INTENT, false, false) == ST_REMOVED;
+    assert recover(OP_X_DONE, false, false) == ST_RECORDED;
+    assert recover(OP_B_INTENT, false, true) == ST_QUARANTINED;
+    assert recover(OP_B_INTENT, true, false) == ST_RESTORED;
+    assert recover(OP_B_INTENT, true, true) == ST_UNKNOWN;
+    assert recover(OP_B_DONE, true, false) == ST_RESTORED;
+    assert row_state(ST_QUARANTINED, R_NONE) == S_QUARANTINE;
+    assert row_state(ST_RECORDED, R_NONE) == S_REMOVED;
+    assert row_state(ST_RESTORED, R_DIRTY) == S_RESCUE;
+}
+
+test the_ledger_round_trips {
+    var b : [256]u8 = undefined;
+    const n : usize = ledger_line(b[0..256], OP_Q_INTENT, 42, K_WORKTREE, 1730000000, "/r/wt/a", "/q/42-a");
+    assert n == 35;
+    assert b[n - 1] == 10;
+    var f : [5]u64 = undefined;
+    assert last_op(b[0..n], "/r/wt/a", f[0..5]) == OP_Q_INTENT;
+    assert f[0] == 1730000000;
+    assert f[2] == 7;
+    assert f[3] == 42;
+    assert f[4] == K_WORKTREE;
+    const m : usize = ledger_line(b[n .. 256], OP_Q_DONE, 42, K_WORKTREE, 1730000005, "/r/wt/a", "/q/42-a");
+    assert last_op(b[0 .. n + m], "/r/wt/a", f[0..5]) == OP_Q_DONE;
+    assert f[0] == 1730000005;
+    assert last_op(b[0 .. n + m], "/r/wt", f[0..5]) == OP_NONE;
+    const k : usize = ledger_line(b[0..256], OP_X_DONE, 1, K_TEMP, 5, "/p/x", "");
+    assert b[k - 2] == 45;
+    assert op_of("qd") == OP_Q_DONE;
+    assert op_of("ev") == OP_NONE;
+    assert op_of("-") == OP_NONE;
+}
+
+test quarantine_places_are_below_the_root {
+    var b : [256]u8 = undefined;
+    const n : usize = quarantine_path(b[0..256], "/Users/u/.t27os/doctor-gc/quarantine", "/Users/u/t27-lanes/n194");
+    assert in_quarantine(b[0..n], "/Users/u/.t27os/doctor-gc/quarantine");
+    assert b[n - 1] == 52;
+    assert path_verdict(b[0..n], b[0..n], "/Users/u") == P_OK;
+    assert in_quarantine("/Users/u/.t27os/doctor-gc/quarantine", "/Users/u/.t27os/doctor-gc/quarantine") == false;
+    assert in_quarantine("/Users/u/.t27os/doctor-gc/quarantine2/x", "/Users/u/.t27os/doctor-gc/quarantine") == false;
+    assert in_quarantine("/Users/u/.t27os/doctor-gc/quarantine/../x", "/Users/u/.t27os/doctor-gc/quarantine") == false;
+    assert res_id("/a") != res_id("/b");
+    assert res_id("/a") == res_id("/a");
+    assert res_id("") == 7;
+}
+
+test low_disk_shortens_only_reproducible_kinds {
+    assert window_s(K_WORKTREE, true) == window_s(K_WORKTREE, false);
+    assert window_s(K_CLONE, true) == window_s(K_CLONE, false);
+    assert window_s(K_TEMP, true) < window_s(K_TEMP, false);
+    assert ripe(K_WORKTREE, 1000, 1000 + WINDOW_WORKTREE_S, false);
+    assert ripe(K_WORKTREE, 1000, 1000 + WINDOW_WORKTREE_S - 1, true) == false;
+    assert ripe(K_CLONE, 1000, 1000 + WINDOW_CLONE_S - 1, true) == false;
+    assert ripe(K_TEMP, 1000, 1000, true);
+    assert ripe(K_BUILD, 1000, 1000, false);
+    assert ripe(K_MAIN, 0, 8000000000000000000, true) == false;
+    assert ripe(K_USER, 0, 8000000000000000000, true) == false;
+    // a clock that went back never ripens a quarantine
+    assert ripe(K_BUILD, 1000, 999, true) == false;
+    assert sweep_rank(K_BUILD, true) < sweep_rank(K_WORKTREE, true);
+    assert sweep_rank(K_WORKTREE, false) < sweep_rank(K_BUILD, false);
+    // the protections are the same whatever the disk: keep_reason has no disk argument, and every reason
+    // that keeps a tree is still a keep after its quarantine window shrank
+    const dirty : u32 = E_ALL_CHECKED + E_PATH_OK + E_TASK_KNOWN + E_TASK_DONE + E_DIRTY;
+    assert keep_reason(K_TEMP, dirty) == R_DIRTY;
+}
+
+test counters_add_up_by_state {
+    assert counter_adds(C_OCCUPIED, S_ACTIVE);
+    assert counter_adds(C_OCCUPIED, S_QUARANTINE);
+    assert counter_adds(C_OCCUPIED, S_REMOVED) == false;
+    assert counter_adds(C_FREEABLE, S_ELIGIBLE);
+    assert counter_adds(C_FREEABLE, S_RESCUE) == false;
+    assert counter_adds(C_QUARANTINE, S_QUARANTINE);
+    assert counter_adds(C_FREED, S_REMOVED);
+    assert counter_adds(C_FREED, S_ELIGIBLE) == false;
+}
+
+test a_registry_row_names_state_reason_and_lift {
+    var b : [512]u8 = undefined;
+    const n : usize = registry_line(b[0..512], S_RESCUE, K_WORKTREE, R_DIRTY, "/r/wt/a", "claude/a", "abc", "pr 1 open");
+    assert b[n - 1] == 10;
+    assert begins_with(b[0..n], "needs rescue|worktree|uncommitted changes|commit and push or land them|/r/wt/a|");
+}
+
+test retention_ends_only_reproducible_tasks {
+    assert task_lease(K_TEMP, L_EXPIRED) == L_RELEASED;
+    assert task_lease(K_BUILD, L_EXPIRED) == L_RELEASED;
+    assert task_lease(K_WORKTREE, L_EXPIRED) == L_EXPIRED;
+    assert task_lease(K_CLONE, L_EXPIRED) == L_EXPIRED;
+    assert task_lease(K_TEMP, L_ACTIVE) == L_ACTIVE;
+    // an expired worktree lease names a holder, so the owner is known, but the task is not done
+    assert task_bits(PR_NONE, task_lease(K_WORKTREE, L_EXPIRED)) == E_TASK_KNOWN;
+    assert task_bits(PR_NONE, task_lease(K_TEMP, L_EXPIRED)) == E_TASK_KNOWN + E_TASK_DONE;
+}

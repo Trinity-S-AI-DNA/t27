@@ -1,0 +1,1431 @@
+// SPDX-License-Identifier: Apache-2.0
+// T27 OS DOCTOR garbage collector, host half: reads the disk, git, lsof and the state files, and acts on the
+// answers the tested fns of doctor_gc.t27 give. No decision lives here; every keep, state, stage and recovery
+// step is a fn of doctor_gc.t27 with its tests.
+//
+// Written directly in Claude Code, not by DSH inside T27 OS (owner's Matryoshka order, 2026-10-31).
+//
+// State lives in DOCTOR_GC_DIR (default ~/.t27os/doctor-gc): leases.txt, pins.txt, prs.txt (tab lines:
+// number, title, branch, state, date), list.txt ("tree <p>" / "temp <p>"), batch.txt (one path per line,
+// the batch the owner confirmed), ledger.txt (append-only, fsync per line), freed.txt, events.txt,
+// registry.txt and plan.txt (rewritten whole through a .part file and rename). Quarantine is
+// ~/.t27os/doctor-gc/quarantine; a worktree goes there by `git worktree move` and leaves it by
+// `git worktree remove` without --force, never by a plain move.
+//
+// Known limits: process use is lsof cwd plus pins and leases, so a process that holds only an open file
+// is not seen; a run.lock left by a crash needs a person; directory mtime only approximates last use; the
+// nested-repo search runs only for trees that would otherwise be eligible; a clone is never "subsumed".
+//
+// Specs holding @extern run their tests only under t27b. Refs Trinity-S-AI-DNA/t27#12184.
+module T27osDoctorGcHost;
+
+use t27os::doctor_gc::K_MAIN;
+use t27os::doctor_gc::K_CLONE;
+use t27os::doctor_gc::K_WORKTREE;
+use t27os::doctor_gc::K_USER;
+use t27os::doctor_gc::KIND_WORDS;
+use t27os::doctor_gc::S_ELIGIBLE;
+use t27os::doctor_gc::S_QUARANTINE;
+use t27os::doctor_gc::STATE_WORDS;
+use t27os::doctor_gc::E_CHECKED;
+use t27os::doctor_gc::E_LEASE;
+use t27os::doctor_gc::E_PROCESS;
+use t27os::doctor_gc::E_LOCKED;
+use t27os::doctor_gc::E_DIRTY;
+use t27os::doctor_gc::E_UNTRACKED;
+use t27os::doctor_gc::E_IGNORED_KEEP;
+use t27os::doctor_gc::E_UNIQUE;
+use t27os::doctor_gc::E_STASH;
+use t27os::doctor_gc::E_PINNED;
+use t27os::doctor_gc::E_PATH_OK;
+use t27os::doctor_gc::E_HAS_WORKTREES;
+use t27os::doctor_gc::E_NESTS;
+use t27os::doctor_gc::E_PROC_CHECKED;
+use t27os::doctor_gc::R_NONE;
+use t27os::doctor_gc::R_COUNT;
+use t27os::doctor_gc::REASON_WORDS;
+use t27os::doctor_gc::PR_NONE;
+use t27os::doctor_gc::PR_MERGED;
+use t27os::doctor_gc::L_ACTIVE;
+use t27os::doctor_gc::LOCK_MARK;
+use t27os::doctor_gc::A_SKIP;
+use t27os::doctor_gc::ST_CHECKED;
+use t27os::doctor_gc::ST_QUARANTINED;
+use t27os::doctor_gc::ST_REMOVED;
+use t27os::doctor_gc::ST_RESTORED;
+use t27os::doctor_gc::OP_NONE;
+use t27os::doctor_gc::OP_Q_INTENT;
+use t27os::doctor_gc::OP_Q_DONE;
+use t27os::doctor_gc::OP_X_INTENT;
+use t27os::doctor_gc::OP_X_DONE;
+use t27os::doctor_gc::OP_B_INTENT;
+use t27os::doctor_gc::OP_B_DONE;
+use t27os::doctor_gc::DISK_LOW_GB;
+use t27os::doctor_gc::has;
+use t27os::doctor_gc::kind_of;
+use t27os::doctor_gc::keep_reason;
+use t27os::doctor_gc::unique_work;
+use t27os::doctor_gc::stash_blocks;
+use t27os::doctor_gc::ignored_reproducible;
+use t27os::doctor_gc::status_bits;
+use t27os::doctor_gc::same_first_line;
+use t27os::doctor_gc::wt_entry;
+use t27os::doctor_gc::locked_by_other;
+use t27os::doctor_gc::cwd_inside;
+use t27os::doctor_gc::pr_find;
+use t27os::doctor_gc::word_of;
+use t27os::doctor_gc::digits_value;
+use t27os::doctor_gc::lease_find;
+use t27os::doctor_gc::pin_find;
+use t27os::doctor_gc::task_bits;
+use t27os::doctor_gc::task_lease;
+use t27os::doctor_gc::is_never;
+use t27os::doctor_gc::path_verdict;
+use t27os::doctor_gc::trigger_of;
+use t27os::doctor_gc::trigger_action;
+use t27os::doctor_gc::recover;
+use t27os::doctor_gc::row_state;
+use t27os::doctor_gc::ledger_line;
+use t27os::doctor_gc::last_op;
+use t27os::doctor_gc::event_line;
+use t27os::doctor_gc::has_line;
+use t27os::doctor_gc::res_id;
+use t27os::doctor_gc::quarantine_path;
+use t27os::doctor_gc::in_quarantine;
+use t27os::doctor_gc::ripe;
+use t27os::doctor_gc::sweep_rank;
+use t27os::doctor_gc::counter_adds;
+use t27os::doctor_gc::registry_line;
+use t27os::keys_host::sec_run;
+use t27os::pty_proto::get_u16;
+use t27os::pty_proto::get_u64;
+use t27os::pty_sys::sys_write;
+use t27os::pty_sys::sys_read;
+use t27os::pty_sys::sys_close;
+use t27os::pty_sys::sys_open_ro;
+use t27os::pty_sys::sys_creat;
+use t27os::pty_sys::sys_rename;
+use t27os::pty_sys::sys_unlink;
+use t27os::pty_sys::sys_mkdir;
+use t27os::pty_sys::sys_getenv;
+use t27os::pty_sys::sys_strlen;
+use t27os::pty_sys::sys_peek;
+use t27os::pty_sys::sys_gettimeofday;
+use t27os::session_store::csv_field;
+use t27os::session_store::put_dec;
+use t27os::editors::same_bytes;
+
+fn gc_lstat(p: []const u8, st: []u8) -> i32 { return @extern("lstat"); }
+fn gc_fsync(fd: i32) -> i32 { return @extern("fsync"); }
+fn gc_statfs(p: []const u8, b: []u8) -> i32 { return @extern("statfs"); }
+fn gc_realpath(p: []const u8, out: []u8) -> u64 { return @extern("realpath"); }
+fn gc_errno() -> u64 { return @extern("__error"); }
+fn gc_rmdir(p: []const u8) -> i32 { return @extern("rmdir"); }
+
+/// The arena: SLOTS byte slots in one buffer of ARENA bytes. ln[z] is a slot's offset, ln[80 + z] its
+/// length (a NUL always follows the bytes), ln[120 + z] its capacity; ln[160..167] are argv word offsets.
+pub const SLOTS : usize = 38;
+pub const ARENA : usize = 3054208;
+pub const LN : usize = 176;
+pub const SLOT_CAPS : str = "512,512,512,512,256,256,512,1024,1024,1024,1024,1024,512,128,512,512,512,256,1024,1024,256,4096,262144,16384,262144,262144,1048576,262144,65536,65536,131072,65536,4096,1024,262144,65536,262144,1024";
+
+pub const Z_HOME : usize = 0;
+pub const Z_REPO : usize = 1;
+pub const Z_DIR : usize = 2;
+pub const Z_QROOT : usize = 3;
+pub const Z_BASE : usize = 4;
+pub const Z_BT : usize = 5;
+pub const Z_GIT : usize = 6;
+pub const Z_P : usize = 7;
+pub const Z_REAL : usize = 8;
+pub const Z_KEY : usize = 9;
+pub const Z_DST : usize = 10;
+pub const Z_ADM : usize = 11;
+pub const Z_BR : usize = 12;
+pub const Z_HD : usize = 13;
+pub const Z_LR : usize = 14;
+pub const Z_TASK : usize = 15;
+pub const Z_WHY : usize = 16;
+pub const Z_HOLDER : usize = 17;
+pub const Z_FILE : usize = 18;
+pub const Z_TMPP : usize = 19;
+pub const Z_TREE : usize = 20;
+pub const Z_LINE : usize = 21;
+pub const Z_RUN : usize = 22;
+pub const Z_SCR : usize = 23;
+pub const Z_LSOF : usize = 24;
+pub const Z_WT : usize = 25;
+pub const Z_PRS : usize = 26;
+pub const Z_LEDGER : usize = 27;
+pub const Z_LEASES : usize = 28;
+pub const Z_PINS : usize = 29;
+pub const Z_LIST : usize = 30;
+pub const Z_BATCH : usize = 31;
+pub const Z_WORDS : usize = 32;
+pub const Z_GD : usize = 33;
+pub const Z_REG : usize = 34;
+pub const Z_PATHS : usize = 35;
+pub const Z_CHK : usize = 36;
+pub const Z_SRC : usize = 37;
+
+pub const V_BAD : usize = 40;
+pub const V_NOW : usize = 41;
+pub const V_LOW : usize = 42;
+pub const V_LSOF_OK : usize = 43;
+pub const V_EV : usize = 44;
+pub const V_REASON : usize = 45;
+pub const V_KIND : usize = 46;
+pub const V_PR : usize = 47;
+pub const V_LEASE : usize = 48;
+pub const V_STATE : usize = 51;
+pub const V_KB : usize = 52;
+pub const V_SIZES : usize = 53;
+pub const V_FAILS : usize = 55;
+pub const V_TOUCHED : usize = 57;
+pub const V_CREATED : usize = 58;
+pub const V_RC : usize = 59;
+pub const V_OK : usize = 60;
+pub const V_CROWS : usize = 61;
+pub const V_CKB : usize = 65;
+pub const V_SCOUNT : usize = 69;
+pub const V_FREE_GB : usize = 77;
+pub const V_FREED : usize = 78;
+pub const V_ARGBAD : usize = 79;
+pub const V_ARGC : usize = 168;
+pub const V_GONE : usize = 171;
+pub const V_STAGE : usize = 172;
+
+pub const SL_MISSING : u32 = 0;
+pub const SL_OK : u32 = 1;
+pub const SL_BAD : u32 = 2;
+pub const F_MISSING : u32 = 0;
+pub const F_DIR : u32 = 1;
+pub const F_LINK : u32 = 2;
+pub const F_FILE : u32 = 3;
+pub const F_OTHER : u32 = 4;
+pub const GIT_MS : u64 = 120000;
+
+pub fn layout(ln: []u64) -> bool {
+    var cap : [16]u8 = undefined;
+    var at : u64 = 0;
+    var z : usize = 0;
+    while (z < SLOTS) {
+        const n : usize = csv_field(SLOT_CAPS, @as(u32, @intCast(z)), cap[0..16]);
+        const c : u64 = digits_value(cap[0..n]);
+        ln[z] = at;
+        ln[80 + z] = 0;
+        ln[120 + z] = c;
+        at = at + c;
+        z = z + 1;
+    }
+    var v : usize = 40;
+    while (v < 80) {
+        ln[v] = 0;
+        v = v + 1;
+    }
+    v = 160;
+    while (v < LN) {
+        ln[v] = 0;
+        v = v + 1;
+    }
+    return at == @as(u64, ARENA);
+}
+
+fn so(ln: []u64, z: usize) -> usize { return @as(usize, @intCast(ln[z])); }
+fn sl(ln: []u64, z: usize) -> usize { return @as(usize, @intCast(ln[80 + z])); }
+fn sc(ln: []u64, z: usize) -> usize { return @as(usize, @intCast(ln[120 + z])); }
+
+pub fn sv(mem: []const u8, ln: []u64, z: usize) -> []const u8 {
+    const a : usize = so(ln, z);
+    return mem[a .. a + sl(ln, z)];
+}
+
+/// The slot's bytes with the NUL that follows them: what a libSystem path argument needs.
+pub fn cs(mem: []const u8, ln: []u64, z: usize) -> []const u8 {
+    const a : usize = so(ln, z);
+    return mem[a .. a + sl(ln, z) + 1];
+}
+
+/// n bytes of slot z starting at a (offsets as the doctor_gc parsers return them).
+fn part(mem: []const u8, ln: []u64, z: usize, a: u64, n: u64) -> []const u8 {
+    const b : usize = so(ln, z) + @as(usize, @intCast(a));
+    return mem[b .. b + @as(usize, @intCast(n))];
+}
+
+fn bump(ln: []u64, v: usize) -> void { ln[v] = ln[v] + 1; }
+
+fn sclear(mem: []u8, ln: []u64, z: usize) -> void {
+    ln[80 + z] = 0;
+    mem[so(ln, z)] = 0;
+}
+
+fn arena_clear(mem: []u8, ln: []u64) -> void {
+    var z : usize = 0;
+    while (z < SLOTS) {
+        sclear(mem, ln, z);
+        z = z + 1;
+    }
+}
+
+/// Appends s to slot z. s must not be a slice of slot z itself.
+pub fn sapp(mem: []u8, ln: []u64, z: usize, s: []const u8) -> bool {
+    const n : usize = sl(ln, z);
+    if (n + s.len + 1 > sc(ln, z)) {
+        bump(ln, V_BAD);
+        return false;
+    }
+    const a : usize = so(ln, z) + n;
+    var i : usize = 0;
+    while (i < s.len) {
+        mem[a + i] = s[i];
+        i = i + 1;
+    }
+    mem[a + s.len] = 0;
+    ln[80 + z] = @as(u64, n + s.len);
+    return true;
+}
+
+pub fn sset(mem: []u8, ln: []u64, z: usize, s: []const u8) -> bool {
+    sclear(mem, ln, z);
+    return sapp(mem, ln, z, s);
+}
+
+pub fn sapp_dec(mem: []u8, ln: []u64, z: usize, v: u64) -> bool {
+    var b : [24]u8 = undefined;
+    const k : usize = put_dec(b[0..24], 0, v);
+    return sapp(mem, ln, z, b[0..k]);
+}
+
+fn sapp_csv(mem: []u8, ln: []u64, z: usize, list: []const u8, k: u32) -> bool {
+    var b : [64]u8 = undefined;
+    const n : usize = csv_field(list, k, b[0..64]);
+    return sapp(mem, ln, z, b[0..n]);
+}
+
+pub fn say(s: []const u8) -> void {
+    sys_write(1, s, @as(u64, s.len));
+    sys_write(1, "\n", 1);
+}
+
+pub fn say3(a: []const u8, b: []const u8, c: []const u8) -> void {
+    sys_write(1, a, @as(u64, a.len));
+    sys_write(1, " ", 1);
+    sys_write(1, b, @as(u64, b.len));
+    sys_write(1, " ", 1);
+    say(c);
+}
+
+fn reason_say(what: []const u8, p: []const u8, reason: u32) -> void {
+    var b : [64]u8 = undefined;
+    const n : usize = csv_field(REASON_WORDS, reason, b[0..64]);
+    say3(what, p, b[0..n]);
+}
+
+fn errno_now() -> u32 {
+    var b : [4]u8 = undefined;
+    sys_peek(b[0..4], gc_errno(), 4);
+    return @as(u32, b[0]) + @as(u32, b[1]) * 256 + @as(u32, b[2]) * 65536;
+}
+
+pub fn argv_start(mem: []u8, ln: []u64) -> void {
+    sclear(mem, ln, Z_WORDS);
+    ln[V_ARGC] = 0;
+    ln[V_ARGBAD] = 0;
+    var i : usize = 160;
+    while (i < 168) {
+        ln[i] = 0;
+        i = i + 1;
+    }
+}
+
+/// Adds one argv word; the NUL after it is kept, so the next word starts past it.
+pub fn argw(mem: []u8, ln: []u64, w: []const u8) -> bool {
+    const argc : usize = @as(usize, @intCast(ln[V_ARGC]));
+    if (argc >= 8 or w.len == 0) {
+        bump(ln, V_BAD);
+        ln[V_ARGBAD] = 1;
+        return false;
+    }
+    const at : usize = sl(ln, Z_WORDS);
+    if (sapp(mem, ln, Z_WORDS, w) == false) {
+        ln[V_ARGBAD] = 1;
+        return false;
+    }
+    ln[160 + argc] = @as(u64, at);
+    ln[80 + Z_WORDS] = ln[80 + Z_WORDS] + 1;
+    ln[V_ARGC] = @as(u64, argc + 1);
+    return true;
+}
+
+/// git -C <slot z>: three of the eight argv words.
+fn git_c(mem: []u8, ln: []u64, z: usize) -> void {
+    argv_start(mem, ln);
+    argw(mem, ln, sv(mem, ln, Z_GIT));
+    argw(mem, ln, "-C");
+    argw(mem, ln, sv(mem, ln, z));
+}
+
+/// Runs the argv into slot z. V_OK is 1 when the program exited (not signalled) and the output fit;
+/// V_RC is its exit code (256 when it did not exit). True only for an exit code of 0 with V_OK.
+pub fn run_out(mem: []u8, ln: []u64, z: usize, ms: u64) -> bool {
+    sclear(mem, ln, z);
+    ln[V_RC] = 256;
+    ln[V_OK] = 0;
+    const argc : u32 = @as(u32, @intCast(ln[V_ARGC]));
+    if (ln[V_ARGBAD] != 0 or argc == 0) {
+        bump(ln, V_FAILS);
+        return false;
+    }
+    var offs : [8]u32 = undefined;
+    var i : usize = 0;
+    while (i < 8) {
+        offs[i] = @as(u32, @intCast(ln[160 + i]));
+        i = i + 1;
+    }
+    var res : [2]u32 = undefined;
+    res[0] = 0;
+    res[1] = 256;
+    const wa : usize = so(ln, Z_WORDS);
+    const a : usize = so(ln, z);
+    const cap : usize = sc(ln, z);
+    sec_run(mem[wa .. wa + sc(ln, Z_WORDS)], offs[0..8], argc, "", mem[a .. a + cap - 1], res[0..2], @as(i32, @intCast(ms)));
+    var got : usize = @as(usize, @intCast(res[0]));
+    if (got > cap - 1) { got = cap - 1; }
+    mem[a + got] = 0;
+    ln[80 + z] = @as(u64, got);
+    ln[V_RC] = @as(u64, res[1]);
+    if (res[1] < 256 and got < cap - 1) { ln[V_OK] = 1; }
+    if (ln[V_OK] == 0) { bump(ln, V_FAILS); }
+    return ln[V_OK] == 1 and res[1] == 0;
+}
+
+/// Reads a whole file into slot z. A file that does not fit is SL_BAD, never a silent cut.
+pub fn slurp(mem: []u8, ln: []u64, z: usize) -> u32 {
+    sclear(mem, ln, z);
+    const fd : i32 = sys_open_ro(cs(mem, ln, Z_FILE), 0);
+    if (fd < 0) {
+        if (errno_now() == 2) { return SL_MISSING; }
+        bump(ln, V_FAILS);
+        return SL_BAD;
+    }
+    var one : [1]u8 = undefined;
+    const a : usize = so(ln, z);
+    const cap : usize = sc(ln, z) - 1;
+    var n : usize = 0;
+    var go : bool = true;
+    var bad : bool = false;
+    while (go) {
+        if (n == cap) {
+            if (sys_read(fd, one[0..1], 1) != 0) { bad = true; }
+            go = false;
+        } else {
+            const r : i64 = sys_read(fd, mem[a + n .. a + cap], @as(u64, cap - n));
+            if (r < 0) {
+                bad = true;
+                go = false;
+            } else if (r == 0) {
+                go = false;
+            } else {
+                n = n + @as(usize, @intCast(r));
+            }
+        }
+    }
+    sys_close(fd);
+    mem[a + n] = 0;
+    ln[80 + z] = @as(u64, n);
+    if (bad) {
+        bump(ln, V_FAILS);
+        return SL_BAD;
+    }
+    return SL_OK;
+}
+
+fn dir_file(mem: []u8, ln: []u64, name: []const u8) -> void {
+    sset(mem, ln, Z_FILE, sv(mem, ln, Z_DIR));
+    sapp(mem, ln, Z_FILE, "/");
+    sapp(mem, ln, Z_FILE, name);
+}
+
+fn write_all(fd: i32, s: []const u8) -> bool {
+    var at : usize = 0;
+    var tries : u32 = 0;
+    while (at < s.len and tries < 64) {
+        const r : i64 = sys_write(fd, s[at .. s.len], @as(u64, s.len - at));
+        if (r > 0) { at = at + @as(usize, @intCast(r)); }
+        tries = tries + 1;
+    }
+    return at == s.len;
+}
+
+/// Appends s to the file named in Z_FILE and fsyncs it: one ledger line survives a crash or is absent.
+pub fn append_file(mem: []u8, ln: []u64, s: []const u8) -> bool {
+    var fd : i32 = sys_open_ro(cs(mem, ln, Z_FILE), 9);
+    if (fd < 0) {
+        if (errno_now() != 2) {
+            bump(ln, V_FAILS);
+            return false;
+        }
+        const c : i32 = sys_creat(cs(mem, ln, Z_FILE), 420);
+        if (c < 0) {
+            bump(ln, V_FAILS);
+            return false;
+        }
+        sys_close(c);
+        fd = sys_open_ro(cs(mem, ln, Z_FILE), 9);
+        if (fd < 0) {
+            bump(ln, V_FAILS);
+            return false;
+        }
+    }
+    var ok : bool = write_all(fd, s);
+    if (gc_fsync(fd) != 0) { ok = false; }
+    sys_close(fd);
+    if (ok == false) { bump(ln, V_FAILS); }
+    return ok;
+}
+
+/// Replaces the file named in Z_FILE by a then b, through FILE.part and rename.
+fn put_file2(mem: []u8, ln: []u64, a: []const u8, b: []const u8) -> bool {
+    sset(mem, ln, Z_TMPP, sv(mem, ln, Z_FILE));
+    sapp(mem, ln, Z_TMPP, ".part");
+    const fd : i32 = sys_creat(cs(mem, ln, Z_TMPP), 384);
+    if (fd < 0) {
+        bump(ln, V_FAILS);
+        return false;
+    }
+    var ok : bool = write_all(fd, a) and write_all(fd, b);
+    if (gc_fsync(fd) != 0) { ok = false; }
+    sys_close(fd);
+    if (ok) { ok = sys_rename(cs(mem, ln, Z_TMPP), cs(mem, ln, Z_FILE)) == 0; }
+    if (ok == false) {
+        sys_unlink(cs(mem, ln, Z_TMPP));
+        bump(ln, V_FAILS);
+    }
+    return ok;
+}
+
+/// mkdir -p of slot z (mode 0755); existing parts are fine.
+pub fn mkdir_parents(mem: []u8, ln: []u64, z: usize) -> void {
+    var i : usize = 1;
+    while (i <= sl(ln, z)) {
+        if (i == sl(ln, z) or mem[so(ln, z) + i] == 47) {
+            sset(mem, ln, Z_TMPP, part(mem, ln, z, 0, @as(u64, i)));
+            sys_mkdir(cs(mem, ln, Z_TMPP), 493);
+        }
+        i = i + 1;
+    }
+}
+
+/// lstat of slot z: never follows a symlink. With stamp, V_TOUCHED and V_CREATED get mtime and birthtime.
+pub fn file_kind(mem: []u8, ln: []u64, z: usize, stamp: bool) -> u32 {
+    var st : [160]u8 = undefined;
+    if (sl(ln, z) == 0) { return F_MISSING; }
+    if (gc_lstat(cs(mem, ln, z), st[0..160]) != 0) {
+        if (errno_now() == 2) { return F_MISSING; }
+        return F_OTHER;
+    }
+    const t : u32 = (get_u16(st[0..160], 4) / 4096) % 16;
+    if (stamp) {
+        ln[V_TOUCHED] = get_u64(st[0..160], 48);
+        ln[V_CREATED] = get_u64(st[0..160], 80);
+    }
+    if (t == 4) { return F_DIR; }
+    if (t == 10) { return F_LINK; }
+    if (t == 8) { return F_FILE; }
+    return F_OTHER;
+}
+
+pub fn exists(mem: []u8, ln: []u64, z: usize) -> bool { return file_kind(mem, ln, z, false) != F_MISSING; }
+
+/// realpath of slot z into Z_REAL; empty when it fails.
+fn real_of(mem: []u8, ln: []u64, z: usize) -> void {
+    sclear(mem, ln, Z_REAL);
+    const a : usize = so(ln, Z_REAL);
+    if (gc_realpath(cs(mem, ln, z), mem[a .. a + sc(ln, Z_REAL)]) == 0) {
+        mem[a] = 0;
+        return;
+    }
+    var n : usize = 0;
+    while (n < sc(ln, Z_REAL) - 1 and mem[a + n] != 0) { n = n + 1; }
+    mem[a + n] = 0;
+    ln[80 + Z_REAL] = @as(u64, n);
+}
+
+pub fn env_into(mem: []u8, ln: []u64, name: []const u8, z: usize) -> bool {
+    sset(mem, ln, Z_TMPP, name);
+    const p : u64 = sys_getenv(cs(mem, ln, Z_TMPP));
+    sclear(mem, ln, z);
+    if (p == 0) { return false; }
+    const n : u64 = sys_strlen(p);
+    if (n == 0) { return false; }
+    if (n + 1 > @as(u64, sc(ln, z))) {
+        bump(ln, V_BAD);
+        return false;
+    }
+    const a : usize = so(ln, z);
+    const k : usize = @as(usize, @intCast(n));
+    sys_peek(mem[a .. a + k], p, n);
+    mem[a + k] = 0;
+    ln[80 + z] = n;
+    return true;
+}
+
+fn now_s(mem: []u8, ln: []u64) -> u64 {
+    if (env_into(mem, ln, "DOCTOR_GC_NOW", Z_SRC)) { return digits_value(sv(mem, ln, Z_SRC)); }
+    var tv : [16]u8 = undefined;
+    sys_gettimeofday(tv[0..16], 0);
+    return get_u64(tv[0..16], 0);
+}
+
+fn free_gb(mem: []u8, ln: []u64) -> u64 {
+    var b : [2304]u8 = undefined;
+    if (gc_statfs(cs(mem, ln, Z_HOME), b[0..2304]) != 0) { return 999999; }
+    const bsize : u64 = @as(u64, get_u16(b[0..2304], 0)) + @as(u64, get_u16(b[0..2304], 2)) * 65536;
+    return bsize * get_u64(b[0..2304], 24) / 1073741824;
+}
+
+fn line_end(s: []const u8, a: usize) -> usize {
+    var i : usize = a;
+    while (i < s.len and s[i] != 10) { i = i + 1; }
+    return i;
+}
+
+fn first_line_is(s: []const u8, want: []const u8) -> bool {
+    const e : usize = line_end(s, 0);
+    return same_bytes(s[0..e], want);
+}
+
+fn last_seg(s: []const u8) -> usize {
+    var i : usize = 0;
+    var at : usize = 0;
+    while (i < s.len) {
+        if (s[i] == 47) { at = i + 1; }
+        i = i + 1;
+    }
+    return at;
+}
+
+fn add_bit(ev: u32, bit: u32) -> u32 {
+    if (has(ev, bit)) { return ev; }
+    return ev + bit;
+}
+
+/// du -sk of slot z in KiB; 0 when du fails.
+fn du_kb(mem: []u8, ln: []u64, z: usize) -> u64 {
+    argv_start(mem, ln);
+    argw(mem, ln, "/usr/bin/du");
+    argw(mem, ln, "-sk");
+    argw(mem, ln, sv(mem, ln, z));
+    if (run_out(mem, ln, Z_SCR, GIT_MS) == false) { return 0; }
+    var f : [2]u64 = undefined;
+    if (word_of(sv(mem, ln, Z_SCR), 0, sl(ln, Z_SCR), 0, f[0..2]) == false) { return 0; }
+    return digits_value(part(mem, ln, Z_SCR, f[0], f[1]));
+}
+
+fn listed_temp(mem: []u8, ln: []u64) -> bool {
+    sset(mem, ln, Z_LINE, "temp ");
+    sapp(mem, ln, Z_LINE, sv(mem, ln, Z_KEY));
+    sapp(mem, ln, Z_LINE, "\n");
+    return has_line(sv(mem, ln, Z_LIST), sv(mem, ln, Z_LINE));
+}
+
+fn load_file(mem: []u8, ln: []u64, name: []const u8, z: usize) -> bool {
+    dir_file(mem, ln, name);
+    return slurp(mem, ln, z) != SL_BAD;
+}
+
+/// Reads the environment, the state files, lsof and the worktree list of the main repo.
+pub fn gc_load(mem: []u8, ln: []u64) -> bool {
+    if (layout(ln) == false) { return false; }
+    arena_clear(mem, ln);
+    if (env_into(mem, ln, "HOME", Z_HOME) == false) { return false; }
+    if (env_into(mem, ln, "DOCTOR_GC_REPO", Z_REPO) == false) {
+        sset(mem, ln, Z_REPO, sv(mem, ln, Z_HOME));
+        sapp(mem, ln, Z_REPO, "/t27");
+    }
+    if (env_into(mem, ln, "DOCTOR_GC_DIR", Z_DIR) == false) {
+        sset(mem, ln, Z_DIR, sv(mem, ln, Z_HOME));
+        sapp(mem, ln, Z_DIR, "/.t27os/doctor-gc");
+    }
+    sset(mem, ln, Z_QROOT, sv(mem, ln, Z_HOME));
+    sapp(mem, ln, Z_QROOT, "/.t27os/doctor-gc/quarantine");
+    if (env_into(mem, ln, "DOCTOR_GC_GIT", Z_GIT) == false) { sset(mem, ln, Z_GIT, "/usr/bin/git"); }
+    if (env_into(mem, ln, "DOCTOR_GC_BASE", Z_BASE) == false) { sset(mem, ln, Z_BASE, "origin/master"); }
+    if (env_into(mem, ln, "DOCTOR_GC_SIZES", Z_SRC)) {
+        if (same_bytes(sv(mem, ln, Z_SRC), "1")) { ln[V_SIZES] = 1; }
+    }
+    ln[V_NOW] = now_s(mem, ln);
+    ln[V_FREE_GB] = free_gb(mem, ln);
+    if (ln[V_FREE_GB] < DISK_LOW_GB) { ln[V_LOW] = 1; }
+    mkdir_parents(mem, ln, Z_DIR);
+    if (load_file(mem, ln, "leases.txt", Z_LEASES) == false) { return false; }
+    if (load_file(mem, ln, "pins.txt", Z_PINS) == false) { return false; }
+    if (load_file(mem, ln, "prs.txt", Z_PRS) == false) { return false; }
+    if (load_file(mem, ln, "list.txt", Z_LIST) == false) { return false; }
+    if (load_file(mem, ln, "ledger.txt", Z_LEDGER) == false) { return false; }
+    argv_start(mem, ln);
+    argw(mem, ln, "/usr/sbin/lsof");
+    argw(mem, ln, "-n");
+    argw(mem, ln, "-P");
+    argw(mem, ln, "-d");
+    argw(mem, ln, "cwd");
+    argw(mem, ln, "-F");
+    argw(mem, ln, "n");
+    if (run_out(mem, ln, Z_LSOF, GIT_MS)) { ln[V_LSOF_OK] = 1; }
+    git_c(mem, ln, Z_REPO);
+    argw(mem, ln, "worktree");
+    argw(mem, ln, "list");
+    argw(mem, ln, "--porcelain");
+    return run_out(mem, ln, Z_WT, GIT_MS);
+}
+
+/// The worktree-or-clone half of a judgement: worktree entry, status, unique history, stash.
+/// Returns the evidence bits it found; clears `checked` (ln[V_OK] is reused) through the return of 0 + flag.
+fn judge_git(mem: []u8, ln: []u64, kind: u32, ok: []u32) -> u32 {
+    var ev : u32 = 0;
+    var f : [11]u64 = undefined;
+    git_c(mem, ln, Z_P);
+    argw(mem, ln, "worktree");
+    argw(mem, ln, "list");
+    argw(mem, ln, "--porcelain");
+    if (run_out(mem, ln, Z_CHK, GIT_MS) == false) {
+        ok[0] = 0;
+        return ev;
+    }
+    if (wt_entry(sv(mem, ln, Z_CHK), 0, f[0..11])) { sset(mem, ln, Z_GD, part(mem, ln, Z_CHK, f[0], f[1])); }
+    if (kind == K_WORKTREE) {
+        var k : u32 = 1;
+        var found : bool = false;
+        while (found == false and wt_entry(sv(mem, ln, Z_CHK), k, f[0..11])) {
+            if (same_bytes(part(mem, ln, Z_CHK, f[0], f[1]), sv(mem, ln, Z_P))) {
+                found = true;
+                sset(mem, ln, Z_HD, part(mem, ln, Z_CHK, f[2], f[3]));
+                sset(mem, ln, Z_BR, part(mem, ln, Z_CHK, f[4], f[5]));
+                sset(mem, ln, Z_LR, part(mem, ln, Z_CHK, f[7], f[8]));
+                if (locked_by_other(f[6] != 0, sv(mem, ln, Z_LR))) { ev = add_bit(ev, E_LOCKED); }
+            } else {
+                k = k + 1;
+            }
+        }
+        if (found == false) {
+            ok[1] = 1;
+            return ev;
+        }
+    } else if (wt_entry(sv(mem, ln, Z_CHK), 1, f[0..11])) {
+        ev = add_bit(ev, E_HAS_WORKTREES);
+    }
+    git_c(mem, ln, Z_P);
+    argw(mem, ln, "status");
+    argw(mem, ln, "--porcelain=v2");
+    argw(mem, ln, "--ignored");
+    if (run_out(mem, ln, Z_RUN, GIT_MS)) {
+        var sf : [2]u64 = undefined;
+        sf[0] = 0;
+        sf[1] = 0;
+        const b : u32 = status_bits(sv(mem, ln, Z_RUN), sf[0..2]);
+        if (has(b, E_DIRTY)) { ev = add_bit(ev, E_DIRTY); }
+        if (has(b, E_UNTRACKED)) { ev = add_bit(ev, E_UNTRACKED); }
+        if (has(b, E_IGNORED_KEEP)) { ev = add_bit(ev, E_IGNORED_KEEP); }
+        if (sf[1] > 0) { sset(mem, ln, Z_WHY, part(mem, ln, Z_RUN, sf[0], sf[1])); }
+    } else {
+        ok[0] = 0;
+    }
+    var on_remote : bool = false;
+    var subsumed : bool = false;
+    var local_only : bool = false;
+    var stash : bool = false;
+    git_c(mem, ln, Z_P);
+    argw(mem, ln, "rev-list");
+    argw(mem, ln, "-1");
+    if (kind == K_WORKTREE) {
+        argw(mem, ln, "HEAD");
+    } else {
+        argw(mem, ln, "--all");
+    }
+    argw(mem, ln, "--not");
+    argw(mem, ln, "--remotes");
+    if (run_out(mem, ln, Z_SCR, GIT_MS)) {
+        on_remote = sl(ln, Z_SCR) == 0;
+        local_only = sl(ln, Z_SCR) > 0;
+    } else {
+        ok[0] = 0;
+    }
+    if (kind == K_WORKTREE and on_remote == false and ok[0] == 1) {
+        sset(mem, ln, Z_TREE, sv(mem, ln, Z_BASE));
+        sapp(mem, ln, Z_TREE, "^{tree}");
+        git_c(mem, ln, Z_P);
+        argw(mem, ln, "rev-parse");
+        argw(mem, ln, "-q");
+        argw(mem, ln, "--verify");
+        argw(mem, ln, sv(mem, ln, Z_TREE));
+        if (run_out(mem, ln, Z_BT, GIT_MS)) {
+            git_c(mem, ln, Z_P);
+            argw(mem, ln, "merge-tree");
+            argw(mem, ln, "--write-tree");
+            argw(mem, ln, sv(mem, ln, Z_BASE));
+            argw(mem, ln, "HEAD");
+            run_out(mem, ln, Z_SCR, GIT_MS);
+            if (ln[V_OK] == 1 and ln[V_RC] == 0) {
+                subsumed = same_first_line(sv(mem, ln, Z_SCR), sv(mem, ln, Z_BT));
+            } else if (ln[V_OK] == 1 and ln[V_RC] == 1) {
+                subsumed = false;
+            } else {
+                ok[0] = 0;
+            }
+        } else {
+            ok[0] = 0;
+        }
+    }
+    if (kind == K_CLONE) {
+        git_c(mem, ln, Z_P);
+        argw(mem, ln, "rev-parse");
+        argw(mem, ln, "-q");
+        argw(mem, ln, "--verify");
+        argw(mem, ln, "refs/stash");
+        run_out(mem, ln, Z_SCR, GIT_MS);
+        if (ln[V_OK] == 1 and ln[V_RC] == 0) {
+            stash = true;
+        } else if (ln[V_OK] == 0 or ln[V_RC] != 1) {
+            ok[0] = 0;
+        }
+        git_c(mem, ln, Z_P);
+        argw(mem, ln, "rev-parse");
+        argw(mem, ln, "HEAD");
+        if (run_out(mem, ln, Z_SCR, GIT_MS)) {
+            sset(mem, ln, Z_HD, part(mem, ln, Z_SCR, 0, @as(u64, line_end(sv(mem, ln, Z_SCR), 0))));
+        }
+    }
+    if (unique_work(kind, on_remote, subsumed, local_only)) { ev = add_bit(ev, E_UNIQUE); }
+    if (stash_blocks(kind, stash)) { ev = add_bit(ev, E_STASH); }
+    return ev;
+}
+
+/// Judges the tree at Z_P whose identity (where it lived, the key of pins, leases and the ledger) is
+/// Z_KEY. Sets V_KIND, V_EV, V_REASON, V_STAGE, V_STATE, Z_BR, Z_HD, Z_TASK, Z_WHY, Z_HOLDER, Z_GD.
+/// R_COUNT means the place does not exist.
+pub fn gc_judge(mem: []u8, ln: []u64, temp_listed: bool) -> u32 {
+    sclear(mem, ln, Z_BR);
+    sclear(mem, ln, Z_HD);
+    sclear(mem, ln, Z_TASK);
+    sclear(mem, ln, Z_WHY);
+    sclear(mem, ln, Z_HOLDER);
+    sclear(mem, ln, Z_GD);
+    ln[V_PR] = PR_NONE;
+    ln[V_LEASE] = 0;
+    ln[V_KIND] = K_USER;
+    ln[V_EV] = 0;
+    ln[V_STAGE] = 0;
+    const fk : u32 = file_kind(mem, ln, Z_P, true);
+    if (fk == F_MISSING) {
+        ln[V_REASON] = R_COUNT;
+        return R_COUNT;
+    }
+    real_of(mem, ln, Z_P);
+    var ev : u32 = 0;
+    if (path_verdict(sv(mem, ln, Z_P), sv(mem, ln, Z_REAL), sv(mem, ln, Z_HOME)) == 0) { ev = add_bit(ev, E_PATH_OK); }
+    var is_git : bool = false;
+    var is_wt : bool = false;
+    if (fk == F_DIR) {
+        sset(mem, ln, Z_ADM, sv(mem, ln, Z_P));
+        sapp(mem, ln, Z_ADM, "/.git");
+        is_wt = file_kind(mem, ln, Z_ADM, false) == F_FILE;
+        git_c(mem, ln, Z_P);
+        argw(mem, ln, "rev-parse");
+        argw(mem, ln, "--show-toplevel");
+        if (run_out(mem, ln, Z_SCR, GIT_MS)) { is_git = first_line_is(sv(mem, ln, Z_SCR), sv(mem, ln, Z_P)); }
+    }
+    var is_main : bool = false;
+    if (is_git and is_wt == false) {
+        is_main = same_bytes(sv(mem, ln, Z_P), sv(mem, ln, Z_REPO)) or is_never(sv(mem, ln, Z_KEY), sv(mem, ln, Z_HOME));
+    }
+    const key : []const u8 = sv(mem, ln, Z_KEY);
+    var is_build : bool = false;
+    if (fk == F_DIR and is_git == false and is_wt == false) { is_build = ignored_reproducible(key[last_seg(key) .. key.len]); }
+    var kind : u32 = kind_of(is_main, is_wt and is_git, is_git, is_build, temp_listed);
+    if (is_wt and is_git == false) { kind = K_USER; }
+    var ok : [2]u32 = undefined;
+    ok[0] = 1;
+    ok[1] = 0;
+    if (kind == K_WORKTREE or kind == K_CLONE) {
+        ev = ev + judge_git(mem, ln, kind, ok[0..2]);
+        if (ok[1] == 1) { kind = K_USER; }
+    }
+    if (ln[V_LSOF_OK] == 1) {
+        ev = add_bit(ev, E_PROC_CHECKED);
+        if (cwd_inside(sv(mem, ln, Z_LSOF), sv(mem, ln, Z_P))) { ev = add_bit(ev, E_PROCESS); }
+    }
+    var pf : [2]u64 = undefined;
+    if (pin_find(sv(mem, ln, Z_PINS), sv(mem, ln, Z_KEY), pf[0..2])) {
+        ev = add_bit(ev, E_PINNED);
+        sset(mem, ln, Z_WHY, part(mem, ln, Z_PINS, pf[0], pf[1] - pf[0]));
+    }
+    var lf : [2]u64 = undefined;
+    const ls : u32 = lease_find(sv(mem, ln, Z_LEASES), sv(mem, ln, Z_KEY), ln[V_NOW], lf[0..2]);
+    ln[V_LEASE] = @as(u64, ls);
+    if (ls != 0) { sset(mem, ln, Z_HOLDER, part(mem, ln, Z_LEASES, lf[0], lf[1])); }
+    if (ls == L_ACTIVE) { ev = add_bit(ev, E_LEASE); }
+    var pr : u32 = PR_NONE;
+    if (sl(ln, Z_BR) > 0 and same_bytes(sv(mem, ln, Z_GD), sv(mem, ln, Z_REPO))) {
+        var rf : [2]u64 = undefined;
+        pr = pr_find(sv(mem, ln, Z_PRS), sv(mem, ln, Z_BR), rf[0..2]);
+        if (pr != PR_NONE) {
+            sset(mem, ln, Z_TASK, "pr#");
+            sapp(mem, ln, Z_TASK, part(mem, ln, Z_PRS, rf[0], rf[1] - rf[0]));
+            if (pr == PR_MERGED) {
+                sapp(mem, ln, Z_TASK, ":merged");
+            } else if (pr == 3) {
+                sapp(mem, ln, Z_TASK, ":closed");
+            } else {
+                sapp(mem, ln, Z_TASK, ":open");
+            }
+        }
+    }
+    if (sl(ln, Z_TASK) == 0 and ls != 0) {
+        sset(mem, ln, Z_TASK, "lease:");
+        sapp(mem, ln, Z_TASK, sv(mem, ln, Z_HOLDER));
+    }
+    if (sl(ln, Z_TASK) == 0) { sset(mem, ln, Z_TASK, "-"); }
+    ln[V_PR] = @as(u64, pr);
+    ev = ev + task_bits(pr, task_lease(kind, ls));
+    if (ok[0] == 1 and keep_reason(kind, ev + E_CHECKED) == R_NONE) {
+        argv_start(mem, ln);
+        argw(mem, ln, "/usr/bin/find");
+        argw(mem, ln, sv(mem, ln, Z_P));
+        argw(mem, ln, "-mindepth");
+        argw(mem, ln, "2");
+        argw(mem, ln, "-name");
+        argw(mem, ln, ".git");
+        argw(mem, ln, "-prune");
+        if (run_out(mem, ln, Z_SCR, GIT_MS)) {
+            if (sl(ln, Z_SCR) > 0) { ev = add_bit(ev, E_NESTS); }
+        } else {
+            ok[0] = 0;
+        }
+    }
+    if (ok[0] == 1) { ev = add_bit(ev, E_CHECKED); }
+    ln[V_EV] = @as(u64, ev);
+    ln[V_KIND] = @as(u64, kind);
+    const reason : u32 = keep_reason(kind, ev);
+    ln[V_REASON] = @as(u64, reason);
+    var lo : [5]u64 = undefined;
+    const op : u32 = last_op(sv(mem, ln, Z_LEDGER), sv(mem, ln, Z_KEY), lo[0..5]);
+    sclear(mem, ln, Z_ADM);
+    if (op != OP_NONE and lo[2] > 0) { sset(mem, ln, Z_ADM, part(mem, ln, Z_LEDGER, lo[1], lo[2])); }
+    const stage : u32 = recover(op, exists(mem, ln, Z_KEY), exists(mem, ln, Z_ADM));
+    ln[V_STAGE] = @as(u64, stage);
+    ln[V_STATE] = @as(u64, row_state(stage, reason));
+    return reason;
+}
+
+/// One registry row for the tree at Z_P / Z_KEY, unless that key was already judged this run.
+fn judge_row(mem: []u8, ln: []u64, temp: bool) -> void {
+    sset(mem, ln, Z_LINE, sv(mem, ln, Z_KEY));
+    sapp(mem, ln, Z_LINE, "\n");
+    if (has_line(sv(mem, ln, Z_PATHS), sv(mem, ln, Z_LINE))) { return; }
+    sapp(mem, ln, Z_PATHS, sv(mem, ln, Z_LINE));
+    const reason : u32 = gc_judge(mem, ln, temp);
+    if (reason == R_COUNT) {
+        bump(ln, V_GONE);
+        return;
+    }
+    const state : u32 = @as(u32, @intCast(ln[V_STATE]));
+    const kind : u32 = @as(u32, @intCast(ln[V_KIND]));
+    var kb : u64 = 0;
+    if (state == S_ELIGIBLE or state == S_QUARANTINE or ln[V_SIZES] == 1) { kb = du_kb(mem, ln, Z_P); }
+    var c : u32 = 0;
+    while (c < 4) {
+        if (counter_adds(c, state)) {
+            ln[V_CKB + @as(usize, c)] = ln[V_CKB + @as(usize, c)] + kb;
+            bump(ln, V_CROWS + @as(usize, c));
+        }
+        c = c + 1;
+    }
+    bump(ln, V_SCOUNT + @as(usize, state));
+    const s0 : usize = so(ln, Z_SCR);
+    const n : usize = registry_line(mem[s0 .. s0 + sc(ln, Z_SCR)], state, kind, reason, sv(mem, ln, Z_KEY), sv(mem, ln, Z_BR), sv(mem, ln, Z_HD), sv(mem, ln, Z_TASK));
+    if (n == 0) {
+        bump(ln, V_BAD);
+        return;
+    }
+    sapp(mem, ln, Z_REG, mem[s0 .. s0 + n - 1]);
+    sapp(mem, ln, Z_REG, "|");
+    sapp_dec(mem, ln, Z_REG, res_id(sv(mem, ln, Z_KEY)));
+    sapp(mem, ln, Z_REG, "|");
+    sapp(mem, ln, Z_REG, sv(mem, ln, Z_GD));
+    sapp(mem, ln, Z_REG, "|");
+    sapp(mem, ln, Z_REG, sv(mem, ln, Z_HOLDER));
+    sapp(mem, ln, Z_REG, "|");
+    sapp_dec(mem, ln, Z_REG, ln[V_CREATED]);
+    sapp(mem, ln, Z_REG, "|");
+    sapp_dec(mem, ln, Z_REG, ln[V_TOUCHED]);
+    sapp(mem, ln, Z_REG, "|");
+    sapp_dec(mem, ln, Z_REG, ln[V_LEASE]);
+    sapp(mem, ln, Z_REG, "|");
+    sapp(mem, ln, Z_REG, sv(mem, ln, Z_WHY));
+    sapp(mem, ln, Z_REG, "|");
+    sapp_dec(mem, ln, Z_REG, kb);
+    sapp(mem, ln, Z_REG, "\n");
+    if (state == S_ELIGIBLE) {
+        sapp_dec(mem, ln, Z_BATCH, @as(u64, sweep_rank(kind, ln[V_LOW] == 1)));
+        sapp(mem, ln, Z_BATCH, "|");
+        sapp(mem, ln, Z_BATCH, sv(mem, ln, Z_KEY));
+        sapp(mem, ln, Z_BATCH, " kind=");
+        sapp_csv(mem, ln, Z_BATCH, KIND_WORDS, kind);
+        sapp(mem, ln, Z_BATCH, " kb=");
+        sapp_dec(mem, ln, Z_BATCH, kb);
+        sapp(mem, ln, Z_BATCH, " task=");
+        sapp(mem, ln, Z_BATCH, sv(mem, ln, Z_TASK));
+        sapp(mem, ln, Z_BATCH, " head=");
+        sapp(mem, ln, Z_BATCH, sv(mem, ln, Z_HD));
+        sapp(mem, ln, Z_BATCH, " proof=clean,no-unique,no-process,task-done\n");
+    }
+}
+
+/// Word k of the ledger line [a, e) into slot z.
+fn ledger_word(mem: []u8, ln: []u64, a: usize, e: usize, k: u32, z: usize) -> bool {
+    var f : [2]u64 = undefined;
+    sclear(mem, ln, z);
+    if (word_of(sv(mem, ln, Z_LEDGER), a, e, k, f[0..2]) == false) { return false; }
+    return sset(mem, ln, z, part(mem, ln, Z_LEDGER, f[0], f[1]));
+}
+
+/// Dry run: the registry of every tree the DOCTOR knows, and the plan of eligible ones. Changes no tree.
+fn plan(mem: []u8, ln: []u64) -> u32 {
+    sclear(mem, ln, Z_REG);
+    sclear(mem, ln, Z_PATHS);
+    sclear(mem, ln, Z_BATCH);
+    var f : [11]u64 = undefined;
+    var k : u32 = 1;
+    while (wt_entry(sv(mem, ln, Z_WT), k, f[0..11])) {
+        if (f[9] != 0) {
+            bump(ln, V_GONE);
+        } else {
+            sset(mem, ln, Z_P, part(mem, ln, Z_WT, f[0], f[1]));
+            if (in_quarantine(sv(mem, ln, Z_P), sv(mem, ln, Z_QROOT)) == false) {
+                sset(mem, ln, Z_KEY, sv(mem, ln, Z_P));
+                judge_row(mem, ln, false);
+            }
+        }
+        k = k + 1;
+    }
+    var a : usize = 0;
+    while (a < sl(ln, Z_LIST)) {
+        const e : usize = line_end(sv(mem, ln, Z_LIST), a);
+        var w : [2]u64 = undefined;
+        if (word_of(sv(mem, ln, Z_LIST), a, e, 1, w[0..2])) {
+            sset(mem, ln, Z_P, part(mem, ln, Z_LIST, w[0], w[1]));
+            sset(mem, ln, Z_KEY, sv(mem, ln, Z_P));
+            judge_row(mem, ln, mem[so(ln, Z_LIST) + a] == 116 and mem[so(ln, Z_LIST) + a + 1] == 101);
+        }
+        a = e + 1;
+    }
+    a = 0;
+    while (a < sl(ln, Z_LEDGER)) {
+        const e : usize = line_end(sv(mem, ln, Z_LEDGER), a);
+        if (ledger_word(mem, ln, a, e, 4, Z_KEY)) {
+            var lo : [5]u64 = undefined;
+            const op : u32 = last_op(sv(mem, ln, Z_LEDGER), sv(mem, ln, Z_KEY), lo[0..5]);
+            if (op != OP_X_DONE and op != OP_B_DONE and lo[2] > 0) {
+                sset(mem, ln, Z_P, part(mem, ln, Z_LEDGER, lo[1], lo[2]));
+                judge_row(mem, ln, listed_temp(mem, ln));
+            }
+        }
+        a = e + 1;
+    }
+    dir_file(mem, ln, "freed.txt");
+    if (slurp(mem, ln, Z_CHK) == SL_OK) {
+        a = 0;
+        while (a < sl(ln, Z_CHK)) {
+            const e : usize = line_end(sv(mem, ln, Z_CHK), a);
+            var w : [2]u64 = undefined;
+            if (word_of(sv(mem, ln, Z_CHK), a, e, 1, w[0..2])) { ln[V_FREED] = ln[V_FREED] + digits_value(part(mem, ln, Z_CHK, w[0], w[1])); }
+            a = e + 1;
+        }
+    }
+    sset(mem, ln, Z_RUN, "# doctor-gc registry t=");
+    sapp_dec(mem, ln, Z_RUN, ln[V_NOW]);
+    sapp(mem, ln, Z_RUN, " free_gb=");
+    sapp_dec(mem, ln, Z_RUN, ln[V_FREE_GB]);
+    sapp(mem, ln, Z_RUN, " low=");
+    sapp_dec(mem, ln, Z_RUN, ln[V_LOW]);
+    sapp(mem, ln, Z_RUN, " gone=");
+    sapp_dec(mem, ln, Z_RUN, ln[V_GONE]);
+    sapp(mem, ln, Z_RUN, " fails=");
+    sapp_dec(mem, ln, Z_RUN, ln[V_FAILS]);
+    sapp(mem, ln, Z_RUN, "\n# counters occupied_kb=");
+    sapp_dec(mem, ln, Z_RUN, ln[V_CKB]);
+    sapp(mem, ln, Z_RUN, " rows=");
+    sapp_dec(mem, ln, Z_RUN, ln[V_CROWS]);
+    sapp(mem, ln, Z_RUN, " freeable_kb=");
+    sapp_dec(mem, ln, Z_RUN, ln[V_CKB + 1]);
+    sapp(mem, ln, Z_RUN, " rows=");
+    sapp_dec(mem, ln, Z_RUN, ln[V_CROWS + 1]);
+    sapp(mem, ln, Z_RUN, " quarantine_kb=");
+    sapp_dec(mem, ln, Z_RUN, ln[V_CKB + 2]);
+    sapp(mem, ln, Z_RUN, " rows=");
+    sapp_dec(mem, ln, Z_RUN, ln[V_CROWS + 2]);
+    sapp(mem, ln, Z_RUN, " freed_kb=");
+    sapp_dec(mem, ln, Z_RUN, ln[V_FREED]);
+    sapp(mem, ln, Z_RUN, "\n# states");
+    var s : u32 = 0;
+    while (s < 7) {
+        sapp(mem, ln, Z_RUN, " ");
+        sapp_csv(mem, ln, Z_RUN, STATE_WORDS, s);
+        sapp(mem, ln, Z_RUN, "=");
+        sapp_dec(mem, ln, Z_RUN, ln[V_SCOUNT + @as(usize, s)]);
+        s = s + 1;
+    }
+    sapp(mem, ln, Z_RUN, "\n# columns state|kind|reason|lift|path|branch|head|task|res|repo|owner|created|touched|lease|why|kb\n");
+    say(sv(mem, ln, Z_RUN));
+    dir_file(mem, ln, "registry.txt");
+    var ok : bool = put_file2(mem, ln, sv(mem, ln, Z_RUN), sv(mem, ln, Z_REG));
+    sclear(mem, ln, Z_CHK);
+    var r : u32 = 0;
+    while (r < 4) {
+        a = 0;
+        while (a < sl(ln, Z_BATCH)) {
+            const e : usize = line_end(sv(mem, ln, Z_BATCH), a);
+            if (e > a + 2 and @as(u32, mem[so(ln, Z_BATCH) + a]) == 48 + r) {
+                sapp(mem, ln, Z_CHK, part(mem, ln, Z_BATCH, @as(u64, a + 2), @as(u64, e + 1 - a - 2)));
+            }
+            a = e + 1;
+        }
+        r = r + 1;
+    }
+    dir_file(mem, ln, "plan.txt");
+    ok = put_file2(mem, ln, "# doctor-gc plan: eligible trees, reproducible kinds first\n", sv(mem, ln, Z_CHK)) and ok;
+    if (ok == false or ln[V_BAD] != 0) { return 1; }
+    return 0;
+}
+
+/// Appends one ledger line for Z_KEY -> Z_DST, to the file (fsync) and to the copy in memory.
+fn ledger_add(mem: []u8, ln: []u64, op: u32, kind: u32, t: u64) -> bool {
+    var b : [2200]u8 = undefined;
+    const n : usize = ledger_line(b[0..2200], op, res_id(sv(mem, ln, Z_KEY)), kind, t, sv(mem, ln, Z_KEY), sv(mem, ln, Z_DST));
+    if (n == 0) {
+        bump(ln, V_BAD);
+        return false;
+    }
+    dir_file(mem, ln, "ledger.txt");
+    if (append_file(mem, ln, b[0..n]) == false) { return false; }
+    return sapp(mem, ln, Z_LEDGER, b[0..n]);
+}
+
+fn wt_cmd(mem: []u8, ln: []u64, verb: []const u8) -> void {
+    git_c(mem, ln, Z_REPO);
+    argw(mem, ln, "worktree");
+    argw(mem, ln, verb);
+}
+
+/// Locks the quarantined worktree at Z_DST with the DOCTOR's own mark.
+fn wt_lock(mem: []u8, ln: []u64) -> bool {
+    sset(mem, ln, Z_TREE, LOCK_MARK);
+    sapp_dec(mem, ln, Z_TREE, ln[V_NOW]);
+    wt_cmd(mem, ln, "lock");
+    argw(mem, ln, "--reason");
+    argw(mem, ln, sv(mem, ln, Z_TREE));
+    argw(mem, ln, sv(mem, ln, Z_DST));
+    return run_out(mem, ln, Z_SCR, GIT_MS);
+}
+
+fn wt_unlock(mem: []u8, ln: []u64) -> void {
+    wt_cmd(mem, ln, "unlock");
+    argw(mem, ln, sv(mem, ln, Z_DST));
+    run_out(mem, ln, Z_SCR, GIT_MS);
+}
+
+/// Moves Z_KEY to Z_DST (to_quarantine) or back. A worktree moves by git, anything else by rename(2).
+fn move_tree(mem: []u8, ln: []u64, kind: u32, to_quarantine: bool) -> bool {
+    if (kind == K_WORKTREE) {
+        wt_cmd(mem, ln, "move");
+        if (to_quarantine) {
+            argw(mem, ln, sv(mem, ln, Z_KEY));
+            argw(mem, ln, sv(mem, ln, Z_DST));
+        } else {
+            argw(mem, ln, sv(mem, ln, Z_DST));
+            argw(mem, ln, sv(mem, ln, Z_KEY));
+        }
+        return run_out(mem, ln, Z_SCR, GIT_MS);
+    }
+    if (to_quarantine) { return sys_rename(cs(mem, ln, Z_KEY), cs(mem, ln, Z_DST)) == 0; }
+    return sys_rename(cs(mem, ln, Z_DST), cs(mem, ln, Z_KEY)) == 0;
+}
+
+/// Brings the quarantined tree at Z_DST back to Z_KEY: bi, unlock, move back, bd.
+fn bring_back(mem: []u8, ln: []u64, kind: u32) -> bool {
+    if (exists(mem, ln, Z_KEY)) {
+        say3("keep", sv(mem, ln, Z_KEY), "restore-target-exists");
+        return false;
+    }
+    if (ledger_add(mem, ln, OP_B_INTENT, kind, ln[V_NOW]) == false) { return false; }
+    if (kind == K_WORKTREE) { wt_unlock(mem, ln); }
+    if (move_tree(mem, ln, kind, false) == false) {
+        say3("keep", sv(mem, ln, Z_DST), "restore-move-failed");
+        return false;
+    }
+    say3("restored", sv(mem, ln, Z_KEY), sv(mem, ln, Z_DST));
+    return ledger_add(mem, ln, OP_B_DONE, kind, ln[V_NOW]);
+}
+
+/// Moves each eligible path of batch.txt into quarantine. Anything not eligible is kept with its reason.
+fn quarantine(mem: []u8, ln: []u64) -> u32 {
+    dir_file(mem, ln, "batch.txt");
+    if (slurp(mem, ln, Z_BATCH) != SL_OK) {
+        say("doctor-gc: no batch.txt");
+        return 2;
+    }
+    var kept : bool = false;
+    var a : usize = 0;
+    while (a < sl(ln, Z_BATCH)) {
+        const e : usize = line_end(sv(mem, ln, Z_BATCH), a);
+        var w : [2]u64 = undefined;
+        if (e > a and mem[so(ln, Z_BATCH) + a] != 35 and word_of(sv(mem, ln, Z_BATCH), a, e, 0, w[0..2])) {
+            sset(mem, ln, Z_P, part(mem, ln, Z_BATCH, w[0], w[1]));
+            sset(mem, ln, Z_KEY, sv(mem, ln, Z_P));
+            const reason : u32 = gc_judge(mem, ln, listed_temp(mem, ln));
+            const kind : u32 = @as(u32, @intCast(ln[V_KIND]));
+            const s0 : usize = so(ln, Z_DST);
+            const qn : usize = quarantine_path(mem[s0 .. s0 + sc(ln, Z_DST)], sv(mem, ln, Z_QROOT), sv(mem, ln, Z_KEY));
+            mem[s0 + qn] = 0;
+            ln[80 + Z_DST] = @as(u64, qn);
+            if (reason == R_COUNT) {
+                say3("keep", sv(mem, ln, Z_KEY), "missing");
+                kept = true;
+            } else if (ln[V_STATE] != @as(u64, S_ELIGIBLE)) {
+                reason_say("keep", sv(mem, ln, Z_KEY), reason);
+                kept = true;
+            } else if (kind == K_WORKTREE and same_bytes(sv(mem, ln, Z_GD), sv(mem, ln, Z_REPO)) == false) {
+                say3("keep", sv(mem, ln, Z_KEY), "other-repo");
+                kept = true;
+            } else if (qn == 0 or exists(mem, ln, Z_DST)) {
+                say3("keep", sv(mem, ln, Z_KEY), "quarantine-slot-taken");
+                kept = true;
+            } else {
+                mkdir_parents(mem, ln, Z_QROOT);
+                if (ledger_add(mem, ln, OP_Q_INTENT, kind, ln[V_NOW]) == false) {
+                    say3("keep", sv(mem, ln, Z_KEY), "ledger-write-failed");
+                    kept = true;
+                } else if (move_tree(mem, ln, kind, true) == false) {
+                    say3("keep", sv(mem, ln, Z_KEY), "move-failed");
+                    ledger_add(mem, ln, OP_B_DONE, kind, ln[V_NOW]);
+                    kept = true;
+                } else {
+                    if (kind == K_WORKTREE) { wt_lock(mem, ln); }
+                    ledger_add(mem, ln, OP_Q_DONE, kind, ln[V_NOW]);
+                    say3("quarantined", sv(mem, ln, Z_KEY), sv(mem, ln, Z_DST));
+                }
+            }
+        }
+        a = e + 1;
+    }
+    if (kept) { return 1; }
+    return 0;
+}
+
+/// For each tree whose last ledger op is qd and whose window has passed: re-check it where it lies,
+/// remove it if every proof still holds, otherwise bring it back.
+fn finalize(mem: []u8, ln: []u64) -> u32 {
+    sclear(mem, ln, Z_PATHS);
+    var kept : bool = false;
+    var a : usize = 0;
+    while (a < sl(ln, Z_LEDGER)) {
+        const e : usize = line_end(sv(mem, ln, Z_LEDGER), a);
+        if (ledger_word(mem, ln, a, e, 4, Z_KEY)) {
+            sset(mem, ln, Z_LINE, sv(mem, ln, Z_KEY));
+            sapp(mem, ln, Z_LINE, "\n");
+            if (has_line(sv(mem, ln, Z_PATHS), sv(mem, ln, Z_LINE)) == false) {
+                sapp(mem, ln, Z_PATHS, sv(mem, ln, Z_LINE));
+                var lo : [5]u64 = undefined;
+                const op : u32 = last_op(sv(mem, ln, Z_LEDGER), sv(mem, ln, Z_KEY), lo[0..5]);
+                const kind : u32 = @as(u32, @intCast(lo[4]));
+                if (op == OP_Q_DONE and lo[2] > 0) {
+                    sset(mem, ln, Z_DST, part(mem, ln, Z_LEDGER, lo[1], lo[2]));
+                    if (ripe(kind, lo[0], ln[V_NOW], ln[V_LOW] == 1) == false) {
+                        say3("wait", sv(mem, ln, Z_KEY), sv(mem, ln, Z_DST));
+                    } else {
+                        sset(mem, ln, Z_P, sv(mem, ln, Z_DST));
+                        const reason : u32 = gc_judge(mem, ln, listed_temp(mem, ln));
+                        sset(mem, ln, Z_DST, sv(mem, ln, Z_P));
+                        if (reason == R_NONE and ln[V_KIND] == @as(u64, kind) and in_quarantine(sv(mem, ln, Z_DST), sv(mem, ln, Z_QROOT))) {
+                            const kb : u64 = du_kb(mem, ln, Z_DST);
+                            ledger_add(mem, ln, OP_X_INTENT, kind, ln[V_NOW]);
+                            var gone : bool = false;
+                            if (kind == K_WORKTREE) {
+                                wt_unlock(mem, ln);
+                                wt_cmd(mem, ln, "remove");
+                                argw(mem, ln, sv(mem, ln, Z_DST));
+                                gone = run_out(mem, ln, Z_SCR, GIT_MS);
+                            } else {
+                                argv_start(mem, ln);
+                                argw(mem, ln, "/bin/rm");
+                                argw(mem, ln, "-rf");
+                                argw(mem, ln, sv(mem, ln, Z_DST));
+                                gone = run_out(mem, ln, Z_SCR, GIT_MS);
+                            }
+                            if (gone and exists(mem, ln, Z_DST) == false) {
+                                ledger_add(mem, ln, OP_X_DONE, kind, ln[V_NOW]);
+                                sset(mem, ln, Z_SRC, "");
+                                sapp_dec(mem, ln, Z_SRC, ln[V_NOW]);
+                                sapp(mem, ln, Z_SRC, " ");
+                                sapp_dec(mem, ln, Z_SRC, kb);
+                                sapp(mem, ln, Z_SRC, " ");
+                                sapp(mem, ln, Z_SRC, sv(mem, ln, Z_KEY));
+                                sapp(mem, ln, Z_SRC, "\n");
+                                dir_file(mem, ln, "freed.txt");
+                                append_file(mem, ln, sv(mem, ln, Z_SRC));
+                                say3("removed", sv(mem, ln, Z_KEY), sv(mem, ln, Z_DST));
+                            } else {
+                                ledger_add(mem, ln, OP_Q_DONE, kind, ln[V_NOW]);
+                                if (kind == K_WORKTREE) { wt_lock(mem, ln); }
+                                say3("keep", sv(mem, ln, Z_KEY), "remove-failed");
+                                kept = true;
+                            }
+                        } else {
+                            if (reason == R_COUNT) {
+                                say3("keep", sv(mem, ln, Z_KEY), "quarantine-copy-missing");
+                            } else {
+                                reason_say("recheck-failed", sv(mem, ln, Z_KEY), reason);
+                                bring_back(mem, ln, kind);
+                            }
+                            kept = true;
+                        }
+                    }
+                }
+            }
+        }
+        a = e + 1;
+    }
+    if (kept) { return 1; }
+    return 0;
+}
+
+/// DOCTOR_GC_PATH names a quarantined tree by where it lived; it goes back there.
+fn restore(mem: []u8, ln: []u64) -> u32 {
+    if (env_into(mem, ln, "DOCTOR_GC_PATH", Z_KEY) == false) { return 2; }
+    var lo : [5]u64 = undefined;
+    const op : u32 = last_op(sv(mem, ln, Z_LEDGER), sv(mem, ln, Z_KEY), lo[0..5]);
+    if (op != OP_Q_DONE or lo[2] == 0) {
+        say3("keep", sv(mem, ln, Z_KEY), "not-in-quarantine");
+        return 1;
+    }
+    sset(mem, ln, Z_DST, part(mem, ln, Z_LEDGER, lo[1], lo[2]));
+    if (bring_back(mem, ln, @as(u32, @intCast(lo[4])))) { return 0; }
+    return 1;
+}
+
+/// Finishes or rolls back any step a crash interrupted, from the ledger and the disk alone.
+fn recover_all(mem: []u8, ln: []u64) -> u32 {
+    sclear(mem, ln, Z_PATHS);
+    var bad : bool = false;
+    var a : usize = 0;
+    while (a < sl(ln, Z_LEDGER)) {
+        const e : usize = line_end(sv(mem, ln, Z_LEDGER), a);
+        if (ledger_word(mem, ln, a, e, 4, Z_KEY)) {
+            sset(mem, ln, Z_LINE, sv(mem, ln, Z_KEY));
+            sapp(mem, ln, Z_LINE, "\n");
+            if (has_line(sv(mem, ln, Z_PATHS), sv(mem, ln, Z_LINE)) == false) {
+                sapp(mem, ln, Z_PATHS, sv(mem, ln, Z_LINE));
+                var lo : [5]u64 = undefined;
+                const op : u32 = last_op(sv(mem, ln, Z_LEDGER), sv(mem, ln, Z_KEY), lo[0..5]);
+                const kind : u32 = @as(u32, @intCast(lo[4]));
+                sclear(mem, ln, Z_DST);
+                if (lo[2] > 0) { sset(mem, ln, Z_DST, part(mem, ln, Z_LEDGER, lo[1], lo[2])); }
+                if (op == OP_Q_INTENT or op == OP_X_INTENT or op == OP_B_INTENT) {
+                    const st : u32 = recover(op, exists(mem, ln, Z_KEY), exists(mem, ln, Z_DST));
+                    if (st == ST_CHECKED or st == ST_RESTORED) {
+                        ledger_add(mem, ln, OP_B_DONE, kind, ln[V_NOW]);
+                        say3("recovered", sv(mem, ln, Z_KEY), "in-place");
+                    } else if (st == ST_QUARANTINED) {
+                        if (kind == K_WORKTREE) { wt_lock(mem, ln); }
+                        ledger_add(mem, ln, OP_Q_DONE, kind, ln[V_NOW]);
+                        say3("recovered", sv(mem, ln, Z_KEY), "quarantined");
+                    } else if (st == ST_REMOVED) {
+                        ledger_add(mem, ln, OP_X_DONE, kind, ln[V_NOW]);
+                        sset(mem, ln, Z_SRC, "");
+                        sapp_dec(mem, ln, Z_SRC, ln[V_NOW]);
+                        sapp(mem, ln, Z_SRC, " 0 ");
+                        sapp(mem, ln, Z_SRC, sv(mem, ln, Z_KEY));
+                        sapp(mem, ln, Z_SRC, "\n");
+                        dir_file(mem, ln, "freed.txt");
+                        append_file(mem, ln, sv(mem, ln, Z_SRC));
+                        say3("recovered", sv(mem, ln, Z_KEY), "removed");
+                    } else {
+                        say3("unknown", sv(mem, ln, Z_KEY), "both-or-neither-exist");
+                        bad = true;
+                    }
+                }
+            }
+        }
+        a = e + 1;
+    }
+    if (bad) { return 2; }
+    return 0;
+}
+
+/// DOCTOR_GC_EVENT = "<trigger> <id> <ref>". A trigger only starts a check (a plan run); the same event
+/// twice does nothing the second time.
+fn event(mem: []u8, ln: []u64) -> u32 {
+    if (env_into(mem, ln, "DOCTOR_GC_EVENT", Z_SRC) == false) { return 2; }
+    var w : [2]u64 = undefined;
+    var id : [2]u64 = undefined;
+    var rf : [2]u64 = undefined;
+    const n : usize = sl(ln, Z_SRC);
+    if (word_of(sv(mem, ln, Z_SRC), 0, n, 0, w[0..2]) == false or word_of(sv(mem, ln, Z_SRC), 0, n, 1, id[0..2]) == false or word_of(sv(mem, ln, Z_SRC), 0, n, 2, rf[0..2]) == false) {
+        say("doctor-gc: event needs <trigger> <id> <ref>");
+        return 2;
+    }
+    const s0 : usize = so(ln, Z_LINE);
+    const k : usize = event_line(mem[s0 .. s0 + sc(ln, Z_LINE)], trigger_of(part(mem, ln, Z_SRC, w[0], w[1])), part(mem, ln, Z_SRC, id[0], id[1]), part(mem, ln, Z_SRC, rf[0], rf[1]));
+    if (k == 0) {
+        say("doctor-gc: bad event");
+        return 2;
+    }
+    mem[s0 + k] = 0;
+    ln[80 + Z_LINE] = @as(u64, k);
+    dir_file(mem, ln, "events.txt");
+    if (slurp(mem, ln, Z_CHK) == SL_BAD) { return 2; }
+    if (trigger_action(trigger_of(part(mem, ln, Z_SRC, w[0], w[1])), has_line(sv(mem, ln, Z_CHK), sv(mem, ln, Z_LINE))) == A_SKIP) {
+        say("doctor-gc: event seen");
+        return 0;
+    }
+    if (append_file(mem, ln, sv(mem, ln, Z_LINE)) == false) { return 2; }
+    return plan(mem, ln);
+}
+
+fn lock_path(mem: []u8, ln: []u64) -> void { dir_file(mem, ln, "run.lock"); }
+
+/// Runs one mode: plan, event, quarantine, finalize, restore, recover. 0 ok, 1 something kept or
+/// failed, 2 stopped (load failed, lock held, unknown state).
+pub fn gc_mode(mem: []u8, ln: []u64, mode: []const u8) -> u32 {
+    if (gc_load(mem, ln) == false) {
+        say("doctor-gc: load failed");
+        return 2;
+    }
+    if (same_bytes(mode, "plan")) { return plan(mem, ln); }
+    if (same_bytes(mode, "event")) { return event(mem, ln); }
+    const q : bool = same_bytes(mode, "quarantine");
+    const f : bool = same_bytes(mode, "finalize");
+    const r : bool = same_bytes(mode, "restore");
+    if (q == false and f == false and r == false and same_bytes(mode, "recover") == false) {
+        say("doctor-gc: modes are plan, event, quarantine, finalize, restore, recover");
+        return 2;
+    }
+    lock_path(mem, ln);
+    if (sys_mkdir(cs(mem, ln, Z_FILE), 448) != 0) {
+        say("doctor-gc: run.lock is held (a crash leaves it; a person removes it)");
+        return 2;
+    }
+    var rc : u32 = recover_all(mem, ln);
+    if (rc == 0 and q) { rc = quarantine(mem, ln); }
+    if (rc == 0 and f) { rc = finalize(mem, ln); }
+    if (rc == 0 and r) { rc = restore(mem, ln); }
+    lock_path(mem, ln);
+    gc_rmdir(cs(mem, ln, Z_FILE));
+    return rc;
+}
+
+test layout_sums_to_arena {
+    var ln : [176]u64 = undefined;
+    assert layout(ln[0..176]);
+    assert ln[Z_SRC] + ln[120 + Z_SRC] == @as(u64, ARENA);
+}
