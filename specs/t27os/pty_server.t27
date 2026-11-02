@@ -139,6 +139,9 @@ use t27os::pty_proto::ring_append;
 use t27os::pty_proto::ring_copy;
 use t27os::pty_proto::put_list_entry;
 use t27os::pty_proto::spawn_ok;
+use t27os::pty_proto::spawn_reply;
+use t27os::pty_proto::SPAWN_FULL;
+use t27os::pty_proto::reply_ok;
 use t27os::pty_proto::socket_path;
 use t27os::pty_sys::sys_write;
 use t27os::pty_sys::sys_read;
@@ -869,7 +872,12 @@ fn handle_frame(st: []u64, mem: []u8, fd: i32, off: usize) -> void {
         var ml : usize = 0;
         if (3 + cl < plen) { ml = plen - 4 - cl; }
         const edit_ok : bool = editor_spawn_ok(@as(u32, mem[p0]), mem[p0 + 4 + cl .. p0 + 4 + cl + ml], mem[p0 + 3 .. p0 + 3 + cl]);
-        if (slot >= MAX_PANES or cl > CWD_CAP - 1 or cl == 0 or mem[p0] >= AGENT_COUNT and mem[p0] != SHELL_CELL or edit_ok == false) {
+        // a full table says so (pty_proto SPAWN_FULL): its pane byte was 0, which a client read as pane 0
+        if (slot >= MAX_PANES) {
+            reply(fd, mem, RE_ERR, @as(u8, @intCast(SPAWN_FULL)), 0);
+            return;
+        }
+        if (cl > CWD_CAP - 1 or cl == 0 or mem[p0] >= AGENT_COUNT and mem[p0] != SHELL_CELL or edit_ok == false) {
             reply(fd, mem, RE_ERR, 0, 0);
             return;
         }
@@ -1852,12 +1860,38 @@ fn run_ctl(st: []u64, mem: []u8, wl: usize) -> void {
             mem[O_TMP1 + cl] = 9;
             cl = cl + 1 + ml;
         }
-        client_spawn(fd, agent, 0, 0, mem[O_TMP1 .. O_TMP1 + cl], out);
+        // the reply is read before a pane is named (pty_proto spawn_reply): a refusal names none and exits 1
+        const sn : usize = client_spawn(fd, agent, 0, 0, mem[O_TMP1 .. O_TMP1 + cl], out);
+        const got : u32 = spawn_reply(out[0 .. sn]);
+        if (got >= MAX_PANES) {
+            sys_close(fd);
+            var eb : [64]u8 = undefined;
+            var en : usize = put_bytes(eb[0..64], 0, "spawn refused");
+            if (got == SPAWN_FULL) {
+                en = put_bytes(eb[0..64], en, ": pane table full (");
+                en = put_dec(eb[0..64], en, @as(u64, MAX_PANES));
+                en = put_bytes(eb[0..64], en, "/");
+                en = put_dec(eb[0..64], en, @as(u64, MAX_PANES));
+                en = put_bytes(eb[0..64], en, ")");
+            }
+            eb[en] = 10;
+            sys_write(2, eb[0 .. en + 1], @as(u64, en + 1));
+            sys_exit(1);
+            return;
+        }
         say("spawned pane ");
-        print_dec(@as(u64, out[1]), mem);
+        print_dec(@as(u64, got), mem);
         say("\n");
     } else if (verb == CTL_KILL) {
-        client_kill(fd, pane, out);
+        // an unknown pane answers ERR (pty_proto reply_ok): say so on stderr and exit 1, never `killed`
+        const kn : usize = client_kill(fd, pane, out);
+        if (!reply_ok(out[0 .. kn])) {
+            sys_close(fd);
+            const kr : []const u8 = "kill refused: no such pane\n";
+            sys_write(2, kr, @as(u64, kr.len));
+            sys_exit(1);
+            return;
+        }
         say("killed\n");
     } else if (verb == CTL_READ) {
         const n : usize = client_read(fd, pane, 0, out);
