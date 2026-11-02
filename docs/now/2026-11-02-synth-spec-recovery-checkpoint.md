@@ -252,3 +252,18 @@ semantics + flag). Any approval must reference the new hash.
 - HEAD moved during the session (0f639b07d1, unrelated t27b WIP); no
   intervening commit touches the four candidate files (verified via
   git show --stat on each), so the patch applies to the moved HEAD.
+
+## Addendum 6 (2026-11-02, round 14): integrity re-check + kit subject 2
+
+Integrity after the reset incident: branch lane/synth-spec-candidate-1,
+working fpga.rs diff vs HEAD sha256 dbe16093659d2773 (v3 reference),
+synth_spec_impl present, both rescue tags intact. Pipeline binary
+rebuilt from the restored source (0 errors); the last full run (attempt
+5/6) verdict stands: admission passed, nextpnr fail-closed for missing
+port constraints (no invented XDC).
+
+Kit subject 2 added and committed: specs/fpga/synth_receipt.t27 passes
+on t27c (4 tests) and t27b (4 tests + invariants held); evidence files
+subject2_t27c.txt / subject2_t27b.txt. The subject also records a real
+backend-support difference the track caught (t27b once rejected the
+amended 4-arg test call while t27c accepted it).
