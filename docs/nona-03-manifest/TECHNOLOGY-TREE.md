@@ -4,6 +4,12 @@
 > **Tekushchee kol'co:** Ring 31 -- GEN (all backends + conformance sealed)
 > **Status:** PHI LOOP -- Hardening Phase (Rings 32-35)
 
+> **Entry point.** This file is the permanent map of the T27 tree. The t27b release plan,
+> the measurements behind its decisions and the dated snapshot of 2026-11-02 are in
+> [`T27B-RELEASE-AND-TECH-TREE-PLAN-2026-11-02.md`](T27B-RELEASE-AND-TECH-TREE-PLAN-2026-11-02.md);
+> its section II.2 lists the rows here that are out of date (for example the
+> self-hosting row marked `[v]` with no receipt).
+
 ---
 
 Eto derevo tekhnologij pokazyvaet put' evolyucii T27 ot bazovoj infrastruktury do avtonomnogo roya SWE-agentov. Kazhdyj uzel -- eto issleduemyj ili osvoennyj tekhnologicheskij element. Zavisimosti oboznacheny strelkami `<-` (trebuet).
