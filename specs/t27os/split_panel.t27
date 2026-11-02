@@ -1,0 +1,365 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/t27os/split_panel.t27 -- the right panel (Queen, DOCTOR, KEYS, PROFILE) pushes the chat aside.
+; Owner task TZ-28 SPLIT-QUEEN-PANEL, 2026-11-02 (Refs #13086): opening the right panel must not cover the chat.
+; The window is [sidebar | chat (the rest) | panel (its own width)]. The panel's left edge is a grip: drag it and
+; the panel widens or narrows like rubber, never below SPL_W_MIN, never above SPL_W_MAX, and never so wide that
+; the chat keeps less than SPL_CHAT_MIN. The width the user chose is kept in the user defaults (key t27os.qp_w,
+; whole points). The panel opens and shuts by easing its width over SPL_ANIM_S; shut, the chat takes its whole
+; width back. A window too narrow to hold the chat minimum and the panel minimum side by side keeps the panel as
+; it was before this spec: SPL_W_MIN wide, no grip, no chat minimum; the chat's grid still ends at the panel's
+; edge (owner, 2026-10-20: terminal text must not show through the panel rows). Every number and decision is
+; here; glass_window.t27 only reads the clock, the pointer and the defaults and calls these functions.
+
+module T27osSplitPanel;
+
+/// The narrowest panel: the width every right panel lays its content out for (queen.t27 QP_W; a glass_window
+/// test holds the two equal).
+pub const SPL_W_MIN : f64 = 300.0;
+/// The widest panel.
+pub const SPL_W_MAX : f64 = 560.0;
+/// The width before the user drags: the panel as it was, so nothing moves until the user asks.
+pub const SPL_W_DEF : f64 = 300.0;
+/// The least width the chat keeps while the panel is open beside it.
+pub const SPL_CHAT_MIN : f64 = 360.0;
+/// Open and shut take this long, in seconds.
+pub const SPL_ANIM_S : f64 = 0.18;
+/// The longest clock step one frame may take: after an idle spell the first frame would otherwise jump to the end.
+pub const SPL_DT_MAX : f64 = 0.04;
+/// Half the width of the grip band around the panel's left edge, in points.
+pub const SPL_GRIP : f64 = 4.0;
+/// Steps per point in the state word the draw reads (quarter points).
+pub const SPL_Q : f64 = 4.0;
+
+/// The window width from which the panel can push: the content's left edge (the sidebar) plus the chat minimum
+/// plus the panel minimum. Narrower, and the panel keeps its old fixed width.
+pub fn spl_push_sw(cx: f64) -> f64 {
+    return cx + SPL_CHAT_MIN + SPL_W_MIN;
+}
+
+/// Push (true) or the old fixed panel (false), for a window sw points wide whose content starts at cx.
+pub fn spl_push(sw: f64, cx: f64) -> bool {
+    return sw >= spl_push_sw(cx);
+}
+
+/// The widest the panel may be in this window: SPL_W_MAX, or less so the chat keeps SPL_CHAT_MIN; never below
+/// SPL_W_MIN (a narrow window).
+pub fn spl_w_hi(sw: f64, cx: f64) -> f64 {
+    var hi : f64 = sw - cx - SPL_CHAT_MIN;
+    if (hi > SPL_W_MAX) { hi = SPL_W_MAX; }
+    if (hi < SPL_W_MIN) { hi = SPL_W_MIN; }
+    return hi;
+}
+
+/// A wanted width held between SPL_W_MIN and spl_w_hi.
+pub fn spl_clamp(w: f64, sw: f64, cx: f64) -> f64 {
+    const hi : f64 = spl_w_hi(sw, cx);
+    if (w < SPL_W_MIN) { return SPL_W_MIN; }
+    if (w > hi) { return hi; }
+    return w;
+}
+
+/// The width the panel takes fully open: the kept width clamped in a push window, SPL_W_MIN in a narrow one.
+pub fn spl_w_open(sw: f64, cx: f64, w: f64) -> f64 {
+    if (!spl_push(sw, cx)) { return SPL_W_MIN; }
+    return spl_clamp(w, sw, cx);
+}
+
+/// One frame of the open and shut clock: p runs 0 (shut) .. 1 (open) in SPL_ANIM_S; dt is the frame's seconds,
+/// at most SPL_DT_MAX, never negative.
+pub fn spl_step(p: f64, open: bool, dt: f64) -> f64 {
+    var d : f64 = dt;
+    if (d < 0.0) { d = 0.0; }
+    if (d > SPL_DT_MAX) { d = SPL_DT_MAX; }
+    var q : f64 = p - d / SPL_ANIM_S;
+    if (open) { q = p + d / SPL_ANIM_S; }
+    if (q < 0.0) { return 0.0; }
+    if (q > 1.0) { return 1.0; }
+    return q;
+}
+
+/// The clock the host turns once a frame. slide false (the docked glass window, whose tint follows the width a
+/// panel is drawn for) jumps straight to open or shut, as the panel did before this spec.
+pub fn spl_tick(p: f64, open: bool, dt: f64, slide: bool) -> f64 {
+    if (!slide) { return spl_start(open); }
+    return spl_step(p, open, dt);
+}
+
+/// Smoothstep: slow at both ends; 0 stays 0 and 1 stays 1.
+pub fn spl_ease(p: f64) -> f64 {
+    if (p <= 0.0) { return 0.0; }
+    if (p >= 1.0) { return 1.0; }
+    return p * p * (3.0 - 2.0 * p);
+}
+
+/// Still moving: open and not there yet, or shut and not gone yet. The frame gate keeps drawing while it is.
+pub fn spl_busy(p: f64, open: bool) -> bool {
+    if (open) { return p < 1.0; }
+    return p > 0.0;
+}
+
+/// A launch with the panel kept open starts open, with no animation.
+pub fn spl_start(open: bool) -> f64 {
+    if (open) { return 1.0; }
+    return 0.0;
+}
+
+/// The panel column's width on screen this frame, and the width the chat's grid gives up.
+pub fn spl_col(sw: f64, cx: f64, w: f64, p: f64) -> f64 {
+    return spl_w_open(sw, cx, w) * spl_ease(p);
+}
+
+/// The window width the panel's content is drawn for. A panel lays out SPL_W_MIN points against the window's
+/// right edge; while the column is narrower (opening, shutting) the content slides off to the right with it, and
+/// a column wider than SPL_W_MIN keeps the content at the right edge with plain ground to its left.
+pub fn spl_psw(sw: f64, col: f64) -> f64 {
+    if (col >= SPL_W_MIN) { return sw; }
+    return sw + SPL_W_MIN - col;
+}
+
+/// The pointer is on the grip: a band 2 * SPL_GRIP wide around the column's left edge, below the title bar, and
+/// only while the panel pushes (a narrow window's panel keeps its width).
+pub fn spl_on_grip(x: f64, y: f64, sw: f64, cx: f64, col: f64, top: f64) -> bool {
+    if (!spl_push(sw, cx) or col <= 0.0 or y < top) { return false; }
+    const e : f64 = sw - col;
+    return x >= e - SPL_GRIP and x <= e + SPL_GRIP;
+}
+
+/// Where the press took hold: its distance from the edge, so the edge does not jump under the pointer.
+pub fn spl_grab(sw: f64, x: f64, col: f64) -> f64 {
+    return sw - x - col;
+}
+
+/// The width while dragging, the pointer at x, held by spl_clamp.
+pub fn spl_drag(x: f64, sw: f64, cx: f64, grab: f64) -> f64 {
+    return spl_clamp(sw - x - grab, sw, cx);
+}
+
+/// A press on the column beside the panel's SPL_W_MIN of content belongs to the panel: it reaches nothing in the chat.
+pub fn spl_on_gap(x: f64, y: f64, sw: f64, col: f64, top: f64) -> bool {
+    if (col <= SPL_W_MIN or y < top) { return false; }
+    return x >= sw - col and x < sw - SPL_W_MIN;
+}
+
+/// The kept width as the user defaults store it: whole points, 0 = never set.
+pub fn spl_save(w: f64) -> u64 {
+    if (w <= 0.0) { return 0; }
+    return @as(u64, @intFromFloat(w + 0.5));
+}
+
+/// The width a launch starts with: the kept one held between SPL_W_MIN and SPL_W_MAX, SPL_W_DEF when none was kept.
+pub fn spl_restore(v: u64) -> f64 {
+    if (v == 0) { return SPL_W_DEF; }
+    const w : f64 = @as(f64, @floatFromInt(v));
+    if (w < SPL_W_MIN) { return SPL_W_MIN; }
+    if (w > SPL_W_MAX) { return SPL_W_MAX; }
+    return w;
+}
+
+/// The column as the draw's state word holds it (glass_window TPG_SPL_COL): quarter points, rounded; 0 = shut.
+pub fn spl_q(v: f64) -> u64 {
+    if (v <= 0.0) { return 0; }
+    return @as(u64, @intFromFloat(v * SPL_Q + 0.5));
+}
+
+/// The column back from the state word.
+pub fn spl_unq(word: u64) -> f64 {
+    return @as(f64, @floatFromInt(word)) / SPL_Q;
+}
+
+// ------------------------------------------------------------------------------------------------------------------
+// Tests. 273 is the content's left edge with the sidebar expanded (glass_window content_x(WS_EXPANDED, false)),
+// 0 with it collapsed; 960 x 540 is the old default window, 400 the docked panel window (PANEL_W).
+// ------------------------------------------------------------------------------------------------------------------
+
+test the_default_window_pushes_and_keeps_the_old_width {
+    assert spl_push_sw(273.0) == 933.0;
+    assert spl_push(960.0, 273.0);
+    assert spl_push(960.0, 0.0);
+    assert spl_w_open(960.0, 273.0, SPL_W_DEF) == 300.0;
+    // nothing moves until the user drags: the chat keeps what it kept before, 960 - 273 - 300
+    assert 960.0 - 273.0 - spl_col(960.0, 273.0, SPL_W_DEF, 1.0) == 387.0;
+}
+
+test a_narrow_window_keeps_the_old_fixed_panel {
+    assert spl_push(932.0, 273.0) == false;
+    assert spl_push(659.0, 0.0) == false;
+    assert spl_push(660.0, 0.0);
+    // the docked panel window, 400 pt wide: the kept width does not apply, the panel is SPL_W_MIN as before
+    assert spl_push(400.0, 0.0) == false;
+    assert spl_col(400.0, 0.0, 500.0, 1.0) == SPL_W_MIN;
+    assert spl_col(900.0, 273.0, 560.0, 1.0) == SPL_W_MIN;
+    // and it has no grip
+    assert spl_on_grip(100.0, 200.0, 400.0, 0.0, SPL_W_MIN, 38.0) == false;
+    assert spl_on_grip(600.0, 200.0, 900.0, 273.0, SPL_W_MIN, 38.0) == false;
+}
+
+test the_chat_never_drops_below_its_minimum {
+    var cxi : u32 = 0;
+    while (cxi < 2) {
+        var cx : f64 = 0.0;
+        if (cxi == 1) { cx = 273.0; }
+        var sw : f64 = 400.0;
+        while (sw < 2600.0) {
+            var wi : u32 = 0;
+            while (wi < 7) {
+                var w : f64 = 0.0;
+                if (wi == 1) { w = 250.0; }
+                if (wi == 2) { w = 300.0; }
+                if (wi == 3) { w = 421.5; }
+                if (wi == 4) { w = 560.0; }
+                if (wi == 5) { w = 900.0; }
+                if (wi == 6) { w = 50000.0; }
+                const col : f64 = spl_col(sw, cx, w, 1.0);
+                assert col >= SPL_W_MIN;
+                assert col <= SPL_W_MAX;
+                if (spl_push(sw, cx)) {
+                    assert sw - cx - col >= SPL_CHAT_MIN;
+                } else {
+                    assert col == SPL_W_MIN;
+                }
+                // the mode is the window-width threshold, and it is exactly where both minimums fit
+                assert spl_push(sw, cx) == (sw - cx - SPL_W_MIN >= SPL_CHAT_MIN);
+                wi = wi + 1;
+            }
+            sw = sw + 7.0;
+        }
+        cxi = cxi + 1;
+    }
+}
+
+test the_width_stays_between_its_bounds {
+    assert spl_w_hi(2000.0, 273.0) == SPL_W_MAX;
+    assert spl_w_hi(960.0, 273.0) == 327.0;
+    assert spl_w_hi(960.0, 0.0) == SPL_W_MAX;
+    assert spl_w_hi(500.0, 0.0) == SPL_W_MIN;
+    assert spl_clamp(10.0, 2000.0, 0.0) == SPL_W_MIN;
+    assert spl_clamp(421.0, 2000.0, 0.0) == 421.0;
+    assert spl_clamp(9000.0, 2000.0, 0.0) == SPL_W_MAX;
+    assert spl_clamp(9000.0, 960.0, 273.0) == 327.0;
+    assert SPL_W_MIN <= SPL_W_DEF and SPL_W_DEF <= SPL_W_MAX;
+}
+
+test the_edge_follows_the_pointer_like_rubber {
+    // 1440 wide, sidebar expanded: the edge sits at 1440 - 300 = 1140; a press 1 pt right of it
+    const g : f64 = spl_grab(1440.0, 1141.0, 300.0);
+    assert g == 0.0 - 1.0;
+    // no jump on the press itself
+    assert spl_drag(1141.0, 1440.0, 273.0, g) == 300.0;
+    assert spl_drag(1000.0, 1440.0, 273.0, g) == 441.0;
+    // pulled past the panel maximum it stops at SPL_W_MAX; pushed past the minimum it stops at SPL_W_MIN
+    assert spl_drag(500.0, 1440.0, 273.0, g) == SPL_W_MAX;
+    assert spl_drag(1430.0, 1440.0, 273.0, g) == SPL_W_MIN;
+    // in the 960 window the chat minimum is the bound: 960 - 273 - 360 = 327
+    assert spl_drag(0.0, 960.0, 273.0, 0.0) == 327.0;
+    assert 960.0 - 273.0 - spl_col(960.0, 273.0, spl_drag(0.0, 960.0, 273.0, 0.0), 1.0) == SPL_CHAT_MIN;
+    // a wide width kept from a wide window gives way in a narrower one and comes back when it widens
+    assert spl_w_open(960.0, 273.0, 500.0) == 327.0;
+    assert spl_w_open(1440.0, 273.0, 500.0) == 500.0;
+}
+
+test the_grip_is_a_narrow_band_at_the_edge {
+    // edge at 1440 - 420 = 1020
+    assert spl_on_grip(1020.0, 300.0, 1440.0, 273.0, 420.0, 38.0);
+    assert spl_on_grip(1016.0, 300.0, 1440.0, 273.0, 420.0, 38.0);
+    assert spl_on_grip(1024.0, 300.0, 1440.0, 273.0, 420.0, 38.0);
+    assert spl_on_grip(1015.0, 300.0, 1440.0, 273.0, 420.0, 38.0) == false;
+    assert spl_on_grip(1025.0, 300.0, 1440.0, 273.0, 420.0, 38.0) == false;
+    assert spl_on_grip(1020.0, 37.0, 1440.0, 273.0, 420.0, 38.0) == false;
+    assert spl_on_grip(1440.0, 300.0, 1440.0, 273.0, 0.0, 38.0) == false;
+    // the column beside the 300 pt of content is the panel's, and only that column
+    assert spl_on_gap(1030.0, 300.0, 1440.0, 420.0, 38.0);
+    assert spl_on_gap(1139.0, 300.0, 1440.0, 420.0, 38.0);
+    assert spl_on_gap(1140.0, 300.0, 1440.0, 420.0, 38.0) == false;
+    assert spl_on_gap(1019.0, 300.0, 1440.0, 420.0, 38.0) == false;
+    assert spl_on_gap(1100.0, 300.0, 1440.0, 300.0, 38.0) == false;
+}
+
+test opening_takes_about_180_ms_and_shutting_gives_the_width_back {
+    // at 30 frames a second: open after 6 frames (0.2 s), not after 5 (0.167 s)
+    const f : f64 = 1.0 / 30.0;
+    var p : f64 = 0.0;
+    var k : u32 = 0;
+    while (k < 5) {
+        p = spl_step(p, true, f);
+        k = k + 1;
+    }
+    assert p < 1.0;
+    assert spl_busy(p, true);
+    p = spl_step(p, true, f);
+    assert p == 1.0;
+    assert spl_busy(p, true) == false;
+    // shut: the same clock back to 0, and then the chat has its whole width
+    k = 0;
+    while (k < 6) {
+        p = spl_step(p, false, f);
+        k = k + 1;
+    }
+    assert p == 0.0;
+    assert spl_busy(p, false) == false;
+    assert spl_col(1440.0, 273.0, 420.0, p) == 0.0;
+    assert spl_col(400.0, 0.0, 420.0, p) == 0.0;
+    // an idle spell is one frame, not the whole animation; a clock that went back moves nothing
+    assert spl_step(0.0, true, 5.0) == SPL_DT_MAX / SPL_ANIM_S;
+    assert spl_step(0.5, true, 0.0 - 1.0) == 0.5;
+    assert spl_start(true) == 1.0;
+    assert spl_start(false) == 0.0;
+}
+
+test the_docked_glass_window_jumps_and_a_wide_window_slides {
+    const f : f64 = 1.0 / 30.0;
+    // slide false: open or shut at once, whatever the clock says
+    assert spl_tick(0.0, true, f, false) == 1.0;
+    assert spl_tick(0.3, false, f, false) == 0.0;
+    assert spl_tick(1.0, true, 0.0, false) == 1.0;
+    // slide true: the same step as spl_step, frame for frame
+    assert spl_tick(0.0, true, f, true) == spl_step(0.0, true, f);
+    assert spl_tick(0.6, false, f, true) == spl_step(0.6, false, f);
+    assert spl_tick(0.0, true, f, true) < 1.0;
+}
+
+test the_ease_is_smooth_and_monotone {
+    assert spl_ease(0.0) == 0.0;
+    assert spl_ease(1.0) == 1.0;
+    assert spl_ease(0.5) == 0.5;
+    assert spl_ease(0.0 - 3.0) == 0.0;
+    assert spl_ease(7.0) == 1.0;
+    var prev : f64 = 0.0;
+    var i : u32 = 1;
+    while (i <= 100) {
+        const e : f64 = spl_ease(@as(f64, @floatFromInt(i)) / 100.0);
+        assert e >= prev;
+        prev = e;
+        i = i + 1;
+    }
+    // the column grows with the clock and never past the open width
+    assert spl_col(1440.0, 273.0, 420.0, 0.25) < spl_col(1440.0, 273.0, 420.0, 0.75);
+    assert spl_col(1440.0, 273.0, 420.0, 0.75) < 420.0;
+}
+
+test the_content_slides_with_the_column {
+    assert spl_psw(960.0, 300.0) == 960.0;
+    assert spl_psw(960.0, 420.0) == 960.0;
+    // shut: the 300 pt of content start at the window's right edge, off screen
+    assert spl_psw(960.0, 0.0) - SPL_W_MIN == 960.0;
+    // half open: the content's left edge is the column's left edge
+    assert spl_psw(960.0, 150.0) - SPL_W_MIN == 960.0 - 150.0;
+}
+
+test the_width_is_kept_in_whole_points {
+    assert spl_save(441.0) == 441;
+    assert spl_save(440.6) == 441;
+    assert spl_save(0.0) == 0;
+    assert spl_restore(spl_save(441.0)) == 441.0;
+    assert spl_restore(0) == SPL_W_DEF;
+    assert spl_restore(10) == SPL_W_MIN;
+    assert spl_restore(100000) == SPL_W_MAX;
+}
+
+test the_state_word_round_trips {
+    assert spl_unq(spl_q(437.25)) == 437.25;
+    assert spl_unq(spl_q(300.0)) == 300.0;
+    assert spl_unq(spl_q(SPL_W_MAX)) == SPL_W_MAX;
+    assert spl_q(0.0) == 0;
+    assert spl_q(0.0 - 5.0) == 0;
+}
+
