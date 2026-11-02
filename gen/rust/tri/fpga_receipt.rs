@@ -4,14 +4,14 @@
 // This backend emits declarations only. The spec's checks live in
 // the Zig and Verilog outputs; do not read this file as verified.
 
-pub fn verilog_match_of(gen_hash_none: u8, seal_present: u8, hash_equal: u8) -> u8 {
+pub fn verilog_match_of(gen_hash_none: u8, seal_present: u8, verify_ok: u8, input_recorded: u8) -> u8 {
     if (gen_hash_none == 1) {
         return 0;
     }
     if (seal_present == 0) {
         return 3;
     }
-    if (hash_equal == 1) {
+    if ((verify_ok == 1) && (input_recorded == 1)) {
         return 1;
     }
     return 2;
