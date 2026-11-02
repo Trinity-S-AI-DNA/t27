@@ -1,0 +1,709 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/t27os/lukomorye.t27 -- the behaviour model of the Lukomorye scene in the T27 OS window.
+; Issue Trinity-S-AI-DNA/t27#13089. A tiny interactive picture: a house with one window, and a Cat.
+; By day the window is dark. At night it lights in the chosen colour. The user switches day and night,
+; changes the light colour, undoes and redoes. Every rule lives HERE and is tested below; the draw adapter
+; in glass_window.t27 (a later, separate step) only calls these functions and paints what they return.
+; No clock is read: day or night is an explicit input (an action), never the time of the machine.
+
+; State is ONE u64: bits 0..7 hold the time of day (LK_DAY = 0, LK_NIGHT = 1), bits 8..15 hold the
+; colour index (0..LK_COLOR_COUNT - 1); every other bit is zero. state = colour * 256 + time. The initial
+; state is 0 (day, colour 0). lk_pack builds a state and keeps both fields in range, lk_time and lk_color read it.
+
+; History is two caller-owned arrays: h, LK_HIST_CAP u64 states, and c, a u32 cursor of length 2 holding
+; LK_POS (index of the current state in h) and LK_TOP (how many states in h are valid; the states after
+; LK_POS are the redo tail). A change appends and drops the redo tail; when h is full the OLDEST state is dropped.
+; A request that changes nothing (for example NIGHT at night) is not recorded and does not touch the cursor.
+
+; Adapter contract: call lk_step(h, c, lk_key_action(key, cmd, shift)) on a key, read the scene from lk_now,
+; lk_part_rgb and lk_part_rect, and take the Cat's line from lk_cat_kind and lk_cat_line. The Cat says only
+; what evidence supports: CHECKED needs a tool result that was seen with rc 0; a failed tool outranks all.
+
+; Name trap: t27b shares one namespace across imported modules, so every function here is lk_ and every constant LK_.
+
+module T27osLukomorye;
+
+/// Time of day, the low byte of a state.
+pub const LK_DAY : u32 = 0;
+pub const LK_NIGHT : u32 = 1;
+/// Number of light colours the window can take.
+pub const LK_COLOR_COUNT : u32 = 4;
+
+/// Palette, 0xRRGGBB. The four lit colours of the window, in colour-index order.
+pub const LK_LIT_YELLOW : u32 = 0xFFD27A;
+pub const LK_LIT_AMBER : u32 = 0xFFA040;
+pub const LK_LIT_ROSE : u32 = 0xFF7A9A;
+pub const LK_LIT_MOON : u32 = 0x9AD0FF;
+/// The window by day.
+pub const LK_WINDOW_DARK : u32 = 0x2A2F3A;
+pub const LK_SKY_DAY : u32 = 0x8FC8F0;
+pub const LK_SKY_NIGHT : u32 = 0x101A33;
+pub const LK_GROUND_DAY : u32 = 0x5E9E4A;
+pub const LK_GROUND_NIGHT : u32 = 0x1E3320;
+pub const LK_HOUSE_RGB : u32 = 0xC8A27A;
+pub const LK_ROOF_RGB : u32 = 0x8A3B2E;
+pub const LK_CAT_RGB : u32 = 0x3A3A3A;
+
+/// Actions.
+pub const LK_ACT_NONE : u32 = 0;
+pub const LK_ACT_NIGHT : u32 = 1;
+pub const LK_ACT_DAY : u32 = 2;
+pub const LK_ACT_TOGGLE : u32 = 3;
+pub const LK_ACT_NEXT_COLOR : u32 = 4;
+pub const LK_ACT_RESET : u32 = 5;
+pub const LK_ACT_UNDO : u32 = 6;
+pub const LK_ACT_REDO : u32 = 7;
+
+/// History capacity and the two cursor slots.
+pub const LK_HIST_CAP : usize = 32;
+pub const LK_POS : usize = 0;
+pub const LK_TOP : usize = 1;
+
+/// Scene parts.
+pub const LK_PART_SKY : u32 = 0;
+pub const LK_PART_GROUND : u32 = 1;
+pub const LK_PART_HOUSE : u32 = 2;
+pub const LK_PART_ROOF : u32 = 3;
+pub const LK_PART_WINDOW : u32 = 4;
+pub const LK_PART_CAT : u32 = 5;
+pub const LK_PART_COUNT : u32 = 6;
+/// A scene smaller than this (in either direction) is refused by lk_part_rect.
+pub const LK_MIN_SCENE : u32 = 64;
+/// The sky takes this share of the scene height, in percent; the ground takes the rest.
+pub const LK_SKY_PERCENT : u32 = 70;
+
+/// macOS virtual key codes.
+pub const LK_VK_N : u64 = 45;
+pub const LK_VK_C : u64 = 8;
+pub const LK_VK_Z : u64 = 6;
+pub const LK_VK_L : u64 = 37;
+
+/// What the Cat may say, by evidence.
+pub const LK_SAY_PROPOSAL : u32 = 0;
+pub const LK_SAY_CHECKED : u32 = 1;
+pub const LK_SAY_RUNNING : u32 = 2;
+pub const LK_SAY_REFUSED : u32 = 3;
+/// Room that holds the longest line of the Cat.
+pub const LK_LINE_MAX : usize = 64;
+
+// -- state ---------------------------------------------------------------------------------------------------
+
+/// A state from a time of day and a colour; both are brought into range (any time but NIGHT is DAY).
+pub fn lk_pack(time : u32, color : u32) -> u64 {
+    var t : u64 = 0;
+    if (time == LK_NIGHT) { t = 1; }
+    const c : u64 = (color % LK_COLOR_COUNT) as u64;
+    return c * 256 + t;
+}
+
+/// The initial state: day, colour 0.
+pub fn lk_initial() -> u64 {
+    return lk_pack(LK_DAY, 0);
+}
+
+/// The time of day of a state.
+pub fn lk_time(s : u64) -> u32 {
+    if (s % 256 == 1) { return LK_NIGHT; }
+    return LK_DAY;
+}
+
+/// The colour index of a state.
+pub fn lk_color(s : u64) -> u32 {
+    return ((s / 256) % (LK_COLOR_COUNT as u64)) as u32;
+}
+
+/// The state after one action. Only NIGHT, DAY, TOGGLE, NEXT_COLOR and RESET change anything; NONE,
+/// UNDO, REDO (the history's business, not the state's) and any unknown number return s unchanged.
+pub fn lk_apply(s : u64, act : u32) -> u64 {
+    const t : u32 = lk_time(s);
+    const c : u32 = lk_color(s);
+    if (act == LK_ACT_NIGHT) { return lk_pack(LK_NIGHT, c); }
+    if (act == LK_ACT_DAY) { return lk_pack(LK_DAY, c); }
+    if (act == LK_ACT_TOGGLE) {
+        if (t == LK_NIGHT) { return lk_pack(LK_DAY, c); }
+        return lk_pack(LK_NIGHT, c);
+    }
+    if (act == LK_ACT_NEXT_COLOR) { return lk_pack(t, c + 1); }
+    if (act == LK_ACT_RESET) { return lk_initial(); }
+    return s;
+}
+
+// -- history -------------------------------------------------------------------------------------------------
+
+/// Start a history: one entry, the initial state, at position 0.
+pub fn lk_reset(h : []u64, c : []u32) -> void {
+    h[0] = lk_initial();
+    c[LK_POS] = 0;
+    c[LK_TOP] = 1;
+}
+
+/// The current state.
+pub fn lk_now(h : []const u64, c : []const u32) -> u64 {
+    return h[c[LK_POS]];
+}
+
+/// Apply an action to the current state. A change drops the redo tail and appends (the oldest entry goes
+/// when the history is full) and returns true; a request that changes nothing returns false and leaves
+/// the history untouched.
+pub fn lk_do(h : []u64, c : []u32, act : u32) -> bool {
+    const pos : u32 = c[LK_POS];
+    const cur : u64 = h[pos];
+    const next : u64 = lk_apply(cur, act);
+    if (next == cur) { return false; }
+    const cap : u32 = LK_HIST_CAP as u32;
+    var at : u32 = pos + 1;
+    if (at >= cap) {
+        var i : u32 = 1;
+        while (i < cap) {
+            h[i - 1] = h[i];
+            i += 1;
+        }
+        at = cap - 1;
+    }
+    h[at] = next;
+    c[LK_POS] = at;
+    c[LK_TOP] = at + 1;
+    return true;
+}
+
+/// One step back; false at the oldest entry.
+pub fn lk_undo(h : []u64, c : []u32) -> bool {
+    if (c[LK_POS] == 0) { return false; }
+    c[LK_POS] = c[LK_POS] - 1;
+    return true;
+}
+
+/// One step forward; false at the newest entry.
+pub fn lk_redo(h : []u64, c : []u32) -> bool {
+    if (c[LK_POS] + 1 >= c[LK_TOP]) { return false; }
+    c[LK_POS] = c[LK_POS] + 1;
+    return true;
+}
+
+/// The adapter's single entry point: UNDO and REDO move through the history, every other action is a change.
+pub fn lk_step(h : []u64, c : []u32, act : u32) -> bool {
+    if (act == LK_ACT_UNDO) { return lk_undo(h, c); }
+    if (act == LK_ACT_REDO) { return lk_redo(h, c); }
+    return lk_do(h, c, act);
+}
+
+// -- what the window shows -----------------------------------------------------------------------------------
+
+/// True only at night.
+pub fn lk_window_lit(s : u64) -> bool {
+    return lk_time(s) == LK_NIGHT;
+}
+
+/// The lit colour of colour index c (an index out of range wraps).
+fn lk_lit_rgb(c : u32) -> u32 {
+    const k : u32 = c % LK_COLOR_COUNT;
+    if (k == 0) { return LK_LIT_YELLOW; }
+    if (k == 1) { return LK_LIT_AMBER; }
+    if (k == 2) { return LK_LIT_ROSE; }
+    return LK_LIT_MOON;
+}
+
+/// The colour of one part in one state; 0 for an unknown part. The window is the palette colour when
+/// lit and the dark colour by day.
+pub fn lk_part_rgb(s : u64, part : u32) -> u32 {
+    const night : bool = lk_window_lit(s);
+    if (part == LK_PART_SKY) {
+        if (night) { return LK_SKY_NIGHT; }
+        return LK_SKY_DAY;
+    }
+    if (part == LK_PART_GROUND) {
+        if (night) { return LK_GROUND_NIGHT; }
+        return LK_GROUND_DAY;
+    }
+    if (part == LK_PART_HOUSE) { return LK_HOUSE_RGB; }
+    if (part == LK_PART_ROOF) { return LK_ROOF_RGB; }
+    if (part == LK_PART_WINDOW) {
+        if (night) { return lk_lit_rgb(lk_color(s)); }
+        return LK_WINDOW_DARK;
+    }
+    if (part == LK_PART_CAT) { return LK_CAT_RGB; }
+    return 0;
+}
+
+fn lk_set(out : []u32, x : u32, y : u32, wd : u32, ht : u32) -> bool {
+    out[0] = x;
+    out[1] = y;
+    out[2] = wd;
+    out[3] = ht;
+    return true;
+}
+
+/// The rectangle of one part in a scene of w x h, as x, y, width, height into out[0..4]; the origin is the
+/// top-left corner, all integers. False for an unknown part, a scene under LK_MIN_SCENE in either direction,
+/// or an out buffer under 4 values (nothing is written then).
+/// Layout: sky = the top LK_SKY_PERCENT of the height, ground = the rest. The house (a quarter of the width
+/// and of the height) is centred on the ground line, both ways. The roof is a band of a tenth of the height on
+/// top of it, a little wider than the house. The window sits inside the house body. The Cat stands on the
+/// ground to the right of the house, its feet on the house's base line.
+pub fn lk_part_rect(part : u32, w : u32, h : u32, out : []u32) -> bool {
+    if (part >= LK_PART_COUNT) { return false; }
+    if (w < LK_MIN_SCENE or h < LK_MIN_SCENE) { return false; }
+    if (out.len < 4) { return false; }
+    const ground : u32 = h * LK_SKY_PERCENT / 100;
+    const hw : u32 = w / 4;
+    const hh : u32 = h / 4;
+    const hx : u32 = (w - hw) / 2;
+    const hy : u32 = ground - hh / 2;
+    if (part == LK_PART_SKY) { return lk_set(out, 0, 0, w, ground); }
+    if (part == LK_PART_GROUND) { return lk_set(out, 0, ground, w, h - ground); }
+    if (part == LK_PART_HOUSE) { return lk_set(out, hx, hy, hw, hh); }
+    if (part == LK_PART_ROOF) {
+        const over : u32 = w / 32;
+        const rh : u32 = h / 10;
+        return lk_set(out, hx - over, hy - rh, hw + 2 * over, rh);
+    }
+    if (part == LK_PART_WINDOW) {
+        const ww : u32 = hw / 3;
+        const wh : u32 = hh / 2;
+        return lk_set(out, hx + (hw - ww) / 2, hy + hh / 4, ww, wh);
+    }
+    const cw : u32 = w / 10;
+    const ch : u32 = h / 12;
+    return lk_set(out, hx + hw + w / 16, hy + hh - ch, cw, ch);
+}
+
+// -- keys ----------------------------------------------------------------------------------------------------
+
+/// The action of a key press. N without Cmd toggles day and night, C without Cmd takes the next colour,
+/// Cmd+Z undoes, Cmd+Shift+Z redoes; anything else (Cmd+N, a plain Z, Cmd+Shift+L) is NONE.
+pub fn lk_key_action(key : u64, cmd : bool, shift : bool) -> u32 {
+    if (cmd) {
+        if (key == LK_VK_Z) {
+            if (shift) { return LK_ACT_REDO; }
+            return LK_ACT_UNDO;
+        }
+        return LK_ACT_NONE;
+    }
+    if (key == LK_VK_N) { return LK_ACT_TOGGLE; }
+    if (key == LK_VK_C) { return LK_ACT_NEXT_COLOR; }
+    return LK_ACT_NONE;
+}
+
+/// True only for Cmd+Shift+L, the key that opens and closes the scene.
+pub fn lk_is_open_key(key : u64, cmd : bool, shift : bool) -> bool {
+    return cmd and shift and key == LK_VK_L;
+}
+
+// -- the Cat -------------------------------------------------------------------------------------------------
+
+/// What the Cat may say. A tool that failed (rc not 0) outranks everything; then a running scene; then
+/// CHECKED, which needs a tool result that was seen with rc 0; otherwise it only proposes.
+pub fn lk_cat_kind(tool_seen : bool, tool_rc : i32, frames : u32) -> u32 {
+    if (tool_seen and tool_rc != 0) { return LK_SAY_REFUSED; }
+    if (frames > 0) { return LK_SAY_RUNNING; }
+    if (tool_seen) { return LK_SAY_CHECKED; }
+    return LK_SAY_PROPOSAL;
+}
+
+/// Append the bytes of s at `at`, stopping at the end of out; returns the position after them.
+fn lk_put(out : []u8, at : usize, s : []const u8) -> usize {
+    var i : usize = 0;
+    while (i < s.len and at + i < out.len) {
+        out[at + i] = s[i];
+        i += 1;
+    }
+    return at + i;
+}
+
+/// The ASCII line of one kind into out; returns its length (cut at the end of out), 0 for an unknown kind.
+pub fn lk_cat_line(kind : u32, out : []u8) -> usize {
+    if (kind == LK_SAY_PROPOSAL) { return lk_put(out, 0, "I propose: N for night, C for a new colour, Cmd+Z to undo."); }
+    if (kind == LK_SAY_CHECKED) { return lk_put(out, 0, "Check passed."); }
+    if (kind == LK_SAY_RUNNING) { return lk_put(out, 0, "Scene running."); }
+    if (kind == LK_SAY_REFUSED) { return lk_put(out, 0, "Refused. Nothing is shown as a success."); }
+    return 0;
+}
+
+// -- tests ---------------------------------------------------------------------------------------------------
+
+/// True when b[0..n] is exactly the text want.
+fn lk_same(b : []const u8, n : usize, want : []const u8) -> bool {
+    if (n != want.len) { return false; }
+    var i : usize = 0;
+    while (i < n) {
+        if (b[i] != want[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+/// True when the rectangle r lies inside a scene of w x h and is not empty.
+fn lk_inside(r : []const u32, w : u32, h : u32) -> bool {
+    return r[2] > 0 and r[3] > 0 and r[0] + r[2] <= w and r[1] + r[3] <= h;
+}
+
+test the_scene_starts_by_day_with_colour_0_and_a_dark_window {
+    const s : u64 = lk_initial();
+    assert lk_time(s) == LK_DAY;
+    assert lk_color(s) == 0;
+    assert lk_window_lit(s) == false;
+    assert lk_part_rgb(s, LK_PART_WINDOW) == LK_WINDOW_DARK;
+    assert lk_pack(LK_DAY, 0) == s;
+    assert lk_pack(LK_NIGHT, 3) != s;
+}
+
+test pack_keeps_both_fields_in_range_and_reads_them_back {
+    assert lk_time(lk_pack(LK_NIGHT, 2)) == LK_NIGHT;
+    assert lk_color(lk_pack(LK_NIGHT, 2)) == 2;
+    assert lk_time(lk_pack(LK_DAY, 3)) == LK_DAY;
+    assert lk_color(lk_pack(LK_DAY, 3)) == 3;
+    assert lk_color(lk_pack(LK_DAY, 4)) == 0;
+    assert lk_color(lk_pack(LK_DAY, 7)) == 3;
+    assert lk_time(lk_pack(9, 0)) == LK_DAY;
+}
+
+test night_lights_the_window_and_day_darkens_it {
+    const day : u64 = lk_initial();
+    const night : u64 = lk_apply(day, LK_ACT_NIGHT);
+    assert lk_time(night) == LK_NIGHT;
+    assert lk_window_lit(night);
+    assert lk_color(night) == 0;
+    assert lk_part_rgb(night, LK_PART_WINDOW) == LK_LIT_YELLOW;
+    const back : u64 = lk_apply(night, LK_ACT_DAY);
+    assert back == day;
+    assert lk_window_lit(back) == false;
+    assert lk_part_rgb(back, LK_PART_WINDOW) == LK_WINDOW_DARK;
+}
+
+test toggle_twice_returns_the_start {
+    var s : u64 = lk_pack(LK_DAY, 2);
+    const start : u64 = s;
+    s = lk_apply(s, LK_ACT_TOGGLE);
+    assert s != start;
+    assert lk_time(s) == LK_NIGHT;
+    assert lk_color(s) == 2;
+    s = lk_apply(s, LK_ACT_TOGGLE);
+    assert s == start;
+}
+
+test next_colour_walks_all_four_and_wraps {
+    var s : u64 = lk_initial();
+    var i : u32 = 0;
+    while (i < LK_COLOR_COUNT) {
+        assert lk_color(s) == i;
+        assert lk_time(s) == LK_DAY;
+        s = lk_apply(s, LK_ACT_NEXT_COLOR);
+        i += 1;
+    }
+    assert lk_color(s) == 0;
+    assert s == lk_initial();
+    const n : u64 = lk_apply(lk_pack(LK_NIGHT, 3), LK_ACT_NEXT_COLOR);
+    assert lk_time(n) == LK_NIGHT;
+    assert lk_color(n) == 0;
+}
+
+test reset_returns_the_initial_state_from_anywhere {
+    assert lk_apply(lk_pack(LK_NIGHT, 3), LK_ACT_RESET) == lk_initial();
+    assert lk_apply(lk_pack(LK_DAY, 1), LK_ACT_RESET) == lk_initial();
+}
+
+test an_unknown_or_history_action_leaves_the_state_alone {
+    const s : u64 = lk_pack(LK_NIGHT, 2);
+    assert lk_apply(s, 99) == s;
+    assert lk_apply(s, 8) == s;
+    assert lk_apply(s, LK_ACT_NONE) == s;
+    assert lk_apply(s, LK_ACT_UNDO) == s;
+    assert lk_apply(s, LK_ACT_REDO) == s;
+    assert lk_apply(lk_initial(), 99) == lk_initial();
+}
+
+test a_change_that_changes_nothing_is_not_recorded {
+    var h : [32]u64 = undefined;
+    var c : [2]u32 = undefined;
+    lk_reset(h[0..32], c[0..2]);
+    assert c[LK_POS] == 0;
+    assert c[LK_TOP] == 1;
+    assert lk_now(h[0..32], c[0..2]) == lk_initial();
+    assert lk_do(h[0..32], c[0..2], LK_ACT_NIGHT);
+    assert c[LK_POS] == 1;
+    assert c[LK_TOP] == 2;
+    assert lk_do(h[0..32], c[0..2], LK_ACT_NIGHT) == false;
+    assert c[LK_POS] == 1;
+    assert c[LK_TOP] == 2;
+    assert lk_do(h[0..32], c[0..2], LK_ACT_NONE) == false;
+    assert lk_do(h[0..32], c[0..2], 99) == false;
+    assert lk_do(h[0..32], c[0..2], LK_ACT_RESET) == true;
+    assert lk_do(h[0..32], c[0..2], LK_ACT_RESET) == false;
+    assert c[LK_POS] == 2;
+    assert c[LK_TOP] == 3;
+}
+
+test undo_restores_the_exact_earlier_state_and_redo_brings_it_back {
+    var h : [32]u64 = undefined;
+    var c : [2]u32 = undefined;
+    lk_reset(h[0..32], c[0..2]);
+    const s0 : u64 = lk_now(h[0..32], c[0..2]);
+    assert lk_do(h[0..32], c[0..2], LK_ACT_NEXT_COLOR);
+    const s1 : u64 = lk_now(h[0..32], c[0..2]);
+    assert s1 != s0;
+    assert lk_do(h[0..32], c[0..2], LK_ACT_NIGHT);
+    const s2 : u64 = lk_now(h[0..32], c[0..2]);
+    assert s2 != s1;
+    assert lk_undo(h[0..32], c[0..2]);
+    assert lk_now(h[0..32], c[0..2]) == s1;
+    assert lk_undo(h[0..32], c[0..2]);
+    assert lk_now(h[0..32], c[0..2]) == s0;
+    assert lk_redo(h[0..32], c[0..2]);
+    assert lk_now(h[0..32], c[0..2]) == s1;
+    assert lk_redo(h[0..32], c[0..2]);
+    assert lk_now(h[0..32], c[0..2]) == s2;
+}
+
+test a_new_change_after_an_undo_drops_the_redo_tail {
+    var h : [32]u64 = undefined;
+    var c : [2]u32 = undefined;
+    lk_reset(h[0..32], c[0..2]);
+    assert lk_do(h[0..32], c[0..2], LK_ACT_NIGHT);
+    assert lk_do(h[0..32], c[0..2], LK_ACT_NEXT_COLOR);
+    assert lk_do(h[0..32], c[0..2], LK_ACT_NEXT_COLOR);
+    assert c[LK_TOP] == 4;
+    assert lk_undo(h[0..32], c[0..2]);
+    assert lk_undo(h[0..32], c[0..2]);
+    assert c[LK_POS] == 1;
+    assert c[LK_TOP] == 4;
+    assert lk_do(h[0..32], c[0..2], LK_ACT_TOGGLE);
+    assert c[LK_POS] == 2;
+    assert c[LK_TOP] == 3;
+    assert lk_redo(h[0..32], c[0..2]) == false;
+    assert lk_window_lit(lk_now(h[0..32], c[0..2])) == false;
+}
+
+test undo_at_the_oldest_and_redo_at_the_newest_are_refused {
+    var h : [32]u64 = undefined;
+    var c : [2]u32 = undefined;
+    lk_reset(h[0..32], c[0..2]);
+    assert lk_undo(h[0..32], c[0..2]) == false;
+    assert lk_redo(h[0..32], c[0..2]) == false;
+    assert c[LK_POS] == 0;
+    assert lk_do(h[0..32], c[0..2], LK_ACT_NIGHT);
+    assert lk_redo(h[0..32], c[0..2]) == false;
+    assert lk_undo(h[0..32], c[0..2]);
+    assert lk_undo(h[0..32], c[0..2]) == false;
+    assert c[LK_POS] == 0;
+    assert c[LK_TOP] == 2;
+}
+
+test a_full_history_forgets_the_oldest_entry_and_keeps_the_newest {
+    var h : [32]u64 = undefined;
+    var c : [2]u32 = undefined;
+    lk_reset(h[0..32], c[0..2]);
+    assert LK_HIST_CAP == 32;
+    var i : u32 = 0;
+    while (i < 37) {
+        assert lk_do(h[0..32], c[0..2], LK_ACT_NEXT_COLOR);
+        i += 1;
+    }
+    assert c[LK_POS] == 31;
+    assert c[LK_TOP] == 32;
+    assert lk_color(lk_now(h[0..32], c[0..2])) == 1;
+    var undone : u32 = 0;
+    var go : bool = true;
+    while (go and undone < 100) {
+        if (lk_undo(h[0..32], c[0..2])) { undone += 1; } else { go = false; }
+    }
+    assert undone == 31;
+    assert lk_undo(h[0..32], c[0..2]) == false;
+    assert lk_color(lk_now(h[0..32], c[0..2])) == 2;
+    var redone : u32 = 0;
+    go = true;
+    while (go and redone < 100) {
+        if (lk_redo(h[0..32], c[0..2])) { redone += 1; } else { go = false; }
+    }
+    assert redone == 31;
+    assert lk_color(lk_now(h[0..32], c[0..2])) == 1;
+}
+
+test step_routes_undo_and_redo_and_treats_everything_else_as_a_change {
+    var h : [32]u64 = undefined;
+    var c : [2]u32 = undefined;
+    lk_reset(h[0..32], c[0..2]);
+    assert lk_step(h[0..32], c[0..2], LK_ACT_NIGHT);
+    assert lk_window_lit(lk_now(h[0..32], c[0..2]));
+    assert lk_step(h[0..32], c[0..2], LK_ACT_UNDO);
+    assert lk_window_lit(lk_now(h[0..32], c[0..2])) == false;
+    assert lk_step(h[0..32], c[0..2], LK_ACT_UNDO) == false;
+    assert lk_step(h[0..32], c[0..2], LK_ACT_REDO);
+    assert lk_window_lit(lk_now(h[0..32], c[0..2]));
+    assert lk_step(h[0..32], c[0..2], LK_ACT_REDO) == false;
+    assert lk_step(h[0..32], c[0..2], 99) == false;
+    assert lk_step(h[0..32], c[0..2], LK_ACT_NONE) == false;
+    assert lk_step(h[0..32], c[0..2], LK_ACT_TOGGLE);
+    assert lk_window_lit(lk_now(h[0..32], c[0..2])) == false;
+    assert c[LK_POS] == 2;
+}
+
+test the_window_colour_follows_the_chosen_colour_at_night_and_is_dark_by_day {
+    const n0 : u64 = lk_pack(LK_NIGHT, 0);
+    const n1 : u64 = lk_pack(LK_NIGHT, 1);
+    const n2 : u64 = lk_pack(LK_NIGHT, 2);
+    const n3 : u64 = lk_pack(LK_NIGHT, 3);
+    assert lk_part_rgb(n0, LK_PART_WINDOW) == 0xFFD27A;
+    assert lk_part_rgb(n1, LK_PART_WINDOW) == 0xFFA040;
+    assert lk_part_rgb(n2, LK_PART_WINDOW) == 0xFF7A9A;
+    assert lk_part_rgb(n3, LK_PART_WINDOW) == 0x9AD0FF;
+    assert lk_part_rgb(n0, LK_PART_WINDOW) != lk_part_rgb(n1, LK_PART_WINDOW);
+    assert lk_part_rgb(n1, LK_PART_WINDOW) != lk_part_rgb(n2, LK_PART_WINDOW);
+    assert lk_part_rgb(n2, LK_PART_WINDOW) != lk_part_rgb(n3, LK_PART_WINDOW);
+    const d0 : u64 = lk_pack(LK_DAY, 0);
+    const d1 : u64 = lk_pack(LK_DAY, 1);
+    assert lk_part_rgb(d0, LK_PART_WINDOW) == 0x2A2F3A;
+    assert lk_part_rgb(d1, LK_PART_WINDOW) == lk_part_rgb(d0, LK_PART_WINDOW);
+    assert lk_part_rgb(n0, LK_PART_WINDOW) != lk_part_rgb(d0, LK_PART_WINDOW);
+}
+
+test the_other_parts_have_their_palette_colours {
+    const d : u64 = lk_initial();
+    const n : u64 = lk_pack(LK_NIGHT, 1);
+    assert lk_part_rgb(d, LK_PART_SKY) == 0x8FC8F0;
+    assert lk_part_rgb(n, LK_PART_SKY) == 0x101A33;
+    assert lk_part_rgb(d, LK_PART_GROUND) == 0x5E9E4A;
+    assert lk_part_rgb(n, LK_PART_GROUND) == 0x1E3320;
+    assert lk_part_rgb(d, LK_PART_HOUSE) == 0xC8A27A;
+    assert lk_part_rgb(n, LK_PART_HOUSE) == 0xC8A27A;
+    assert lk_part_rgb(d, LK_PART_ROOF) == 0x8A3B2E;
+    assert lk_part_rgb(d, LK_PART_CAT) == 0x3A3A3A;
+    assert lk_part_rgb(n, LK_PART_CAT) == 0x3A3A3A;
+    assert lk_part_rgb(d, 9) == 0;
+    assert lk_part_rgb(n, LK_PART_COUNT) == 0;
+}
+
+test every_part_lies_inside_the_scene_and_the_window_inside_the_house {
+    var r : [4]u32 = undefined;
+    var g : [4]u32 = undefined;
+    var p : u32 = 0;
+    while (p < LK_PART_COUNT) {
+        assert lk_part_rect(p, 800, 600, r[0..4]);
+        assert lk_inside(r[0..4], 800, 600);
+        assert lk_part_rect(p, 320, 240, r[0..4]);
+        assert lk_inside(r[0..4], 320, 240);
+        assert lk_part_rect(p, 64, 64, r[0..4]);
+        assert lk_inside(r[0..4], 64, 64);
+        p += 1;
+    }
+    assert lk_part_rect(LK_PART_WINDOW, 800, 600, r[0..4]);
+    assert lk_part_rect(LK_PART_HOUSE, 800, 600, g[0..4]);
+    assert r[0] >= g[0];
+    assert r[1] >= g[1];
+    assert r[0] + r[2] <= g[0] + g[2];
+    assert r[1] + r[3] <= g[1] + g[3];
+    assert lk_part_rect(LK_PART_WINDOW, 320, 240, r[0..4]);
+    assert lk_part_rect(LK_PART_HOUSE, 320, 240, g[0..4]);
+    assert r[0] >= g[0];
+    assert r[1] >= g[1];
+    assert r[0] + r[2] <= g[0] + g[2];
+    assert r[1] + r[3] <= g[1] + g[3];
+}
+
+test the_layout_puts_sky_on_top_the_house_on_the_ground_line_and_the_cat_beside_it {
+    var s : [4]u32 = undefined;
+    var g : [4]u32 = undefined;
+    var hs : [4]u32 = undefined;
+    var rf : [4]u32 = undefined;
+    var ct : [4]u32 = undefined;
+    assert lk_part_rect(LK_PART_SKY, 800, 600, s[0..4]);
+    assert s[0] == 0;
+    assert s[1] == 0;
+    assert s[2] == 800;
+    assert s[3] == 420;
+    assert lk_part_rect(LK_PART_GROUND, 800, 600, g[0..4]);
+    assert g[1] == 420;
+    assert g[3] == 180;
+    assert g[1] + g[3] == 600;
+    assert lk_part_rect(LK_PART_HOUSE, 800, 600, hs[0..4]);
+    assert hs[0] * 2 + hs[2] == 800;
+    assert hs[1] < 420;
+    assert hs[1] + hs[3] > 420;
+    assert lk_part_rect(LK_PART_ROOF, 800, 600, rf[0..4]);
+    assert rf[1] + rf[3] == hs[1];
+    assert rf[0] <= hs[0];
+    assert rf[0] + rf[2] >= hs[0] + hs[2];
+    assert lk_part_rect(LK_PART_CAT, 800, 600, ct[0..4]);
+    assert ct[0] >= hs[0] + hs[2];
+    assert ct[1] >= g[1];
+    assert ct[1] + ct[3] == hs[1] + hs[3];
+}
+
+test a_scene_too_small_an_unknown_part_or_a_short_buffer_is_refused {
+    var r : [4]u32 = undefined;
+    var tiny : [3]u32 = undefined;
+    assert lk_part_rect(LK_PART_HOUSE, 32, 32, r[0..4]) == false;
+    assert lk_part_rect(LK_PART_HOUSE, 63, 600, r[0..4]) == false;
+    assert lk_part_rect(LK_PART_HOUSE, 800, 63, r[0..4]) == false;
+    assert lk_part_rect(9, 800, 600, r[0..4]) == false;
+    assert lk_part_rect(LK_PART_COUNT, 800, 600, r[0..4]) == false;
+    assert lk_part_rect(LK_PART_HOUSE, 800, 600, tiny[0..3]) == false;
+    assert lk_part_rect(LK_PART_HOUSE, 64, 64, r[0..4]);
+}
+
+test the_cat_never_says_checked_without_a_tool_result {
+    assert lk_cat_kind(false, 0, 0) == LK_SAY_PROPOSAL;
+    assert lk_cat_kind(false, 0, 0) != LK_SAY_CHECKED;
+    assert lk_cat_kind(false, 0, 3) == LK_SAY_RUNNING;
+    assert lk_cat_kind(false, 1, 0) == LK_SAY_PROPOSAL;
+    assert lk_cat_kind(true, 0, 0) == LK_SAY_CHECKED;
+    assert lk_cat_kind(true, 0, 4) == LK_SAY_RUNNING;
+    assert lk_cat_kind(true, 1, 0) == LK_SAY_REFUSED;
+    assert lk_cat_kind(true, 1, 5) == LK_SAY_REFUSED;
+    assert lk_cat_kind(true, 2, 5) != LK_SAY_RUNNING;
+}
+
+test the_cat_lines_are_ascii_text_and_checked_is_said_only_for_checked {
+    var b : [64]u8 = undefined;
+    var k : u32 = 0;
+    while (k < 4) {
+        const n : usize = lk_cat_line(k, b[0..64]);
+        assert n > 0;
+        assert n <= LK_LINE_MAX;
+        assert lk_same(b[0..64], n, "Check passed.") == (k == LK_SAY_CHECKED);
+        k += 1;
+    }
+    var n1 : usize = lk_cat_line(LK_SAY_PROPOSAL, b[0..64]);
+    assert lk_same(b[0..64], n1, "I propose: N for night, C for a new colour, Cmd+Z to undo.");
+    n1 = lk_cat_line(LK_SAY_CHECKED, b[0..64]);
+    assert lk_same(b[0..64], n1, "Check passed.");
+    n1 = lk_cat_line(LK_SAY_RUNNING, b[0..64]);
+    assert lk_same(b[0..64], n1, "Scene running.");
+    n1 = lk_cat_line(LK_SAY_REFUSED, b[0..64]);
+    assert lk_same(b[0..64], n1, "Refused. Nothing is shown as a success.");
+}
+
+test an_unknown_cat_kind_writes_nothing_and_a_short_buffer_is_never_overrun {
+    var b : [64]u8 = undefined;
+    assert lk_cat_line(4, b[0..64]) == 0;
+    assert lk_cat_line(99, b[0..64]) == 0;
+    var small : [8]u8 = undefined;
+    assert lk_cat_line(LK_SAY_PROPOSAL, small[0..8]) == 8;
+    assert small[0] == 73;
+    assert lk_cat_line(LK_SAY_CHECKED, small[0..8]) == 8;
+    assert lk_cat_line(LK_SAY_RUNNING, small[0..8]) == 8;
+}
+
+test keys_map_to_actions_and_the_near_misses_do_nothing {
+    assert lk_key_action(LK_VK_N, false, false) == LK_ACT_TOGGLE;
+    assert lk_key_action(LK_VK_C, false, false) == LK_ACT_NEXT_COLOR;
+    assert lk_key_action(LK_VK_Z, true, false) == LK_ACT_UNDO;
+    assert lk_key_action(LK_VK_Z, true, true) == LK_ACT_REDO;
+    assert lk_key_action(LK_VK_N, true, false) == LK_ACT_NONE;
+    assert lk_key_action(LK_VK_N, true, true) == LK_ACT_NONE;
+    assert lk_key_action(LK_VK_C, true, false) == LK_ACT_NONE;
+    assert lk_key_action(LK_VK_Z, false, false) == LK_ACT_NONE;
+    assert lk_key_action(LK_VK_Z, false, true) == LK_ACT_NONE;
+    assert lk_key_action(LK_VK_L, false, false) == LK_ACT_NONE;
+    assert lk_key_action(LK_VK_L, true, true) == LK_ACT_NONE;
+    assert lk_key_action(99, false, false) == LK_ACT_NONE;
+    assert lk_key_action(99, true, true) == LK_ACT_NONE;
+}
+
+test only_cmd_shift_l_opens_the_scene {
+    assert lk_is_open_key(LK_VK_L, true, true);
+    assert lk_is_open_key(LK_VK_L, true, false) == false;
+    assert lk_is_open_key(LK_VK_L, false, true) == false;
+    assert lk_is_open_key(LK_VK_L, false, false) == false;
+    assert lk_is_open_key(LK_VK_N, true, true) == false;
+    assert lk_is_open_key(LK_VK_Z, true, true) == false;
+}
