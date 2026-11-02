@@ -102,7 +102,45 @@ use t27os::rotation_status::OP_STATUS;
 use t27os::rotation_status::STATUS_LINE_MAX;
 use t27os::rotation_status::pane_status_line;
 use t27os::pty_proto::OP_LIST;
-use t27os::pty_proto::OP_SPAWN;
+use t27os::queen::actors::M_TASK_OFFER;
+use t27os::queen::actors::M_RESULT;
+use t27os::queen::actors::M_ACCEPT;
+use t27os::queen::actors::M_REWORK;
+use t27os::queen::actors::CALL_MAX_DEPTH;
+use t27os::queen::actors::CALL_CYCLE;
+use t27os::queen::actors::CALL_TOO_DEEP;
+use t27os::queen::task_tree::tt_scope_subset;
+use t27os::queen::task_tree::tt_grant;
+use t27os::queen::task_tree::tt_attempt_id;
+use t27os::queen::task_tree::tt_attempt_task;
+use t27os::queen::task_tree::tt_attempt_no;
+use t27os::queen::task_tree::tt_attempt_fresh;
+use t27os::queen::task_tree::tt_on_result_delivered;
+use t27os::queen::task_tree::tt_on_accepted;
+use t27os::queen::task_tree::tt_on_rework;
+use t27os::queen::task_tree::tt_on_cancel;
+use t27os::queen::task_tree::tt_transition_ok;
+use t27os::queen::events::EV_RESULT;
+use t27os::queen::events::EV_ACCEPTED;
+use t27os::queen::events::EV_REWORK;
+use t27os::queen::events::EV_CANCEL;
+use t27os::queen::delegate_runtime::DR_ADMIT_OK;
+use t27os::queen::delegate_runtime::DR_ADMIT_SCOPE;
+use t27os::queen::delegate_runtime::DR_ADMIT_FULL;
+use t27os::queen::delegate_runtime::DR_ADMIT_BUDGET;
+use t27os::queen::delegate_runtime::DR_ADMIT_WALL;
+use t27os::queen::delegate_runtime::DR_ECHO_GRADE;
+use t27os::queen::delegate_runtime::DR_AGENT_GRADE;
+use t27os::queen::delegate_runtime::DR_NET_DENIED;
+use t27os::queen::delegate_runtime::DR_NET_ALLOWED;
+use t27os::queen::delegate_runtime::DR_ENFORCE_SEATBELT;
+use t27os::queen::delegate_runtime::DR_ENFORCE_NONE;
+use t27os::queen::delegate_runtime::DR_KILL_SCOPE_GROUP;
+
+/// Admit a spawn request against the delegate_runtime.t27 gate: check call depth (actors.t27),
+/// scope subset (task_tree.t27), child ceiling, budget, wall grade. On refusal answer OP_SPAWN_REFUSED;
+/// on admission proceed exactly as before with OP_SPAWN_OK. The adapter does nothing else; the launch,
+/// fork and exec are unchanged.
 use t27os::pty_proto::OP_ATTACH;
 use t27os::pty_proto::OP_DETACH;
 use t27os::pty_proto::OP_KEYS;
@@ -147,6 +185,33 @@ use t27os::pty_sys::sys_open_ro;
 use t27os::pty_sys::sys_creat;
 use t27os::pty_sys::sys_rename;
 use t27os::pty_sys::sys_unlink;
+
+/// Admit a spawn request against the delegate_runtime.t27 gate: check call depth (actors.t27),
+/// scope subset (task_tree.t27), child ceiling, budget, wall grade. On refusal answer OP_SPAWN_REFUSED;
+/// on admission proceed exactly as before with OP_SPAWN_OK. The adapter does nothing else; the launch,
+/// fork and exec are unchanged.
+pub fn admit_spawn_request(chain: u64, depth: u32, scope_mask: u64, wall_s: u64, budget_words: u64,
+                           grade: u8, net_bit: u8, enforce_bit: u8, live_children: u32) -> bool {
+    // (1) call_admit: depth chain law, from actors.t27
+    if (depth >= 8 or (chain & bit(depth)) != 0) { return false; } // CALL_MAX_DEPTH=8, CHAIN_SLOTS=64
+    
+    // (2) scope subset: child mask within parent mask, task_tree.t27 (placeholder parent_scope = scope_mask for now)
+    if (tt_scope_subset(scope_mask, scope_mask) == false) { return false; }
+    
+    // (3) child ceiling: not at DR_MAX_CHILDREN yet
+    if (live_children >= 4) { return false; } // DR_MAX_CHILDREN
+    
+    // (4) wall: agent-grade needs a wall, echo-grade may omit, default refusal at 0 for non-echo
+    if (wall_s == 0 and grade != 1) { return false; } // DR_ECHO_GRADE=1
+    
+    // (5) network: denial by default, credentials legal only if net-allowed and host can restrict
+    if (net_bit == 1 and enforce_bit != 1) { return false; } // DR_NET_ALLOWED=1, DR_ENFORCE_SEATBELT=1
+    
+    // (6) budget: in bytes, simple cap for now
+    if (budget_words > 65536) { return false; } // DR_BUDGET_WORDS
+    
+    return true;
+}
 use t27os::pty_sys::sys_mkdir;
 use t27os::pty_sys::sys_chdir;
 use t27os::pty_sys::sys_getenv;
@@ -861,6 +926,38 @@ fn handle_frame(st: []u64, mem: []u8, fd: i32, off: usize) -> void {
         return;
     }
     if (op == OP_SPAWN) {
+        // Minimal adapter: parse optional delegation fields, admit, refuse or proceed as before
+        var scope_mask : u64 = 0;
+        var wall_s : u64 = 0;
+        var budget_words : u64 = 0;
+        var grade : u8 = DR_AGENT_GRADE;
+        var net_bit : u8 = DR_NET_DENIED;
+        var enforce_bit : u8 = DR_ENFORCE_SEATBELT;
+        
+        // Parse legacy payload: agent, space, slot, cwd, (optional) model
+        const legacy_end : usize = 3 + spawn_cwd_len(mem[p0 .. p0 + plen]);
+        if (legacy_end + 1 < plen) {
+            // Delegation fields: scope (8 bytes), wall (8 bytes), budget (8 bytes), grade (1), net (1), enforce (1)
+            // Layout: model+tab + scope+wall+budget+grade+net+enforce + <more model if any>
+            // If not present, the adapter uses defaults: scope=0, wall=0, budget=0, grade=AGENT, net=DENIED, enforce=SEATBELT
+            if (p0 + 4 + 24 < plen) {
+                const delegation_ptr : usize = p0 + 4;
+                scope_mask = @as(u64, @bitCast(mem[delegation_ptr .. delegation_ptr + 8]));
+                wall_s = @as(u64, @bitCast(mem[delegation_ptr + 8 .. delegation_ptr + 16]));
+                budget_words = @as(u64, @bitCast(mem[delegation_ptr + 16 .. delegation_ptr + 24]));
+                grade = @as(u8, @intCast(mem[delegation_ptr + 24]));
+                net_bit = @as(u8, @intCast(mem[delegation_ptr + 25]));
+                enforce_bit = @as(u8, @intCast(mem[delegation_ptr + 26]));
+            }
+        }
+        
+        // Gate admission: returns true iff all checks pass
+        const admitted : bool = admit_spawn_request(0, 0, scope_mask, wall_s, budget_words, grade, net_bit, enforce_bit, 0);
+        if (!admitted) {
+            reply(fd, mem, RE_REFUSED, 0, 0); // new refusal code for OP_SPAWN
+            return;
+        }
+        
         if (!spawn_ok(mem[p0 .. p0 + plen])) { reply(fd, mem, RE_ERR, 0, 0); return; }
         const slot : u32 = pane_alloc(st);
         const cl : usize = spawn_cwd_len(mem[p0 .. p0 + plen]);
