@@ -19470,7 +19470,7 @@ impl CCodegen {
         Some(format!(
             "{} {}[static {}]",
             Self::param_type_to_c(elem),
-            pname,
+            Self::c_ident(pname),
             rendered
         ))
     }
@@ -21179,7 +21179,14 @@ long double: fabsl, default: llabs)(x)",
             ret_type
         };
 
-        self.write(&format!("{} {}(", ret_type, node.name));
+        self.write(&format!("{} {}(", ret_type, Self::c_ident(&node.name)));
+        self.c_write_param_list(node);
+        self.write_line(");");
+    }
+
+    /// One writer for the prototype's and the definition's parameter list, so
+    /// a keyword-mangled name cannot disagree between header and body.
+    fn c_write_param_list(&mut self, node: &Node) {
         for (i, (pname, ptype)) in node.params.iter().enumerate() {
             if i > 0 {
                 self.write(", ");
@@ -21188,13 +21195,23 @@ long double: fabsl, default: llabs)(x)",
                 self.write(&decl);
             } else {
                 let c_type = self.param_type_to_c_r(ptype);
-                self.write(&format!("{} {}", c_type, pname));
+                self.write(&format!("{} {}", c_type, Self::c_ident(pname)));
             }
         }
         if node.params.is_empty() {
             self.write("void");
         }
-        self.write_line(");");
+    }
+
+    /// C reserved words a spec's identifier may hit; `t27_` keeps decl and use.
+    const C_KEYWORDS: [&str; 6] = ["short", "switch", "case", "default", "register", "unsigned"];
+
+    fn c_ident(name: &str) -> String {
+        if Self::C_KEYWORDS.contains(&name) {
+            format!("t27_{}", name)
+        } else {
+            name.to_string()
+        }
     }
 
     fn gen_c_fn(&mut self, node: &Node) {
@@ -21229,21 +21246,8 @@ long double: fabsl, default: llabs)(x)",
             }
         }
 
-        self.write(&format!("{} {}(", ret_type, node.name));
-        for (i, (pname, ptype)) in node.params.iter().enumerate() {
-            if i > 0 {
-                self.write(", ");
-            }
-            if let Some(decl) = self.c_static_array_param(ptype, pname) {
-                self.write(&decl);
-            } else {
-                let c_type = self.param_type_to_c_r(ptype);
-                self.write(&format!("{} {}", c_type, pname));
-            }
-        }
-        if node.params.is_empty() {
-            self.write("void");
-        }
+        self.write(&format!("{} {}(", ret_type, Self::c_ident(&node.name)));
+        self.c_write_param_list(node);
         self.write_line(") {");
 
         self.indent();
@@ -21673,7 +21677,7 @@ long double: fabsl, default: llabs)(x)",
                         self.write_indent();
                         self.write_line(&format!(
                             "__auto_type {} = {}.f{}; (void){};",
-                            ename, tmp, fi, ename
+                            Self::c_ident(ename), tmp, fi, Self::c_ident(ename)
                         ));
                     }
                     return;
@@ -21682,7 +21686,7 @@ long double: fabsl, default: llabs)(x)",
                 // Rust-style array local: [T; N] name -> by-value struct local.
                 if let Some((sname, _, _)) = self.c_array_info_r(raw_type) {
                     self.array_typed_names.insert(node.name.clone());
-                    self.write(&format!("{} {}", sname, node.name));
+                    self.write(&format!("{} {}", sname, Self::c_ident(&node.name)));
                     if !node.children.is_empty() {
                         self.write(" = ");
                         self.gen_c_array_value(&node.children[0]);
@@ -21742,31 +21746,21 @@ long double: fabsl, default: llabs)(x)",
                             // #7318: `[1_0]u8` must not reach C as `x[1_0]`.
                             let size = Self::c_literal(size);
                             self.write(&format!(
-                                "{} {}[{}]{}",
-                                c_elem, node.name, size, inner_dims
+                                "{} {}[{}]{}", c_elem, Self::c_ident(&node.name), size, inner_dims
                             ));
                         }
                     } else {
-                        self.write(&format!("int {}", node.name));
+                        self.write(&format!("int {}", Self::c_ident(&node.name)));
                     }
                 } else if raw_type.is_empty()
                     && node.children.first().is_some_and(|c| {
-                        // An EMPTY slice literal that names its element type.
-                        // `var d = []u8{}` reaches C as `__auto_type d = { 0 }`
-                        // -- the type thrown away AND the length changed from
-                        // zero to one. 478 of these in the specs, the largest
-                        // shape left in the `__auto_type` class.
+                        // An EMPTY slice literal that names its element type:
+                        // `var d = []u8{}` reached C as `__auto_type d = { 0 }`
+                        // (478 specs); `[]Port{}` became `Port*` undeclared.
                         c.kind == NodeKind::ExprArrayLiteral
                             && c.children.is_empty()
                             && c.extra_size.trim().is_empty()
                             && !c.extra_type.trim().is_empty()
-                            // ...AND the element type is one C will know. The
-                            // first version trusted the spec: `[]u1{}` became
-                            // `u1* a = NULL` and `[]Port{}` became `Port*`
-                            // where no `Port` is declared anywhere -- two files
-                            // got WORSE, trading one diagnostic for two. A
-                            // lowering that names a type must check the header
-                            // carries it.
                             && {
                                 let e = c.extra_type.trim();
                                 Self::type_to_c(e) != e || self.c_declared_type_names.contains(e)
@@ -21779,7 +21773,7 @@ long double: fabsl, default: llabs)(x)",
                     // would answer a question about emptiness with a one.
                     let lit = node.children.first().unwrap();
                     let c_ty = Self::param_type_to_c(&format!("[]{}", lit.extra_type.trim()));
-                    self.write(&format!("{} {} = NULL", c_ty, node.name));
+                    self.write(&format!("{} {} = NULL", c_ty, Self::c_ident(&node.name)));
                     // The initialiser is written HERE and the shared tail is
                     // skipped: the literal it would emit is the `{ 0 }` this
                     // branch exists to replace.
@@ -21827,18 +21821,17 @@ long double: fabsl, default: llabs)(x)",
                     // its own element type and its own length; use them.
                     let lit = node.children.first().unwrap();
                     let elem = self.c_list_elem(lit);
-                    // W583, third instance. The `is_primitive` gate lists only
-                    // the integer scalars, so `f32`, `f64`, `str` and `gf16`
-                    // took the pass-through arm; `type_to_c` passes a genuinely
-                    // custom type through unchanged, which is what a struct
-                    // name needs anyway.
+                    // W583, third instance (canonical note on
+                    // `param_type_to_c`): the `is_primitive` gate left `f32`,
+                    // `f64`, `str` and `gf16` unmapped; custom types pass
+                    // through, which is what a struct name needs.
                     let c_elem = Self::type_to_c(&elem).to_string();
                     let n = if lit.children.is_empty() {
                         Self::c_literal_list_len(lit).unwrap_or(0)
                     } else {
                         lit.children.len()
                     };
-                    self.write(&format!("{} {}[{}]", c_elem, node.name, n));
+                    self.write(&format!("{} {}[{}]", c_elem, Self::c_ident(&node.name), n));
                 } else {
                     let inferred_arr = if raw_type.is_empty() {
                         node.children
@@ -21896,7 +21889,7 @@ long double: fabsl, default: llabs)(x)",
                         // 15 specs carried that as their ONLY remaining error
                         // family. `(T){0}` is valid for every complete object
                         // type, scalars included, so one spelling serves both.
-                        self.write(&format!("{} {} = ({}){{0}};", t, node.name, t));
+                        self.write(&format!("{} {} = ({}){{0}};", t, Self::c_ident(&node.name), t));
                         self.write_line("");
                         return;
                     } else if !node.children.is_empty() {
@@ -21915,7 +21908,7 @@ long double: fabsl, default: llabs)(x)",
                         // No initialiser: `__auto_type` has nothing to follow.
                         "int".to_string()
                     };
-                    self.write(&format!("{} {}", c_type, node.name));
+                    self.write(&format!("{} {}", c_type, Self::c_ident(&node.name)));
                 }
                 if !node.children.is_empty() {
                     self.write(" = ");
@@ -22445,7 +22438,7 @@ long double: fabsl, default: llabs)(x)",
                     // Array type used as value (shouldn't happen, but fallback)
                     self.write(&format!("/* {} */", name));
                 } else {
-                    self.write(name);
+                    self.write(&Self::c_ident(name));
                 }
             }
             NodeKind::ExprEnumValue => {
@@ -22644,7 +22637,7 @@ long double: fabsl, default: llabs)(x)",
                     }
                     self.write(")");
                 } else {
-                    self.write(fname);
+                    self.write(&Self::c_ident(fname));
                     self.write("(");
                     // An array literal in an argument needs the compound-
                     // literal cast; bare braces are not a C expression. The
