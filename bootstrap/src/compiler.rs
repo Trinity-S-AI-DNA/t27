@@ -19677,6 +19677,15 @@ long double: fabsl, default: llabs)(x)",
             );
         }
 
+        // @mod and @bitCast define C machinery once: t27_mod is the FLOOR
+        // modulo (C's % truncates); t27_bitcast is union punning via _Generic.
+        if Self::module_calls(ast, &["@mod", "@bitCast"]) {
+            self.write_line("#define t27_mod(a, b) ((((a) % (b)) + (b)) % (b))");
+            self.write_line("static inline uint64_t t27_bitcast_f64_u64(double f) { union { double f; uint64_t u; } c; c.f = f; return c.u; }");
+            self.write_line("static inline double t27_bitcast_u64_f64(uint64_t u) { union { double f; uint64_t u; } c; c.u = u; return c.f; }");
+            self.write_line("#define t27_bitcast(x) _Generic((x), double: t27_bitcast_f64_u64, uint64_t: t27_bitcast_u64_f64, default: t27_bitcast_UNSUPPORTED_PAIR)(x)");
+        }
+
         // `<assert.h>` and the two macros below: for a test block, and for any
         // `assert`/`assert_eq` the module emits outside one (#6051). A function
         // that asserts in a module with no test used to call an undeclared
@@ -20536,7 +20545,7 @@ long double: fabsl, default: llabs)(x)",
     const LIBM: [&'static str; 3] = ["sqrt", "floor", "round"];
 
     fn module_uses_abs(ast: &Node) -> bool {
-        Self::module_calls(ast, &["abs"])
+        Self::module_calls(ast, &["abs", "@abs"])
     }
 
     fn module_uses_libm(ast: &Node) -> bool {
@@ -21307,8 +21316,7 @@ long double: fabsl, default: llabs)(x)",
             let tuple = stmt.kind == NodeKind::StmtAssign
                 && stmt.children.len() >= 2
                 && stmt.children[0].kind == NodeKind::ExprTuple
-                && stmt.children[0]
-                    .children
+                && stmt.children[0].children
                     .iter()
                     .all(|e| e.kind == NodeKind::ExprIdentifier && !e.name.is_empty());
             if fresh {
@@ -21387,8 +21395,7 @@ long double: fabsl, default: llabs)(x)",
         // function, the way `gen_c_test` already does. The `_Static_assert` path
         // below is untouched: it still serves the single-predicate spelling,
         // which is what it was written for.
-        let has_statements = node
-            .children
+        let has_statements = node.children
             .iter()
             .any(|c| c.kind != NodeKind::StmtExpr);
         if has_statements {
@@ -21562,8 +21569,7 @@ long double: fabsl, default: llabs)(x)",
                 // Tuple-destructuring `let (s, d) = call()`: bind the call result
                 // through a temp of the callee's hoisted tuple struct, then copy
                 // each field (f0, f1, ...) into a typed local.
-                let names: Vec<String> = node
-                    .extra_field
+                let names: Vec<String> = node.extra_field
                     .split(',')
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
@@ -21689,29 +21695,11 @@ long double: fabsl, default: llabs)(x)",
                     if let Some(bracket_end) = raw_type.find(']') {
                         let size = &raw_type[1..bracket_end];
                         let elem = &raw_type[bracket_end + 1..];
-                        // W583, again and in the other position. That note is
-                        // 200 lines below, on `param_type_to_c`: the gate used
-                        // to be `is_primitive`, "which lists only the integer
-                        // scalars -- so `f32`, `f64`, `str`, `string` and
-                        // `gf16` took the pass-through arm and reached C
-                        // unmapped even after `type_to_c` learned them." The
-                        // repair did not travel here, so a LOCAL array kept the
-                        // pass-through and C received
-                        //
-                        //     GF16 x[4];   error: use of undeclared identifier 'GF16'
-                        //
-                        // while the same element is `uint16_t` in both a
-                        // parameter (`uint16_t a[static 4]`) and a struct field
-                        // (`uint16_t f[4];`). `type_to_c` passes a genuinely
-                        // custom type through unchanged, so the gate only ever
-                        // suppressed correct mappings -- the same sentence that
-                        // retired it downstairs.
-                        // `[]const u8` carries the qualifier INSIDE the
-                        // element, so the element text is the literal
-                        // "const u8" and C received `const u8* x` --
-                        // "unknown type name 'u8'". `param_type_to_c` strips
-                        // it for a slice parameter; the same strip is needed
-                        // here.
+                        // W583 here too (full note on `param_type_to_c`): a
+                        // LOCAL array's element took the pass-through arm and C
+                        // received `GF16 x[4]`; `[]const u8` carries the
+                        // qualifier INSIDE the element, so the same strip is
+                        // needed here.
                         let mut elem = elem.trim();
                         // #7441: a nested `[16][16]u8` kept its inner `[16]`
                         // in the element, and `type_to_c` passed the text
@@ -21798,10 +21786,7 @@ long double: fabsl, default: llabs)(x)",
                     self.write_line(";");
                     return;
                 } else if raw_type.is_empty()
-                    && node
-                        .children
-                        .first()
-                        .is_some_and(|c| {
+                    && node.children.first().is_some_and(|c| {
                             c.kind == NodeKind::ExprArrayLiteral
                                 // Not `!children.is_empty()`: the parser keeps
                                 // a bare list's elements in `extra_size` and
@@ -21870,9 +21855,7 @@ long double: fabsl, default: llabs)(x)",
                         n
                     } else if !raw_type.is_empty() {
                         self.param_type_to_c_r(raw_type)
-                    } else if let Some(w) = node
-                        .children
-                        .first()
+                    } else if let Some(w) = node.children.first()
                         .and_then(Codegen::zig_int_literal_default_type)
                     {
                         // Untyped integer-literal locals must not default to
@@ -22504,7 +22487,7 @@ long double: fabsl, default: llabs)(x)",
                 // silent semantic choice. Guarded by the declared functions, so
                 // a spec that defines its own `cast_i8` keeps it.
                 // `abs(x)` becomes the type-generic macro; see the preamble.
-                if node.name == "abs"
+                if matches!(node.name.as_str(), "abs" | "@abs")
                     && node.children.len() == 1
                     && !self.fn_param_types.contains_key(&node.name)
                 {
@@ -22513,9 +22496,16 @@ long double: fabsl, default: llabs)(x)",
                     self.write(")");
                     return;
                 }
+                // @floatFromInt/@intFromFloat: the same CAST with the target
+                // named at the use site; the C assignment re-narrows.
+                let at_cast = match node.name.as_str() {
+                    "@floatFromInt" => Some("f64"),
+                    "@intFromFloat" => Some("i64"),
+                    _ => None,
+                };
                 if node.children.len() == 1 && !self.fn_param_types.contains_key(&node.name) {
-                    if let Some(target) = node.name.strip_prefix("cast_") {
-                        if int_type_names::is_integer_type_suffix(target.as_bytes()) {
+                    if let Some(target) = node.name.strip_prefix("cast_").or(at_cast) {
+                        if int_type_names::is_integer_type_suffix(target.as_bytes()) || target == "f64" {
                             self.write(&format!("(({})(", Self::type_to_c(target)));
                             self.gen_c_expr(&node.children[0]);
                             self.write("))");
@@ -22632,6 +22622,16 @@ long double: fabsl, default: llabs)(x)",
                         self.gen_c_expr(&node.children[0]);
                         self.write(")");
                     }
+                } else if fname == "@bitCast" && node.children.len() == 1 {
+                    self.write("t27_bitcast(");
+                    self.gen_c_expr(&node.children[0]);
+                    self.write(")");
+                } else if node.children.len() == 2 && matches!(fname.as_str(), "@mod" | "@divTrunc") {
+                    self.write(if fname == "@mod" { "t27_mod(" } else { "(" });
+                    self.gen_c_expr(&node.children[0]);
+                    self.write(if fname == "@mod" { ", " } else { " / " });
+                    self.gen_c_expr(&node.children[1]);
+                    self.write(")");
                 } else if fname.starts_with("gf16_") {
                     // GF16 builtins — emit as function call
                     self.write(fname);
