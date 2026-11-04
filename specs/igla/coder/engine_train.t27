@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: Apache-2.0
+// specs/igla/coder/engine_train.t27
+// GPU-B layer 7: the REDUCED target model CLOSED on a real pack -- one chain
+//   loader -> forward -> CE -> backward -> AdamW -> evaluation
+// over committed slices of the REAL data_v04pack tokens (u16 little-endian,
+// byte-identity vocab, pair-level train/val split; see
+// igla-coder-gpu/data_v04pack/manifest.json: train 10,006,351 tokens, val
+// 1,018,134 tokens).
+//
+// Slice provenance: TRAIN_PACK = train/tasks.bin tokens [0..24),
+// VAL_PACK = val/tasks.bin tokens [5000..5024). Both read byte-for-byte from
+// the pack and committed as decimal literals (ASCII, L3). The train slice
+// opens with [47,47,32,83] = "// S", the SAME real bytes the engine_forward.t27
+// CE fixture already pins (two-runner agreement).
+//
+// Honest wiring note: engine_backward internally recomputes forward + CE
+// (it returns the weight gradient), so the explicit forward + ce_loss calls
+// before it in train_step_on_pack are the OBSERVABLE chain (loss value) and
+// the backward's internal recompute is the same verified math, not a second
+// source of truth. No component is re-implemented: loader (engine_batch),
+// forward (engine_forward), CE (engine_objective), backward (engine_backward),
+// AdamW (pilot_train_step) are all reached through use.
+//
+// phi^2 + 1/phi^2 = 3 | TRINITY
+
+module igla-coder-engine-train;
+
+use igla::coder::engine_batch::load_window;
+use igla::coder::engine_forward::engine_forward;
+use igla::coder::engine_forward::init_engine_w;
+use igla::coder::engine_forward::FW_OK;
+use igla::coder::engine_forward::FW_BAD_ARG;
+use igla::coder::engine_objective::ce_loss;
+use igla::coder::engine_objective::CE_OK;
+use igla::coder::engine_backward::engine_backward;
+use igla::coder::pilot_train_step::adamw_step;
+use igla::coder::pilot_train_step::LR;
+
+pub const VOCAB : usize = 256;
+pub const ENGINE_N_W : usize = 86256;
+pub const WINDOW : usize = 16;
+pub const PACK_LEN : usize = 24;
+
+// Real pack slices (see header for provenance).
+pub const TRAIN_PACK : [PACK_LEN]u16 = [ 47, 47, 32, 83, 80, 68, 88, 45, 76, 105, 99, 101, 110, 115, 101, 45, 73, 100, 101, 110, 116, 105, 102, 105 ];
+pub const VAL_PACK : [PACK_LEN]u16 = [ 97, 108, 32, 115, 112, 101, 99, 58, 32, 97, 32, 112, 97, 116, 104, 32, 105, 110, 32, 116, 104, 105, 115, 32 ];
+
+fn abs_f(v: f64) -> f64 { if (v < 0.0) { return -v; } return v; }
+
+/// One training step over a real-pack window: loader -> forward -> CE ->
+/// backward -> AdamW. out_loss[0] receives loss_mean_nats (PRE-update).
+/// w/m/v are updated in place (m/v are the AdamW moments). Returns FW_OK.
+pub fn train_step_on_pack(w: []f64, m: []f64, v: []f64, step: u32,
+                          pack: []const u16, n_pack: usize, off: usize,
+                          out_loss: []f64) -> i64 {
+    // 1. loader
+    var x: [WINDOW]u16 = undefined;
+    var tg: [WINDOW]u16 = undefined;
+    var mk: [WINDOW]u8 = undefined;
+    var vf: [WINDOW]u8 = undefined;
+    const filled = load_window(pack, n_pack, off, WINDOW, &x, &tg, &mk, &vf);
+    if (filled != WINDOW) { return FW_BAD_ARG; }
+    // 2. forward
+    var logits: [WINDOW * VOCAB]f64 = undefined;
+    const fst = engine_forward(w, ENGINE_N_W, &x, WINDOW, WINDOW, &logits, WINDOW * VOCAB);
+    if (fst != FW_OK) { return fst; }
+    // 3. CE (the observable loss)
+    var s: [1]f64 = undefined;
+    var nv: [1]usize = undefined;
+    var mean: [1]f64 = undefined;
+    const cst = ce_loss(&logits, &tg, &mk, WINDOW, &s, &nv, &mean);
+    if (cst != CE_OK) { return cst; }
+    // 4. backward (weight gradient; recomputes forward+CE internally)
+    var dw: [ENGINE_N_W]f64 = undefined;
+    const bst = engine_backward(w, ENGINE_N_W, &x, WINDOW, &tg, &mk, WINDOW,
+                                &dw, ENGINE_N_W, &s, &nv, &mean);
+    if (bst != FW_OK) { return bst; }
+    // 5. AdamW
+    adamw_step(w, &dw, m, v, step, LR, ENGINE_N_W);
+    out_loss[0] = mean[0];
+    return FW_OK;
+}
+
+/// Eval: loader -> forward -> CE on a held-out window (no update).
+pub fn eval_on_pack(w: []const f64, pack: []const u16, n_pack: usize, off: usize,
+                    out_loss: []f64) -> i64 {
+    var x: [WINDOW]u16 = undefined;
+    var tg: [WINDOW]u16 = undefined;
+    var mk: [WINDOW]u8 = undefined;
+    var vf: [WINDOW]u8 = undefined;
+    const filled = load_window(pack, n_pack, off, WINDOW, &x, &tg, &mk, &vf);
+    if (filled != WINDOW) { return FW_BAD_ARG; }
+    var logits: [WINDOW * VOCAB]f64 = undefined;
+    const fst = engine_forward(w, ENGINE_N_W, &x, WINDOW, WINDOW, &logits, WINDOW * VOCAB);
+    if (fst != FW_OK) { return fst; }
+    var s: [1]f64 = undefined;
+    var nv: [1]usize = undefined;
+    var mean: [1]f64 = undefined;
+    const cst = ce_loss(&logits, &tg, &mk, WINDOW, &s, &nv, &mean);
+    if (cst != CE_OK) { return cst; }
+    out_loss[0] = mean[0];
+    return FW_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test pack_slices_are_real_bytes {
+    // train opens with "// S" (the same 4 bytes engine_forward pins);
+    // val at off 5000 opens with "al spec: a path in this ".
+    assert TRAIN_PACK[0] == 47;
+    assert TRAIN_PACK[1] == 47;
+    assert TRAIN_PACK[2] == 32;
+    assert TRAIN_PACK[3] == 83;
+    assert VAL_PACK[0] == 97;
+    assert VAL_PACK[1] == 108;
+    assert PACK_LEN == 24;
+}
+
+test real_pack_chain_one_step {
+    var w: [ENGINE_N_W]f64 = undefined;
+    var m: [ENGINE_N_W]f64 = undefined;
+    var v: [ENGINE_N_W]f64 = undefined;
+    var w0: [ENGINE_N_W]f64 = undefined;
+    const _ = init_engine_w(&w, ENGINE_N_W);
+    var i: usize = 0;
+    while (i < ENGINE_N_W) { w0[i] = w[i]; m[i] = 0.0; v[i] = 0.0; i = i + 1; }
+    var loss: [1]f64 = undefined;
+    const st = train_step_on_pack(&w, &m, &v, 1, &TRAIN_PACK, PACK_LEN, 0, &loss);
+    assert st == FW_OK;
+    assert loss[0] == loss[0];       // finite (not NaN)
+    assert loss[0] > 0.0;            // CE is positive
+    // the AdamW step moved at least one weight (backward produced a real
+    // gradient -> lr>0 changed the weights)
+    var changed: usize = 0;
+    i = 0;
+    while (i < ENGINE_N_W) {
+        if (w[i] != w0[i]) { changed = changed + 1; }
+        i = i + 1;
+    }
+    assert changed > 0;
+    // AdamW moments are now nonzero somewhere too
+    var m_nz: usize = 0;
+    i = 0;
+    while (i < ENGINE_N_W) {
+        if (m[i] != 0.0) { m_nz = m_nz + 1; }
+        i = i + 1;
+    }
+    assert m_nz > 0;
+}
+
+test real_pack_eval_finite {
+    var w: [ENGINE_N_W]f64 = undefined;
+    const _ = init_engine_w(&w, ENGINE_N_W);
+    var loss: [1]f64 = undefined;
+    const st = eval_on_pack(&w, &VAL_PACK, PACK_LEN, 0, &loss);
+    assert st == FW_OK;
+    assert loss[0] == loss[0];
+    assert loss[0] > 0.0;
+    // eval does not touch the weights (const w): loss is a pure function here
+    var loss2: [1]f64 = undefined;
+    const st2 = eval_on_pack(&w, &VAL_PACK, PACK_LEN, 0, &loss2);
+    assert st2 == FW_OK;
+    assert loss2[0] == loss[0];
+}
+
+test loader_window_bounds_refused {
+    var w: [ENGINE_N_W]f64 = undefined;
+    var m: [ENGINE_N_W]f64 = undefined;
+    var v: [ENGINE_N_W]f64 = undefined;
+    const _ = init_engine_w(&w, ENGINE_N_W);
+    var i: usize = 0;
+    while (i < ENGINE_N_W) { m[i] = 0.0; v[i] = 0.0; i = i + 1; }
+    var loss: [1]f64 = undefined;
+    // off near the end of the pack: fewer than WINDOW+1 tokens remain
+    assert train_step_on_pack(&w, &m, &v, 1, &TRAIN_PACK, PACK_LEN, 16, &loss) == FW_BAD_ARG;
+}
+
+// phi^2 + 1/phi^2 = 3 | TRINITY
