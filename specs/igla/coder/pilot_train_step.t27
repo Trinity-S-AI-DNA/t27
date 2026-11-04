@@ -489,16 +489,16 @@ fn true_x_spike_bwd(x: []const f64, c: []const i32, lvl: []const f64,
 // moment buffers m/v caller-owned).
 // ---------------------------------------------------------------------------
 
-/// One AdamW step, step number t (1-based); w, dw, m and v are the SAME
-/// length (the loop is driven by w.len):
-///   dec = w*(1 - LR*WD)                    decay, decoupled: never enters m/v
+/// One AdamW step, step number t (1-based), learning rate lr (the SCHEDULE
+/// value; wired in 2026-11-05 so the loop's lr_at drives the update):
+///   dec = w*(1 - lr*WD)                    decay, decoupled: never enters m/v
 ///   m = BETA1*m + (1-BETA1)*g;  v = BETA2*v + (1-BETA2)*g*g
 ///   m_hat = m/(1-BETA1^t);      v_hat = v/(1-BETA2^t)
-///   w = dec - LR * m_hat / (sqrt(v_hat) + EPS_ADAM)
-pub fn adamw_step(w: []f64, dw: []const f64, m: []f64, v: []f64, t: u32, n: usize) -> void {
+///   w = dec - lr * m_hat / (sqrt(v_hat) + EPS_ADAM)
+pub fn adamw_step(w: []f64, dw: []const f64, m: []f64, v: []f64, t: u32, lr: f64, n: usize) -> void {
     const c1 = 1.0 - powi_f64(BETA1, t);
     const c2 = 1.0 - powi_f64(BETA2, t);
-    const keep = 1.0 - LR * WD;
+    const keep = 1.0 - lr * WD;
     var i: usize = 0;
     while (i < n) {
         const dec = w[i] * keep;
@@ -506,7 +506,7 @@ pub fn adamw_step(w: []f64, dw: []const f64, m: []f64, v: []f64, t: u32, n: usiz
         v[i] = BETA2 * v[i] + (1.0 - BETA2) * dw[i] * dw[i];
         const m_hat = m[i] / c1;
         const v_hat = v[i] / c2;
-        w[i] = dec - LR * m_hat / (sqrt(v_hat) + EPS_ADAM);
+        w[i] = dec - lr * m_hat / (sqrt(v_hat) + EPS_ADAM);
         i = i + 1;
     }
 }
@@ -527,28 +527,28 @@ pub fn requant16(w: []const f64, out_wc: []i32, out_lvl: []f64, n: usize) -> f64
 /// ONE training step on the fixture pipeline:
 ///   forward rmsnorm16(x, GAMMA16) -> a, then bitlinear16(a, w) with the
 ///   float weight w (codes frozen per STE); loss = seq sum dy[j]*y[j];
-///   STE backward -> dw; one AdamW update on w (moments m/v, step t);
+///   STE backward -> dw; one AdamW update on w (moments m/v, step t, rate lr);
 ///   requantize the UPDATED w into next_wc (what the next forward will
 ///   quantize to; the forward recomputes this itself, next_wc is exposed
 ///   for inspection). Returns the loss L = seq sum dy[j]*y[j] (pre-update).
 pub fn train_step(x: []const f64, w: []f64, m: []f64, v: []f64,
-                  t: u32, dy: []const f64,
+                  t: u32, lr: f64, dy: []const f64,
                   out_y: []f64, out_codes: []i32, next_wc: []i32,
                   n: usize) -> f64 {
     var a: [N_S]f64 = undefined;
-    _ = rmsnorm16_fwd(x, &GAMMA16, &a, n);
+    const _ = rmsnorm16_fwd(x, &GAMMA16, &a, n);
     var xq: [N_S]f64 = undefined;
     var lvl: [N_W]f64 = undefined;
-    _ = bitlinear16(&a, w, out_y, &xq, out_codes, &lvl, n);
+    const _ = bitlinear16(&a, w, out_y, &xq, out_codes, &lvl, n);
     var l: f64 = 0.0;
     var j: usize = 0;
     while (j < n) { l = l + dy[j] * out_y[j]; j = j + 1; }
     var dxn: [N_S]f64 = undefined;
     var dw: [N_W]f64 = undefined;
     ste_bwd(&xq, &lvl, dy, &dxn, &dw, n);
-    adamw_step(w, &dw, m, v, t, N_W);
+    adamw_step(w, &dw, m, v, t, lr, N_W);
     var lvl_scratch: [N_W]f64 = undefined;
-    _ = requant16(w, next_wc, &lvl_scratch, N_W);
+    const _ = requant16(w, next_wc, &lvl_scratch, N_W);
     return l;
 }
 
@@ -566,7 +566,7 @@ fn run3_fixture(w: []f64, m: []f64, v: []f64, losses: []f64) -> void {
     var nxt: [N_W]i32 = undefined;
     var t: u32 = 1;
     while (t <= 3) {
-        losses[t - 1] = train_step(&X_IN16, w, m, v, t, &DY16, &y, &codes, &nxt, N_S);
+        losses[t - 1] = train_step(&X_IN16, w, m, v, t, LR, &DY16, &y, &codes, &nxt, N_S);
         t = t + 1;
     }
 }
@@ -728,7 +728,7 @@ test stageA_fwd_matches_golden {
 
 test stageB_fwd_matches_golden {
     var a: [N_S]f64 = undefined;
-    _ = rmsnorm16_fwd(&X_IN16, &GAMMA16, &a, N_S);
+    const _ = rmsnorm16_fwd(&X_IN16, &GAMMA16, &a, N_S);
     var y: [N_S]f64 = undefined;
     var xq: [N_S]f64 = undefined;
     var codes: [N_S]i32 = undefined;
@@ -747,12 +747,12 @@ test stageB_fwd_matches_golden {
 test ste_surrogate_matches_python_golden {
     // rebuild the exact forward state (t27b isolates test state)
     var a: [N_S]f64 = undefined;
-    _ = rmsnorm16_fwd(&X_IN16, &GAMMA16, &a, N_S);
+    const _ = rmsnorm16_fwd(&X_IN16, &GAMMA16, &a, N_S);
     var y: [N_S]f64 = undefined;
     var xq: [N_S]f64 = undefined;
     var codes: [N_S]i32 = undefined;
     var lvl: [N_W]f64 = undefined;
-    _ = bitlinear16(&a, &W16, &y, &xq, &codes, &lvl, N_S);
+    const _ = bitlinear16(&a, &W16, &y, &xq, &codes, &lvl, N_S);
     var dxn: [N_S]f64 = undefined;
     var dw: [N_W]f64 = undefined;
     ste_bwd(&xq, &lvl, &DY16, &dxn, &dw, N_S);
@@ -767,7 +767,7 @@ test ste_surrogate_matches_python_golden {
 
 test true_x_spike_matches_central_fd {
     var a: [N_S]f64 = undefined;
-    _ = rmsnorm16_fwd(&X_IN16, &GAMMA16, &a, N_S);
+    const _ = rmsnorm16_fwd(&X_IN16, &GAMMA16, &a, N_S);
     // rebuild the EXACT forward state: activation codes frozen per STE and
     // the ternary weight levels (NOT the weight signs - the spike law's
     // c[i] are the int8 activation codes)
@@ -775,7 +775,7 @@ test true_x_spike_matches_central_fd {
     var xq: [N_S]f64 = undefined;
     var codes: [N_S]i32 = undefined;
     var lvl: [N_W]f64 = undefined;
-    _ = bitlinear16(&a, &W16, &y, &xq, &codes, &lvl, N_S);
+    const _ = bitlinear16(&a, &W16, &y, &xq, &codes, &lvl, N_S);
     const m = amax_index(&a, N_S);
     var dx: [N_S]f64 = undefined;
     const l0 = true_x_spike_bwd(&a, &codes, &lvl, &DY16, m, &dx, N_S);
@@ -802,15 +802,15 @@ test true_x_spike_matches_central_fd {
 
 test true_x_spike_non_amax_is_zero {
     var a: [N_S]f64 = undefined;
-    _ = rmsnorm16_fwd(&X_IN16, &GAMMA16, &a, N_S);
+    const _ = rmsnorm16_fwd(&X_IN16, &GAMMA16, &a, N_S);
     var y: [N_S]f64 = undefined;
     var xq: [N_S]f64 = undefined;
     var codes: [N_S]i32 = undefined;
     var lvl: [N_W]f64 = undefined;
-    _ = bitlinear16(&a, &W16, &y, &xq, &codes, &lvl, N_S);
+    const _ = bitlinear16(&a, &W16, &y, &xq, &codes, &lvl, N_S);
     const m = amax_index(&a, N_S);
     var dx: [N_S]f64 = undefined;
-    _ = true_x_spike_bwd(&a, &codes, &lvl, &DY16, m, &dx, N_S);
+    const _ = true_x_spike_bwd(&a, &codes, &lvl, &DY16, m, &dx, N_S);
     // every non-amax index: exactly 0 analytically AND under FD (the max
     // does not move for a small h)
     const k = (m + 3) % N_S;
@@ -834,7 +834,7 @@ test adamw_first_step_is_lr_scaled_sign {
     const dw: [1]f64 = [2.0];
     var m: [1]f64 = [0.0];
     var v: [1]f64 = [0.0];
-    adamw_step(&w, &dw, &m, &v, 1, 1);
+    adamw_step(&w, &dw, &m, &v, 1, LR, 1);
     // decoupling: m and v hold exactly the plain Adam moment values
     assert m[0] == (1.0 - BETA1) * 2.0;
     assert v[0] == (1.0 - BETA2) * 4.0;
@@ -850,7 +850,7 @@ test train_step_state_after_one_step_matches_golden {
     var y: [N_S]f64 = undefined;
     var codes: [N_S]i32 = undefined;
     var nxt: [N_W]i32 = undefined;
-    const l = train_step(&X_IN16, &w, &m, &v, 1, &DY16, &y, &codes, &nxt, N_S);
+    const l = train_step(&X_IN16, &w, &m, &v, 1, LR, &DY16, &y, &codes, &nxt, N_S);
     assert approx_eq(l, GOLDEN_LOSS1, SEQ_TOL);
     var i: usize = 0;
     while (i < N_S) {

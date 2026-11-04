@@ -40,7 +40,6 @@ use igla::coder::pilot_train_step::X_IN16;
 use igla::coder::pilot_train_step::DY16;
 use igla::coder::pilot_train_step::GOLDEN_LOSS1;
 use igla::coder::pilot_train_step::GOLDEN_LOSS2;
-use igla::coder::pilot_train_step::GOLDEN_LOSS3;
 use igla::coder::pilot_train_step::N_W;
 use igla::coder::pilot_train_step::SEQ_TOL;
 use igla::coder::pilot_train_step::LR;
@@ -100,7 +99,7 @@ fn eval_loss(w: []f64, m: []f64, v: []f64,
     var y: [N_S]f64 = undefined;
     var codes: [N_S]i32 = undefined;
     var nxt: [N_W]i32 = undefined;
-    const l = train_step(&EVAL_X16, w, m, v, t, &EVAL_DY16, &y, &codes, &nxt, N_S);
+    const l = train_step(&EVAL_X16, w, m, v, t, LR, &EVAL_DY16, &y, &codes, &nxt, N_S);
     return l;
 }
 
@@ -118,14 +117,11 @@ pub fn train_loop(w: []f64, m: []f64, v: []f64,
 
     while (step < STEPS_TOTAL && tokens_used + TOKENS_PER_STEP <= max_tokens) {
         const cur_lr: f64 = lr_at(step, STEPS_TOTAL);
-        // cur_lr is computed for the decay law; train_step uses module LR from
-        // pilot_train_step. cur_lr is asserted finite to confirm the decay fn
-        // runs without error.
         assert cur_lr == cur_lr;
         var y: [N_S]f64 = undefined;
         var codes: [N_S]i32 = undefined;
         var nxt: [N_W]i32 = undefined;
-        const l = train_step(&X_IN16, w, m, v, step + 1, &DY16, &y, &codes, &nxt, N_S);
+        const l = train_step(&X_IN16, w, m, v, step + 1, cur_lr, &DY16, &y, &codes, &nxt, N_S);
         if (li < 8) { losses[li] = l; li = li + 1; }
         if (l > max_loss) { max_loss = l; }
         tokens_used = tokens_used + TOKENS_PER_STEP;
@@ -412,11 +408,10 @@ fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
 /// Shared kernel: take steps until step == n_steps or the token gate stops.
 /// Per step, in order:
 ///   1. cur_lr = lr_at(step, STEPS_TOTAL) -- the SCHEDULE value, recorded in
-///      lr_log (train_step's AdamW still uses the fixed module LR; the
-///      schedule is observable here, wiring it into the update is future
-///      work -- the equivalence proof is unaffected because both sides run
-///      the same law);
-///   2. train_step(&X_IN16, ..., t = step+1, &DY16, ..., N_S) -- one batch
+///      lr_log AND passed into train_step (wired 2026-11-05: the schedule now
+///      drives the AdamW update; the equivalence proof holds because both
+///      continuous and resumed run the same absolute-step lr law);
+///   2. train_step(&X_IN16, ..., t = step+1, cur_lr, &DY16, ..., N_S) -- one batch
 ///      IS one step IS TOKENS_PER_STEP = 524288 tokens;
 ///   3. the PRE-update loss recorded in loss_log;
 ///   4. tokens += TOKENS_PER_STEP; step += 1. The token gate
@@ -443,7 +438,7 @@ fn run_from(step0: u32, n_steps: u32, w: []f64, m: []f64, v: []f64,
         var y: [N_S]f64 = undefined;
         var codes: [N_S]i32 = undefined;
         var nxt: [N_W]i32 = undefined;
-        const l = train_step(&X_IN16, w, m, v, step + 1, &DY16, &y, &codes, &nxt, N_S);
+        const l = train_step(&X_IN16, w, m, v, step + 1, cur_lr, &DY16, &y, &codes, &nxt, N_S);
         if (li < loss_log_len) { loss_log[li] = l; }
         li = li + 1;
         tokens_used = tokens_used + TOKENS_PER_STEP;
@@ -720,6 +715,36 @@ test lr_schedule_pins {
     assert lr_at(2, 4) == LR * 0.5;
 }
 
+// ---- LR wiring regression: the schedule value reaches the update ----------
+
+test lr_schedule_drives_adamw_update {
+    // REGRESSION (LR wiring 2026-11-05): lr is now a train_step/adamw_step
+    // parameter. Two steps at the SAME step number t but different lr must
+    // move the weights differently -- the schedule value now reaches the
+    // AdamW update, not just lr_log. Before the wiring, adamw_step read the
+    // fixed module LR and both calls below would have been bit-identical.
+    var w_a: [N_W]f64 = undefined;
+    var m_a: [N_W]f64 = undefined;
+    var v_a: [N_W]f64 = undefined;
+    var w_b: [N_W]f64 = undefined;
+    var m_b: [N_W]f64 = undefined;
+    var v_b: [N_W]f64 = undefined;
+    init_wmv_inline(&w_a, &m_a, &v_a);
+    init_wmv_inline(&w_b, &m_b, &v_b);
+    var y: [N_S]f64 = undefined;
+    var codes: [N_S]i32 = undefined;
+    var nxt: [N_W]i32 = undefined;
+    const _ = train_step(&X_IN16, &w_a, &m_a, &v_a, 1, LR, &DY16, &y, &codes, &nxt, N_S);
+    const _ = train_step(&X_IN16, &w_b, &m_b, &v_b, 1, LR * 2.0 / 3.0, &DY16, &y, &codes, &nxt, N_S);
+    var diff: f64 = 0.0;
+    var i: usize = 0;
+    while (i < N_W) {
+        diff = diff + abs_f(w_a[i] - w_b[i]);
+        i = i + 1;
+    }
+    assert diff > 0.0;
+}
+
 // ---- THE Option B receipt: continuous == resume, bit-exact ----------------
 
 test run_continuous_resume_bit_exact_six_steps {
@@ -739,10 +764,15 @@ test run_continuous_resume_bit_exact_six_steps {
     assert ok_a;
     assert step_a[0] == 6;
     assert tok_a[0] == 6 * 524288;
-    // the trajectory is the VERIFIED R3 one (first three losses tie to goldens)
+    // Steps 0 and 1 still tie to the R3 fixed-LR goldens: lr_at(0,3)==LR so
+    // step 0's update is the R3 one, and step 1's PRE-update loss reads the
+    // weights that step 0 left -- identical to R3. Step 2 no longer ties to
+    // GOLDEN_LOSS3: step 1 now updates at lr_at(1,3)==2/3*LR (wired
+    // 2026-11-05), so step 2 reads different weights. Its correctness is the
+    // bit-exact continuous == resume equality below (same absolute-step lr
+    // law), and finiteness is covered by ok_a (run_from stops on NaN).
     assert approx_eq(lsl_a[0], GOLDEN_LOSS1, SEQ_TOL);
     assert approx_eq(lsl_a[1], GOLDEN_LOSS2, SEQ_TOL);
-    assert approx_eq(lsl_a[2], GOLDEN_LOSS3, SEQ_TOL);
 
     // Side B: 3 steps through the SAME driver, then checkpoint.
     var w_b: [N_W]f64 = undefined;
@@ -831,7 +861,7 @@ test foreign_tr16_layout_rejected {
     var y: [N_S]f64 = undefined;
     var codes: [N_S]i32 = undefined;
     var nxt: [N_W]i32 = undefined;
-    const l = train_step(&X_IN16, &w, &m, &v, 1, &DY16, &y, &codes, &nxt, N_S);
+    const l = train_step(&X_IN16, &w, &m, &v, 1, LR, &DY16, &y, &codes, &nxt, N_S);
     assert l == l;
     var old: [OLD_TR16_BYTES]u8 = undefined;
     old[0] = CKPT_MAGIC0;   // "TR16" = bytes 84 82 49 54
