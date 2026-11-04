@@ -539,6 +539,10 @@ use t27os::queen_receiver::qr_mark_fixture;
 use t27os::queen_receiver::qr_restore;
 use t27os::queen_receiver::qr_seal;
 use t27os::queen_receiver::qr_sealed_ok;
+use t27os::queen_receiver::qr_lookup;
+use t27os::queen_receiver::qr_handoff;
+use t27os::queen_receiver::qr_ack;
+use t27os::pane_slots::WHY_LIVE_SESSION;
 use t27os::ui_snapshot::UI_ID_DASH_SETTLE;
 use t27os::ui_snapshot::UI_ID_DASH_REPLAY;
 use t27os::ui_snapshot::UI_ID_DASH_COMET0;
@@ -790,6 +794,7 @@ use t27os::chat_identity::ai_name;
 use t27os::chat_identity::AM_CROWN;
 use t27os::queen_verdict::QV_VERIFYING;
 use t27os::chat_surface::CS_ST_SENT;
+use t27os::chat_surface::CS_ST_NONE;
 use t27os::chat_surface::CS_ST_ECHO;
 use t27os::chat_surface::cs_init;
 use t27os::chat_surface::cs_count;
@@ -821,6 +826,7 @@ use t27os::queen_chats::qd_after_write;
 use t27os::queen_chats::qd_clears_draft;
 use t27os::queen_chats::qd_next_id;
 use t27os::queen_chats::qd_on_output;
+use t27os::queen_chats::QD_ECHO_SLACK;
 use t27os::queen_chats::qd_retry;
 use t27os::queen_chats::qd_status_text;
 use t27os::queen_chats::qd_row_rect;
@@ -828,6 +834,11 @@ use t27os::queen_chats::qd_send_rect;
 use t27os::queen_chats::on_qd_send;
 use t27os::queen_chats::ctr_line;
 use t27os::queen_chats::ctr_push;
+use t27os::queen_chats::rc_reply_put;
+use t27os::queen_chats::rc_reply_reset;
+use t27os::queen_chats::rc_reply_len;
+use t27os::queen_chats::RC_REPLY;
+use t27os::queen_chats::RC_REPLY_LEN;
 use t27os::shell_dock::SdShell;
 use t27os::shell_dock::sd_new;
 use t27os::shell_dock::sd_sync;
@@ -6234,12 +6245,13 @@ fn draw_rc(c: u64, kit: [48]u64, sw: f64, sh: f64, mx: f64, my: f64, full: bool,
                 draw_bytes(c, kit, "The Queen's panel is not open yet.", 34, r[0], r[1] + 20.0, 10.0, 0.0, false);
             }
         } else {
-            // the newest cards sit at the foot of the transcript once they outgrow it; a short one starts at the top
+            // the newest card sits at the foot, just above the delivery row: a short conversation hugs the
+            // composer with no dead space, a long one scrolls and keeps the newest whole at the foot
             cg_save(c);
             cg_clip_rect(c, r[0], r[1], r[2], r[3]);
             var from : usize = 0;
-            var cy : f64 = r[1];
-            if (cs_height_from(ring, 0, r[2]) > r[3]) {
+            var cy : f64 = r[1] + r[3] - cs_height_from(ring, 0, r[2]);
+            if (cy < r[1]) {
                 from = cs_first_visible(ring, r[2], r[3]);
                 cy = r[1] + r[3] - cs_height_from(ring, from, r[2]);
             }
@@ -14102,6 +14114,10 @@ pub fn main() -> void {
     var rwr : u32 = 0;
     var rstable : u32 = 0;
     var rfed : u64 = 0;
+    // R. frames since the Queen's pane last produced output: after her reply settles (no new output for
+    // RC_SETTLE frames) the captured text becomes one Queen card, so a streaming answer lands once, not per byte.
+    const RC_SETTLE_FRAMES : u32 = 90;
+    var rsettle : u32 = 0;
     var chat_attempt_id : u64 = 0;
     // P0 (owner, 2026-11-03): the delivery of the dock's last message. qds is the stage (queen_chats QD_*), qdid the number
     // the next message gets, qdmsg the number of the one in flight or last accepted, qdlen the bytes written for it and
@@ -15476,84 +15492,100 @@ pub fn main() -> void {
                 }
                 tsince = 0;
             }
-            // P0. one delivery per press of Return or the Send button (owner, 2026-11-03). Nothing typed sends nothing and
-            // changes nothing; a refusal names its cause in the row and keeps the draft (a retry keeps the message number);
-            // an accepted message clears the field, advances the number and starts counting her pane's output.
+            // P0. one delivery per press of Return or the Send button (owner, 2026-11-03, 2026-11-04). One coherent
+            // flow, the receiver as the one source of truth: save as a numbered task, show the message in the history,
+            // hand it to the Queen's own pane (the executor), write the brief, and ack. Nothing typed sends nothing; a
+            // saved-but-undelivered task keeps the draft and Retry re-sends the SAME task, never a duplicate.
             if (qdreq) {
-                // the receiver (queen_receiver.t27): a non-empty submit becomes a numbered task and is saved and
-                // sealed, whether or not a pane takes the bytes; the card names the task and its stage, honestly.
                 const qrx : []u8 = tbv[TBO_QR .. TBO_QR + QR_BYTES];
                 var qrtx : [QR_TEXT_MAX]u8 = undefined;
                 const qrtn : usize = ns_bytes(msg0(gf[1], s_string), qrtx[0..QR_TEXT_MAX]);
-                const qrtid : u32 = qr_accept(qrx, qdid, qrtx[0..qrtn], qrtn);
-                if (qrtid > 0) {
-                    if (qecho) { qr_mark_fixture(qrx, qrtid); }
-                    var qrcb : [168]u8 = undefined;
-                    const qrcn : usize = qr_card_text(qrcb[0..168], qrx, qrtid);
-                    if (qrcn > 0) { cs_push(tbv[TBO_CS .. TBO_CS + CS_BYTES], CK_QUEEN, CS_ST_SENT, qrtid, qrcb[0..qrcn], qrcn); }
-                    qr_seal(qrx);
-                    const qwfd : i32 = sys_creat(qrf[0..qfn], 420);
-                    if (qwfd >= 0) {
-                        sys_write(qwfd, qrx, @as(u64, @intCast(QR_BYTES)));
-                        sys_close(qwfd);
-                    }
-                }
-            }
-            if (qdreq and qecho) {
-                // test aid (T27OS_QUEEN_ECHO=1): the dock answers itself and says so on both cards; no pane is written
-                const en : usize = rc_echo_take(gf[1], s_string, s_set_string, tclip[0..262144]);
-                if (en > 0) {
-                    chat_trace(dhb[0..dhn], ubd[0..ubl], chat_attempt_id, "echo", rcs, rpid, QD_ECHO, now, 0);
-                    const efirst : bool = cs_count(tbv[TBO_CS .. TBO_CS + CS_BYTES]) == 0;
-                    cs_push(tbv[TBO_CS .. TBO_CS + CS_BYTES], CK_USER, CS_ST_ECHO, qdid, tclip[0..en], en);
-                    var em : usize = en;
-                    if (em > 150) { em = 150; }
-                    while (em > 0 and em < en and tclip[em] >= 128 and tclip[em] < 192) { em = em - 1; }
-                    var eb : [168]u8 = undefined;
-                    var ew : usize = put_bytes(eb[0..168], 0, "Echo: ");
-                    ew = put_bytes(eb[0..168], ew, tclip[0..em]);
-                    cs_push(tbv[TBO_CS .. TBO_CS + CS_BYTES], CK_QUEEN, CS_ST_ECHO, qdid, eb[0..ew], ew);
-                    if (efirst) {
-                        // the sample conversation of the identity chain, only in this explicit test mode and labelled on every
-                        // card: the Queen assigns a task, an agent returns a result, the Queen has not accepted it yet
-                        cs_push(tbv[TBO_CS .. TBO_CS + CS_BYTES], CK_QUEEN, CS_ST_FIXTURE, qdid, "Assigned task 42 to the UI agent.", 33);
-                        cs_push_agent(tbv[TBO_CS .. TBO_CS + CS_BYTES], 0, QV_VERIFYING, 42, CS_ST_FIXTURE, "Changes: the chat cards carry the speaker's mark. Checks: 17 of 17 chat_surface tests pass. Limits: seen in one build only.", 123);
-                        cs_push(tbv[TBO_CS .. TBO_CS + CS_BYTES], CK_QUEEN, CS_ST_FIXTURE, qdid, "Result received, not accepted yet. Next: the receiver check.", 60);
-                    }
-                    qdmsg = qdid;
-                    qds = QD_ECHO;
-                    qdid = qd_next_id(qdid, QD_ECHO);
-                }
-            } else if (qdreq) {
-                qdb[0] = 0;
-                qdb[1] = 0;
-                const qlk : u32 = qd_link(tfd >= 0, rlink == PANE_LIVE, ropen != PANE_NONE);
-                chat_trace(dhb[0..dhn], ubd[0..ubl], chat_attempt_id, "target_resolved", rcs, rpid, qlk, now, qd_link_error_code(qlk));
-                const qnew : u32 = rc_send(gf[1], s_string, s_set_string, tfd, rpid, qlk, tst[32 + ST_BRPASTE] != 0, tclip[0..262144], tpaste[0..262144], tout[0..4100], qdb[0..2]);
-                chat_trace(dhb[0..dhn], ubd[0..ubl], chat_attempt_id, "transport_write", rcs, rpid, qnew, now, qd_send_error_code(qnew));
-                if (qnew != QD_EMPTY) {
-                    qdmsg = qdid;
-                    qds = qnew;
-                    qdid = qd_next_id(qdid, qnew);
-                    // the transcript: an accepted message is a card of yours; a refusal is an error card that names its cause
-                    // (a repeat of the same refusal bumps its count) and says the draft is still in the field
-                    const qtn : usize = @as(usize, @intCast(qdb[1]));
-                    if (qnew == QD_ACCEPTED) {
-                        cs_push(tbv[TBO_CS .. TBO_CS + CS_BYTES], CK_USER, CS_ST_SENT, qdmsg, tclip[0..qtn], qtn);
-                    } else {
+                if (qrtn == 0) {
+                    qds = QD_EMPTY;
+                } else {
+                    // a repeat of the same (message number, text) finds its own task; a retry re-sends it, a changed draft is a new task
+                    const qis_new : bool = qr_lookup(qrx, qdid, qrtx[0..qrtn], qrtn) == 0;
+                    const qrtid : u32 = qr_accept(qrx, qdid, qrtx[0..qrtn], qrtn);
+                    if (qrtid == 0) {
+                        // the task table is full: refuse, keep the draft, nothing was saved
                         var qeb : [96]u8 = undefined;
-                        var qew : usize = qd_status_text(qeb[0..96], qnew, qdmsg, qlk);
-                        // the no-connection text already says the text is saved
-                        if (qnew != QD_NO_SERVER) { qew = put_bytes(qeb[0..96], qew, " - draft kept"); }
-                        cs_push_error(tbv[TBO_CS .. TBO_CS + CS_BYTES], @as(u8, @intCast(qd_send_error_code(qnew))), qdmsg, qeb[0..qew], qew);
+                        var qew : usize = put_bytes(qeb[0..96], 0, "Task table full");
+                        qew = put_bytes(qeb[0..96], qew, " - draft kept");
+                        cs_push_error(tbv[TBO_CS .. TBO_CS + CS_BYTES], 5, qdid, qeb[0..qew], qew);
+                        qdmsg = qdid;
+                        qds = QD_WRITE_FAIL;
+                    } else {
+                        if (qecho) { qr_mark_fixture(qrx, qrtid); }
+                        qdmsg = qdid;
+                        if (qecho) {
+                            // test aid (T27OS_QUEEN_ECHO=1): the dock answers itself, labelled on both cards; no pane is written
+                            const en : usize = rc_echo_take(gf[1], s_string, s_set_string, tclip[0..262144]);
+                            if (en > 0) {
+                                chat_trace(dhb[0..dhn], ubd[0..ubl], chat_attempt_id, "echo", rcs, rpid, QD_ECHO, now, 0);
+                                const efirst : bool = cs_count(tbv[TBO_CS .. TBO_CS + CS_BYTES]) == 0;
+                                cs_push(tbv[TBO_CS .. TBO_CS + CS_BYTES], CK_USER, CS_ST_ECHO, qdid, tclip[0..en], en);
+                                var em : usize = en;
+                                if (em > 150) { em = 150; }
+                                while (em > 0 and em < en and tclip[em] >= 128 and tclip[em] < 192) { em = em - 1; }
+                                var eb : [168]u8 = undefined;
+                                var ew : usize = put_bytes(eb[0..168], 0, "Echo: ");
+                                ew = put_bytes(eb[0..168], ew, tclip[0..em]);
+                                cs_push(tbv[TBO_CS .. TBO_CS + CS_BYTES], CK_QUEEN, CS_ST_ECHO, qdid, eb[0..ew], ew);
+                                if (efirst) {
+                                    cs_push(tbv[TBO_CS .. TBO_CS + CS_BYTES], CK_QUEEN, CS_ST_FIXTURE, qdid, "Assigned task 42 to the UI agent.", 33);
+                                    cs_push_agent(tbv[TBO_CS .. TBO_CS + CS_BYTES], 0, QV_VERIFYING, 42, CS_ST_FIXTURE, "Changes: the chat cards carry the speaker's mark. Checks: 17 of 17 chat_surface tests pass. Limits: seen in one build only.", 123);
+                                    cs_push(tbv[TBO_CS .. TBO_CS + CS_BYTES], CK_QUEEN, CS_ST_FIXTURE, qdid, "Result received, not accepted yet. Next: the receiver check.", 60);
+                                }
+                                qds = QD_ECHO;
+                                qdid = qd_next_id(qdid, QD_ECHO);
+                            }
+                        } else {
+                            qdb[0] = 0;
+                            qdb[1] = 0;
+                            const qlk : u32 = qd_link(tfd >= 0, rlink == PANE_LIVE, ropen != PANE_NONE);
+                            chat_trace(dhb[0..dhn], ubd[0..ubl], chat_attempt_id, "target_resolved", rcs, rpid, qlk, now, qd_link_error_code(qlk));
+                            if (qlk == QD_READY) {
+                                // the executor is the Queen's own pane (option a): hand the task to it, write the brief, ack on success
+                                _ = qr_handoff(qrx, qrtid, rpid, true, WHY_LIVE_SESSION);
+                                const qnew : u32 = rc_send(gf[1], s_string, s_set_string, tfd, rpid, qlk, tst[32 + ST_BRPASTE] != 0, tclip[0..262144], tpaste[0..262144], tout[0..4100], qdb[0..2]);
+                                chat_trace(dhb[0..dhn], ubd[0..ubl], chat_attempt_id, "transport_write", rcs, rpid, qnew, now, qd_send_error_code(qnew));
+                                if (qnew == QD_ACCEPTED) {
+                                    _ = qr_ack(qrx, qrtid, rpid);
+                                    // the message joins the history once, labelled "sent to the Queen's panel"
+                                    if (qis_new) {
+                                        cs_push(tbv[TBO_CS .. TBO_CS + CS_BYTES], CK_USER, CS_ST_SENT, qdid, qrtx[0..qrtn], qrtn);
+                                    }
+                                    qds = QD_ACCEPTED;
+                                    qdid = qd_next_id(qdid, QD_ACCEPTED);
+                                    qdlen = @as(usize, @intCast(qdb[0]));
+                                    qdgot = 0;
+                                    rc_reply_reset(tbv[TBO_RC .. TBO_RC + RC_CAP]);
+                                    ctl = C_QUEEN_SENT;
+                                } else {
+                                    // saved, but the pane did not take the write: the draft stays and Retry re-sends the same task
+                                    if (qis_new) {
+                                        cs_push(tbv[TBO_CS .. TBO_CS + CS_BYTES], CK_USER, CS_ST_NONE, qdid, qrtx[0..qrtn], qrtn);
+                                    }
+                                    qds = qnew;
+                                    if (qnew == QD_WRITE_FAIL) { rlink = PANE_OFFLINE; }
+                                }
+                            } else {
+                                // saved, no executor reachable: the task waits; Retry re-sends this same task (the draft stays)
+                                if (qis_new) {
+                                    cs_push(tbv[TBO_CS .. TBO_CS + CS_BYTES], CK_USER, CS_ST_NONE, qdid, qrtx[0..qrtn], qrtn);
+                                }
+                                qds = qlk;
+                                qdlen = 0;
+                                qdgot = 0;
+                            }
+                        }
+                        qr_seal(qrx);
+                        const qwfd : i32 = sys_creat(qrf[0..qfn], 420);
+                        if (qwfd >= 0) {
+                            sys_write(qwfd, qrx, @as(u64, @intCast(QR_BYTES)));
+                            sys_close(qwfd);
+                        }
                     }
-                    if (qnew == QD_ACCEPTED) {
-                        qdlen = @as(usize, @intCast(qdb[0]));
-                        qdgot = 0;
-                        ctl = C_QUEEN_SENT;
-                    }
-                    // the pane server did not take the write: dial again, as the read loop does when it hears nothing
-                    if (qnew == QD_WRITE_FAIL) { rlink = PANE_OFFLINE; }
                 }
             }
             // Q. every control the user pressed goes into the ring the Queen reads
@@ -16101,6 +16133,22 @@ pub fn main() -> void {
                             // output after a send: the row moves from Accepted to Output only beyond the echo of the text
                             qdgot = qdgot + rdn;
                             qds = qd_on_output(qds, qdgot, qdlen);
+                            // capture her reply for the answer card: skip the echo of the sent text (plus the redraw
+                            // slack), keep the rest with ANSI and control bytes stripped (queen_chats rc_reply_put)
+                            if (qds == QD_OUTPUT) {
+                                const qgot_before : usize = qdgot - rdn;
+                                var qskip : usize = 0;
+                                if (qgot_before < qdlen + QD_ECHO_SLACK) {
+                                    qskip = qdlen + QD_ECHO_SLACK - qgot_before;
+                                    if (qskip > rdn) { qskip = rdn; }
+                                }
+                                var qgi : usize = qskip;
+                                while (qgi < rdn) {
+                                    _ = rc_reply_put(tbv[TBO_RC .. TBO_RC + RC_CAP], tout[TP_DATA_AT + qgi]);
+                                    qgi = qgi + 1;
+                                }
+                                rsettle = 0;
+                            }
                         }
                         var rgi : usize = 0;
                         while (rgi < rdn) { vt_feed(tst[32..64], tcells[960000..1160000], tout[TP_DATA_AT + rgi]); rgi = rgi + 1; }
@@ -16111,6 +16159,22 @@ pub fn main() -> void {
             }
         } else {
             ropen = PANE_NONE;
+        }
+        // R. when her reply settles (no new output for RC_SETTLE frames after QD_OUTPUT), the captured text becomes
+        // one Queen card, so a streaming answer lands once, not once per byte; then the row goes idle for the next turn
+        if (qds == QD_OUTPUT) {
+            const rpl : usize = rc_reply_len(tbv[TBO_RC .. TBO_RC + RC_CAP]);
+            if (rpl > 0) {
+                rsettle = rsettle + 1;
+                if (rsettle >= RC_SETTLE_FRAMES) {
+                    cs_push(tbv[TBO_CS .. TBO_CS + CS_BYTES], CK_QUEEN, CS_ST_NONE, qdmsg, tbv[TBO_RC + RC_REPLY .. TBO_RC + RC_REPLY + rpl], rpl);
+                    rc_reply_reset(tbv[TBO_RC .. TBO_RC + RC_CAP]);
+                    qds = QD_IDLE;
+                    rsettle = 0;
+                }
+            } else {
+                rsettle = 0;
+            }
         }
         // the rows of the agents dialog show the state the server lists (pane state, live flag), refreshed twice a second
         if (tfd >= 0 and frame % 15 == 0) {

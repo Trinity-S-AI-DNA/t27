@@ -237,6 +237,59 @@ pub fn rc_paste(t : []u8, clip : []const u8, m : usize) -> usize {
     return n;
 }
 
+// ---------------------------------------------------------------- the Queen's reply capture
+// The dock's answer card comes from her pane's own output, so her reply has to be lifted out of the
+// raw pty bytes: control bytes and ANSI escape sequences are dropped, a CR or LF ends a line and joins
+// as one space (a wrapped line reads as words), and printable bytes join up to the cap. The state byte
+// (0 normal, 1 inside an escape) lives beside the length and the text in the dock's own region (glass
+// TBO_RC): glass feeds it, the card reads it, and nothing else writes it.
+
+pub const RC_REPLY_ST : usize = 309;
+pub const RC_REPLY_LEN : usize = 310;
+pub const RC_REPLY : usize = 311;
+pub const RC_REPLY_CAP : usize = 200;
+
+fn rc_reply_push(t : []u8, b : u8) -> usize {
+    var n : usize = t[RC_REPLY_LEN] as usize;
+    if (n >= RC_REPLY_CAP) { return n; }
+    t[RC_REPLY + n] = b;
+    t[RC_REPLY_LEN] = (n + 1) as u8;
+    return n + 1;
+}
+
+/// Feed one raw pane byte into the reply capture; returns the length after. ASCII only (L3).
+pub fn rc_reply_put(t : []u8, b : u8) -> usize {
+    const st : u8 = t[RC_REPLY_ST];
+    if (st == 2) {
+        // inside a CSI/OSC sequence: the final byte (0x40..0x7e) or BEL ends it, the rest is dropped
+        if ((b >= 64 and b <= 126) or b == 7) { t[RC_REPLY_ST] = 0; }
+        return t[RC_REPLY_LEN] as usize;
+    }
+    if (st == 1) {
+        // just after ESC: '[' and ']' open a CSI/OSC, a final byte closes a two-byte escape, the rest closes too
+        if (b == 91 or b == 93) { t[RC_REPLY_ST] = 2; }
+        else { t[RC_REPLY_ST] = 0; }
+        return t[RC_REPLY_LEN] as usize;
+    }
+    if (b == 27) { t[RC_REPLY_ST] = 1; return t[RC_REPLY_LEN] as usize; }
+    if (b == 13 or b == 10) { return rc_reply_push(t, 32); }
+    if (b >= 32 and b < 127) { return rc_reply_push(t, b); }
+    return t[RC_REPLY_LEN] as usize;
+}
+
+pub fn rc_reply_len(t : []const u8) -> usize { return t[RC_REPLY_LEN] as usize; }
+
+/// Empty the capture: state, length and every text byte back to zero.
+pub fn rc_reply_reset(t : []u8) -> void {
+    t[RC_REPLY_ST] = 0;
+    t[RC_REPLY_LEN] = 0;
+    var i : usize = 0;
+    while (i < RC_REPLY_CAP) {
+        t[RC_REPLY + i] = 0;
+        i = i + 1;
+    }
+}
+
 // ---------------------------------------------------------------- the delivery of one message (P0, owner 2026-11-03)
 //
 // "wrote -> sent -> the Queen took it -> an answer appeared" as states the dock can draw. The dock is a view of the
@@ -323,26 +376,38 @@ pub fn qd_status_text(out : []u8, state : u32, id : u32, link : u32) -> usize {
         return put_bytes(out, w, "...");
     }
     if (state == QD_ACCEPTED) {
-        w = put_bytes(out, w, "Sent to panel #");
+        w = put_bytes(out, w, "Handed to the Queen #");
         w = put_dec(out, w, @as(u64, id));
-        return put_bytes(out, w, "");
+        return w;
     }
     if (state == QD_OUTPUT) {
-        w = put_bytes(out, w, "Panel responded after #");
+        w = put_bytes(out, w, "The Queen answered #");
         w = put_dec(out, w, @as(u64, id));
-        return put_bytes(out, w, "");
+        return w;
     }
     if (state == QD_ECHO) {
         w = put_bytes(out, w, "Local echo #");
         w = put_dec(out, w, @as(u64, id));
         return put_bytes(out, w, " (not the Queen)");
     }
-    if (state == QD_NO_SERVER) { return put_bytes(out, 0, "No connection. Text saved"); }
-    if (state == QD_NO_PANE) { return put_bytes(out, 0, "Queen panel unavailable"); }
-    if (state == QD_WRITE_FAIL) { return put_bytes(out, 0, "Failed to send message"); }
+    if (state == QD_NO_SERVER) {
+        w = put_bytes(out, w, "Saved #");
+        w = put_dec(out, w, @as(u64, id));
+        return put_bytes(out, w, " - no connection");
+    }
+    if (state == QD_NO_PANE) {
+        w = put_bytes(out, w, "Saved #");
+        w = put_dec(out, w, @as(u64, id));
+        return put_bytes(out, w, " - waiting for executor");
+    }
+    if (state == QD_WRITE_FAIL) {
+        w = put_bytes(out, w, "Failed to send #");
+        w = put_dec(out, w, @as(u64, id));
+        return put_bytes(out, w, " - retry");
+    }
     if (link == QD_NO_SERVER) { return put_bytes(out, 0, "No connection to pane server"); }
     if (link == QD_NO_PANE) { return put_bytes(out, 0, "Queen panel not available"); }
-    return put_bytes(out, 0, "Panel connected");
+    return put_bytes(out, 0, "Type a message");
 }
 
 /// The trace of the dock's sends is kept in memory and written whole after every event (the host has creat(2) and no
@@ -599,25 +664,28 @@ test the_status_row_says_what_happened_in_plain_ascii {
     var n : usize = qd_status_text(b[0..64], QD_SENDING, 7, QD_READY);
     assert n == 13;
     assert b[0] == 83 and b[8] == 35 and b[9] == 55 and b[10] == 46;
+    // handed to the Queen
     n = qd_status_text(b[0..64], QD_ACCEPTED, 12, QD_READY);
-    assert n == 17;
-    assert b[0] == 83 and b[14] == 35 and b[15] == 49 and b[16] == 50;
+    assert b[0] == 72; // 'H'
+    // the Queen answered
     n = qd_status_text(b[0..64], QD_OUTPUT, 3, QD_READY);
-    assert n == 24;
+    assert b[0] == 84; // 'T'
+    // saved, waiting for executor
     n = qd_status_text(b[0..64], QD_NO_PANE, 1, QD_NO_PANE);
-    assert n == 23;
-    assert b[0] == 81 and b[1] == 117 and b[2] == 101;
+    assert b[0] == 83; // 'S'
+    // saved, no connection
     n = qd_status_text(b[0..64], QD_NO_SERVER, 1, QD_NO_SERVER);
-    assert n == 25;
+    assert b[0] == 83; // 'S'
+    // failed to send, retry
     n = qd_status_text(b[0..64], QD_WRITE_FAIL, 1, QD_READY);
-    assert n == 22;
+    assert b[0] == 70; // 'F'
     // idle: the standing link, honest even before a first press
     n = qd_status_text(b[0..64], QD_IDLE, 1, QD_READY);
-    assert n == 15;
+    assert b[0] == 84; // 'T' "Type a message"
     n = qd_status_text(b[0..64], QD_IDLE, 1, QD_NO_PANE);
-    assert n == 25;
+    assert b[0] == 81; // 'Q'
     n = qd_status_text(b[0..64], QD_IDLE, 1, QD_NO_SERVER);
-    assert n == 28;
+    assert b[0] == 78; // 'N'
     // every text is ASCII and fits the row
     var i : usize = 0;
     while (i < n) {
@@ -749,27 +817,27 @@ test qd_status_text_shows_each_state {
     // accepted
     n = qd_status_text(buf[0..48], QD_ACCEPTED, 7, QD_READY);
     assert n > 0;
-    assert buf[0] == 'S'; // "Sent to panel #7"
+    assert buf[0] == 'H'; // "Handed to the Queen #7"
 
     // output
     n = qd_status_text(buf[0..48], QD_OUTPUT, 2, QD_READY);
     assert n > 0;
-    assert buf[0] == 'P'; // "Panel responded after #2"
+    assert buf[0] == 'T'; // "The Queen answered #2"
 
     // no server
     n = qd_status_text(buf[0..48], QD_NO_SERVER, 0, QD_READY);
     assert n > 0;
-    assert buf[0] == 'N'; // "No connection. Text saved"
+    assert buf[0] == 'S'; // "Saved #0 - no connection"
 
     // no pane
     n = qd_status_text(buf[0..48], QD_NO_PANE, 0, QD_READY);
     assert n > 0;
-    assert buf[0] == 'Q'; // "Queen panel unavailable"
+    assert buf[0] == 'S'; // "Saved #0 - waiting for executor"
 
     // write fail
     n = qd_status_text(buf[0..48], QD_WRITE_FAIL, 0, QD_READY);
     assert n > 0;
-    assert buf[0] == 'F'; // "Failed to send message"
+    assert buf[0] == 'F'; // "Failed to send #0 - retry"
 
     // idle link states
     n = qd_status_text(buf[0..48], QD_IDLE, 0, QD_NO_SERVER);
@@ -782,7 +850,7 @@ test qd_status_text_shows_each_state {
 
     n = qd_status_text(buf[0..48], QD_IDLE, 0, QD_READY);
     assert n > 0;
-    assert buf[0] == 'P'; // "Panel connected"
+    assert buf[0] == 'T'; // "Type a message"
 }
 
 test a_local_echo_says_it_is_not_the_queen_and_is_no_delivery_and_no_failure {
@@ -853,3 +921,36 @@ test the_trace_of_one_message_walks_submit_target_and_write {
     len = ctr_push(buf[0..4096], len, line[0..n]);
     assert same_bytes(buf[0..len], "7787\t1\tsubmit_received\t4\t3\t0\t10\t0\n7787\t1\ttarget_resolved\t4\t3\t5\t11\t2\n7787\t1\ttransport_write\t4\t3\t5\t11\t2\n");
 }
+
+test the_reply_capture_drops_ansi_and_controls_and_joins_lines {
+    var t : [512]u8 = undefined;
+    rc_reply_reset(t[0..512]);
+    assert rc_reply_len(t[0..512]) == 0;
+    // printable bytes join
+    assert rc_reply_put(t[0..512], 'h') == 1;
+    assert rc_reply_put(t[0..512], 'i') == 2;
+    // a CSI colour sequence is dropped whole, then the text keeps going
+    assert rc_reply_put(t[0..512], 27) == 2;
+    assert rc_reply_put(t[0..512], '[') == 2;
+    assert rc_reply_put(t[0..512], '3') == 2;
+    assert rc_reply_put(t[0..512], '1') == 2;
+    assert rc_reply_put(t[0..512], 'm') == 2;
+    assert rc_reply_put(t[0..512], '!') == 3;
+    // a newline joins as one space
+    assert rc_reply_put(t[0..512], 10) == 4;
+    assert rc_reply_put(t[0..512], 'Q') == 5;
+    // a control byte (bell) is dropped
+    assert rc_reply_put(t[0..512], 7) == 5;
+    var expect : [8]u8 = ['h', 'i', '!', ' ', 'Q', 0, 0, 0];
+    var i : usize = 0;
+    while (i < 5) { assert t[RC_REPLY + i] == expect[i]; i = i + 1; }
+    // reset empties state, length and text
+    rc_reply_reset(t[0..512]);
+    assert rc_reply_len(t[0..512]) == 0 and t[RC_REPLY_ST] == 0 and t[RC_REPLY] == 0;
+    // the cap holds: no overflow past RC_REPLY_CAP
+    var j : usize = 0;
+    while (j < 300) { _ = rc_reply_put(t[0..512], 'x'); j = j + 1; }
+    assert rc_reply_len(t[0..512]) == RC_REPLY_CAP;
+    assert t[RC_REPLY + RC_REPLY_CAP - 1] == 'x';
+}
+
