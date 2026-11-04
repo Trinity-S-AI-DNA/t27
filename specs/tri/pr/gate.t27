@@ -1,0 +1,90 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/tri/pr/gate.t27 -- the conservative `tri pr gate` decision (#13189).
+; A PR is judged from the GitHub facts into one verdict. The glue (cli/tri) only fetches those facts
+; and prints the verdict; every rule lives here, fail closed: a hard blocker is UNSAFE, never a pass.
+; Verdicts:
+;   CLEAN          -- eligible for merge under repo policy
+;   FOREIGN_BLOCKED -- a red check or stale branch on a foreign author's files; hold, ask the owner
+;   OWN_BLOCKED    -- the lane's own defect; fix in its own branch
+;   SHARED_BLOCKED -- a shared hot path is red or stale; coordinate before editing
+;   UNSAFE         -- never merge: blocked/conflicted/not mergeable/author policy
+; Never: force push, bypass gates, merge red/dirty/flaky/conflicted PRs, edit foreign branches.
+; ASCII only (L3)
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module TriPrGate;
+
+// The verdicts.
+pub const CLEAN : u8 = 0;
+pub const FOREIGN_BLOCKED : u8 = 1;
+pub const OWN_BLOCKED : u8 = 2;
+pub const SHARED_BLOCKED : u8 = 3;
+pub const UNSAFE : u8 = 4;
+
+// The file-scope classification of what the PR touches.
+pub const SCOPE_OWN : u8 = 0;
+pub const SCOPE_FOREIGN : u8 = 1;
+pub const SCOPE_SHARED : u8 = 2;
+
+/// The verdict from the GitHub facts. Fail closed: any hard blocker is UNSAFE before any soft one.
+///   mergeable    -- the PR is mergeable
+///   checks_green -- every required check is green
+///   conflicted   -- the PR has merge conflicts
+///   up_to_date   -- the branch is up to date with the base
+///   blocked_label-- a do-not-merge / blocked / needs-author label is set
+///   author_ok    -- the author policy passes (automation-safe when the author is automation)
+///   scope        -- OWN, FOREIGN or SHARED file scope of the diff
+pub fn pr_gate(mergeable : bool, checks_green : bool, conflicted : bool, up_to_date : bool, blocked_label : bool, author_ok : bool, scope : u8) -> u8 {
+    if (blocked_label) { return UNSAFE; }
+    if (conflicted) { return UNSAFE; }
+    if (mergeable == false) { return UNSAFE; }
+    if (author_ok == false) { return UNSAFE; }
+    // a red check or a stale branch is a fixable blocker, attributed to its scope
+    if (checks_green == false) {
+        if (scope == SCOPE_OWN) { return OWN_BLOCKED; }
+        if (scope == SCOPE_FOREIGN) { return FOREIGN_BLOCKED; }
+        return SHARED_BLOCKED;
+    }
+    if (up_to_date == false) {
+        if (scope == SCOPE_OWN) { return OWN_BLOCKED; }
+        return SHARED_BLOCKED;
+    }
+    return CLEAN;
+}
+
+// ---------------------------------------------------------------- tests
+
+test a_clean_pr_is_eligible {
+    assert pr_gate(true, true, false, true, false, true, SCOPE_OWN) == CLEAN;
+    assert pr_gate(true, true, false, true, false, true, SCOPE_FOREIGN) == CLEAN;
+    assert pr_gate(true, true, false, true, false, true, SCOPE_SHARED) == CLEAN;
+}
+
+test any_hard_blocker_is_unsafe {
+    // blocked label
+    assert pr_gate(true, true, false, true, true, true, SCOPE_OWN) == UNSAFE;
+    // conflicted
+    assert pr_gate(true, true, true, true, false, true, SCOPE_OWN) == UNSAFE;
+    // not mergeable
+    assert pr_gate(false, true, false, true, false, true, SCOPE_OWN) == UNSAFE;
+    // author policy
+    assert pr_gate(true, true, false, true, false, false, SCOPE_OWN) == UNSAFE;
+}
+
+test a_red_check_is_attributed_to_its_scope {
+    assert pr_gate(true, false, false, true, false, true, SCOPE_OWN) == OWN_BLOCKED;
+    assert pr_gate(true, false, false, true, false, true, SCOPE_FOREIGN) == FOREIGN_BLOCKED;
+    assert pr_gate(true, false, false, true, false, true, SCOPE_SHARED) == SHARED_BLOCKED;
+}
+
+test a_stale_branch_is_own_or_shared_never_foreign {
+    assert pr_gate(true, true, false, false, false, true, SCOPE_OWN) == OWN_BLOCKED;
+    assert pr_gate(true, true, false, false, false, true, SCOPE_FOREIGN) == SHARED_BLOCKED;
+    assert pr_gate(true, true, false, false, false, true, SCOPE_SHARED) == SHARED_BLOCKED;
+}
+
+test a_hard_blocker_outranks_a_soft_one {
+    // blocked label wins over a red check and a stale branch
+    assert pr_gate(true, false, false, false, true, true, SCOPE_OWN) == UNSAFE;
+    assert pr_gate(false, false, false, false, false, true, SCOPE_OWN) == UNSAFE;
+}
