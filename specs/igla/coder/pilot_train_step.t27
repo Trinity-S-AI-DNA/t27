@@ -1,0 +1,1026 @@
+// SPDX-License-Identifier: Apache-2.0
+// t27/specs/igla/coder/pilot_train_step.t27
+// R3 slice of the owner-approved ladder: ONE training step (forward -> loss ->
+// backward -> AdamW -> requantize) PLUS checkpoint save/restore round trip,
+// on the REAL pilot checkpoint fragment (16-dim fixture).
+// phi^2 + 1/phi^2 = 3 | TRINITY
+//
+// Checkpoint provenance (same fragment as pilot_r0a / pilot_r0a_bwd):
+//   data_v03tasks/out25m_b/final.pt (12,687,744 params, ternary, byte vocab
+//   256), block 0. Fixture = SELF-CONTAINED 16-dim slice:
+//     X_IN16  = first 16 of pilot_r0a's X_IN (token 40 at position 0)
+//     GAMMA16 = first 16 of the trained RMSNorm gamma
+//     W16     = blocks.0.attn.q.weight[0:16,0:16] (256 values, identical)
+//   Stage A here normalizes over THESE 16 dims (slice semantics, labeled in
+//   pilot_r0a.t27), so GOLDEN_RMS_A (0.0961...) differs from the 384-dim
+//   0.10325... of pilot_r0a. The Stage-B codes still equal pilot_r0a's
+//   GOLDEN_CODES exactly: the slice rms cancels inside the code rounding
+//   (codes = round_he(x*127/amax(x)), rms-free), and the STE dxn law is
+//   lvl-only, so GOLDEN_D_XN16 also reproduces pilot_r0a_bwd's GOLDEN_D_XN
+//   to 1 ulp (independent cross-check; that file's torch-matmul golden
+//   rounds one term differently, hence its 1e-9 STE_TOL).
+//
+// What one train_step does (all f64, no f32 anywhere -> zero FP32 drift):
+//   1. forward: rmsnorm16 (X_IN16/GAMMA16 -> a) then bitlinear16 on a with
+//      the float weight w: codes frozen per STE, y = lvl @ xq
+//   2. loss = sequential sum dy[j]*y[j], dy[i] = ((i % 7) - 3) * 0.1
+//   3. backward: the two VERIFIED stageB laws of pilot_r0a_bwd, EACH exposed
+//      as its own function:
+//        - ste_bwd (STE surrogate VALUE path, used by the update):
+//            dxn[i] = sum_j dy[j]*lvl[j*16+i];  dw[j*16+i] = dy[j]*xq[i]
+//        - true_x_spike_bwd (TRUE-x law, exposed for the tape/consumers):
+//            dL/dx[m] = sign(x[m]) * CS / 127 at the amax index m, exactly 0
+//            elsewhere (codes frozen, live s = 127/max|x|); FD-verified here
+//      The AdamW update consumes dw only: x and gamma are fixture-constant,
+//      so no stage-A gradient is claimed anywhere in this spec.
+//   4. AdamW (ml/optimizer/adamw.t27 pattern, DECOUPLED weight decay):
+//        dec = w*(1 - LR*WD);  m = b1*m + (1-b1)*g;  v = b2*v + (1-b2)*g*g;
+//        w = dec - LR * (m/(1-b1^t)) / (sqrt(v/(1-b2^t)) + EPS)
+//      betas 0.9/0.95, eps 1e-8, wd 0.1, lr 1e-3; moments caller-owned.
+//   5. requantize for the next forward: requant16(w) returns the ternary
+//      signs/levels the next forward's bitlinear16 will quantize to (the
+//      forward quantizes w fresh every call, so the loop is closed).
+//
+// Goldens: igla-coder-gpu/r0a_fixture/train_step_golden.py (torch 2.11,
+// float64) builds the same fixture from the .f64 dumps, runs 3 steps of the
+// IDENTICAL math with sequential-order reductions (same index order as the
+// t27 while loops), asserts its own loss decreases (loss3 < loss2 < loss1,
+// decrease 0.0476...), and printed every GOLDEN_* const embedded below.
+// Because both sides accumulate in the same order, comparisons use
+// SEQ_TOL = 1e-12 (headroom for FMA contraction only).
+//
+// Self-containment: kernels and fixture consts are re-declared here
+// IDENTICAL to pilot_r0a / pilot_r0a_bwd (sanctioned duplication until
+// #8972-style cross-spec export grows). This file does not modify them.
+//
+// Checkpoint layout (pattern per ml/file_io_contract.t27 ckpt tests; f64
+// words instead of f32, u64 checksum instead of u32), little endian:
+//   [0..4)      magic u32  "TR16" (84 82 49 54)
+//   [4..8)      step u32
+//   [8..2056)      w: 256 f64 bit patterns
+//   [2056..4104)   m: 256 f64 bit patterns
+//   [4104..6152)   v: 256 f64 bit patterns
+//   [6152..6160)   checksum u64 = plain sum of every byte before it
+// A single flipped byte always changes the sum by +-1..255 (mod 2^64), so
+// load_state refuses every single-byte corruption (tested).
+
+module igla-coder-pilot-train-step;
+
+pub const N_S : usize = 16;
+pub const N_W : usize = 256;
+pub const RMS_EPS : f64 = 1e-6;
+pub const Q_MAX : f64 = 127.0;
+pub const AMAX_FLOOR : f64 = 1e-5;
+pub const W_FLOOR : f64 = 1e-5;
+
+// AdamW constants of this slice (mission-fixed).
+pub const LR : f64 = 1e-3;
+pub const BETA1 : f64 = 0.9;
+pub const BETA2 : f64 = 0.95;
+pub const EPS_ADAM : f64 = 1e-8;
+pub const WD : f64 = 0.1;
+
+// Tolerances. SEQ_TOL: python/t27 accumulate in the SAME order, so values
+// agree bit-for-bit up to FMA contraction; 1e-12 is pure headroom.
+pub const SEQ_TOL : f64 = 1e-12;
+pub const FD_H : f64 = 1e-5;     // central-FD step for the true-x law
+pub const FD_TOL : f64 = 1e-9;   // FD vs analytic (pilot_r0a_bwd FD_TOL_B)
+// Loss-decrease gate, DOCUMENTED: python measured loss1-loss3 = 0.047645...;
+// the spec demands a decrease 5x smaller than that, so the check cannot pass
+// vacuously but also does not overfit the exact golden trajectory.
+pub const LOSS_MARGIN : f64 = 0.01;
+
+// ---------------------------------------------------------------------------
+// Fixture: first 16 of pilot_r0a's X_IN / GAMMA, the full W16 slice, and the
+// deterministic upstream gradient (pilot_r0a_bwd DY16, same formula).
+// ---------------------------------------------------------------------------
+
+pub const X_IN16 : [N_S]f64 = [
+    0.07223357260227203, 0.08717481046915054, 0.04985904321074486, 0.04649325832724571, 0.08536650985479355, 0.002047550631687045,
+    0.03307574987411499, -0.005397356115281582, 0.18989302217960358, 0.012008603662252426, -0.054563216865062714, 0.04485487937927246,
+    -0.058530542999506, -0.055904239416122437, 0.17705446481704712, -0.20704084634780884
+];
+
+pub const GAMMA16 : [N_S]f64 = [
+    1.1103265285491943, 0.9304433465003967, 0.9779768586158752, 1.046250343322754, 1.0499134063720703, 0.7766108512878418,
+    1.1255906820297241, 0.9106175303459167, 0.7827819585800171, 1.0293724536895752, 1.1994273662567139, 0.9247832894325256,
+    0.7916612029075623, 0.879177987575531, 0.7928479909896851, 0.782799243927002
+];
+
+pub const W16 : [N_W]f64 = [
+    -0.057835210114717484, 0.021669356152415276, -0.07987697422504425, 0.13427765667438507, 0.12319110333919525, 0.015005942434072495,
+    -0.12969914078712463, 0.09623363614082336, -0.1371234655380249, -0.08941375464200974, 0.05035562440752983, -0.1363629549741745,
+    -0.1210809051990509, -0.03965695947408676, -0.06909559667110443, 0.049629487097263336, -0.004179697018116713, 0.0909171923995018,
+    0.0117587735876441, 0.06990491598844528, 0.09985551238059998, -0.04645610973238945, -0.20880118012428284, 0.031788818538188934,
+    -0.08962792158126831, -0.07373275607824326, -0.0646316185593605, -0.05156736075878143, 0.04080048203468323, 0.13918310403823853,
+    -0.0023213778622448444, -0.0503205806016922, -0.07479210197925568, 0.05391927808523178, -0.12863190472126007, 0.04033052176237106,
+    0.05516785383224487, 0.006255009677261114, 0.05776791274547577, -0.04727863892912865, 0.062383491545915604, 0.04018150269985199,
+    -0.21717515587806702, -0.1415223479270935, 0.07496559619903564, -0.08195237070322037, -0.021488450467586517, -0.19924068450927734,
+    -0.14320509135723114, -0.1789318323135376, -0.07750331610441208, -0.05398451164364815, -0.09432637691497803, -0.06840033084154129,
+    -0.12630228698253632, -0.21162623167037964, 0.15874730050563812, 0.23310941457748413, -0.27041709423065186, 0.06615340709686279,
+    0.1206980049610138, -0.010052225552499294, 0.16274091601371765, 0.1330695003271103, -0.025337867438793182, -0.02078264206647873,
+    -0.10377649962902069, 0.017736760899424553, -0.13813255727291107, 0.04443416744470596, 0.0027090113144367933, 0.06120677292346954,
+    0.046388834714889526, 0.04356693476438522, 0.014541024342179298, -0.02617938630282879, 0.07144900411367416, -0.02842521294951439,
+    -0.02062145248055458, -0.04278469830751419, 0.12047402560710907, -0.07788509130477905, -0.010802128352224827, 0.037124115973711014,
+    0.03664381802082062, -0.0006720644305460155, 0.01974814385175705, 0.023458166047930717, -0.19093404710292816, -0.14447160065174103,
+    0.15915586054325104, 0.10702677816152573, -0.06507168710231781, 0.07818548381328583, 0.0013210016768425703, 0.03641960769891739,
+    0.022642875090241432, -0.039880815893411636, 0.15568134188652039, -0.023029914125800133, 0.03500629588961601, 0.06787005066871643,
+    -0.032092709094285965, -0.014230974949896336, -0.11174819618463516, 0.03234214708209038, 0.07284415513277054, 0.11907562613487244,
+    -0.009654132649302483, 0.04491082951426506, -0.01004111673682928, 0.0400545671582222, -0.04785304516553879, 0.13708795607089996,
+    0.07539331167936325, 0.11243010312318802, 0.057185668498277664, -0.08999291807413101, -0.006313045043498278, 0.12888085842132568,
+    -0.07236281782388687, -0.07906901091337204, 0.047774896025657654, -0.1739688366651535, -0.09121580421924591, 0.028311192989349365,
+    -0.011029435321688652, 0.018677903339266777, -0.009651543572545052, 0.10745697468519211, 0.058930788189172745, 0.06677162647247314,
+    0.09949249774217606, -0.0355098582804203, 0.010789400897920132, -0.008411193266510963, 0.028415922075510025, -0.03364969789981842,
+    -0.003973009064793587, -0.09309835731983185, 0.006949438713490963, 0.04731946438550949, -0.10551461577415466, -0.03058561123907566,
+    0.022215083241462708, 0.15254104137420654, 0.13791552186012268, -0.027355078607797623, -0.048006728291511536, 0.08965253084897995,
+    -0.014597167260944843, 0.03694351390004158, 0.017914237454533577, 0.018831731751561165, 0.055350497364997864, -0.059224847704172134,
+    0.02198771759867668, -0.03291450813412666, -0.07403445243835449, 0.09870558977127075, 0.01486289594322443, -0.11228616535663605,
+    -0.02759040705859661, 0.07936707884073257, -0.1996508091688156, -0.09234989434480667, -0.09172109514474869, 0.08341363072395325,
+    0.1933305710554123, 0.009220130741596222, -0.03208206593990326, 0.019462108612060547, -0.011589507572352886, 0.0073025901801884174,
+    0.10548091679811478, -0.018277021124958992, 0.0014174086973071098, -0.004190224222838879, 0.18424294888973236, -0.05095319822430611,
+    -0.10241389274597168, 0.05106959119439125, 0.12856991589069366, -0.026116175577044487, -0.08673790842294693, 0.013143980875611305,
+    -0.1780279278755188, -0.0664883404970169, -0.1145615354180336, -0.20224764943122864, -0.045618169009685516, 0.010583405382931232,
+    -0.04928657412528992, 0.1479552686214447, 0.03854439780116081, 0.13037416338920593, 0.0355774387717247, -0.06663496047258377,
+    0.08133764564990997, 0.0028452156111598015, -0.10039399564266205, -0.07605741173028946, -0.05389593914151192, -0.12209019809961319,
+    0.006998276337981224, -0.024071218445897102, -0.01934845745563507, 0.00735065434128046, -0.01751548983156681, -0.013380683027207851,
+    0.020542751997709274, -0.013697386719286442, -0.03700500726699829, 0.04517734423279762, -0.08510012924671173, 0.09156098961830139,
+    0.02833835408091545, 0.041528310626745224, 0.07102538645267487, 0.006890423595905304, -0.02455684170126915, 0.0538475476205349,
+    -0.06689656525850296, -0.06419084966182709, 0.006314456462860107, 0.007387107703834772, 0.22029128670692444, 0.10215899348258972,
+    -0.12787891924381256, 0.037520572543144226, 0.015791309997439384, 0.13778965175151825, -0.004556219093501568, -0.022808711975812912,
+    0.006377035286277533, -0.03512505069375038, 0.031887322664260864, 0.059069618582725525, -0.04838282987475395, -0.141769140958786,
+    0.00988827645778656, 0.002852261997759342, 0.054749589413404465, -0.14374978840351105, -0.03128921985626221, 0.03533979505300522,
+    -0.011033893562853336, -0.19515299797058105, 0.014221887104213238, -0.011227400042116642, 0.05752398818731308, 0.03907223418354988,
+    0.02005741372704506, 0.04666239023208618, 0.08740673214197159, 0.02202315255999565
+];
+
+pub const DY16 : [N_S]f64 = [
+    -0.30000000000000004, -0.2, -0.1, 0.0, 0.1, 0.2,
+    0.30000000000000004, -0.30000000000000004, -0.2, -0.1, 0.0, 0.1,
+    0.2, 0.30000000000000004, -0.30000000000000004, -0.2
+];
+
+// ---------------------------------------------------------------------------
+// Python goldens (r0a_fixture/train_step_golden.py, torch 2.11 float64).
+// Forward goldens are for step 1 with w = W16; M1/V1/W1 are the AdamW state
+// after step 1, M3/V3/W3 after step 3; GOLDEN_G3 is mean|w| after 3 steps.
+// ---------------------------------------------------------------------------
+
+pub const GOLDEN_RMS_A : f64 = 0.096129284459763;
+pub const GOLDEN_RMS_B : f64 = 0.846670116325606;
+pub const GOLDEN_S : f64 = 63.77746163097036;
+pub const GOLDEN_G : f64 = 0.0668564428258378;
+pub const GOLDEN_G3 : f64 = 0.0668225826639541;
+pub const GOLDEN_LOSS1 : f64 = -0.05126074275423821;
+pub const GOLDEN_LOSS2 : f64 = -0.05742640660070977;
+pub const GOLDEN_LOSS3 : f64 = -0.09890589372924496;
+pub const GOLDEN_CODES : [N_S]i32 = [ 63, 64, 38, 38, 70, 1, 29, -4, 116, 10, -51, 33, -36, -39, 110, -127 ];
+
+pub const GOLDEN_X16 : [N_S]f64 = [
+    0.8343227806481546, 0.8437722473363994, 0.5072438719051051, 0.5060225690896009, 0.9323635732382541, 0.016541785867500408,
+    0.38728839051156133, -0.051128302095626174, 1.5463012406448031, 0.12859063589901681, -0.6807979053079226, 0.431513072552054,
+    -0.48202127310348186, -0.5112882820570657, 1.460296698501981, -1.6859734148017074
+];
+
+pub const GOLDEN_Y16 : [N_S]f64 = [
+    -0.4172142252798937, 0.09015181752279111, 0.39624868632110505, -0.1488553266073992, 0.11111735648157972, -0.17506225030588504,
+    -0.267310621724555, -0.03354486233406179, 0.01782070811497033, -0.306096868798314, 0.10063458700218542, -0.18135191199352169,
+    0.07023455551194191, -0.1729656964100062, -0.05451040129285045, 0.06080006298048704
+];
+
+pub const GOLDEN_XQ16 : [N_S]f64 = [
+    0.9878097746274552, 1.003489294859637, 0.5958217688229095, 0.5958217688229095, 1.097566416252728, 0.015679520232181828,
+    0.454706086733273, -0.06271808092872731, 1.818824346933092, 0.1567952023218183, -0.7996555318412732, 0.5174241676620004,
+    -0.5644627283585458, -0.6115012890550913, 1.7247472255400011, -1.9912990694870922
+];
+
+pub const GOLDEN_D_XN16 : [N_S]f64 = [
+    0.04679950997808646, -0.08022773139100536, -0.01337128856516756, -0.06017079854325402, -0.0334282214129189, 0.04679950997808646,
+    0.026742577130335118, -0.020056932847751348, 0.0, 0.06017079854325402, -0.00668564428258378, 0.1002846642387567,
+    0.006685644282583787, 0.013371288565167571, 0.02005693284775134, 0.02005693284775134
+];
+
+pub const GOLDEN_D_W_FIRST_16 : [N_S]f64 = [
+    -0.2963429323882366, -0.3010467884578911, -0.17874653064687288, -0.17874653064687288, -0.32926992487581846, -0.004703856069654549,
+    -0.13641182601998192, 0.018815424278618195, -0.5456473040799277, -0.047038560696545495, 0.239896659552382, -0.15522725029860013,
+    0.16933881850756377, 0.1834503867165274, -0.5174241676620004, 0.5973897208461277
+];
+
+pub const GOLDEN_M1_FIRST_16 : [N_S]f64 = [
+    -0.029634293238823654, -0.030104678845789105, -0.017874653064687284, -0.017874653064687284, -0.03292699248758184, -0.00047038560696545476,
+    -0.013641182601998189, 0.001881542427861819, -0.054564730407992756, -0.004703856069654549, 0.023989665955238194, -0.01552272502986001,
+    0.016933881850756373, 0.018345038671652738, -0.051742416766200026, 0.05973897208461276
+];
+
+pub const GOLDEN_V1_FIRST_16 : [N_S]f64 = [
+    0.004390956678822953, 0.0045314584420405165, 0.0015975161109146748, 0.0015975161109146748, 0.005420934171386361, 1.106313096201298e-06,
+    0.0009304093139052917, 1.7701009539220768e-05, 0.014886549022484668, 0.00011063130962012983, 0.0028775203632195765, 0.0012047749617632138,
+    0.0014337817726768826, 0.0016827022193221745, 0.013386388464035705, 0.017843723928630737
+];
+
+pub const GOLDEN_W1_FIRST_16 : [N_S]f64 = [
+    -0.0568294266274507, 0.022667189183582605, -0.07886898658356688, 0.1352642288527725, 0.12417878419849111, 0.01600443971391822,
+    -0.12868617094635335, 0.09522401330868785, -0.13610975320979796, -0.08840481347913703, 0.04935058888677369, -0.13534931874309875,
+    -0.12206879704947779, -0.04065299372362871, -0.06808868713076383, 0.0486245241652931
+];
+
+pub const GOLDEN_M3_FIRST_16 : [N_S]f64 = [
+    -0.0803089346772121, -0.08158367967208847, -0.04844030980530254, -0.04844030980530254, -0.08923214964134678, -0.0012747449948763824,
+    -0.03696760485141509, 0.00509897997950553, -0.14787041940566037, -0.012747449948763829, 0.06501199473869551, -0.04206658483092063,
+    0.045890819815549766, 0.04971505480017892, -0.1402219494364021, 0.16189261434930058
+];
+
+pub const GOLDEN_V3_FIRST_16 : [N_S]f64 = [
+    0.012525203926342474, 0.012925985205920573, 0.00455691470638411, 0.00455691470638411, 0.015463214723879595, 3.1557581069142024e-06,
+    0.0026539925679148445, 5.049212971062724e-05, 0.04246388108663751, 0.00031557581069142037, 0.00820812683608384, 0.0034366205784295673,
+    0.004089862506560808, 0.0047999080806165025, 0.038184673093661844, 0.05089922250641918
+];
+
+pub const GOLDEN_W3_FIRST_16 : [N_S]f64 = [
+    -0.054818161377905475, 0.024662555905986244, -0.07685331368682471, 0.13723707724775958, 0.12615384962270187, 0.01800113473441069,
+    -0.1266605351456333, 0.09320507052117023, -0.13408263265690543, -0.08638723382565108, 0.047340819345867285, -0.1333223503616802,
+    -0.12404428439265536, -0.042644763422398084, -0.06607517011287561, 0.04661489978018259
+];
+
+pub const GOLDEN_WSIGN : [N_W]i32 = [
+    -1, 0, -1, 1, 1, 0, -1, 1, -1, -1, 1, -1, -1, -1, -1, 1,
+    0, 1, 0, 1, 1, -1, -1, 0, -1, -1, -1, -1, 1, 1, 0, -1,
+    -1, 1, -1, 1, 1, 0, 1, -1, 1, 1, -1, -1, 1, -1, 0, -1,
+    -1, -1, -1, -1, -1, -1, -1, -1, 1, 1, -1, 1, 1, 0, 1, 1,
+    0, 0, -1, 0, -1, 1, 0, 1, 1, 1, 0, 0, 1, 0, 0, -1,
+    1, -1, 0, 1, 1, 0, 0, 0, -1, -1, 1, 1, -1, 1, 0, 1,
+    0, -1, 1, 0, 1, 1, 0, 0, -1, 0, 1, 1, 0, 1, 0, 1,
+    -1, 1, 1, 1, 1, -1, 0, 1, -1, -1, 1, -1, -1, 0, 0, 0,
+    0, 1, 1, 1, 1, -1, 0, 0, 0, -1, 0, -1, 0, 1, -1, 0,
+    0, 1, 1, 0, -1, 1, 0, 1, 0, 0, 1, -1, 0, 0, -1, 1,
+    0, -1, 0, 1, -1, -1, -1, 1, 1, 0, 0, 0, 0, 0, 1, 0,
+    0, 0, 1, -1, -1, 1, 1, 0, -1, 0, -1, -1, -1, -1, -1, 0,
+    -1, 1, 1, 1, 1, -1, 1, 0, -1, -1, -1, -1, 0, 0, 0, 0,
+    0, 0, 0, 0, -1, 1, -1, 1, 0, 1, 1, 0, 0, 1, -1, -1,
+    0, 0, 1, 1, -1, 1, 0, 1, 0, 0, 0, -1, 0, 1, -1, -1,
+    0, 0, 1, -1, 0, 1, 0, -1, 0, 0, 1, 1, 0, 1, 1, 0
+];
+
+// ---------------------------------------------------------------------------
+// Shared kernels, re-declared IDENTICAL to pilot_r0a / pilot_r0a_bwd
+// (sanctioned duplication; see header).
+// ---------------------------------------------------------------------------
+
+// round-half-to-even, built from truncation toward zero (t27 has no round)
+fn floor_of(x: f64) -> f64 {
+    const t: f64 = @floatFromInt(@as(i64, @intFromFloat(x)));
+    if (x >= 0.0 or t == x) { return t; }
+    return t - 1.0;
+}
+
+fn round_he(x: f64) -> f64 {
+    const f = floor_of(x);
+    const r = x - f;
+    if (r > 0.5) { return f + 1.0; }
+    if (r < 0.5) { return f; }
+    const eo = @mod(@as(i64, @intFromFloat(f)), 2);
+    if (eo != 0) { return f + 1.0; }
+    return f;
+}
+
+fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    const d = a - b;
+    if (d < 0.0) { return -d < tol; }
+    return d < tol;
+}
+
+fn abs_f(v: f64) -> f64 {
+    if (v < 0.0) { return -v; }
+    return v;
+}
+
+fn sign_of(v: f64) -> f64 {
+    if (v > 0.0) { return 1.0; }
+    if (v < 0.0) { return -1.0; }
+    return 0.0;
+}
+
+fn amax_index(x: []const f64, n: usize) -> usize {
+    var best: usize = 0;
+    var bval: f64 = -1.0;
+    var i: usize = 0;
+    while (i < n) {
+        const av = @abs(x[i]);
+        if (av > bval) { bval = av; best = i; }
+        i = i + 1;
+    }
+    return best;
+}
+
+/// b^t by repeated multiplication (bit-matches the python powi loop).
+fn powi_f64(b: f64, t: u32) -> f64 {
+    var r: f64 = 1.0;
+    var k: u32 = 0;
+    while (k < t) { r = r * b; k = k + 1; }
+    return r;
+}
+
+// ---------------------------------------------------------------------------
+// Forward: 16-dim RMSNorm with trained gamma (Stage A, slice semantics) and
+// the BitLinear op (Stage B) with the EXACT quantization of pilot_r0a.
+// ---------------------------------------------------------------------------
+
+/// rmsnorm16_fwd: rms = sqrt(mean(x^2)+eps), out = x/rms*gamma. Returns rms.
+fn rmsnorm16_fwd(x: []const f64, gamma: []const f64, out: []f64, n: usize) -> f64 {
+    var sum: f64 = 0.0;
+    var i: usize = 0;
+    while (i < n) { sum = sum + x[i] * x[i]; i = i + 1; }
+    const rms = sqrt(sum / @as(f64, @floatFromInt(n)) + RMS_EPS);
+    i = 0;
+    while (i < n) { out[i] = x[i] / rms * gamma[i]; i = i + 1; }
+    return rms;
+}
+
+/// absmean weight scale g = mean|w|, floored at W_FLOOR (as the forward).
+fn absmean_g(w: []const f64, n: usize) -> f64 {
+    var g: f64 = 0.0;
+    var i: usize = 0;
+    while (i < n) { g = g + @abs(w[i]); i = i + 1; }
+    g = g / @as(f64, @floatFromInt(n));
+    if (g < W_FLOOR) { g = W_FLOOR; }
+    return g;
+}
+
+/// Weight quantization, the ONE home of the ternary rule shared by the
+/// forward and requant16: sign codes -1/0/+1 and levels +g/-g/0 from
+/// round_he(w/g), exactly as pilot_r0a's bitlinear16 quantizes w.
+fn weight_sign_levels(w: []const f64, g: f64, out_wc: []i32, out_lvl: []f64, n: usize) -> void {
+    var i: usize = 0;
+    while (i < n) {
+        const wv = round_he(w[i] / g);
+        const wc: i32 = @intFromFloat(wv);
+        if (wc > 0) { out_wc[i] = 1; out_lvl[i] = g; }
+        else if (wc < 0) { out_wc[i] = -1; out_lvl[i] = -g; }
+        else { out_wc[i] = 0; out_lvl[i] = 0.0; }
+        i = i + 1;
+    }
+}
+
+/// bitlinear16: BitLinear internal op on the 16-dim slice (slice semantics).
+/// Codes frozen per STE; out_lvl carries the dequantized ternary weight the
+/// STE backward consumes. Returns the internal rms.
+fn bitlinear16(x: []const f64, w: []const f64, out_y: []f64, out_xq: []f64,
+               out_codes: []i32, out_lvl: []f64, n: usize) -> f64 {
+    var sum: f64 = 0.0;
+    var i: usize = 0;
+    while (i < n) { sum = sum + x[i] * x[i]; i = i + 1; }
+    const rms = sqrt(sum / @as(f64, @floatFromInt(n)) + RMS_EPS);
+    var amax: f64 = 0.0;
+    i = 0;
+    while (i < n) {
+        const av = @abs(x[i] / rms);
+        if (av > amax) { amax = av; }
+        i = i + 1;
+    }
+    var s: f64 = Q_MAX / amax;
+    if (amax < AMAX_FLOOR) { s = Q_MAX / AMAX_FLOOR; }
+    const g = absmean_g(w, N_W);
+    var wc_scratch: [N_W]i32 = undefined;
+    weight_sign_levels(w, g, &wc_scratch, out_lvl, N_W);
+    i = 0;
+    while (i < n) {
+        const code = round_he(x[i] / rms * s);
+        const cc: i32 = @intFromFloat(code);
+        if (cc > 127) { out_codes[i] = 127; }
+        else if (cc < -128) { out_codes[i] = -128; }
+        else { out_codes[i] = cc; }
+        out_xq[i] = @as(f64, @floatFromInt(out_codes[i])) / s;
+        i = i + 1;
+    }
+    var j: usize = 0;
+    while (j < N_S) {
+        var acc: f64 = 0.0;
+        i = 0;
+        while (i < N_S) {
+            acc = acc + out_xq[i] * out_lvl[j * N_S + i];
+            i = i + 1;
+        }
+        out_y[j] = acc;
+        j = j + 1;
+    }
+    return rms;
+}
+
+// ---------------------------------------------------------------------------
+// Backward: the two VERIFIED stageB laws of pilot_r0a_bwd, each its own
+// function. The AdamW update consumes ONLY ste_bwd's dw (w is the trained
+// tensor; x and gamma are fixture-constant, so no stage-A gradient is
+// claimed or needed in this spec).
+// ---------------------------------------------------------------------------
+
+/// STE SURROGATE VALUE path (identity through BOTH quantizers, identical to
+/// igla-coder-gpu model.py BitLinear):
+///   out_dxn[i]     = sum_j dy[j] * lvl[j*16+i]
+///   out_dw[j*16+i] = dy[j] * xq[i]
+fn ste_bwd(xq: []const f64, lvl: []const f64, dy: []const f64,
+           out_dxn: []f64, out_dw: []f64, n: usize) -> void {
+    var i: usize = 0;
+    while (i < n) {
+        var si: f64 = 0.0;
+        var j: usize = 0;
+        while (j < n) { si = si + dy[j] * lvl[j * N_S + i]; j = j + 1; }
+        out_dxn[i] = si;
+        i = i + 1;
+    }
+    var j: usize = 0;
+    while (j < n) {
+        i = 0;
+        while (i < n) {
+            out_dw[j * N_S + i] = dy[j] * xq[i];
+            i = i + 1;
+        }
+        j = j + 1;
+    }
+}
+
+/// Stage B frozen-codes loss on the TRUE x path: live scale s = 127/max|x|
+/// (no eps clamp; the slice max is strictly positive on this fixture).
+/// FD oracle for true_x_spike_bwd.
+fn loss_frozen_x(x: []const f64, c: []const i32, lvl: []const f64,
+                 dy: []const f64, n: usize) -> f64 {
+    const m = amax_index(x, n);
+    const s = Q_MAX / @abs(x[m]);
+    var l: f64 = 0.0;
+    var j: usize = 0;
+    while (j < n) {
+        var acc: f64 = 0.0;
+        var i: usize = 0;
+        while (i < n) {
+            const cf = @as(f64, @floatFromInt(c[i]));
+            acc = acc + (cf / s) * lvl[j * N_S + i];
+            i = i + 1;
+        }
+        l = l + dy[j] * acc;
+        j = j + 1;
+    }
+    return l;
+}
+
+/// TRUE-x spike law (VERIFIED in pilot_r0a_bwd; FD-checked again here on the
+/// 16-dim fixture): with codes frozen and the live scale s = 127/max|x|,
+/// dL/dx is nonzero ONLY at the argmax index m:
+///   out_dx[m] = sign(x[m]) * CS / Q_MAX,  CS = sum_i c[i]*S[i],
+/// (S[i] = sum_j dy[j]*lvl[j*16+i]; s*amax = 127 cancels exactly); every
+/// other index gets exactly 0. Returns L(x).
+fn true_x_spike_bwd(x: []const f64, c: []const i32, lvl: []const f64,
+                    dy: []const f64, m: usize, out_dx: []f64, n: usize) -> f64 {
+    var cs: f64 = 0.0;
+    var i: usize = 0;
+    while (i < n) {
+        var si: f64 = 0.0;
+        var j: usize = 0;
+        while (j < n) { si = si + dy[j] * lvl[j * N_S + i]; j = j + 1; }
+        const cf = @as(f64, @floatFromInt(c[i]));
+        cs = cs + cf * si;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < n) { out_dx[i] = 0.0; i = i + 1; }
+    out_dx[m] = sign_of(x[m]) * cs / Q_MAX;
+    return loss_frozen_x(x, c, lvl, dy, n);
+}
+
+// ---------------------------------------------------------------------------
+// AdamW (pattern of ml/optimizer/adamw.t27, f64, decoupled weight decay;
+// moment buffers m/v caller-owned).
+// ---------------------------------------------------------------------------
+
+/// One AdamW step, step number t (1-based); w, dw, m and v are the SAME
+/// length (the loop is driven by w.len):
+///   dec = w*(1 - LR*WD)                    decay, decoupled: never enters m/v
+///   m = BETA1*m + (1-BETA1)*g;  v = BETA2*v + (1-BETA2)*g*g
+///   m_hat = m/(1-BETA1^t);      v_hat = v/(1-BETA2^t)
+///   w = dec - LR * m_hat / (sqrt(v_hat) + EPS_ADAM)
+pub fn adamw_step(w: []f64, dw: []const f64, m: []f64, v: []f64, t: u32, n: usize) -> void {
+    const c1 = 1.0 - powi_f64(BETA1, t);
+    const c2 = 1.0 - powi_f64(BETA2, t);
+    const keep = 1.0 - LR * WD;
+    var i: usize = 0;
+    while (i < n) {
+        const dec = w[i] * keep;
+        m[i] = BETA1 * m[i] + (1.0 - BETA1) * dw[i];
+        v[i] = BETA2 * v[i] + (1.0 - BETA2) * dw[i] * dw[i];
+        const m_hat = m[i] / c1;
+        const v_hat = v[i] / c2;
+        w[i] = dec - LR * m_hat / (sqrt(v_hat) + EPS_ADAM);
+        i = i + 1;
+    }
+}
+
+/// Requantize a float weight for the NEXT forward: ternary sign codes and
+/// levels from g = mean|w| (floored). Returns g. This is the canonical
+/// weight quantizer; bitlinear16 shares weight_sign_levels with it.
+pub fn requant16(w: []const f64, out_wc: []i32, out_lvl: []f64, n: usize) -> f64 {
+    const g = absmean_g(w, n);
+    weight_sign_levels(w, g, out_wc, out_lvl, n);
+    return g;
+}
+
+// ---------------------------------------------------------------------------
+// THE TRAIN STEP.
+// ---------------------------------------------------------------------------
+
+/// ONE training step on the fixture pipeline:
+///   forward rmsnorm16(x, GAMMA16) -> a, then bitlinear16(a, w) with the
+///   float weight w (codes frozen per STE); loss = seq sum dy[j]*y[j];
+///   STE backward -> dw; one AdamW update on w (moments m/v, step t);
+///   requantize the UPDATED w into next_wc (what the next forward will
+///   quantize to; the forward recomputes this itself, next_wc is exposed
+///   for inspection). Returns the loss L = seq sum dy[j]*y[j] (pre-update).
+pub fn train_step(x: []const f64, w: []f64, m: []f64, v: []f64,
+                  t: u32, dy: []const f64,
+                  out_y: []f64, out_codes: []i32, next_wc: []i32,
+                  n: usize) -> f64 {
+    var a: [N_S]f64 = undefined;
+    _ = rmsnorm16_fwd(x, &GAMMA16, &a, n);
+    var xq: [N_S]f64 = undefined;
+    var lvl: [N_W]f64 = undefined;
+    _ = bitlinear16(&a, w, out_y, &xq, out_codes, &lvl, n);
+    var l: f64 = 0.0;
+    var j: usize = 0;
+    while (j < n) { l = l + dy[j] * out_y[j]; j = j + 1; }
+    var dxn: [N_S]f64 = undefined;
+    var dw: [N_W]f64 = undefined;
+    ste_bwd(&xq, &lvl, dy, &dxn, &dw, n);
+    adamw_step(w, &dw, m, v, t, N_W);
+    var lvl_scratch: [N_W]f64 = undefined;
+    _ = requant16(w, next_wc, &lvl_scratch, N_W);
+    return l;
+}
+
+/// Fixture state: w = W16, zero moments.
+fn init_wmv(w: []f64, m: []f64, v: []f64) -> void {
+    var i: usize = 0;
+    while (i < N_W) { w[i] = W16[i]; m[i] = 0.0; v[i] = 0.0; i = i + 1; }
+}
+
+/// Three consecutive fixture train steps (step numbers 1..3), filling
+/// losses[0..2] with each step's PRE-update loss and leaving w/m/v updated.
+fn run3_fixture(w: []f64, m: []f64, v: []f64, losses: []f64) -> void {
+    var y: [N_S]f64 = undefined;
+    var codes: [N_S]i32 = undefined;
+    var nxt: [N_W]i32 = undefined;
+    var t: u32 = 1;
+    while (t <= 3) {
+        losses[t - 1] = train_step(&X_IN16, w, m, v, t, &DY16, &y, &codes, &nxt, N_S);
+        t = t + 1;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Checkpoint: (w, m, v, step) with magic u32, step u32, f64 arrays, u64
+// checksum (pattern per ml/file_io_contract.t27 ckpt tests). load_state's
+// tuple return (w, m, v, step, ok) is expressed t27-style: the arrays and
+// the step through caller out params, ok as the bool return.
+// ---------------------------------------------------------------------------
+
+pub const CKPT_MAGIC0 : u8 = 84;   // 'T'
+pub const CKPT_MAGIC1 : u8 = 82;   // 'R'
+pub const CKPT_MAGIC2 : u8 = 49;   // '1'
+pub const CKPT_MAGIC3 : u8 = 54;   // '6'
+pub const CKPT_OFF_STEP : usize = 4;
+pub const CKPT_OFF_W : usize = 8;        // 256 f64
+pub const CKPT_OFF_M : usize = 2056;     // 8 + 8*256
+pub const CKPT_OFF_V : usize = 4104;     // + 8*256
+pub const CKPT_OFF_SUM : usize = 6152;   // + 8*256
+pub const CKPT_BYTES : usize = 6160;     // + 8
+
+fn put_u32(buf: []u8, off: usize, v: u32) -> void {
+    var x: u32 = v;
+    var k: usize = 0;
+    while (k < 4) {
+        buf[off + k] = @intCast(@mod(x, 256));
+        x = @divTrunc(x, 256);
+        k = k + 1;
+    }
+}
+
+fn get_u32(buf: []const u8, off: usize) -> u32 {
+    var x: u32 = 0;
+    var k: usize = 4;
+    while (k > 0) {
+        const b: u32 = @intCast(buf[off + k - 1]);
+        x = x * 256 + b;
+        k = k - 1;
+    }
+    return x;
+}
+
+fn put_u64(buf: []u8, off: usize, v: u64) -> void {
+    var x: u64 = v;
+    var k: usize = 0;
+    while (k < 8) {
+        buf[off + k] = @intCast(@mod(x, 256));
+        x = @divTrunc(x, 256);
+        k = k + 1;
+    }
+}
+
+fn get_u64(buf: []const u8, off: usize) -> u64 {
+    var x: u64 = 0;
+    var k: usize = 8;
+    while (k > 0) {
+        const b: u64 = @intCast(buf[off + k - 1]);
+        x = x * 256 + b;
+        k = k - 1;
+    }
+    return x;
+}
+
+fn put_f64(buf: []u8, off: usize, v: f64) -> void {
+    const bits: u64 = @bitCast(v);
+    put_u64(buf, off, bits);
+}
+
+fn get_f64(buf: []const u8, off: usize) -> f64 {
+    const bits: u64 = get_u64(buf, off);
+    return @bitCast(bits);
+}
+
+fn bits_of(x: f64) -> u64 {
+    const b: u64 = @bitCast(x);
+    return b;
+}
+
+/// Plain u64 sum of the first n bytes (the checksum).
+fn byte_sum_u64(buf: []const u8, n: usize) -> u64 {
+    var s: u64 = 0;
+    var i: usize = 0;
+    while (i < n) {
+        const b: u64 = @intCast(buf[i]);
+        s = s + b;
+        i = i + 1;
+    }
+    return s;
+}
+
+/// Save (w, m, v, step) into buf. Returns CKPT_BYTES on success, 0 when buf
+/// is too small. Layout in the header comment.
+pub fn save_state(w: []const f64, m: []const f64, v: []const f64,
+                  step: u32, buf: []u8, n_buf: usize) -> usize {
+    if (n_buf < CKPT_BYTES) { return 0; }
+    buf[0] = CKPT_MAGIC0;
+    buf[1] = CKPT_MAGIC1;
+    buf[2] = CKPT_MAGIC2;
+    buf[3] = CKPT_MAGIC3;
+    put_u32(buf, CKPT_OFF_STEP, step);
+    var i: usize = 0;
+    while (i < N_W) {
+        put_f64(buf, CKPT_OFF_W + 8 * i, w[i]);
+        put_f64(buf, CKPT_OFF_M + 8 * i, m[i]);
+        put_f64(buf, CKPT_OFF_V + 8 * i, v[i]);
+        i = i + 1;
+    }
+    put_u64(buf, CKPT_OFF_SUM, byte_sum_u64(buf, CKPT_OFF_SUM));
+    return CKPT_BYTES;
+}
+
+/// Load (w, m, v, step) from buf. Verifies magic and checksum; returns false
+/// (and leaves the outs unspecified) on ANY damage: wrong magic, checksum
+/// mismatch, or a short buffer. out_step[0] receives the saved step on true.
+pub fn load_state(buf: []const u8, out_w: []f64, out_m: []f64, out_v: []f64,
+                  out_step: []u32, n_buf: usize) -> bool {
+    if (n_buf < CKPT_BYTES) { return false; }
+    if (buf[0] != CKPT_MAGIC0 or buf[1] != CKPT_MAGIC1
+        or buf[2] != CKPT_MAGIC2 or buf[3] != CKPT_MAGIC3) { return false; }
+    if (byte_sum_u64(buf, CKPT_OFF_SUM) != get_u64(buf, CKPT_OFF_SUM)) { return false; }
+    var i: usize = 0;
+    while (i < N_W) {
+        out_w[i] = get_f64(buf, CKPT_OFF_W + 8 * i);
+        out_m[i] = get_f64(buf, CKPT_OFF_M + 8 * i);
+        out_v[i] = get_f64(buf, CKPT_OFF_V + 8 * i);
+        i = i + 1;
+    }
+    out_step[0] = get_u32(buf, CKPT_OFF_STEP);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Tests. t27b isolates test state: every test rebuilds its own buffers
+// locally (same discipline as the pilot specs). No module-level var anywhere.
+// ---------------------------------------------------------------------------
+
+test dy_consts_match_formula {
+    // the baked dy literals must equal the deterministic formula bit-exactly;
+    // catches transcription drift in the const block
+    var j: usize = 0;
+    while (j < N_S) {
+        const m = @as(f64, @floatFromInt(j % 7));
+        assert DY16[j] == (m - 3.0) * 0.1;
+        j = j + 1;
+    }
+}
+
+test stageA_fwd_matches_golden {
+    var a: [N_S]f64 = undefined;
+    const rms_a = rmsnorm16_fwd(&X_IN16, &GAMMA16, &a, N_S);
+    assert approx_eq(rms_a, GOLDEN_RMS_A, SEQ_TOL);
+    var i: usize = 0;
+    while (i < N_S) {
+        assert approx_eq(a[i], GOLDEN_X16[i], SEQ_TOL);
+        i = i + 1;
+    }
+}
+
+test stageB_fwd_matches_golden {
+    var a: [N_S]f64 = undefined;
+    _ = rmsnorm16_fwd(&X_IN16, &GAMMA16, &a, N_S);
+    var y: [N_S]f64 = undefined;
+    var xq: [N_S]f64 = undefined;
+    var codes: [N_S]i32 = undefined;
+    var lvl: [N_W]f64 = undefined;
+    const rms_b = bitlinear16(&a, &W16, &y, &xq, &codes, &lvl, N_S);
+    assert approx_eq(rms_b, GOLDEN_RMS_B, SEQ_TOL);
+    var i: usize = 0;
+    while (i < N_S) {
+        assert codes[i] == GOLDEN_CODES[i];   // EXACT integer codes
+        assert approx_eq(y[i], GOLDEN_Y16[i], SEQ_TOL);
+        assert approx_eq(xq[i], GOLDEN_XQ16[i], SEQ_TOL);
+        i = i + 1;
+    }
+}
+
+test ste_surrogate_matches_python_golden {
+    // rebuild the exact forward state (t27b isolates test state)
+    var a: [N_S]f64 = undefined;
+    _ = rmsnorm16_fwd(&X_IN16, &GAMMA16, &a, N_S);
+    var y: [N_S]f64 = undefined;
+    var xq: [N_S]f64 = undefined;
+    var codes: [N_S]i32 = undefined;
+    var lvl: [N_W]f64 = undefined;
+    _ = bitlinear16(&a, &W16, &y, &xq, &codes, &lvl, N_S);
+    var dxn: [N_S]f64 = undefined;
+    var dw: [N_W]f64 = undefined;
+    ste_bwd(&xq, &lvl, &DY16, &dxn, &dw, N_S);
+    var i: usize = 0;
+    while (i < N_S) {
+        assert approx_eq(dxn[i], GOLDEN_D_XN16[i], SEQ_TOL);
+        // dw row j = 0 only (first 16 of 256, keeps the file small)
+        assert approx_eq(dw[i], GOLDEN_D_W_FIRST_16[i], SEQ_TOL);
+        i = i + 1;
+    }
+}
+
+test true_x_spike_matches_central_fd {
+    var a: [N_S]f64 = undefined;
+    _ = rmsnorm16_fwd(&X_IN16, &GAMMA16, &a, N_S);
+    // rebuild the EXACT forward state: activation codes frozen per STE and
+    // the ternary weight levels (NOT the weight signs - the spike law's
+    // c[i] are the int8 activation codes)
+    var y: [N_S]f64 = undefined;
+    var xq: [N_S]f64 = undefined;
+    var codes: [N_S]i32 = undefined;
+    var lvl: [N_W]f64 = undefined;
+    _ = bitlinear16(&a, &W16, &y, &xq, &codes, &lvl, N_S);
+    const m = amax_index(&a, N_S);
+    var dx: [N_S]f64 = undefined;
+    const l0 = true_x_spike_bwd(&a, &codes, &lvl, &DY16, m, &dx, N_S);
+    // base value: the frozen-x path loss is CS/s over its own scale s; the
+    // forward golden used s_fwd = GOLDEN_S, so the two agree after rescaling
+    // by s_fwd/s (NOT raw; same structure as pilot_r0a_bwd stageB_xpath).
+    const s = Q_MAX / abs_f(a[m]);
+    var lref: f64 = 0.0;
+    var j: usize = 0;
+    while (j < N_S) { lref = lref + GOLDEN_Y16[j] * DY16[j]; j = j + 1; }
+    assert approx_eq(l0, lref * GOLDEN_S / s, SEQ_TOL);
+    // FD at the amax index: analytic is nonzero there
+    var xp: [N_S]f64 = undefined;
+    var xm: [N_S]f64 = undefined;
+    var i: usize = 0;
+    while (i < N_S) { xp[i] = a[i]; xm[i] = a[i]; i = i + 1; }
+    xp[m] = a[m] + FD_H;
+    xm[m] = a[m] - FD_H;
+    const fd = (loss_frozen_x(&xp, &codes, &lvl, &DY16, N_S)
+             - loss_frozen_x(&xm, &codes, &lvl, &DY16, N_S)) / (2.0 * FD_H);
+    assert approx_eq(dx[m], fd, FD_TOL);
+    assert abs_f(dx[m]) > FD_TOL;
+}
+
+test true_x_spike_non_amax_is_zero {
+    var a: [N_S]f64 = undefined;
+    _ = rmsnorm16_fwd(&X_IN16, &GAMMA16, &a, N_S);
+    var y: [N_S]f64 = undefined;
+    var xq: [N_S]f64 = undefined;
+    var codes: [N_S]i32 = undefined;
+    var lvl: [N_W]f64 = undefined;
+    _ = bitlinear16(&a, &W16, &y, &xq, &codes, &lvl, N_S);
+    const m = amax_index(&a, N_S);
+    var dx: [N_S]f64 = undefined;
+    _ = true_x_spike_bwd(&a, &codes, &lvl, &DY16, m, &dx, N_S);
+    // every non-amax index: exactly 0 analytically AND under FD (the max
+    // does not move for a small h)
+    const k = (m + 3) % N_S;
+    var xp: [N_S]f64 = undefined;
+    var xm: [N_S]f64 = undefined;
+    var i: usize = 0;
+    while (i < N_S) { xp[i] = a[i]; xm[i] = a[i]; i = i + 1; }
+    xp[k] = a[k] + FD_H;
+    xm[k] = a[k] - FD_H;
+    const fd = (loss_frozen_x(&xp, &codes, &lvl, &DY16, N_S)
+             - loss_frozen_x(&xm, &codes, &lvl, &DY16, N_S)) / (2.0 * FD_H);
+    assert approx_eq(dx[k], fd, FD_TOL);
+    assert approx_eq(dx[k], 0.0, FD_TOL);
+}
+
+test adamw_first_step_is_lr_scaled_sign {
+    // unit property, no python needed: at t = 1 the bias correction makes
+    // m_hat = g and v_hat = g*g, so the update is ~ lr*sign(g) after the
+    // decoupled decay shrink; and the moments never see the decay.
+    var w: [1]f64 = [1.0];
+    const dw: [1]f64 = [2.0];
+    var m: [1]f64 = [0.0];
+    var v: [1]f64 = [0.0];
+    adamw_step(&w, &dw, &m, &v, 1, 1);
+    // decoupling: m and v hold exactly the plain Adam moment values
+    assert m[0] == (1.0 - BETA1) * 2.0;
+    assert v[0] == (1.0 - BETA2) * 4.0;
+    // first step ~ -lr (gradient 2 > 0) after shrinking 1.0 by (1 - LR*WD)
+    assert approx_eq(w[0], 1.0 * (1.0 - LR * WD) - LR * 2.0 / (2.0 + EPS_ADAM), SEQ_TOL);
+}
+
+test train_step_state_after_one_step_matches_golden {
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv(&w, &m, &v);
+    var y: [N_S]f64 = undefined;
+    var codes: [N_S]i32 = undefined;
+    var nxt: [N_W]i32 = undefined;
+    const l = train_step(&X_IN16, &w, &m, &v, 1, &DY16, &y, &codes, &nxt, N_S);
+    assert approx_eq(l, GOLDEN_LOSS1, SEQ_TOL);
+    var i: usize = 0;
+    while (i < N_S) {
+        assert approx_eq(m[i], GOLDEN_M1_FIRST_16[i], SEQ_TOL);
+        assert approx_eq(v[i], GOLDEN_V1_FIRST_16[i], SEQ_TOL);
+        assert approx_eq(w[i], GOLDEN_W1_FIRST_16[i], SEQ_TOL);
+        i = i + 1;
+    }
+}
+
+test train_step_loss_decreases_three_steps {
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv(&w, &m, &v);
+    var losses: [3]f64 = undefined;
+    run3_fixture(&w, &m, &v, &losses);
+    // same trajectory as the python golden (SEQ_TOL), then the mission gate:
+    // loss(step3) < loss(step1), non-vacuously (margin documented above;
+    // python measured a 0.047645 decrease, the gate demands 0.01).
+    assert approx_eq(losses[0], GOLDEN_LOSS1, SEQ_TOL);
+    assert approx_eq(losses[1], GOLDEN_LOSS2, SEQ_TOL);
+    assert approx_eq(losses[2], GOLDEN_LOSS3, SEQ_TOL);
+    assert losses[1] < losses[0];
+    assert losses[2] < losses[1];
+    assert losses[0] - losses[2] > LOSS_MARGIN;
+}
+
+test train_step_state_after_three_steps_matches_golden {
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv(&w, &m, &v);
+    var losses: [3]f64 = undefined;
+    run3_fixture(&w, &m, &v, &losses);
+    var i: usize = 0;
+    while (i < N_S) {
+        assert approx_eq(m[i], GOLDEN_M3_FIRST_16[i], SEQ_TOL);
+        assert approx_eq(v[i], GOLDEN_V3_FIRST_16[i], SEQ_TOL);
+        assert approx_eq(w[i], GOLDEN_W3_FIRST_16[i], SEQ_TOL);
+        i = i + 1;
+    }
+}
+
+test requant16_matches_golden_sign_pattern {
+    var wc: [N_W]i32 = undefined;
+    var lvl: [N_W]f64 = undefined;
+    const g = requant16(&W16, &wc, &lvl, N_W);
+    assert approx_eq(g, GOLDEN_G, SEQ_TOL);
+    var i: usize = 0;
+    while (i < N_W) {
+        assert wc[i] == GOLDEN_WSIGN[i];   // EXACT ternary sign pattern
+        if (wc[i] > 0) { assert lvl[i] == g; }
+        else if (wc[i] < 0) { assert lvl[i] == -g; }
+        else { assert lvl[i] == 0.0; }
+        i = i + 1;
+    }
+}
+
+test requant_sees_the_updated_weight {
+    // after 3 steps the quantizer input genuinely moved: decoupled decay
+    // shrinks every |w|, so mean|w| strictly decreases (python golden
+    // GOLDEN_G3 confirms from the other side).
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv(&w, &m, &v);
+    var losses: [3]f64 = undefined;
+    run3_fixture(&w, &m, &v, &losses);
+    var wc0: [N_W]i32 = undefined;
+    var lvl0: [N_W]f64 = undefined;
+    const g0 = requant16(&W16, &wc0, &lvl0, N_W);
+    var wc3: [N_W]i32 = undefined;
+    var lvl3: [N_W]f64 = undefined;
+    const g3 = requant16(&w, &wc3, &lvl3, N_W);
+    assert approx_eq(g3, GOLDEN_G3, SEQ_TOL);
+    assert g3 < g0;
+    assert g3 > W_FLOOR;
+}
+
+test save_load_round_trip_exact {
+    // realistic state: run 3 steps, save, poison the outs, load, compare
+    // BIT patterns (byte-identical, stronger than float ==)
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv(&w, &m, &v);
+    var losses: [3]f64 = undefined;
+    run3_fixture(&w, &m, &v, &losses);
+    var buf: [CKPT_BYTES]u8 = undefined;
+    const n = save_state(&w, &m, &v, 7, &buf, CKPT_BYTES);
+    assert n == CKPT_BYTES;
+    var w2: [N_W]f64 = undefined;
+    var m2: [N_W]f64 = undefined;
+    var v2: [N_W]f64 = undefined;
+    var step_buf: [1]u32 = undefined;
+    var i: usize = 0;
+    while (i < N_W) { w2[i] = 99.0; m2[i] = 99.0; v2[i] = 99.0; i = i + 1; }
+    step_buf[0] = 0;
+    const ok = load_state(&buf, &w2, &m2, &v2, &step_buf, CKPT_BYTES);
+    assert ok;
+    assert step_buf[0] == 7;
+    i = 0;
+    while (i < N_W) {
+        assert bits_of(w2[i]) == bits_of(w[i]);
+        assert bits_of(m2[i]) == bits_of(m[i]);
+        assert bits_of(v2[i]) == bits_of(v[i]);
+        i = i + 1;
+    }
+    // a short buffer is refused on save too
+    var small: [16]u8 = undefined;
+    assert save_state(&w, &m, &v, 1, &small, CKPT_BYTES - 1) == 0;
+}
+
+test damaged_checkpoint_rejected {
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv(&w, &m, &v);
+    var buf: [CKPT_BYTES]u8 = undefined;
+    assert save_state(&w, &m, &v, 42, &buf, CKPT_BYTES) == CKPT_BYTES;
+    var w2: [N_W]f64 = undefined;
+    var m2: [N_W]f64 = undefined;
+    var v2: [N_W]f64 = undefined;
+    var step_buf: [1]u32 = undefined;
+    // intact buffer loads
+    assert load_state(&buf, &w2, &m2, &v2, &step_buf, CKPT_BYTES);
+    assert step_buf[0] == 42;
+    // ONE flipped payload byte -> checksum mismatch -> ok == false
+    buf[100] = buf[100] + 1;
+    assert !load_state(&buf, &w2, &m2, &v2, &step_buf, CKPT_BYTES);
+    buf[100] = buf[100] - 1;
+    assert load_state(&buf, &w2, &m2, &v2, &step_buf, CKPT_BYTES);
+    // ONE flipped checksum byte -> refused
+    buf[CKPT_OFF_SUM + 3] = buf[CKPT_OFF_SUM + 3] + 1;
+    assert !load_state(&buf, &w2, &m2, &v2, &step_buf, CKPT_BYTES);
+    buf[CKPT_OFF_SUM + 3] = buf[CKPT_OFF_SUM + 3] - 1;
+    // bad magic -> refused
+    buf[1] = 0;
+    assert !load_state(&buf, &w2, &m2, &v2, &step_buf, CKPT_BYTES);
+    buf[1] = CKPT_MAGIC1;
+    // short buffer -> refused
+    var short: [CKPT_BYTES - 1]u8 = undefined;
+    var k: usize = 0;
+    while (k < CKPT_BYTES - 1) { short[k] = buf[k]; k = k + 1; }
+    assert !load_state(&short, &w2, &m2, &v2, &step_buf, CKPT_BYTES - 1);
+    assert load_state(&buf, &w2, &m2, &v2, &step_buf, CKPT_BYTES);
+}
+
+test train_step_states_all_finite {
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv(&w, &m, &v);
+    var losses: [3]f64 = undefined;
+    run3_fixture(&w, &m, &v, &losses);
+    var i: usize = 0;
+    while (i < 3) {
+        assert losses[i] == losses[i];
+        assert abs_f(losses[i]) < 1e6;
+        i = i + 1;
+    }
+    i = 0;
+    while (i < N_W) {
+        assert w[i] == w[i];
+        assert abs_f(w[i]) < 1e6;
+        assert m[i] == m[i];
+        assert abs_f(m[i]) < 1e6;
+        assert v[i] == v[i];
+        assert abs_f(v[i]) < 1e6;
+        i = i + 1;
+    }
+}

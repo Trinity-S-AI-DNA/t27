@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: Apache-2.0
+// specs/igla/coder/engine_objective.t27
+// GPU-B layer 5: the TARGET training objective -- next-token cross-entropy
+// over the byte-identity vocab -- plus its gradient w.r.t. logits, and the
+// bits-per-byte conversion. This replaces the fixture's fixed upstream
+// gradient dy with a prediction-dependent error signal.
+//
+// Result contract (status + three outs, pilot load_state pattern):
+//   loss_sum_nats   -- sum of per-position CE over mask==1 positions
+//   valid_target_count
+//   loss_mean_nats  -- sum / n_valid (mean reduction)
+//   status          -- CE_OK | CE_NO_VALID_TARGETS | CE_TARGET_OUT_OF_VOCAB
+//
+// Stable log-softmax per position i (no tiny-probability-then-log):
+//   a_i  = max_j z_ij
+//   l_i  = a_i + ln(sum_j exp(z_ij - a_i)) - z_{i,t_i}
+// Masked positions contribute NOTHING to sum, normalization, or gradient.
+//
+// Gradient w.r.t. logits, mean reduction, no weights / label smoothing:
+//   dL/dz_ij = (m_i / N_valid) * (p_ij - [j == t_i]),  p_ij = exp(z_ij - lse_i)
+//
+// BPB = loss_sum_nats / (ln 2 * counted_bytes). Only when every counted
+// target is exactly one source byte (byte-identity vocab) does this simplify
+// to loss_mean_nats / ln 2; bpb() takes counted_bytes explicitly so the
+// tokens-vs-bytes premise cannot be silently assumed.
+//
+// Toolchain note: t27b runs exp/log natively. The current gen-c LIBM detector
+// knows only sqrt/floor/round (#5980 class), so the native build needs
+// `cc -include math.h` until exp/log join the list. No .rs edits in this lane;
+// the dependency is carried by the build command, not hidden.
+//
+// phi^2 + 1/phi^2 = 3 | TRINITY
+
+module igla-coder-engine-objective;
+
+pub const VOCAB : usize = 256;
+pub const LN2 : f64 = 0.69314718055994530942;
+
+// Status codes.
+pub const CE_OK : i64 = 0;
+pub const CE_NO_VALID_TARGETS : i64 = 1;
+pub const CE_TARGET_OUT_OF_VOCAB : i64 = 2;
+pub const CE_BUF_SMALL : i64 = 3;
+
+// Tolerances. CE_TOL: absolute, on hand fixtures whose values are O(1)..O(10)
+// (this is the concrete form of the "12 digits" requirement). FD_TOL: central
+// finite-difference agreement, same class as the verified true_x_spike_bwd FD.
+pub const CE_TOL : f64 = 1e-12;
+pub const FD_H : f64 = 1e-5;
+pub const FD_TOL : f64 = 1e-9;
+
+fn abs_f(v: f64) -> f64 {
+    if (v < 0.0) { return -v; }
+    return v;
+}
+
+/// Row-stable helpers shared by loss and gradient: returns (a, lse) through
+/// outs; both computed with one max pass and one exp pass.
+fn row_lse(logits: []const f64, base: usize, out_a: []f64, out_lse: []f64) -> void {
+    var a: f64 = logits[base];
+    var j: usize = 1;
+    while (j < VOCAB) {
+        const z = logits[base + j];
+        if (z > a) { a = z; }
+        j = j + 1;
+    }
+    var s: f64 = 0.0;
+    j = 0;
+    while (j < VOCAB) {
+        s = s + exp(logits[base + j] - a);
+        j = j + 1;
+    }
+    out_a[0] = a;
+    out_lse[0] = a + log(s);
+}
+
+/// Cross-entropy, mean reduction over mask==1 positions.
+/// logits row-major [n x VOCAB]. Targets are validated ONLY where they are
+/// counted (mask==1): a masked position contributes nothing, so its target is
+/// not inspected. On CE_NO_VALID_TARGETS the mean out is set 0.0 and the
+/// status says so -- a zero loss is never reported as a successful step.
+pub fn ce_loss(logits: []const f64, targets: []const u16, mask: []const u8, n: usize,
+               out_sum: []f64, out_nvalid: []usize, out_mean: []f64) -> i64 {
+    var i: usize = 0;
+    while (i < n) {
+        if (mask[i] == 1) {
+            if (targets[i] >= 256) { return CE_TARGET_OUT_OF_VOCAB; }
+        }
+        i = i + 1;
+    }
+    var sum: f64 = 0.0;
+    var nv: usize = 0;
+    var a_buf: [1]f64 = undefined;
+    var lse_buf: [1]f64 = undefined;
+    i = 0;
+    while (i < n) {
+        if (mask[i] == 1) {
+            row_lse(logits, i * VOCAB, &a_buf, &lse_buf);
+            sum = sum + (lse_buf[0] - logits[i * VOCAB + targets[i]]);
+            nv = nv + 1;
+        }
+        i = i + 1;
+    }
+    out_sum[0] = sum;
+    out_nvalid[0] = nv;
+    if (nv == 0) {
+        out_mean[0] = 0.0;
+        return CE_NO_VALID_TARGETS;
+    }
+    out_mean[0] = sum / @as(f64, @floatFromInt(nv));
+    return CE_OK;
+}
+
+/// Gradient of the MEAN loss w.r.t. logits: out_dz[i*VOCAB + j] =
+/// (m_i / N_valid) * (p_ij - [j == t_i]). Masked rows are written exactly 0.0
+/// (no contribution to the gradient). Requires n_dz >= n * VOCAB (explicit
+/// bounds; CE_BUF_SMALL otherwise).
+pub fn ce_grad(logits: []const f64, targets: []const u16, mask: []const u8, n: usize,
+               n_valid: usize, out_dz: []f64, n_dz: usize) -> i64 {
+    if (n_dz < n * VOCAB) { return CE_BUF_SMALL; }
+    if (n_valid == 0) { return CE_NO_VALID_TARGETS; }
+    const inv: f64 = 1.0 / @as(f64, @floatFromInt(n_valid));
+    var a_buf: [1]f64 = undefined;
+    var lse_buf: [1]f64 = undefined;
+    var i: usize = 0;
+    while (i < n) {
+        const base = i * VOCAB;
+        if (mask[i] == 1) {
+            row_lse(logits, base, &a_buf, &lse_buf);
+            var j: usize = 0;
+            while (j < VOCAB) {
+                const p = exp(logits[base + j] - lse_buf[0]);
+                var g = p * inv;
+                if (j == targets[i]) { g = (p - 1.0) * inv; }
+                out_dz[base + j] = g;
+                j = j + 1;
+            }
+        } else {
+            var j: usize = 0;
+            while (j < VOCAB) { out_dz[base + j] = 0.0; j = j + 1; }
+        }
+        i = i + 1;
+    }
+    return CE_OK;
+}
+
+/// BPB from the SUM and the COUNTED BYTES (not tokens by assumption):
+///   bpb = loss_sum_nats / (ln2 * counted_bytes).
+/// Under byte-identity vocab with 1 token == 1 source byte, counted_bytes ==
+/// n_valid and this equals loss_mean_nats / ln2 -- pinned by bpb_identity test.
+pub fn bpb(loss_sum_nats: f64, counted_bytes: usize) -> f64 {
+    return loss_sum_nats / (LN2 * @as(f64, @floatFromInt(counted_bytes)));
+}
+
+// ---------------------------------------------------------------------------
+// Tests. Hand fixtures over VOCAB=256 with closed forms:
+//   uniform logits            -> l_i = ln(256) = 8*ln2
+//   all-zero except z0=ln(3)  -> l_0 = ln(3+255) - ln(3) = ln(86)
+// ---------------------------------------------------------------------------
+
+fn fill_uniform(logits: []f64, n: usize, c: f64) -> void {
+    var i: usize = 0;
+    while (i < n * VOCAB) { logits[i] = c; i = i + 1; }
+}
+
+fn approx(a: f64, b: f64, tol: f64) -> bool {
+    return abs_f(a - b) < tol;
+}
+
+test ce_matches_hand_fixture {
+    // n=2: pos0 = all zeros except z[0]=ln(3) -> l0 = ln(86);
+    //      pos1 = uniform 1.5                      -> l1 = ln(256).
+    var logits: [2 * VOCAB]f64 = undefined;
+    fill_uniform(&logits, 2, 0.0);
+    logits[0] = log(3.0);
+    fill_uniform(logits[VOCAB..], 1, 1.5);
+    var targets: [2]u16 = [ 0, 7 ];
+    var mask: [2]u8 = [ 1, 1 ];
+    var s: [1]f64 = undefined;
+    var nv: [1]usize = undefined;
+    var mean: [1]f64 = undefined;
+    const st = ce_loss(&logits, &targets, &mask, 2, &s, &nv, &mean);
+    assert st == CE_OK;
+    assert nv[0] == 2;
+    // ln(86): 3 + 255 = 258; ln(258) - ln(3) = ln(258/3) = ln(86)
+    const l0 = log(258.0) - log(3.0);
+    const l1 = 8.0 * LN2;
+    assert approx(s[0], l0 + l1, CE_TOL);
+    assert approx(mean[0], (l0 + l1) / 2.0, CE_TOL);
+}
+
+test equal_logits_give_ln_vocab {
+    var logits: [1 * VOCAB]f64 = undefined;
+    fill_uniform(&logits, 1, 7.3);
+    var targets: [1]u16 = [ 200 ];
+    var mask: [1]u8 = [ 1 ];
+    var s: [1]f64 = undefined;
+    var nv: [1]usize = undefined;
+    var mean: [1]f64 = undefined;
+    const st = ce_loss(&logits, &targets, &mask, 1, &s, &nv, &mean);
+    assert st == CE_OK;
+    assert approx(mean[0], 8.0 * LN2, CE_TOL);
+}
+
+test shift_invariance_loss_and_grad {
+    var logits: [2 * VOCAB]f64 = undefined;
+    fill_uniform(&logits, 2, 0.0);
+    logits[0] = log(3.0);
+    fill_uniform(logits[VOCAB..], 1, 1.5);
+    var targets: [2]u16 = [ 0, 7 ];
+    var mask: [2]u8 = [ 1, 1 ];
+    var s1: [1]f64 = undefined;
+    var nv1: [1]usize = undefined;
+    var m1: [1]f64 = undefined;
+    _ = ce_loss(&logits, &targets, &mask, 2, &s1, &nv1, &m1);
+    var g1: [2 * VOCAB]f64 = undefined;
+    _ = ce_grad(&logits, &targets, &mask, 2, nv1[0], &g1, 2 * VOCAB);
+    // shift every logit by +5.0
+    var i: usize = 0;
+    while (i < 2 * VOCAB) { logits[i] = logits[i] + 5.0; i = i + 1; }
+    var s2: [1]f64 = undefined;
+    var nv2: [1]usize = undefined;
+    var m2: [1]f64 = undefined;
+    _ = ce_loss(&logits, &targets, &mask, 2, &s2, &nv2, &m2);
+    var g2: [2 * VOCAB]f64 = undefined;
+    _ = ce_grad(&logits, &targets, &mask, 2, nv2[0], &g2, 2 * VOCAB);
+    assert approx(m1[0], m2[0], CE_TOL);
+    i = 0;
+    while (i < 2 * VOCAB) {
+        assert approx(g1[i], g2[i], CE_TOL);
+        i = i + 1;
+    }
+}
+
+test large_logits_stable {
+    // +-1000 logits: z - a <= 0 always, exp never overflows, sum >= 1.
+    var logits: [2 * VOCAB]f64 = undefined;
+    fill_uniform(&logits, 2, 0.0);
+    logits[0] = 1000.0;
+    logits[VOCAB] = -1000.0;
+    logits[VOCAB + 1] = -1000.5;
+    var targets: [2]u16 = [ 0, 3 ];
+    var mask: [2]u8 = [ 1, 1 ];
+    var s: [1]f64 = undefined;
+    var nv: [1]usize = undefined;
+    var mean: [1]f64 = undefined;
+    const st = ce_loss(&logits, &targets, &mask, 2, &s, &nv, &mean);
+    assert st == CE_OK;
+    assert mean[0] == mean[0];            // finite (not NaN)
+    assert mean[0] >= 0.0;                // CE is nonnegative
+    assert mean[0] < 1000.0 + 8.0 * LN2 + 1.0;
+}
+
+test all_masked_returns_no_valid {
+    var logits: [1 * VOCAB]f64 = undefined;
+    fill_uniform(&logits, 1, 0.0);
+    var targets: [1]u16 = [ 5 ];
+    var mask: [1]u8 = [ 0 ];
+    var s: [1]f64 = undefined;
+    var nv: [1]usize = undefined;
+    var mean: [1]f64 = undefined;
+    const st = ce_loss(&logits, &targets, &mask, 1, &s, &nv, &mean);
+    assert st == CE_NO_VALID_TARGETS;
+    assert nv[0] == 0;
+}
+
+test target_out_of_vocab_refused {
+    var logits: [1 * VOCAB]f64 = undefined;
+    fill_uniform(&logits, 1, 0.0);
+    var targets: [1]u16 = [ 300 ];
+    var mask: [1]u8 = [ 1 ];
+    var s: [1]f64 = undefined;
+    var nv: [1]usize = undefined;
+    var mean: [1]f64 = undefined;
+    const st = ce_loss(&logits, &targets, &mask, 1, &s, &nv, &mean);
+    assert st == CE_TARGET_OUT_OF_VOCAB;
+    // masked position with out-of-vocab target is NOT inspected (no contribution)
+    var targets2: [1]u16 = [ 300 ];
+    var mask2: [1]u8 = [ 0 ];
+    const st2 = ce_loss(&logits, &targets2, &mask2, 1, &s, &nv, &mean);
+    assert st2 == CE_NO_VALID_TARGETS;
+}
+
+test grad_matches_fd_and_onehot {
+    // n=2 real positions; verify analytic mean-gradient against central FD of
+    // the mean loss, and the one-hot row structure.
+    var logits: [2 * VOCAB]f64 = undefined;
+    fill_uniform(&logits, 2, 0.0);
+    logits[0] = 0.7; logits[1] = -0.3; logits[2] = 0.1;
+    logits[VOCAB] = 0.2; logits[VOCAB + 5] = 0.9;
+    var targets: [2]u16 = [ 1, 5 ];
+    var mask: [2]u8 = [ 1, 1 ];
+    var s: [1]f64 = undefined;
+    var nv: [1]usize = undefined;
+    var mean: [1]f64 = undefined;
+    _ = ce_loss(&logits, &targets, &mask, 2, &s, &nv, &mean);
+    var g: [2 * VOCAB]f64 = undefined;
+    _ = ce_grad(&logits, &targets, &mask, 2, nv[0], &g, 2 * VOCAB);
+    // structure: target logit carries (p-1)/N, others p/N, masked rows 0
+    // FD at a non-target logit: z[0][5]
+    var lp: [2 * VOCAB]f64 = undefined;
+    var lm: [2 * VOCAB]f64 = undefined;
+    var i: usize = 0;
+    while (i < 2 * VOCAB) { lp[i] = logits[i]; lm[i] = logits[i]; i = i + 1; }
+    lp[5] = logits[5] + FD_H;
+    lm[5] = logits[5] - FD_H;
+    var sp: [1]f64 = undefined; var nvp: [1]usize = undefined; var mp: [1]f64 = undefined;
+    var sm: [1]f64 = undefined; var nvm: [1]usize = undefined; var mm: [1]f64 = undefined;
+    _ = ce_loss(&lp, &targets, &mask, 2, &sp, &nvp, &mp);
+    _ = ce_loss(&lm, &targets, &mask, 2, &sm, &nvm, &mm);
+    const fd = (mp[0] - mm[0]) / (2.0 * FD_H);
+    assert approx(g[5], fd, FD_TOL);
+    // FD at the target logit of row 0: z[0][1] (fresh copies: the previous
+    // perturbation at index 5 must not leak into this one)
+    i = 0;
+    while (i < 2 * VOCAB) { lp[i] = logits[i]; lm[i] = logits[i]; i = i + 1; }
+    lp[1] = logits[1] + FD_H;
+    lm[1] = logits[1] - FD_H;
+    _ = ce_loss(&lp, &targets, &mask, 2, &sp, &nvp, &mp);
+    _ = ce_loss(&lm, &targets, &mask, 2, &sm, &nvm, &mm);
+    const fd2 = (mp[0] - mm[0]) / (2.0 * FD_H);
+    assert approx(g[1], fd2, FD_TOL);
+    // gradient sums to zero over each valid row (softmax property)
+    var row_sum: f64 = 0.0;
+    i = 0;
+    while (i < VOCAB) { row_sum = row_sum + g[i]; i = i + 1; }
+    assert approx(row_sum, 0.0, FD_TOL);
+    // masked row exact zeros
+    var mask2: [2]u8 = [ 1, 0 ];
+    var g2: [2 * VOCAB]f64 = undefined;
+    _ = ce_grad(&logits, &targets, &mask2, 2, 1, &g2, 2 * VOCAB);
+    i = 0;
+    while (i < VOCAB) {
+        assert g2[VOCAB + i] == 0.0;
+        i = i + 1;
+    }
+}
+
+test bpb_identity_premise {
+    // premise pinned: bpb(sum, counted_bytes) with counted_bytes == n_valid
+    // equals mean/ln2 EXACTLY (same expression tree); with a different byte
+    // count it must NOT.
+    var logits: [1 * VOCAB]f64 = undefined;
+    fill_uniform(&logits, 1, 0.0);
+    var targets: [1]u16 = [ 9 ];
+    var mask: [1]u8 = [ 1 ];
+    var s: [1]f64 = undefined;
+    var nv: [1]usize = undefined;
+    var mean: [1]f64 = undefined;
+    _ = ce_loss(&logits, &targets, &mask, 1, &s, &nv, &mean);
+    assert bpb(s[0], nv[0]) == mean[0] / LN2;
+    assert approx(bpb(s[0], 2 * nv[0]), mean[0] / (2.0 * LN2), CE_TOL);
+    assert bpb(s[0], 2 * nv[0]) != mean[0] / LN2;
+}
+
+test vocab_const_pins_format {
+    assert VOCAB == 256;
+}
+
+// phi^2 + 1/phi^2 = 3 | TRINITY

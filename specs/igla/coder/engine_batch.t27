@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: Apache-2.0
+// specs/igla/coder/engine_batch.t27
+// GPU-B layer 3: sequential batch loader over the REAL data_v04pack token
+// stream. Contract: token == byte (u16, byte-identity vocab 256); 0x00 is the
+// document separator; target of position i is tokens[off+i+1]; positions whose
+// TARGET is 0x00 are masked OUT of the loss (same rule as train.py evaluate:
+// special-token targets are excluded from loss and byte count).
+// Explicit lengths everywhere (accepted explicit-length contract).
+// phi^2 + 1/phi^2 = 3 | TRINITY
+
+module igla-coder-engine-batch;
+
+pub const SEP : u16 = 0x00;
+
+/// Load one window of the stream at `off`.
+///   tokens : the full stream (train/tasks.bin contents as u16)
+///   n_tok  : its length (explicit; no .len on slices)
+///   off    : loader position (byte/token offset into the stream)
+///   T      : requested window length
+///   out_x  : inputs,  x[i] = tokens[off+i]
+///   out_t  : targets, t[i] = tokens[off+i+1]
+///   out_m  : mask,    m[i] = 1 iff t[i] != SEP (position counts for loss)
+///   out_v  : valid-flag, v[i] = 1 iff position i is filled (x and t exist)
+/// Returns the number of FILLED positions: min(T, n_tok - off - 1), 0 when the
+/// window does not fit (off+1 > n_tok). Positions >= the return value are left
+/// UNTOUCHED in the out buffers (caller-owned scratch).
+pub fn load_window(tokens: []const u16, n_tok: usize, off: usize, T: usize,
+                   out_x: []u16, out_t: []u16, out_m: []u8, out_v: []u8) -> usize {
+    // off is usize: a negative offset is unrepresentable BY TYPE -- the type is
+    // the guard, and no arithmetic on off happens before this branch (the old
+    // `off + 1 > n_tok` form could wrap for off near SIZE_MAX; this form cannot).
+    if (off >= n_tok) { return 0; }
+    // Here off < n_tok, so n_tok - off >= 1 and the subtraction cannot wrap.
+    var avail: usize = n_tok - off - 1;
+    if (avail == 0) { return 0; }   // off == n_tok - 1: no target exists
+    if (avail > T) { avail = T; }
+    var i: usize = 0;
+    while (i < avail) {
+        out_x[i] = tokens[off + i];
+        out_t[i] = tokens[off + i + 1];
+        if (out_t[i] == SEP) { out_m[i] = 0; } else { out_m[i] = 1; }
+        out_v[i] = 1;
+        i = i + 1;
+    }
+    return avail;
+}
+
+/// Count loss-valid positions in a filled window (mask==1 among the first
+/// `filled` positions).
+pub fn count_valid(mask: []const u8, filled: usize) -> usize {
+    var c: usize = 0;
+    var i: usize = 0;
+    while (i < filled) {
+        if (mask[i] == 1) { c = c + 1; }
+        i = i + 1;
+    }
+    return c;
+}
+
+// ---------------------------------------------------------------------------
+// Tests. Synthetic streams with known separators; real-stream integration is
+// the smoke run's job (host reads tasks.bin, calls load_window).
+// ---------------------------------------------------------------------------
+
+// Stream: 'a' 'b' 0x00 'c' 'd'  (bytes 97 98 0 99 100)
+const STREAM_A : [5]u16 = [ 97, 98, 0, 99, 100 ];
+
+test window_matches_source_bytes {
+    var x: [4]u16 = undefined;
+    var t: [4]u16 = undefined;
+    var m: [4]u8 = undefined;
+    var v: [4]u8 = undefined;
+    const filled = load_window(&STREAM_A, 5, 0, 4, &x, &t, &m, &v);
+    assert filled == 4;
+    assert x[0] == 97;  assert t[0] == 98;
+    assert x[1] == 98;  assert t[1] == 0;    // target is the separator
+    assert x[2] == 0;   assert t[2] == 99;   // separator as INPUT is fine
+    assert x[3] == 99;  assert t[3] == 100;
+}
+
+test mask_excludes_separator_targets {
+    var x: [4]u16 = undefined;
+    var t: [4]u16 = undefined;
+    var m: [4]u8 = undefined;
+    var v: [4]u8 = undefined;
+    const filled = load_window(&STREAM_A, 5, 0, 4, &x, &t, &m, &v);
+    assert filled == 4;
+    assert m[0] == 1;   // predict 'b'
+    assert m[1] == 0;   // target 0x00 -> excluded from loss
+    assert m[2] == 1;   // predict 'c'
+    assert m[3] == 1;   // predict 'd'
+    assert count_valid(&m, filled) == 3;
+}
+
+test offset_advance_reads_next_window {
+    var x: [2]u16 = undefined;
+    var t: [2]u16 = undefined;
+    var m: [2]u8 = undefined;
+    var v: [2]u8 = undefined;
+    const filled = load_window(&STREAM_A, 5, 2, 2, &x, &t, &m, &v);
+    assert filled == 2;
+    assert x[0] == 0;  assert t[0] == 99;
+    assert x[1] == 99; assert t[1] == 100;
+}
+
+test truncated_window_returns_fewer {
+    var x: [8]u16 = undefined;
+    var t: [8]u16 = undefined;
+    var m: [8]u8 = undefined;
+    var v: [8]u8 = undefined;
+    // off=3: only 1 position fits (t = tokens[4]); request 8
+    const filled = load_window(&STREAM_A, 5, 3, 8, &x, &t, &m, &v);
+    assert filled == 1;
+    assert x[0] == 99; assert t[0] == 100; assert v[0] == 1;
+    // off=4: 0 positions (no target available)
+    const filled2 = load_window(&STREAM_A, 5, 4, 8, &x, &t, &m, &v);
+    assert filled2 == 0;
+    // off=5 past end: 0
+    const filled3 = load_window(&STREAM_A, 5, 5, 8, &x, &t, &m, &v);
+    assert filled3 == 0;
+    // off far beyond n_tok (would have wrapped under the old off+1 form)
+    const big: usize = 18446744073709551615;
+    const filled4 = load_window(&STREAM_A, 5, big, 8, &x, &t, &m, &v);
+    assert filled4 == 0;
+}
+
+// phi^2 + 1/phi^2 = 3 | TRINITY

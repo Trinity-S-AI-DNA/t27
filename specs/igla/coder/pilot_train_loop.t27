@@ -1,0 +1,962 @@
+// SPDX-License-Identifier: Apache-2.0
+// specs/igla/coder/pilot_train_loop.t27
+// R4 train-loop spec: calls train_step from pilot_train_step.t27 via `use`.
+// Adds ONLY control flow around train_step: batch/shuffle/counter/LR/eval/
+// checkpoint/stop rules. NO re-implementation of RMSNorm/BitLinear/AdamW/STE.
+//
+// Option B loop transfer (2026-11-04 revision):
+//   - The checkpoint codec here is the VERIFIED arithmetic-only codec of
+//     pilot_train_resume.t27 (magic/version/step/n_w header), copied as
+//     module-local functions -- NOT pilot_train_step.t27's save_state/
+//     load_state. Reason: the pilot codec's put_f64/get_f64/bits_of use
+//     @bitCast, whose gen-c _Generic macro expands to the undeclared symbol
+//     t27_bitcast_UNSUPPORTED_PAIR (3 cc errors in the previous revision, at
+//     the bits_of_inline / get_f64 / put_f64 sites). This spec contains NO
+//     @bitCast anywhere; the f64<->u64 conversion is pure arithmetic.
+//   - run_continuous / run_resumed drive the SAME train_step + lr_at +
+//     token-gate path from one shared run_from kernel and prove
+//     continuous == resume BIT-EXACTLY over 6 steps with a checkpoint at
+//     step 3 (state w/m/v/step, tokens, lr sequence, loss sequence).
+//   - The OLD 6160-byte pilot TR16 layout (step at offset 4, no version/n_w
+//     header) is REJECTED by this codec -- pinned by
+//     foreign_tr16_layout_rejected, including the documented collision case
+//     old-step==1 which passes the version check and is caught by n_w.
+//
+// Data position: the batch is a PURE FUNCTION of the step index. This
+// reduced loop always trains on X_IN16/DY16 (the fixture IS the batch; no
+// shuffling, no stream cursor), so a resumed process needs NO data-position
+// field in the checkpoint: the step counter alone determines the batch. The
+// full 25m engine shuffles a real corpus; THERE the shuffle cursor / data
+// position must ride in the checkpoint (owner-required extension, out of
+// scope for this reduced loop).
+//
+// phi^2 + 1/phi^2 = 3 | TRINITY
+
+module igla-coder-pilot-train-loop;
+
+use igla::coder::pilot_train_step::train_step;
+use igla::coder::pilot_train_step::W16;
+use igla::coder::pilot_train_step::X_IN16;
+use igla::coder::pilot_train_step::DY16;
+use igla::coder::pilot_train_step::GOLDEN_LOSS1;
+use igla::coder::pilot_train_step::GOLDEN_LOSS2;
+use igla::coder::pilot_train_step::GOLDEN_LOSS3;
+use igla::coder::pilot_train_step::N_W;
+use igla::coder::pilot_train_step::SEQ_TOL;
+use igla::coder::pilot_train_step::LR;
+
+// N_S must be defined locally (gen-c does not emit imported consts as #define).
+pub const N_S : usize = 16;
+
+// ---- Control state owned by the loop (module-level consts only) ----
+pub const STEPS_TOTAL : u32 = 3;
+pub const TOKENS_PER_STEP : usize = 524288;   // 512K tokens per batch, like pilot
+pub const LR_DECAY_EVERY : u32 = 2;           // decay lr every N steps
+pub const EVAL_EVERY : u32 = 1;               // eval each step
+pub const CKPT_EVERY : u32 = 2;               // checkpoint every N steps
+pub const MAX_TOKENS : usize = 1_572_864;     // 3 steps * 524288
+// Token budget of the run_continuous/run_resumed drivers: 7 batches' worth
+// (7 * 524288 = 3670016), so the 6-step equivalence proof fits and a
+// gate-binding test can stop the loop at exactly 7 steps.
+pub const RUN_TOKEN_BUDGET : usize = 3670016;
+
+// ---- Held-out eval fixture (synthetic, derived from X_IN16 by fixed rule) ----
+pub const EVAL_X16 : [N_S]f64 = [
+    0.10352042317390442, -0.08852723240852356, 0.027952119708061218,
+    0.029265271499753, -0.02242743968963623, 0.027281608432531357,
+    -0.006004301831126213, -0.09494651108980179, 0.002698678057640791,
+    -0.016537874937057495, -0.0010237753158435225, -0.042683254927396774,
+    -0.023246629163622856, -0.02492952160537243, -0.04358740523457527,
+    -0.03611678630113602
+];
+pub const EVAL_DY16 : [N_S]f64 = [
+    -0.05, -0.07500000000000001, 0.07500000000000001, 0.05, 0.025, 0.0,
+    -0.025, -0.05, -0.07500000000000001, 0.07500000000000001, 0.05, 0.025,
+    0.0, -0.025, -0.05, -0.07500000000000001
+];
+
+// ---- LR decay: lr_t = lr0 * (1 - step/max_steps) recomputed per step ----
+fn lr_at(step: u32, max_steps: u32) -> f64 {
+    const one: f64 = 1.0;
+    const lr0: f64 = LR;
+    var s_step: f64 = @floatFromInt(@as(i64, step));
+    var s_max: f64 = @floatFromInt(@as(i64, max_steps));
+    var frac: f64 = s_step / s_max;
+    if (frac > one) { frac = one; }
+    return lr0 * (one - frac);
+}
+
+// ---- init_wmv inline (init_wmv is private in pilot_train_step) ----
+fn init_wmv_inline(w: []f64, m: []f64, v: []f64) -> void {
+    var i: usize = 0;
+    while (i < N_W) { w[i] = W16[i]; m[i] = 0.0; v[i] = 0.0; i = i + 1; }
+}
+
+// ---- Eval: forward-only loss on EVAL_X16/EVAL_DY16 ----
+// Uses train_step as black box (forward+loss+backward+AdamW). Side effect on w
+// is accepted here; production R4 will split forward-only into its own pub fn.
+fn eval_loss(w: []f64, m: []f64, v: []f64,
+             t: u32) -> f64 {
+    var y: [N_S]f64 = undefined;
+    var codes: [N_S]i32 = undefined;
+    var nxt: [N_W]i32 = undefined;
+    const l = train_step(&EVAL_X16, w, m, v, t, &EVAL_DY16, &y, &codes, &nxt, N_S);
+    return l;
+}
+
+// ---- train_loop: main loop spec ----
+pub fn train_loop(w: []f64, m: []f64, v: []f64,
+                  step_in: u32, max_tokens: usize,
+                  out_step: []u32, out_tokens: []usize,
+                  out_losses: []f64, out_max_loss: []f64) -> bool {
+    var step: u32 = step_in;
+    var tokens_used: usize = step_in * TOKENS_PER_STEP;
+    var losses: [8]f64 = undefined;
+    var li: usize = 0;
+    var max_loss: f64 = 0.0;
+    var ok: bool = true;
+
+    while (step < STEPS_TOTAL && tokens_used + TOKENS_PER_STEP <= max_tokens) {
+        const cur_lr: f64 = lr_at(step, STEPS_TOTAL);
+        // cur_lr is computed for the decay law; train_step uses module LR from
+        // pilot_train_step. cur_lr is asserted finite to confirm the decay fn
+        // runs without error.
+        assert cur_lr == cur_lr;
+        var y: [N_S]f64 = undefined;
+        var codes: [N_S]i32 = undefined;
+        var nxt: [N_W]i32 = undefined;
+        const l = train_step(&X_IN16, w, m, v, step + 1, &DY16, &y, &codes, &nxt, N_S);
+        if (li < 8) { losses[li] = l; li = li + 1; }
+        if (l > max_loss) { max_loss = l; }
+        tokens_used = tokens_used + TOKENS_PER_STEP;
+        step = step + 1;
+        if (step % EVAL_EVERY == 0) {
+            const ev = eval_loss(w, m, v, step);
+            // eval result recorded implicitly; assert finite to catch NaN
+            assert ev == ev;
+        }
+        if (step % CKPT_EVERY == 0) {
+            // checkpoint recorded by caller; ok stays true unless NaN hit
+        }
+        if (l != l) { ok = false; break; }
+    }
+    // Export the recorded per-step losses (li <= 8 by construction).
+    var k: usize = 0;
+    while (k < li) { out_losses[k] = losses[k]; k = k + 1; }
+    out_step[0] = step;
+    out_tokens[0] = tokens_used;
+    out_max_loss[0] = max_loss;
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Arithmetic-only f64 <-> u64 bit conversion -- VERBATIM from
+// pilot_train_resume.t27 (the verified approach of vertical_resume.t27).
+// NO @bitCast anywhere in this spec: the gen-c _Generic @bitCast macro's
+// default branch is the undeclared t27_bitcast_UNSUPPORTED_PAIR.
+// Domain: finite NORMAL f64 and zero; -0.0 encodes as +0.0; NaN/Inf/subnormal
+// OUT of domain. The AdamW trajectory of this fixture produces only normals
+// (finiteness pinned by tests), so the domain covers the state it stores.
+// ---------------------------------------------------------------------------
+
+fn two_pow_63() -> u64 {
+    var x: u64 = 1;
+    var k: u32 = 0;
+    while (k < 63) { x = x * 2; k = k + 1; }
+    return x;
+}
+
+fn two_pow_52() -> u64 {
+    var x: u64 = 1;
+    var k: u32 = 0;
+    while (k < 52) { x = x * 2; k = k + 1; }
+    return x;
+}
+
+fn f64_sign_bit(v: f64) -> u64 {
+    if (v < 0.0) { return 1; }
+    return 0;
+}
+
+fn f64_abs(v: f64) -> f64 {
+    if (v < 0.0) { return 0.0 - v; }
+    return v;
+}
+
+/// IEEE-754 bit pattern of a finite normal f64 (or zero), built without
+/// @bitCast: normalize av into [1,2) by repeated halving/doubling (exact,
+/// powers of two), then pack sign*2^63 + (e+1023)*2^52 + frac*2^52.
+pub fn f64_to_bits(v: f64) -> u64 {
+    const sign: u64 = f64_sign_bit(v);
+    const av: f64 = f64_abs(v);
+    if (av == 0.0) {
+        return sign * two_pow_63();
+    }
+    var e: i64 = 0;
+    var f: f64 = av;
+    while (f >= 2.0) { f = f / 2.0; e = e + 1; }
+    while (f < 1.0) { f = f * 2.0; e = e - 1; }
+    const biased: u64 = @as(u64, @intCast(e + 1023));
+    const frac_part: f64 = f - 1.0;
+    const mantissa: u64 = @as(u64, @intFromFloat(frac_part * 4503599627370496.0));
+    var bits: u64 = sign * two_pow_63();
+    bits = bits + biased * two_pow_52();
+    bits = bits + mantissa;
+    return bits;
+}
+
+/// Exact inverse of f64_to_bits on its domain. Inherited boundary, pinned by
+/// test: the all-negative-zero pattern (sign=1, biased=0, mantissa=0) returns
+/// 0.0 - 0.0 which IEEE round-to-nearest makes +0.0 -- unreachable from
+/// f64_to_bits, which never emits that pattern for a zero value.
+pub fn f64_from_bits(bits: u64) -> f64 {
+    const two63: u64 = two_pow_63();
+    const two52: u64 = two_pow_52();
+    const sign: u64 = @divTrunc(bits, two63);
+    const rest: u64 = bits - sign * two63;
+    const biased: u64 = @divTrunc(rest, two52);
+    const mantissa: u64 = rest - biased * two52;
+    if (biased == 0) {
+        if (mantissa == 0) {
+            if (sign != 0) { return 0.0 - 0.0; }
+            return 0.0;
+        }
+    }
+    const e: i64 = @as(i64, @intCast(biased)) - 1023;
+    var val: f64 = 1.0 + @as(f64, @floatFromInt(mantissa)) / 4503599627370496.0;
+    var k: i64 = 0;
+    while (k < e) { val = val * 2.0; k = k + 1; }
+    while (k > e) { val = val / 2.0; k = k - 1; }
+    if (sign != 0) { val = 0.0 - val; }
+    return val;
+}
+
+// ---------------------------------------------------------------------------
+// Byte framing (verbatim helpers, arithmetic only) + the verified checkpoint
+// codec of pilot_train_resume.t27: header {magic, version, step, n_w}
+// validated BEFORE any payload byte is touched.
+// ---------------------------------------------------------------------------
+
+pub const CKPT_MAGIC0 : u8 = 84;   // 'T'
+pub const CKPT_MAGIC1 : u8 = 82;   // 'R'
+pub const CKPT_MAGIC2 : u8 = 49;   // '1'
+pub const CKPT_MAGIC3 : u8 = 54;   // '6'
+// "TR16" as one little-endian u32: bytes 84 82 49 54 -> 0x36315254.
+pub const CKPT_MAGIC : u32 = 909202004;
+pub const CKPT_VERSION : u32 = 1;
+
+pub const CKPT_OFF_MAGIC : usize = 0;
+pub const CKPT_OFF_VERSION : usize = 4;
+pub const CKPT_OFF_STEP : usize = 8;
+pub const CKPT_OFF_NW : usize = 12;
+pub const CKPT_OFF_W : usize = 16;       // n_w f64
+pub const CKPT_OFF_M : usize = 2064;     // 16 + 8*256
+pub const CKPT_OFF_V : usize = 4112;     // + 8*256
+pub const CKPT_BYTES : usize = 6160;     // 16 + 3*8*256
+
+// The OLD pilot_train_step.t27 TR16 layout -- a DIFFERENT format that shares
+// the magic and (at N_W=256) the total size. Its offsets are used ONLY to
+// CONSTRUCT a real old-layout buffer in foreign_tr16_layout_rejected:
+//   [0..4) "TR16" | [4..8) step u32 | [8..2056) w | [2056..4104) m
+//   | [4104..6152) v | [6152..6160) u64 byte-sum checksum. No version, no n_w.
+pub const OLD_TR16_OFF_STEP : usize = 4;
+pub const OLD_TR16_OFF_W : usize = 8;
+pub const OLD_TR16_OFF_M : usize = 2056;
+pub const OLD_TR16_OFF_V : usize = 4104;
+pub const OLD_TR16_OFF_SUM : usize = 6152;
+pub const OLD_TR16_BYTES : usize = 6160;
+
+fn put_u32(buf: []u8, off: usize, val: u32) -> void {
+    var x: u32 = val;
+    var k: usize = 0;
+    while (k < 4) {
+        buf[off + k] = @intCast(@mod(x, 256));
+        x = @divTrunc(x, 256);
+        k = k + 1;
+    }
+}
+
+fn get_u32(buf: []const u8, off: usize) -> u32 {
+    var x: u32 = 0;
+    var k: usize = 4;
+    while (k > 0) {
+        const b: u32 = @intCast(buf[off + k - 1]);
+        x = x * 256 + b;
+        k = k - 1;
+    }
+    return x;
+}
+
+fn put_u64(buf: []u8, off: usize, val: u64) -> void {
+    var x: u64 = val;
+    var k: usize = 0;
+    while (k < 8) {
+        buf[off + k] = @intCast(@mod(x, 256));
+        x = @divTrunc(x, 256);
+        k = k + 1;
+    }
+}
+
+fn get_u64(buf: []const u8, off: usize) -> u64 {
+    var x: u64 = 0;
+    var k: usize = 8;
+    while (k > 0) {
+        const b: u64 = @intCast(buf[off + k - 1]);
+        x = x * 256 + b;
+        k = k - 1;
+    }
+    return x;
+}
+
+/// Plain u64 sum of the first n bytes (the OLD layout's checksum; used only
+/// to build a well-formed old-layout buffer for the rejection test).
+fn byte_sum_u64(buf: []const u8, n: usize) -> u64 {
+    var s: u64 = 0;
+    var i: usize = 0;
+    while (i < n) {
+        const b: u64 = @intCast(buf[i]);
+        s = s + b;
+        i = i + 1;
+    }
+    return s;
+}
+
+/// Save the AdamW state (w, m, v, step), n_w elements each, into buf.
+/// Returns the byte count written (16 + 8*3*n_w), or 0 when buf is too small.
+pub fn ckpt_encode(buf: []u8, buf_len: usize,
+                   w: []const f64, m: []const f64, v: []const f64,
+                   step: u32, n_w: usize) -> usize {
+    // payload = THREE f64 arrays (w, m, v) x 8 bytes each
+    if (buf_len < CKPT_OFF_W + 24 * n_w) { return 0; }
+    put_u32(buf, CKPT_OFF_MAGIC, CKPT_MAGIC);
+    put_u32(buf, CKPT_OFF_VERSION, CKPT_VERSION);
+    put_u32(buf, CKPT_OFF_STEP, step);
+    put_u32(buf, CKPT_OFF_NW, @as(u32, @intCast(n_w)));
+    var i: usize = 0;
+    while (i < n_w) {
+        put_u64(buf, CKPT_OFF_W + 8 * i, f64_to_bits(w[i]));
+        put_u64(buf, CKPT_OFF_M + 8 * i, f64_to_bits(m[i]));
+        put_u64(buf, CKPT_OFF_V + 8 * i, f64_to_bits(v[i]));
+        i = i + 1;
+    }
+    return CKPT_OFF_W + 24 * n_w;
+}
+
+/// Load the AdamW state from buf into the caller's out buffers. Verifies
+/// magic, version, stored n_w against the caller's n_w, and the buffer
+/// length BEFORE touching any payload byte; on any mismatch returns false
+/// with the outs untouched. out_step[0] receives the saved step on true.
+pub fn ckpt_decode(buf: []const u8, buf_len: usize,
+                   out_w: []f64, out_m: []f64, out_v: []f64,
+                   out_step: []u32, n_w: usize) -> bool {
+    if (buf_len < CKPT_OFF_W) { return false; }
+    if (get_u32(buf, CKPT_OFF_MAGIC) != CKPT_MAGIC) { return false; }
+    if (get_u32(buf, CKPT_OFF_VERSION) != CKPT_VERSION) { return false; }
+    const n_stored: u32 = get_u32(buf, CKPT_OFF_NW);
+    if (n_stored != @as(u32, @intCast(n_w))) { return false; }
+    // payload = THREE f64 arrays (w, m, v) x 8 bytes each
+    if (buf_len < CKPT_OFF_W + 24 * n_w) { return false; }
+    var i: usize = 0;
+    while (i < n_w) {
+        out_w[i] = f64_from_bits(get_u64(buf, CKPT_OFF_W + 8 * i));
+        out_m[i] = f64_from_bits(get_u64(buf, CKPT_OFF_M + 8 * i));
+        out_v[i] = f64_from_bits(get_u64(buf, CKPT_OFF_V + 8 * i));
+        i = i + 1;
+    }
+    out_step[0] = get_u32(buf, CKPT_OFF_STEP);
+    return true;
+}
+
+/// Bit-exactness gate for Option B resume (verbatim from
+/// pilot_train_resume.t27): true only when NOTHING differs across all four
+/// components. IEEE == so the codec's -0.0 -> +0.0 canonicalization cannot
+/// create a false positive.
+pub fn resume_state_matches(w_a: []const f64, m_a: []const f64, v_a: []const f64, step_a: u32,
+                            w_b: []const f64, m_b: []const f64, v_b: []const f64, step_b: u32,
+                            n: usize) -> bool {
+    if (step_a != step_b) { return false; }
+    var i: usize = 0;
+    while (i < n) {
+        if (w_a[i] != w_b[i]) { return false; }
+        if (m_a[i] != m_b[i]) { return false; }
+        if (v_a[i] != v_b[i]) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+/// Byte-identical check of two encoded checkpoints -- the strongest
+/// bit-exactness oracle available without @bitCast: equal bytes imply
+/// bit-identical checkpoints by construction.
+fn bytes_equal(a: []const u8, b: []const u8, n: usize) -> bool {
+    var i: usize = 0;
+    while (i < n) {
+        if (a[i] != b[i]) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn approx_eq(a: f64, b: f64, tol: f64) -> bool {
+    const d = a - b;
+    if (d < 0.0) { return -d < tol; }
+    return d < tol;
+}
+
+// ---------------------------------------------------------------------------
+// run_continuous / run_resumed: the Option B loop drivers. BOTH delegate to
+// one shared kernel run_from, so they drive the SAME train_step + lr_at +
+// token-gate path by construction (not by convention).
+// ---------------------------------------------------------------------------
+
+/// Shared kernel: take steps until step == n_steps or the token gate stops.
+/// Per step, in order:
+///   1. cur_lr = lr_at(step, STEPS_TOTAL) -- the SCHEDULE value, recorded in
+///      lr_log (train_step's AdamW still uses the fixed module LR; the
+///      schedule is observable here, wiring it into the update is future
+///      work -- the equivalence proof is unaffected because both sides run
+///      the same law);
+///   2. train_step(&X_IN16, ..., t = step+1, &DY16, ..., N_S) -- one batch
+///      IS one step IS TOKENS_PER_STEP = 524288 tokens;
+///   3. the PRE-update loss recorded in loss_log;
+///   4. tokens += TOKENS_PER_STEP; step += 1. The token gate
+///      tokens_used + TOKENS_PER_STEP <= RUN_TOKEN_BUDGET stops BEFORE a
+///      step that would exceed the budget (same gate law as train_loop).
+/// lr_log/loss_log are caller-owned fixed-size arrays with EXPLICIT lengths;
+/// entries beyond a log's capacity are dropped. The number of recorded
+/// entries equals the number of steps this call took (capped at capacity).
+/// Returns false iff a step produced a NaN loss. step_out[0] receives the
+/// final step counter, tokens_out[0] the total tokens
+/// (= step * TOKENS_PER_STEP: one batch per step, no partial batches).
+fn run_from(step0: u32, n_steps: u32, w: []f64, m: []f64, v: []f64,
+            step_out: []u32, tokens_out: []usize,
+            lr_log: []f64, lr_log_len: usize,
+            loss_log: []f64, loss_log_len: usize) -> bool {
+    var step: u32 = step0;
+    var tokens_used: usize = step0 * TOKENS_PER_STEP;
+    var li: usize = 0;
+    var ok: bool = true;
+    while (step < n_steps && tokens_used + TOKENS_PER_STEP <= RUN_TOKEN_BUDGET) {
+        const cur_lr: f64 = lr_at(step, STEPS_TOTAL);
+        assert cur_lr == cur_lr;
+        if (li < lr_log_len) { lr_log[li] = cur_lr; }
+        var y: [N_S]f64 = undefined;
+        var codes: [N_S]i32 = undefined;
+        var nxt: [N_W]i32 = undefined;
+        const l = train_step(&X_IN16, w, m, v, step + 1, &DY16, &y, &codes, &nxt, N_S);
+        if (li < loss_log_len) { loss_log[li] = l; }
+        li = li + 1;
+        tokens_used = tokens_used + TOKENS_PER_STEP;
+        step = step + 1;
+        if (l != l) { ok = false; break; }
+    }
+    step_out[0] = step;
+    tokens_out[0] = tokens_used;
+    return ok;
+}
+
+/// Continuous run: n_steps steps from the fresh state (step 0).
+pub fn run_continuous(n_steps: u32, w: []f64, m: []f64, v: []f64,
+                      step_out: []u32, tokens_out: []usize,
+                      lr_log: []f64, lr_log_len: usize,
+                      loss_log: []f64, loss_log_len: usize) -> bool {
+    return run_from(0, n_steps, w, m, v, step_out, tokens_out,
+                    lr_log, lr_log_len, loss_log, loss_log_len);
+}
+
+/// Resumed run: restore (w, m, v, step) from ckpt_buf, then take steps until
+/// step == n_steps (the TOTAL step target, not an additional count).
+/// START GATE: ckpt_decode runs FIRST and validates magic, version, stored
+/// n_w and the buffer length BEFORE any payload byte moves. On ANY rejection
+/// run_resumed returns false WITHOUT calling train_step and WITHOUT touching
+/// w/m/v/step_out/tokens_out or the logs -- a loop can never start from
+/// partially-restored state.
+pub fn run_resumed(ckpt_buf: []const u8, buf_len: usize,
+                   w: []f64, m: []f64, v: []f64,
+                   step_out: []u32, tokens_out: []usize,
+                   lr_log: []f64, lr_log_len: usize,
+                   loss_log: []f64, loss_log_len: usize,
+                   n_steps: u32) -> bool {
+    var restored_step: [1]u32 = [0];
+    const gate_ok = ckpt_decode(ckpt_buf, buf_len, w, m, v, &restored_step, N_W);
+    if (!gate_ok) { return false; }
+    return run_from(restored_step[0], n_steps, w, m, v, step_out, tokens_out,
+                    lr_log, lr_log_len, loss_log, loss_log_len);
+}
+
+// ---------------------------------------------------------------------------
+// Tests. Every test rebuilds its own buffers locally (t27b isolates test
+// state; no module-level var anywhere).
+// ---------------------------------------------------------------------------
+
+test loop_runs_three_steps {
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv_inline(&w, &m, &v);
+    var out_step: [1]u32 = [0];
+    var out_tokens: [1]usize = [0];
+    var losses: [8]f64 = undefined;
+    var max_loss: [1]f64 = [0.0];
+    const ok = train_loop(&w, &m, &v, 0, MAX_TOKENS,
+                          &out_step, &out_tokens, &losses, &max_loss);
+    assert ok;
+    assert out_step[0] == 3;
+    assert out_tokens[0] == 3 * 524288;
+    var i: usize = 0;
+    while (i < 3) {
+        assert losses[i] == losses[i];   // not NaN
+        i = i + 1;
+    }
+}
+
+test token_counter_matches_steps {
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv_inline(&w, &m, &v);
+    var out_step: [1]u32 = [0];
+    var out_tokens: [1]usize = [0];
+    var losses: [8]f64 = undefined;
+    var max_loss: [1]f64 = [0.0];
+    const _ = train_loop(&w, &m, &v, 0, MAX_TOKENS,
+                         &out_step, &out_tokens, &losses, &max_loss);
+    assert out_tokens[0] == out_step[0] * 524288;
+}
+
+test stop_respects_budget {
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv_inline(&w, &m, &v);
+    var out_step: [1]u32 = [0];
+    var out_tokens: [1]usize = [0];
+    var losses: [8]f64 = undefined;
+    var max_loss: [1]f64 = [0.0];
+    const _ = train_loop(&w, &m, &v, 0, 524288,
+                         &out_step, &out_tokens, &losses, &max_loss);
+    assert out_step[0] == 1;
+    assert out_tokens[0] == 524288;
+}
+
+test checkpoint_save_recoverable {
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv_inline(&w, &m, &v);
+    var out_step: [1]u32 = [0];
+    var out_tokens: [1]usize = [0];
+    var losses: [8]f64 = undefined;
+    var max_loss: [1]f64 = [0.0];
+    const _ = train_loop(&w, &m, &v, 0, 2 * 524288,
+                         &out_step, &out_tokens, &losses, &max_loss);
+    assert out_step[0] == 2;
+    var buf: [CKPT_BYTES]u8 = undefined;
+    const n = ckpt_encode(&buf, CKPT_BYTES, &w, &m, &v, out_step[0], N_W);
+    assert n == CKPT_BYTES;
+    var w2: [N_W]f64 = undefined;
+    var m2: [N_W]f64 = undefined;
+    var v2: [N_W]f64 = undefined;
+    var step_buf: [1]u32 = [0];
+    var i: usize = 0;
+    while (i < N_W) { w2[i] = 99.0; m2[i] = 99.0; v2[i] = 99.0; i = i + 1; }
+    const ok = ckpt_decode(&buf, CKPT_BYTES, &w2, &m2, &v2, &step_buf, N_W);
+    assert ok;
+    assert step_buf[0] == 2;
+    i = 0;
+    while (i < N_W) {
+        assert f64_to_bits(w2[i]) == f64_to_bits(w[i]);
+        assert f64_to_bits(m2[i]) == f64_to_bits(m[i]);
+        assert f64_to_bits(v2[i]) == f64_to_bits(v[i]);
+        i = i + 1;
+    }
+}
+
+test eval_loss_finite {
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv_inline(&w, &m, &v);
+    const ev = eval_loss(&w, &m, &v, 1);
+    assert ev == ev;   // not NaN
+}
+
+test token_budget_zero_steps {
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv_inline(&w, &m, &v);
+    var out_step: [1]u32 = [0];
+    var out_tokens: [1]usize = [0];
+    var losses: [8]f64 = undefined;
+    var max_loss: [1]f64 = [0.0];
+    const _ = train_loop(&w, &m, &v, 0, 0,
+                         &out_step, &out_tokens, &losses, &max_loss);
+    assert out_step[0] == 0;
+    assert out_tokens[0] == 0;
+}
+
+test token_budget_partial_batch_steps {
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv_inline(&w, &m, &v);
+    var out_step: [1]u32 = [0];
+    var out_tokens: [1]usize = [0];
+    var losses: [8]f64 = undefined;
+    var max_loss: [1]f64 = [0.0];
+    const _ = train_loop(&w, &m, &v, 0, 524287,
+                         &out_step, &out_tokens, &losses, &max_loss);
+    assert out_step[0] == 0;
+    assert out_tokens[0] == 0;
+}
+
+test token_budget_one_batch_steps {
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv_inline(&w, &m, &v);
+    var out_step: [1]u32 = [0];
+    var out_tokens: [1]usize = [0];
+    var losses: [8]f64 = undefined;
+    var max_loss: [1]f64 = [0.0];
+    const _ = train_loop(&w, &m, &v, 0, 524288,
+                         &out_step, &out_tokens, &losses, &max_loss);
+    assert out_step[0] == 1;
+    assert out_tokens[0] == 524288;
+}
+
+test token_budget_between_one_and_two_batch_steps {
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv_inline(&w, &m, &v);
+    var out_step: [1]u32 = [0];
+    var out_tokens: [1]usize = [0];
+    var losses: [8]f64 = undefined;
+    var max_loss: [1]f64 = [0.0];
+    const _ = train_loop(&w, &m, &v, 0, 786431,
+                         &out_step, &out_tokens, &losses, &max_loss);
+    assert out_step[0] == 1;
+    assert out_tokens[0] == 524288;
+}
+
+test token_budget_resume_preserves_step {
+    // Run 1 step with small budget, save checkpoint, resume with remaining budget.
+    // Step counter must continue from 1, not restart at 0.
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv_inline(&w, &m, &v);
+    var out_step: [1]u32 = [0];
+    var out_tokens: [1]usize = [0];
+    var losses: [8]f64 = undefined;
+    var max_loss: [1]f64 = [0.0];
+    // Part 1: run 1 step
+    const ok1 = train_loop(&w, &m, &v, 0, 524288,
+                           &out_step, &out_tokens, &losses, &max_loss);
+    assert ok1;
+    assert out_step[0] == 1;
+    assert out_tokens[0] == 524288;
+    // Save checkpoint
+    var buf: [CKPT_BYTES]u8 = undefined;
+    const n = ckpt_encode(&buf, CKPT_BYTES, &w, &m, &v, out_step[0], N_W);
+    assert n == CKPT_BYTES;
+    // Part 2: resume in new buffers (simulating new process), budget for 1 more step
+    var w2: [N_W]f64 = undefined;
+    var m2: [N_W]f64 = undefined;
+    var v2: [N_W]f64 = undefined;
+    var step_buf: [1]u32 = [0];
+    var i: usize = 0;
+    while (i < N_W) { w2[i] = 99.0; m2[i] = 99.0; v2[i] = 99.0; i = i + 1; }
+    const ok = ckpt_decode(&buf, CKPT_BYTES, &w2, &m2, &v2, &step_buf, N_W);
+    assert ok;
+    assert step_buf[0] == 1;
+    var out_step2: [1]u32 = [0];
+    var out_tokens2: [1]usize = [0];
+    var losses2: [8]f64 = undefined;
+    var max_loss2: [1]f64 = [0.0];
+    const ok2 = train_loop(&w2, &m2, &v2, step_buf[0], 2 * 524288,
+                           &out_step2, &out_tokens2, &losses2, &max_loss2);
+    assert ok2;
+    assert out_step2[0] == 2;
+    assert out_tokens2[0] == 2 * 524288;
+}
+
+// ---- LR schedule pins (no magic literals; exact f64 laws) -----------------
+
+test lr_schedule_pins {
+    // step 0: frac = 0, product by 1.0 exact -> exactly LR
+    assert lr_at(0, 3) == LR;
+    // exact f64 laws of the (1 - frac) path, DIFFERENT from the naive
+    // fractions: 1 - (1/3) = 0.66666666666666674 (1 ulp ABOVE 2/3) and
+    // 1 - (2/3) = 0.33333333333333337 (1 ulp above 1/3). The schedule uses
+    // the 1-frac path, so each value sits strictly above the naive product.
+    assert (1.0 - 1.0/3.0) != 2.0/3.0;
+    assert (1.0 - 2.0/3.0) != 1.0/3.0;
+    assert lr_at(1, 3) > LR * (2.0/3.0);
+    assert lr_at(2, 3) > LR * (1.0/3.0);
+    // exact f64 values, pinned by a scratch literal probe (2026-11-04): the
+    // schedule evaluates to 6.666666666666667e-4 at step 1 and
+    // 3.3333333333333337e-4 at step 2
+    assert lr_at(1, 3) == 0.0006666666666666667;
+    assert lr_at(2, 3) == 0.00033333333333333337;
+    // strictly decreasing until the clamp
+    assert lr_at(1, 3) > lr_at(2, 3);
+    assert lr_at(2, 3) > lr_at(3, 3);
+    // clamp branch: zero AT the schedule end and everywhere beyond, including
+    // the owner-requested steps 15/16/60/76 (frac >= 1 -> lr = 0, never
+    // negative)
+    assert lr_at(3, 3) == 0.0;
+    assert lr_at(4, 3) == 0.0;
+    assert lr_at(15, 3) == 0.0;
+    assert lr_at(16, 3) == 0.0;
+    assert lr_at(60, 3) == 0.0;
+    assert lr_at(76, 3) == 0.0;
+    // the clamp law holds for any max_steps
+    assert lr_at(5, 4) == 0.0;
+    // power-of-two fracs are exact: the midpoint of a 4-step schedule is
+    // exactly half of LR (pins the step->frac plumbing)
+    assert lr_at(2, 4) == LR * 0.5;
+}
+
+// ---- THE Option B receipt: continuous == resume, bit-exact ----------------
+
+test run_continuous_resume_bit_exact_six_steps {
+    // Side A: continuous 6 steps through run_continuous.
+    var w_a: [N_W]f64 = undefined;
+    var m_a: [N_W]f64 = undefined;
+    var v_a: [N_W]f64 = undefined;
+    init_wmv_inline(&w_a, &m_a, &v_a);
+    var step_a: [1]u32 = [0];
+    var tok_a: [1]usize = [0];
+    var lrl_a: [8]f64 = undefined;
+    var lsl_a: [8]f64 = undefined;
+    var i: usize = 0;
+    while (i < 8) { lrl_a[i] = -1.0; lsl_a[i] = -1.0; i = i + 1; }
+    const ok_a = run_continuous(6, &w_a, &m_a, &v_a, &step_a, &tok_a,
+                                &lrl_a, 8, &lsl_a, 8);
+    assert ok_a;
+    assert step_a[0] == 6;
+    assert tok_a[0] == 6 * 524288;
+    // the trajectory is the VERIFIED R3 one (first three losses tie to goldens)
+    assert approx_eq(lsl_a[0], GOLDEN_LOSS1, SEQ_TOL);
+    assert approx_eq(lsl_a[1], GOLDEN_LOSS2, SEQ_TOL);
+    assert approx_eq(lsl_a[2], GOLDEN_LOSS3, SEQ_TOL);
+
+    // Side B: 3 steps through the SAME driver, then checkpoint.
+    var w_b: [N_W]f64 = undefined;
+    var m_b: [N_W]f64 = undefined;
+    var v_b: [N_W]f64 = undefined;
+    init_wmv_inline(&w_b, &m_b, &v_b);
+    var step_b: [1]u32 = [0];
+    var tok_b: [1]usize = [0];
+    var lrl_b: [8]f64 = undefined;
+    var lsl_b: [8]f64 = undefined;
+    i = 0;
+    while (i < 8) { lrl_b[i] = -1.0; lsl_b[i] = -1.0; i = i + 1; }
+    const ok_b = run_continuous(3, &w_b, &m_b, &v_b, &step_b, &tok_b,
+                                &lrl_b, 8, &lsl_b, 8);
+    assert ok_b;
+    assert step_b[0] == 3;
+    assert tok_b[0] == 3 * 524288;
+    var buf: [CKPT_BYTES]u8 = undefined;
+    assert ckpt_encode(&buf, CKPT_BYTES, &w_b, &m_b, &v_b, step_b[0], N_W) == CKPT_BYTES;
+
+    // Side C: fresh process -- poisoned buffers, resume to 6 TOTAL steps.
+    var w_c: [N_W]f64 = undefined;
+    var m_c: [N_W]f64 = undefined;
+    var v_c: [N_W]f64 = undefined;
+    i = 0;
+    while (i < N_W) { w_c[i] = 99.0; m_c[i] = 99.0; v_c[i] = 99.0; i = i + 1; }
+    var step_c: [1]u32 = [0];
+    var tok_c: [1]usize = [0];
+    var lrl_c: [8]f64 = undefined;
+    var lsl_c: [8]f64 = undefined;
+    i = 0;
+    while (i < 8) { lrl_c[i] = -1.0; lsl_c[i] = -1.0; i = i + 1; }
+    const ok_c = run_resumed(&buf, CKPT_BYTES, &w_c, &m_c, &v_c, &step_c, &tok_c,
+                             &lrl_c, 8, &lsl_c, 8, 6);
+    assert ok_c;
+    assert step_c[0] == 6;
+    assert tok_c[0] == 6 * 524288;
+    // the poison is really gone: the resumed state moved
+    assert w_c[0] != 99.0;
+
+    // BIT-EXACT state on all four components
+    assert resume_state_matches(&w_a, &m_a, &v_a, step_a[0],
+                                &w_c, &m_c, &v_c, step_c[0], N_W);
+    // byte-level oracle: re-encoding both final states gives IDENTICAL bytes
+    var buf_a: [CKPT_BYTES]u8 = undefined;
+    var buf_c: [CKPT_BYTES]u8 = undefined;
+    assert ckpt_encode(&buf_a, CKPT_BYTES, &w_a, &m_a, &v_a, step_a[0], N_W) == CKPT_BYTES;
+    assert ckpt_encode(&buf_c, CKPT_BYTES, &w_c, &m_c, &v_c, step_c[0], N_W) == CKPT_BYTES;
+    assert bytes_equal(&buf_a, &buf_c, CKPT_BYTES);
+
+    // identical lr SEQUENCE over the resumed window (steps 3,4,5 of A ==
+    // entries 0,1,2 of C; bit-exact ==, both are 0.0 here since the schedule
+    // clamps at step 3 -- the schedule is a pure function of the step)
+    assert lrl_c[0] == lrl_a[3];
+    assert lrl_c[1] == lrl_a[4];
+    assert lrl_c[2] == lrl_a[5];
+    // identical LOSS sequence over the resumed window (bit-exact ==, not tol)
+    assert lsl_c[0] == lsl_a[3];
+    assert lsl_c[1] == lsl_a[4];
+    assert lsl_c[2] == lsl_a[5];
+    // and A's first window matches B's own logs bit-exactly (the same driver
+    // from the same initial state is deterministic)
+    assert lsl_a[0] == lsl_b[0];
+    assert lsl_a[1] == lsl_b[1];
+    assert lsl_a[2] == lsl_b[2];
+    assert lrl_a[0] == lrl_b[0];
+    assert lrl_a[1] == lrl_b[1];
+    assert lrl_a[2] == lrl_b[2];
+    // tokens are counted identically across the resume boundary
+    assert tok_a[0] == tok_c[0];
+    assert tok_c[0] == 6 * 524288;
+}
+
+// ---- Foreign-layout rejection (owner-required) ----------------------------
+
+test foreign_tr16_layout_rejected {
+    // Build a REAL buffer in the OLD pilot_train_step.t27 TR16 layout
+    //   magic "TR16" | step u32 @4 | w @8 | m @2056 | v @4104 | checksum @6152
+    // from a real 1-step trained state. Byte patterns via the arithmetic-only
+    // f64_to_bits, which is bit-identical to the old save_state's @bitCast
+    // for the finite normals this trajectory produces.
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv_inline(&w, &m, &v);
+    var y: [N_S]f64 = undefined;
+    var codes: [N_S]i32 = undefined;
+    var nxt: [N_W]i32 = undefined;
+    const l = train_step(&X_IN16, &w, &m, &v, 1, &DY16, &y, &codes, &nxt, N_S);
+    assert l == l;
+    var old: [OLD_TR16_BYTES]u8 = undefined;
+    old[0] = CKPT_MAGIC0;   // "TR16" = bytes 84 82 49 54
+    old[1] = CKPT_MAGIC1;
+    old[2] = CKPT_MAGIC2;
+    old[3] = CKPT_MAGIC3;
+    put_u32(&old, OLD_TR16_OFF_STEP, 1);   // OLD layout: the STEP sits at offset 4
+    var i: usize = 0;
+    while (i < N_W) {
+        put_u64(&old, OLD_TR16_OFF_W + 8 * i, f64_to_bits(w[i]));
+        put_u64(&old, OLD_TR16_OFF_M + 8 * i, f64_to_bits(m[i]));
+        put_u64(&old, OLD_TR16_OFF_V + 8 * i, f64_to_bits(v[i]));
+        i = i + 1;
+    }
+    put_u64(&old, OLD_TR16_OFF_SUM, byte_sum_u64(&old, OLD_TR16_OFF_SUM));
+    // the buffer is a WELL-FORMED old-layout checkpoint (its own checksum verifies)
+    assert get_u64(&old, OLD_TR16_OFF_SUM) == byte_sum_u64(&old, OLD_TR16_OFF_SUM);
+
+    // THE COLLISION IS REAL, and this is the worst case: the new codec reads
+    // the old STEP field as its VERSION, and step=1 equals CKPT_VERSION=1,
+    // so the version check alone does NOT reject this buffer. The n_w field
+    // check is what catches it: old-layout bytes 12..16 are the HIGH dword
+    // of w[0]'s bit pattern, which for ANY normal f64 is >= 2^20 (the
+    // exponent field) or carries the sign bit -- it can never equal the
+    // small count 256 (only a zero/subnormal first weight could even come
+    // close, and the trajectory produces normals only).
+    assert get_u32(&old, CKPT_OFF_VERSION) == CKPT_VERSION;
+    assert get_u32(&old, CKPT_OFF_NW) != 256;
+
+    // the new codec REJECTS the old layout, outs untouched
+    var w2: [N_W]f64 = undefined;
+    var m2: [N_W]f64 = undefined;
+    var v2: [N_W]f64 = undefined;
+    var step2: [1]u32 = [777];
+    i = 0;
+    while (i < N_W) { w2[i] = 99.0; m2[i] = 99.0; v2[i] = 99.0; i = i + 1; }
+    assert !ckpt_decode(&old, OLD_TR16_BYTES, &w2, &m2, &v2, &step2, N_W);
+    i = 0;
+    while (i < N_W) {
+        assert w2[i] == 99.0;
+        assert m2[i] == 99.0;
+        assert v2[i] == 99.0;
+        i = i + 1;
+    }
+    assert step2[0] == 777;
+
+    // an old checkpoint saved at step 3 is rejected one check EARLIER (its
+    // step reads as version 3 != 1); the stale checksum byte at 6152 is
+    // irrelevant here -- the verified codec never reads a checksum
+    put_u32(&old, OLD_TR16_OFF_STEP, 3);
+    assert !ckpt_decode(&old, OLD_TR16_BYTES, &w2, &m2, &v2, &step2, N_W);
+    assert step2[0] == 777;
+    i = 0;
+    while (i < N_W) { assert w2[i] == 99.0; i = i + 1; }
+}
+
+// ---- Negative start gate ---------------------------------------------------
+
+test resume_start_gate_rejects_bad_ckpt {
+    // a run_resumed whose checkpoint fails decode must NOT start: no
+    // train_step runs, nothing is partially restored, logs untouched.
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv_inline(&w, &m, &v);
+    var buf: [CKPT_BYTES]u8 = undefined;
+    assert ckpt_encode(&buf, CKPT_BYTES, &w, &m, &v, 1, N_W) == CKPT_BYTES;
+    // damage ONE header byte (version 1 -> 7): the gate must refuse
+    buf[CKPT_OFF_VERSION] = 7;
+    var w2: [N_W]f64 = undefined;
+    var m2: [N_W]f64 = undefined;
+    var v2: [N_W]f64 = undefined;
+    var step2: [1]u32 = [555];
+    var tok2: [1]usize = [555];
+    var lrl2: [8]f64 = undefined;
+    var lsl2: [8]f64 = undefined;
+    var i: usize = 0;
+    while (i < N_W) { w2[i] = 99.0; m2[i] = 99.0; v2[i] = 99.0; i = i + 1; }
+    i = 0;
+    while (i < 8) { lrl2[i] = -123456.0; lsl2[i] = -123456.0; i = i + 1; }
+    const ok = run_resumed(&buf, CKPT_BYTES, &w2, &m2, &v2, &step2, &tok2,
+                           &lrl2, 8, &lsl2, 8, 3);
+    assert !ok;
+    // NOTHING was restored: every element keeps its poison (validate-before-
+    // payload decode means a rejected buffer never writes a single state
+    // byte, and run_resumed never reaches train_step)
+    i = 0;
+    while (i < N_W) {
+        assert w2[i] == 99.0;
+        assert m2[i] == 99.0;
+        assert v2[i] == 99.0;
+        i = i + 1;
+    }
+    assert step2[0] == 555;
+    assert tok2[0] == 555;
+    assert lrl2[0] == -123456.0;
+    assert lsl2[0] == -123456.0;
+    // a TRUNCATED buffer (header only, payload missing) fails the gate too
+    buf[CKPT_OFF_VERSION] = 1;   // restore a valid header first
+    assert !run_resumed(&buf, CKPT_OFF_W, &w2, &m2, &v2, &step2, &tok2,
+                        &lrl2, 8, &lsl2, 8, 3);
+    assert step2[0] == 555;
+    i = 0;
+    while (i < N_W) { assert w2[i] == 99.0; i = i + 1; }
+}
+
+// ---- Token gate binds in the run_* drivers too -----------------------------
+
+test run_continuous_token_gate_binds {
+    // n_steps = 8 wants 8 steps; the run budget (7 batches' worth) must stop
+    // the loop after exactly 7 -- the gate binds in run_continuous, and the
+    // run still reports ok (it stopped on BUDGET, not on NaN).
+    var w: [N_W]f64 = undefined;
+    var m: [N_W]f64 = undefined;
+    var v: [N_W]f64 = undefined;
+    init_wmv_inline(&w, &m, &v);
+    var step_out: [1]u32 = [0];
+    var tok_out: [1]usize = [0];
+    var lrl: [8]f64 = undefined;
+    var lsl: [8]f64 = undefined;
+    const ok = run_continuous(8, &w, &m, &v, &step_out, &tok_out, &lrl, 8, &lsl, 8);
+    assert ok;
+    assert step_out[0] == 7;
+    assert tok_out[0] == 7 * 524288;
+    assert tok_out[0] == RUN_TOKEN_BUDGET;
+}
+
+// phi^2 + 1/phi^2 = 3 | TRINITY

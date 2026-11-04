@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: Apache-2.0
+// specs/igla/coder/engine_forward.t27
+// GPU-B layer 4: forward to logits for the REDUCED target architecture, and
+// its verified connection to the accepted objective (ce_loss, unmodified).
+//
+// Reduced config (explicit deviations from the 25m target are listed in
+// GPU-B-DATA-PACK-PLAN.md; the two big ones: NO RoPE -- model.py uses rotary,
+// this smoke law does not; f64 compute):
+//   D=48, H=4 (HD=12), B=2 blocks, FF=192, V=256, max window T_MAX=64.
+// Weight layout (row-major W[out][in]; y[o] = sum_i x[i]*W[o*D_in + i]):
+//   [wte 256*48][blk: g1 48, Wq 2304, Wk 2304, Wv 2304, Wo 2304,
+//                g2 48, G 9216, U 9216, Dn 9216] x2 [gammaF 48]
+//   ENGINE_N_W = 86256.
+// Deterministic init (NO RNG), identical to native_resume/engine_forward_golden.py:
+//   w[i] = ((i % 13) - 6) * 0.015 over the FLAT index; gamma slots then 1.0.
+// Per block: a = rmsnorm(x, g1); q,k,v,o projections; causal attention
+// (scale 1/sqrt(12), softmax over s <= t); x += o; a2 = rmsnorm(x, g2);
+// x += (silu(a2@G) * (a2@U)) @ Dn  -- SiLU gate matches model.py's MLP law
+// down(silu(gate(x)) * up(x)). Final rmsnorm(gammaF); tied head:
+// logits[t][j] = dot(xf[t], wte[j]).
+//
+// Goldens: independent float64 numpy reference (engine_forward_golden.py),
+// fixture tokens [65,66,67,64]; comparisons SEQ_TOL = 1e-12 absolute (same
+// formula, different summation order: numpy dot vs sequential loops -- the
+// pilot train_step precedent).
+//
+// Toolchain: t27b runs exp/log/sqrt natively; native build of the OBJECTIVE
+// needs `cc -include math.h` (LIBM gap, see GPU-B-DATA-PACK-PLAN.md layer 5).
+// This spec itself uses only sqrt -- covered by the existing LIBM list.
+//
+// phi^2 + 1/phi^2 = 3 | TRINITY
+
+module igla-coder-engine-forward;
+
+use igla::coder::engine_objective::ce_loss;
+use igla::coder::engine_objective::CE_OK;
+use igla::coder::engine_objective::CE_NO_VALID_TARGETS;
+
+pub const VOCAB : usize = 256;
+pub const D : usize = 48;
+pub const HD : usize = 12;
+pub const H : usize = 4;
+pub const FF : usize = 192;
+pub const N_BLOCKS : usize = 2;
+pub const T_MAX : usize = 64;
+pub const RMS_EPS : f64 = 1e-6;
+
+pub const WTE_N : usize = 12288;
+pub const BLK : usize = 36960;
+pub const BLK0 : usize = 12288;
+pub const GAMMAF : usize = 86208;
+pub const ENGINE_N_W : usize = 86256;
+
+// Statuses.
+pub const FW_OK : i64 = 0;
+pub const FW_BUF_SMALL : i64 = 1;
+pub const FW_BAD_TOKEN : i64 = 2;
+pub const FW_BAD_ARG : i64 = 3;
+
+pub const SEQ_TOL : f64 = 1e-12;
+
+// Goldens (engine_forward_golden.py, tokens [65,66,67,64]).
+pub const GOLDEN_L00 : f64 = 0.10923427281331394;
+pub const GOLDEN_L01 : f64 = 0.22043479812373773;
+pub const GOLDEN_L10 : f64 = -0.069970660804934262;
+pub const GOLDEN_L3_255 : f64 = -1.0974304758036799;
+pub const GOLDEN_MEAN : f64 = 0.0038583160907202144;
+
+fn abs_f(v: f64) -> f64 { if (v < 0.0) { return -v; } return v; }
+fn bits_of(x: f64) -> u64 { return @bitCast(x); }
+
+/// Deterministic init: formula over the flat index, then gamma slots = 1.0.
+pub fn init_engine_w(w: []f64, n_w: usize) -> i64 {
+    if (n_w < ENGINE_N_W) { return FW_BUF_SMALL; }
+    var i: usize = 0;
+    while (i < ENGINE_N_W) {
+        w[i] = (@as(f64, @floatFromInt(i % 13)) - 6.0) * 0.015;
+        i = i + 1;
+    }
+    var b: usize = 0;
+    while (b < N_BLOCKS) {
+        const base = BLK0 + b * BLK;
+        var d: usize = 0;
+        while (d < D) { w[base + d] = 1.0; w[base + 9264 + d] = 1.0; d = d + 1; }
+        b = b + 1;
+    }
+    var d2: usize = 0;
+    while (d2 < D) { w[GAMMAF + d2] = 1.0; d2 = d2 + 1; }
+    return FW_OK;
+}
+
+/// y[r] = sum_c x[c] * W[woff + r*cols + c]  (row-major W[out][in]).
+fn matvec_at(w: []const f64, woff: usize, x: []const f64, xbase: usize,
+             out: []f64, obase: usize, rows: usize, cols: usize) -> void {
+    var r: usize = 0;
+    while (r < rows) {
+        var s: f64 = 0.0;
+        var c: usize = 0;
+        while (c < cols) { s = s + x[xbase + c] * w[woff + r * cols + c]; c = c + 1; }
+        out[obase + r] = s;
+        r = r + 1;
+    }
+}
+
+/// One position: out[d] = x[d] / rms * gamma[d]; returns rms.
+fn rmsnorm1(w: []const f64, goff: usize, x: []const f64, xbase: usize,
+            out: []f64, obase: usize, n: usize) -> f64 {
+    var s: f64 = 0.0;
+    var d: usize = 0;
+    while (d < n) { s = s + x[xbase + d] * x[xbase + d]; d = d + 1; }
+    const rms = sqrt(s / @as(f64, @floatFromInt(n)) + RMS_EPS);
+    d = 0;
+    while (d < n) { out[obase + d] = x[xbase + d] / rms * w[goff + d]; d = d + 1; }
+    return rms;
+}
+
+fn dot_at(a: []const f64, abase: usize, b: []const f64, bbase: usize, n: usize) -> f64 {
+    var s: f64 = 0.0;
+    var i: usize = 0;
+    while (i < n) { s = s + a[abase + i] * b[bbase + i]; i = i + 1; }
+    return s;
+}
+
+/// Forward T positions to logits [T x 256]. T <= T_MAX, n_tok >= T, all
+/// tokens < 256 (FW_BAD_TOKEN otherwise). out_logits needs T*VOCAB (FW_BUF_SMALL).
+/// Weights via init_engine_w. Status FW_OK on success.
+pub fn engine_forward(w: []const f64, n_w: usize,
+                      tokens: []const u16, n_tok: usize, T: usize,
+                      out_logits: []f64, n_logits: usize) -> i64 {
+    if (n_w < ENGINE_N_W) { return FW_BUF_SMALL; }
+    if (T == 0 or T > T_MAX or n_tok < T) { return FW_BAD_ARG; }
+    if (n_logits < T * VOCAB) { return FW_BUF_SMALL; }
+    var t: usize = 0;
+    while (t < T) {
+        if (tokens[t] >= 256) { return FW_BAD_TOKEN; }
+        t = t + 1;
+    }
+    var x: [T_MAX * D]f64 = undefined;
+    var a: [T_MAX * D]f64 = undefined;
+    var q: [T_MAX * D]f64 = undefined;
+    var k: [T_MAX * D]f64 = undefined;
+    var v: [T_MAX * D]f64 = undefined;
+    var att: [T_MAX * D]f64 = undefined;
+    var o: [D]f64 = undefined;
+    var sc: [T_MAX]f64 = undefined;
+    var g: [FF]f64 = undefined;
+    var u: [FF]f64 = undefined;
+    var tmp: [D]f64 = undefined;
+    // embed
+    t = 0;
+    while (t < T) {
+        const ebase = tokens[t] * D;
+        var d: usize = 0;
+        while (d < D) { x[t * D + d] = w[ebase + d]; d = d + 1; }
+        t = t + 1;
+    }
+    // blocks
+    var b: usize = 0;
+    while (b < N_BLOCKS) {
+        const base = BLK0 + b * BLK;
+        t = 0;
+        while (t < T) { _ = rmsnorm1(w, base, &x, t * D, &a, t * D, D); t = t + 1; }
+        t = 0;
+        while (t < T) {
+            matvec_at(w, base + 48, &a, t * D, &q, t * D, D, D);
+            matvec_at(w, base + 2352, &a, t * D, &k, t * D, D, D);
+            matvec_at(w, base + 4656, &a, t * D, &v, t * D, D, D);
+            t = t + 1;
+        }
+        // causal attention, per position per head
+        const scale = 1.0 / sqrt(12.0);
+        t = 0;
+        while (t < T) {
+            var h: usize = 0;
+            while (h < H) {
+                const qh = t * D + h * HD;
+                var s: usize = 0;
+                while (s <= t) {
+                    sc[s] = dot_at(&q, qh, &k, s * D + h * HD, HD) * scale;
+                    s = s + 1;
+                }
+                // softmax over sc[0..=t]
+                var mx = sc[0];
+                s = 1;
+                while (s <= t) { if (sc[s] > mx) { mx = sc[s]; } s = s + 1; }
+                var sum: f64 = 0.0;
+                s = 0;
+                while (s <= t) { sc[s] = exp(sc[s] - mx); sum = sum + sc[s]; s = s + 1; }
+                s = 0;
+                while (s <= t) { sc[s] = sc[s] / sum; s = s + 1; }
+                var d: usize = 0;
+                while (d < HD) {
+                    var acc: f64 = 0.0;
+                    s = 0;
+                    while (s <= t) { acc = acc + sc[s] * v[s * D + h * HD + d]; s = s + 1; }
+                    att[t * D + h * HD + d] = acc;
+                    d = d + 1;
+                }
+                h = h + 1;
+            }
+            t = t + 1;
+        }
+        // o projection + residual
+        t = 0;
+        while (t < T) {
+            matvec_at(w, base + 6960, &att, t * D, &o, 0, D, D);
+            var d: usize = 0;
+            while (d < D) { x[t * D + d] = x[t * D + d] + o[d]; d = d + 1; }
+            t = t + 1;
+        }
+        // MLP: a2 = rmsnorm(x); ff = silu(a2@G) * (a2@U); x += ff@Dn
+        t = 0;
+        while (t < T) { _ = rmsnorm1(w, base + 9264, &x, t * D, &a, t * D, D); t = t + 1; }
+        t = 0;
+        while (t < T) {
+            matvec_at(w, base + 9312, &a, t * D, &g, 0, FF, D);
+            matvec_at(w, base + 18528, &a, t * D, &u, 0, FF, D);
+            var f: usize = 0;
+            while (f < FF) {
+                const gv = g[f];
+                var sil: f64 = 0.0;
+                if (gv >= 0.0) { sil = gv / (1.0 + exp(-gv)); }
+                else { sil = gv * exp(gv) / (1.0 + exp(gv)); }
+                g[f] = sil * u[f];
+                f = f + 1;
+            }
+            matvec_at(w, base + 27744, &g, 0, &tmp, 0, D, FF);
+            var d2: usize = 0;
+            while (d2 < D) { x[t * D + d2] = x[t * D + d2] + tmp[d2]; d2 = d2 + 1; }
+            t = t + 1;
+        }
+        b = b + 1;
+    }
+    // final norm + tied head
+    t = 0;
+    while (t < T) { _ = rmsnorm1(w, GAMMAF, &x, t * D, &a, t * D, D); t = t + 1; }
+    t = 0;
+    while (t < T) {
+        var j: usize = 0;
+        while (j < VOCAB) {
+            out_logits[t * VOCAB + j] = dot_at(&a, t * D, w, j * D, D);
+            j = j + 1;
+        }
+        t = t + 1;
+    }
+    return FW_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test config_and_layout_consts {
+    assert ENGINE_N_W == 86256;
+    assert WTE_N == VOCAB * D;
+    assert BLK == D + 4 * D * D + D + 3 * D * FF;
+    assert BLK0 == WTE_N;
+    assert GAMMAF == BLK0 + N_BLOCKS * BLK;
+    assert GAMMAF + D == ENGINE_N_W;
+}
+
+fn fill_w(w: []f64) -> void { _ = init_engine_w(w, ENGINE_N_W); }
+
+test logits_match_python_golden {
+    var w: [ENGINE_N_W]f64 = undefined;
+    fill_w(&w);
+    var tokens: [4]u16 = [ 65, 66, 67, 64 ];
+    var logits: [4 * VOCAB]f64 = undefined;
+    const st = engine_forward(&w, ENGINE_N_W, &tokens, 4, 4, &logits, 4 * VOCAB);
+    assert st == FW_OK;
+    assert abs_f(logits[0] - GOLDEN_L00) < SEQ_TOL;
+    assert abs_f(logits[1] - GOLDEN_L01) < SEQ_TOL;
+    assert abs_f(logits[VOCAB] - GOLDEN_L10) < SEQ_TOL;
+    assert abs_f(logits[3 * VOCAB + 255] - GOLDEN_L3_255) < SEQ_TOL;
+    var sum: f64 = 0.0;
+    var i: usize = 0;
+    while (i < 4 * VOCAB) { sum = sum + logits[i]; i = i + 1; }
+    assert abs_f(sum / @as(f64, @floatFromInt(4 * VOCAB)) - GOLDEN_MEAN) < SEQ_TOL;
+}
+
+test causal_prefix_invariance_precise {
+    // Boundary pinned: change inputs FROM position k=2 (tokens[2], tokens[3]);
+    // logits rows STRICTLY BEFORE k (rows 0 and 1) must be BIT-identical;
+    // row k=2 must CHANGE (forward responds to a valid input change).
+    var w: [ENGINE_N_W]f64 = undefined;
+    fill_w(&w);
+    var tokens_a: [4]u16 = [ 65, 66, 67, 64 ];
+    var tokens_b: [4]u16 = [ 65, 66, 200, 201 ];
+    var la: [4 * VOCAB]f64 = undefined;
+    var lb: [4 * VOCAB]f64 = undefined;
+    assert engine_forward(&w, ENGINE_N_W, &tokens_a, 4, 4, &la, 4 * VOCAB) == FW_OK;
+    assert engine_forward(&w, ENGINE_N_W, &tokens_b, 4, 4, &lb, 4 * VOCAB) == FW_OK;
+    const K : usize = 2;
+    var r: usize = 0;
+    while (r < K) {
+        var j: usize = 0;
+        while (j < VOCAB) {
+            assert bits_of(la[r * VOCAB + j]) == bits_of(lb[r * VOCAB + j]);
+            j = j + 1;
+        }
+        r = r + 1;
+    }
+    var changed = false;
+    var j2: usize = 0;
+    while (j2 < VOCAB) {
+        if (bits_of(la[K * VOCAB + j2]) != bits_of(lb[K * VOCAB + j2])) { changed = true; }
+        j2 = j2 + 1;
+    }
+    assert changed;
+}
+
+test minimal_len_one_position {
+    var w: [ENGINE_N_W]f64 = undefined;
+    fill_w(&w);
+    var tokens: [1]u16 = [ 65 ];
+    var logits: [1 * VOCAB]f64 = undefined;
+    const st = engine_forward(&w, ENGINE_N_W, &tokens, 1, 1, &logits, VOCAB);
+    assert st == FW_OK;
+    var j: usize = 0;
+    while (j < VOCAB) { assert logits[j] == logits[j]; j = j + 1; }
+}
+
+test bad_token_and_short_buffers_refused {
+    var w: [ENGINE_N_W]f64 = undefined;
+    fill_w(&w);
+    var tokens: [2]u16 = [ 65, 300 ];
+    var logits: [2 * VOCAB]f64 = undefined;
+    assert engine_forward(&w, ENGINE_N_W, &tokens, 2, 2, &logits, 2 * VOCAB) == FW_BAD_TOKEN;
+    var tokens2: [2]u16 = [ 65, 66 ];
+    assert engine_forward(&w, ENGINE_N_W, &tokens2, 2, 2, &logits, VOCAB) == FW_BUF_SMALL;
+    assert engine_forward(&w, ENGINE_N_W, &tokens2, 1, 2, &logits, 2 * VOCAB) == FW_BAD_ARG;
+    var w_small: [16]f64 = undefined;
+    assert engine_forward(&w_small, 16, &tokens2, 2, 2, &logits, 2 * VOCAB) == FW_BUF_SMALL;
+}
+
+// ---------------------------------------------------------------------------
+// Link to the accepted objective: tokens -> forward -> logits -> ce_loss.
+// Uses engine_objective's contract UNMODIFIED (mean reduction, status codes).
+// ---------------------------------------------------------------------------
+
+// REAL data-pack fixture, LOADER CONTRACT (shift-by-one): inputs = pack
+// tokens[0:4] = [47,47,32,83], targets = pack tokens[1:5] = [47,32,83,80],
+// mask all 1. CE goldens were measured ONCE by the generated-C path and are
+// asserted here by the interpreter -- two-runner agreement. The numpy python
+// reference is RETIRED per the owner's .t27 rule
+// (native_resume/RETIRED-PYTHON-NOTE.txt); label correction: the earlier
+// reported -0.0025885... was LOGITS_MEAN, never the CE.
+pub const GOLDEN_REAL_LOSS_SUM : f64 = 23.092610506859454;
+pub const GOLDEN_REAL_LOSS_MEAN : f64 = 5.7731526267148636;
+pub const GOLDEN_REAL_LOGITS_MEAN : f64 = -0.002588545412166807;
+
+test ce_link_full_and_partial_batch {
+    var w: [ENGINE_N_W]f64 = undefined;
+    fill_w(&w);
+    var tokens: [4]u16 = [ 65, 66, 67, 64 ];
+    var targets: [4]u16 = [ 66, 67, 64, 65 ];
+    var logits: [4 * VOCAB]f64 = undefined;
+    assert engine_forward(&w, ENGINE_N_W, &tokens, 4, 4, &logits, 4 * VOCAB) == FW_OK;
+    // full batch: 4 valid targets
+    var mask: [4]u8 = [ 1, 1, 1, 1 ];
+    var s: [1]f64 = undefined;
+    var nv: [1]usize = undefined;
+    var mean: [1]f64 = undefined;
+    assert ce_loss(&logits, &targets, &mask, 4, &s, &nv, &mean) == CE_OK;
+    assert nv[0] == 4;
+    assert mean[0] == mean[0];
+    // partial batch (pack remainder): only first 3 positions count
+    assert ce_loss(&logits, &targets, &mask, 3, &s, &nv, &mean) == CE_OK;
+    assert nv[0] == 3;
+    // no valid targets propagates
+    var mask0: [4]u8 = [ 0, 0, 0, 0 ];
+    assert ce_loss(&logits, &targets, &mask0, 4, &s, &nv, &mean) == CE_NO_VALID_TARGETS;
+}
+
+test real_pack_fixture_ce_clarify {
+    // 8-field contract on REAL pack data (see GOLDEN_REAL_* above for origin).
+    var w: [ENGINE_N_W]f64 = undefined;
+    fill_w(&w);
+    var inputs: [4]u16 = [ 47, 47, 32, 83 ];    // pack tokens[0:4]
+    var targets: [4]u16 = [ 47, 32, 83, 80 ];   // pack tokens[1:5], shift-by-one
+    var mask: [4]u8 = [ 1, 1, 1, 1 ];
+    var logits: [4 * VOCAB]f64 = undefined;
+    assert engine_forward(&w, ENGINE_N_W, &inputs, 4, 4, &logits, 4 * VOCAB) == FW_OK;
+    // field: logits_mean
+    var lm: f64 = 0.0;
+    var i: usize = 0;
+    while (i < 4 * VOCAB) { lm = lm + logits[i]; i = i + 1; }
+    lm = lm / @as(f64, @floatFromInt(4 * VOCAB));
+    assert abs_f(lm - GOLDEN_REAL_LOGITS_MEAN) < SEQ_TOL;
+    // fields: status, valid_target_count, loss_sum_nats, loss_mean_nats
+    var s: [1]f64 = undefined;
+    var nv: [1]usize = undefined;
+    var mean: [1]f64 = undefined;
+    const st = ce_loss(&logits, &targets, &mask, 4, &s, &nv, &mean);
+    assert st == CE_OK;
+    assert nv[0] == 4;
+    assert abs_f(s[0] - GOLDEN_REAL_LOSS_SUM) < SEQ_TOL;
+    assert abs_f(mean[0] - GOLDEN_REAL_LOSS_MEAN) < SEQ_TOL;
+    // CE is -log p >= 0: the positive sign is part of the contract
+    assert mean[0] > 0.0;
+}
+
+// phi^2 + 1/phi^2 = 3 | TRINITY
