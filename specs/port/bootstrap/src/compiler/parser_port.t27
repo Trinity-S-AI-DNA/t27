@@ -1,0 +1,589 @@
+// specs/port/bootstrap/src/compiler/parser_port.t27 -- parser-port slice:
+// function-type parameter recognition (a self-hosting slice: parse .t27 in .t27).
+//
+// Port of the MINIMAL surface of bootstrap/src/compiler.rs needed to REPRESENT
+// a function-typed parameter `fn(A) -> R` (fixtures cases 5 and 6):
+//   parse_type_annotation   (compiler.rs, ~ lines 3037-3236)
+//   parse_type_application_args (~ 3245-3285, folded into the fn-type walk)
+//   parse_fn_params         (the parameter-list walk, ~ 3309-3385)
+// The Rust parser builds a String; this port renders captured text into a
+// caller buffer and stores spans, exactly as return_unsized.t27 does for
+// t27_type_to_rust. Anything outside the minimal type grammar is answered with
+// an explicit UNSUPPORTED marker, never a silent accept.
+//
+// ASCII only (L3). phi^2 + 1/phi^2 = 3 | TRINITY
+
+module port::bootstrap::src::compiler::parser_port;
+
+// --- the minimal token model ---------------------------------------------
+// Enough for type annotations and function parameters. Lt/Gt/Star are carried
+// so the model can name every sigil the full grammar needs, but only Ident,
+// the brackets, Colon, Comma, Arrow, Amp and the keywords are read here.
+enum TokenKind {
+    Ident,
+    LParen,     // (
+    RParen,     // )
+    Colon,      // :
+    Comma,      // ,
+    Arrow,      // ->
+    Lt,         // <  (free-fn generics, TODO(port))
+    Gt,         // >
+    LBracket,   // [
+    RBracket,   // ]
+    Star,       // *  (pointer beyond &mut, TODO(port))
+    Amp,        // &
+    KwFn,
+    KwComptime,
+    KwType,
+    KwConst,
+    KwMut,
+    Eof,
+}
+
+struct Token {
+    kind: TokenKind,
+    text: str,
+}
+
+// --- the type descriptor ---------------------------------------------------
+// A type annotation reduces to a kind tag plus captured text spans. The spans
+// point into the caller's render buffer (the fixed-array style of
+// return_unsized.t27: no runtime string concatenation, build into a buffer).
+enum TypeKind {
+    Scalar,        // u8, bool, str, or a bare name like T / usize
+    Slice,         // []const T, []T, []bool, []u8, []const u8
+    FunctionType,  // fn(A) -> R  (or fn(&mut T) with implicit void return)
+    TypeParam,     // comptime T: type -- the parameter type is `type`
+    Unsupported,   // anything outside this slice's surface
+}
+
+struct TypeDesc {
+    kind: TypeKind,
+    text_from: usize,  // full captured spelling
+    text_to: usize,
+    arg_from: usize,   // FunctionType: the captured argument text
+    arg_to: usize,
+    ret_from: usize,   // FunctionType: the captured return text (or "void")
+    ret_to: usize,
+}
+
+// --- the parser cursor: a []Token slice + position index -------------------
+struct Parser {
+    toks: []const Token,
+    pos: usize,
+}
+
+/// Current token kind, or Eof past the end of the slice.
+fn peek(p: *Parser) -> TokenKind {
+    if (p.pos >= p.toks.len) {
+        return TokenKind::Eof;
+    }
+    return p.toks[p.pos].kind;
+}
+
+/// Consume the current token.
+fn advance(p: *Parser) {
+    p.pos += 1;
+}
+
+// --- text helpers (same shapes as return_unsized.t27) ----------------------
+fn buf_write(out: []u8, pos: usize, src: str) -> usize {
+    var w: usize = pos;
+    var r: usize = 0;
+    while (r < src.len and w < out.len) {
+        out[w] = src[r];
+        w += 1;
+        r += 1;
+    }
+    return w;
+}
+
+fn span_eq(buf: []const u8, from: usize, to: usize, expect: str) -> bool {
+    if (to - from != expect.len) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < expect.len) {
+        if (buf[from + i] != expect[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn str_eq(a: str, b: str) -> bool {
+    if (a.len != b.len) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < a.len) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// --- descriptor constructors ------------------------------------------------
+fn empty_desc(pos: usize) -> TypeDesc {
+    return TypeDesc{
+        .kind = TypeKind::Unsupported,
+        .text_from = pos,
+        .text_to = pos,
+        .arg_from = pos,
+        .arg_to = pos,
+        .ret_from = pos,
+        .ret_to = pos,
+    };
+}
+
+fn simple_desc(kind: TypeKind, from: usize, to: usize) -> TypeDesc {
+    return TypeDesc{
+        .kind = kind,
+        .text_from = from,
+        .text_to = to,
+        .arg_from = from,
+        .arg_to = from,
+        .ret_from = from,
+        .ret_to = from,
+    };
+}
+
+// --- the type grammar (recursion) ------------------------------------------
+/// The head dispatch: fn types, slices, scalars; everything else UNSUPPORTED.
+fn render_type(p: *Parser, out: []u8, pos: usize) -> TypeDesc {
+    var k: TokenKind = peek(p);
+    if (k == TokenKind::KwFn) {
+        return render_fn_type(p, out, pos);
+    }
+    if (k == TokenKind::LBracket) {
+        return render_slice_type(p, out, pos);
+    }
+    if (k == TokenKind::Ident) {
+        return render_scalar_type(p, out, pos);
+    }
+    // TODO(port): tuples `(T1, T2)`, pointers `*T` / `*const T`, optionals
+    // `?T`, and any other head are outside this slice and answer UNSUPPORTED.
+    return empty_desc(pos);
+}
+
+/// `u8`, `bool`, `str`, or a bare name (`T`, `usize`). A following `(` is a
+/// call-style generic application and is NOT accepted silently.
+fn render_scalar_type(p: *Parser, out: []u8, pos: usize) -> TypeDesc {
+    const name: str = p.toks[p.pos].text;
+    advance(p); // consume the identifier
+    if (peek(p) == TokenKind::LParen) {
+        // TODO(port): call-style generics `Map(K, V)` / `Name(T)`.
+        return empty_desc(pos);
+    }
+    // TODO(port): `::` namespaces and dotted paths (`std.mem.Allocator`) after
+    // the head are not consumed; the bare head is returned as a Scalar.
+    return simple_desc(TypeKind::Scalar, pos, buf_write(out, pos, name));
+}
+
+/// `[]const T`, `[]T`, `[]bool`, `[]u8`, `[]const u8`. Only the `[]` spelling
+/// and a plain-name element are in scope.
+fn render_slice_type(p: *Parser, out: []u8, pos: usize) -> TypeDesc {
+    var n: usize = pos;
+    advance(p); // consume [
+    if (peek(p) != TokenKind::RBracket) {
+        // TODO(port): sized arrays `[N]T` and `[T; N]` are not modelled.
+        return empty_desc(pos);
+    }
+    advance(p); // consume ]
+    n = buf_write(out, n, "[]");
+    if (peek(p) == TokenKind::KwConst) {
+        advance(p); // consume const
+        n = buf_write(out, n, "const ");
+    }
+    if (peek(p) != TokenKind::Ident) {
+        // TODO(port): a slice element that is not a plain name (a nested
+        // slice, tuple, or pointer) is not modelled.
+        return empty_desc(pos);
+    }
+    n = buf_write(out, n, p.toks[p.pos].text);
+    advance(p); // consume the element
+    return simple_desc(TypeKind::Slice, pos, n);
+}
+
+/// `fn(A) -> R`, and `fn(&mut T)` with an implicit void return. The argument
+/// is a single type or a `&mut`-qualified name; the return is a type or void.
+fn render_fn_type(p: *Parser, out: []u8, pos: usize) -> TypeDesc {
+    var n: usize = pos;
+    advance(p); // consume `fn`
+    n = buf_write(out, n, "fn");
+
+    if (peek(p) != TokenKind::LParen) {
+        // TODO(port): a fn type with no parenthesised argument list.
+        return empty_desc(pos);
+    }
+    advance(p); // consume (
+    n = buf_write(out, n, "(");
+
+    var arg_from: usize = n;
+    var arg_ok: bool = true;
+    var k: TokenKind = peek(p);
+    if (k == TokenKind::Amp) {
+        advance(p); // consume &
+        n = buf_write(out, n, "&");
+        if (peek(p) == TokenKind::KwMut) {
+            advance(p); // consume mut
+            n = buf_write(out, n, "mut ");
+        }
+        if (peek(p) == TokenKind::Ident) {
+            n = buf_write(out, n, p.toks[p.pos].text);
+            advance(p); // consume the referent name
+        } else {
+            arg_ok = false;
+        }
+    } else {
+        var sub = render_type(p, out, n);
+        n = sub.text_to;
+        if (sub.kind == TypeKind::Unsupported) {
+            arg_ok = false;
+        }
+    }
+    var arg_to: usize = n;
+
+    if (arg_ok == false or peek(p) != TokenKind::RParen) {
+        // TODO(port): multi-argument fn types `fn(A, B)` and pointer args
+        // beyond `&mut` are not modelled.
+        return empty_desc(pos);
+    }
+    advance(p); // consume )
+    n = buf_write(out, n, ")");
+
+    var text_to: usize = n;
+    var ret_from: usize = n;
+    var ret_to: usize = n;
+    if (peek(p) == TokenKind::Arrow) {
+        advance(p); // consume ->
+        n = buf_write(out, n, " -> ");
+        ret_from = n;
+        var rr = render_type(p, out, n);
+        n = rr.text_to;
+        ret_to = n;
+        if (rr.kind == TypeKind::Unsupported) {
+            // TODO(port): fn(A) -> <unrecognised return type>.
+            return empty_desc(pos);
+        }
+        text_to = n;
+    } else {
+        // No arrow: the return is void without being spelled (`fn(&mut T)`).
+        ret_to = buf_write(out, n, "void");
+    }
+
+    return TypeDesc{
+        .kind = TypeKind::FunctionType,
+        .text_from = pos,
+        .text_to = text_to,
+        .arg_from = arg_from,
+        .arg_to = arg_to,
+        .ret_from = ret_from,
+        .ret_to = ret_to,
+    };
+}
+
+// --- the three ported surfaces ---------------------------------------------
+/// Recognise `u8`, `bool`, `str`, `[]const T`, `[]T`, `[]bool`, `[]u8`,
+/// `[]const u8`, and `fn(A) -> R`. Anything else returns UNSUPPORTED.
+pub fn parse_type_annotation(p: *Parser, out: []u8, pos: usize) -> TypeDesc {
+    return render_type(p, out, pos);
+}
+
+/// The dedicated fn-type surface: `fn(A) -> R` and `fn(&mut T)`.
+pub fn parse_function_type(p: *Parser, out: []u8, pos: usize) -> TypeDesc {
+    if (peek(p) != TokenKind::KwFn) {
+        return empty_desc(pos);
+    }
+    return render_fn_type(p, out, pos);
+}
+
+struct Param {
+    name: str,
+    desc: TypeDesc,
+}
+
+struct ParamList {
+    params: [8]Param,
+    count: u8,
+}
+
+/// Walk a parameter list and classify each parameter's type through
+/// parse_type_annotation. `comptime T: type` is a TypeParam; every value
+/// parameter is recorded with its descriptor (UNSUPPORTED when the type is
+/// outside the slice's surface).
+pub fn parse_fn_params(p: *Parser, out: []u8) -> ParamList {
+    var list = empty_params();
+    var written: usize = 0;
+
+    if (peek(p) == TokenKind::LParen) {
+        advance(p); // consume (
+    }
+
+    while (peek(p) != TokenKind::RParen and peek(p) != TokenKind::Eof and list.count < 8) {
+        if (peek(p) == TokenKind::KwComptime) {
+            advance(p); // consume `comptime`
+            var name: str = "";
+            if (peek(p) == TokenKind::Ident) {
+                name = p.toks[p.pos].text;
+                advance(p); // consume the type-parameter name
+            }
+            if (peek(p) == TokenKind::Colon) {
+                advance(p); // consume :
+            }
+            if (peek(p) == TokenKind::KwType) {
+                advance(p); // consume `type`
+                var from: usize = written;
+                written = buf_write(out, written, "type");
+                list.params[list.count] = Param{
+                    .name = name,
+                    .desc = simple_desc(TypeKind::TypeParam, from, written),
+                };
+                list.count += 1;
+            }
+            if (peek(p) == TokenKind::Comma) {
+                advance(p); // consume ,
+            }
+            continue;
+        }
+
+        if (peek(p) != TokenKind::Ident) {
+            // TODO(port): a keyword used as a parameter name (`fn`, `module`,
+            // `type`) is not modelled; skip one token so the walk progresses.
+            advance(p);
+            if (peek(p) == TokenKind::Comma) {
+                advance(p);
+            }
+            continue;
+        }
+        var name: str = p.toks[p.pos].text;
+        advance(p); // consume the parameter name
+        if (peek(p) == TokenKind::Colon) {
+            advance(p); // consume :
+        }
+
+        var before: usize = p.pos;
+        var d = parse_type_annotation(p, out, written);
+        if (d.kind == TypeKind::Unsupported and p.pos == before and peek(p) != TokenKind::Eof) {
+            advance(p); // never loop on an unmatchable type token
+        }
+        written = d.text_to;
+        list.params[list.count] = Param{ .name = name, .desc = d };
+        list.count += 1;
+        if (peek(p) == TokenKind::Comma) {
+            advance(p); // consume ,
+        }
+    }
+
+    if (peek(p) == TokenKind::RParen) {
+        advance(p); // consume )
+    }
+    return list;
+}
+
+fn empty_params() -> ParamList {
+    var ps: [8]Param = undefined;
+    var i: u8 = 0;
+    while (i < 8) {
+        ps[i] = Param{ .name = "", .desc = empty_desc(0) };
+        i += 1;
+    }
+    return ParamList{ .params = ps, .count = 0 };
+}
+
+// --- test helpers -----------------------------------------------------------
+fn desc_text_is(d: TypeDesc, buf: []const u8, expect: str) -> bool {
+    return span_eq(buf, d.text_from, d.text_to, expect);
+}
+
+fn desc_arg_is(d: TypeDesc, buf: []const u8, expect: str) -> bool {
+    return span_eq(buf, d.arg_from, d.arg_to, expect);
+}
+
+fn desc_ret_is(d: TypeDesc, buf: []const u8, expect: str) -> bool {
+    return span_eq(buf, d.ret_from, d.ret_to, expect);
+}
+
+fn param_name_is(list: ParamList, i: u8, expect: str) -> bool {
+    return str_eq(list.params[i].name, expect);
+}
+
+// --- tests ------------------------------------------------------------------
+test fn_type_annotation_parses_to_function_type {
+    var toks: [6]Token = .{
+        Token{ .kind = TokenKind::KwFn, .text = "fn" },
+        Token{ .kind = TokenKind::LParen, .text = "(" },
+        Token{ .kind = TokenKind::Ident, .text = "u8" },
+        Token{ .kind = TokenKind::RParen, .text = ")" },
+        Token{ .kind = TokenKind::Arrow, .text = "->" },
+        Token{ .kind = TokenKind::Ident, .text = "u8" },
+    };
+    var p = Parser{ .toks = &toks, .pos = 0 };
+    var buf: [64]u8 = undefined;
+    const d = parse_type_annotation(&p, &buf, 0);
+    assert(d.kind == TypeKind::FunctionType);
+    assert(desc_arg_is(d, &buf, "u8"));
+    assert(desc_ret_is(d, &buf, "u8"));
+    assert(desc_text_is(d, &buf, "fn(u8) -> u8"));
+}
+
+test slice_annotation_parses_to_slice {
+    var toks: [4]Token = .{
+        Token{ .kind = TokenKind::LBracket, .text = "[" },
+        Token{ .kind = TokenKind::RBracket, .text = "]" },
+        Token{ .kind = TokenKind::KwConst, .text = "const" },
+        Token{ .kind = TokenKind::Ident, .text = "T" },
+    };
+    var p = Parser{ .toks = &toks, .pos = 0 };
+    var buf: [64]u8 = undefined;
+    const d = parse_type_annotation(&p, &buf, 0);
+    assert(d.kind == TypeKind::Slice);
+    assert(desc_text_is(d, &buf, "[]const T"));
+}
+
+test unrecognized_annotation_is_unsupported {
+    // A tuple `(u8, u8)` is outside the slice's surface.
+    var toks: [5]Token = .{
+        Token{ .kind = TokenKind::LParen, .text = "(" },
+        Token{ .kind = TokenKind::Ident, .text = "u8" },
+        Token{ .kind = TokenKind::Comma, .text = "," },
+        Token{ .kind = TokenKind::Ident, .text = "u8" },
+        Token{ .kind = TokenKind::RParen, .text = ")" },
+    };
+    var p = Parser{ .toks = &toks, .pos = 0 };
+    var buf: [64]u8 = undefined;
+    const d = parse_type_annotation(&p, &buf, 0);
+    assert(d.kind == TypeKind::Unsupported);
+
+    // A call-style generic `Map(K, V)` is TODO(port) and answered UNSUPPORTED.
+    var toks2: [6]Token = .{
+        Token{ .kind = TokenKind::Ident, .text = "Map" },
+        Token{ .kind = TokenKind::LParen, .text = "(" },
+        Token{ .kind = TokenKind::Ident, .text = "K" },
+        Token{ .kind = TokenKind::Comma, .text = "," },
+        Token{ .kind = TokenKind::Ident, .text = "V" },
+        Token{ .kind = TokenKind::RParen, .text = ")" },
+    };
+    var p2 = Parser{ .toks = &toks2, .pos = 0 };
+    const d2 = parse_type_annotation(&p2, &buf, 0);
+    assert(d2.kind == TypeKind::Unsupported);
+}
+
+test fn_mut_ref_param_parses_with_implicit_void {
+    var toks: [6]Token = .{
+        Token{ .kind = TokenKind::KwFn, .text = "fn" },
+        Token{ .kind = TokenKind::LParen, .text = "(" },
+        Token{ .kind = TokenKind::Amp, .text = "&" },
+        Token{ .kind = TokenKind::KwMut, .text = "mut" },
+        Token{ .kind = TokenKind::Ident, .text = "T" },
+        Token{ .kind = TokenKind::RParen, .text = ")" },
+    };
+    var p = Parser{ .toks = &toks, .pos = 0 };
+    var buf: [64]u8 = undefined;
+    const d = parse_type_annotation(&p, &buf, 0);
+    assert(d.kind == TypeKind::FunctionType);
+    assert(desc_arg_is(d, &buf, "&mut T"));
+    assert(desc_ret_is(d, &buf, "void"));
+}
+
+test fn_params_classify_function_typed_parameter {
+    // map(xs: []const u8, f: fn(u8) -> u8) -> []u8  (fixtures case 5)
+    var toks: [17]Token = .{
+        Token{ .kind = TokenKind::LParen, .text = "(" },
+        Token{ .kind = TokenKind::Ident, .text = "xs" },
+        Token{ .kind = TokenKind::Colon, .text = ":" },
+        Token{ .kind = TokenKind::LBracket, .text = "[" },
+        Token{ .kind = TokenKind::RBracket, .text = "]" },
+        Token{ .kind = TokenKind::KwConst, .text = "const" },
+        Token{ .kind = TokenKind::Ident, .text = "u8" },
+        Token{ .kind = TokenKind::Comma, .text = "," },
+        Token{ .kind = TokenKind::Ident, .text = "f" },
+        Token{ .kind = TokenKind::Colon, .text = ":" },
+        Token{ .kind = TokenKind::KwFn, .text = "fn" },
+        Token{ .kind = TokenKind::LParen, .text = "(" },
+        Token{ .kind = TokenKind::Ident, .text = "u8" },
+        Token{ .kind = TokenKind::RParen, .text = ")" },
+        Token{ .kind = TokenKind::Arrow, .text = "->" },
+        Token{ .kind = TokenKind::Ident, .text = "u8" },
+        Token{ .kind = TokenKind::RParen, .text = ")" },
+    };
+    var p = Parser{ .toks = &toks, .pos = 0 };
+    var buf: [128]u8 = undefined;
+    const list = parse_fn_params(&p, &buf);
+    assert(list.count == 2);
+    assert(param_name_is(list, 0, "xs"));
+    assert(list.params[0].desc.kind == TypeKind::Slice);
+    assert(param_name_is(list, 1, "f"));
+    assert(list.params[1].desc.kind == TypeKind::FunctionType);
+    assert(desc_arg_is(list.params[1].desc, &buf, "u8"));
+    assert(desc_ret_is(list.params[1].desc, &buf, "u8"));
+}
+
+test fn_params_classify_mut_ref_fn_param_with_comptime {
+    // for_each(comptime T: type, xs: []T, f: fn(&mut T))  (fixtures case 6)
+    var toks: [21]Token = .{
+        Token{ .kind = TokenKind::LParen, .text = "(" },
+        Token{ .kind = TokenKind::KwComptime, .text = "comptime" },
+        Token{ .kind = TokenKind::Ident, .text = "T" },
+        Token{ .kind = TokenKind::Colon, .text = ":" },
+        Token{ .kind = TokenKind::KwType, .text = "type" },
+        Token{ .kind = TokenKind::Comma, .text = "," },
+        Token{ .kind = TokenKind::Ident, .text = "xs" },
+        Token{ .kind = TokenKind::Colon, .text = ":" },
+        Token{ .kind = TokenKind::LBracket, .text = "[" },
+        Token{ .kind = TokenKind::RBracket, .text = "]" },
+        Token{ .kind = TokenKind::Ident, .text = "T" },
+        Token{ .kind = TokenKind::Comma, .text = "," },
+        Token{ .kind = TokenKind::Ident, .text = "f" },
+        Token{ .kind = TokenKind::Colon, .text = ":" },
+        Token{ .kind = TokenKind::KwFn, .text = "fn" },
+        Token{ .kind = TokenKind::LParen, .text = "(" },
+        Token{ .kind = TokenKind::Amp, .text = "&" },
+        Token{ .kind = TokenKind::KwMut, .text = "mut" },
+        Token{ .kind = TokenKind::Ident, .text = "T" },
+        Token{ .kind = TokenKind::RParen, .text = ")" },
+        Token{ .kind = TokenKind::RParen, .text = ")" },
+    };
+    var p = Parser{ .toks = &toks, .pos = 0 };
+    var buf: [128]u8 = undefined;
+    const list = parse_fn_params(&p, &buf);
+    assert(list.count == 3);
+    assert(param_name_is(list, 0, "T"));
+    assert(list.params[0].desc.kind == TypeKind::TypeParam);
+    assert(desc_text_is(list.params[0].desc, &buf, "type"));
+    assert(param_name_is(list, 1, "xs"));
+    assert(list.params[1].desc.kind == TypeKind::Slice);
+    assert(desc_text_is(list.params[1].desc, &buf, "[]T"));
+    assert(param_name_is(list, 2, "f"));
+    assert(list.params[2].desc.kind == TypeKind::FunctionType);
+    assert(desc_arg_is(list.params[2].desc, &buf, "&mut T"));
+    assert(desc_ret_is(list.params[2].desc, &buf, "void"));
+}
+
+test parse_function_type_surface_parses_fn_head {
+    var toks: [6]Token = .{
+        Token{ .kind = TokenKind::KwFn, .text = "fn" },
+        Token{ .kind = TokenKind::LParen, .text = "(" },
+        Token{ .kind = TokenKind::Ident, .text = "u8" },
+        Token{ .kind = TokenKind::RParen, .text = ")" },
+        Token{ .kind = TokenKind::Arrow, .text = "->" },
+        Token{ .kind = TokenKind::Ident, .text = "u8" },
+    };
+    var p = Parser{ .toks = &toks, .pos = 0 };
+    var buf: [64]u8 = undefined;
+    const d = parse_function_type(&p, &buf, 0);
+    assert(d.kind == TypeKind::FunctionType);
+    assert(desc_arg_is(d, &buf, "u8"));
+    assert(desc_ret_is(d, &buf, "u8"));
+
+    // A non-fn head is answered UNSUPPORTED by the fn-only surface.
+    var toks2: [1]Token = .{
+        Token{ .kind = TokenKind::Ident, .text = "u8" },
+    };
+    var p2 = Parser{ .toks = &toks2, .pos = 0 };
+    const d2 = parse_function_type(&p2, &buf, 0);
+    assert(d2.kind == TypeKind::Unsupported);
+}
