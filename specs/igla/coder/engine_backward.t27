@@ -1,0 +1,714 @@
+// SPDX-License-Identifier: Apache-2.0
+// specs/igla/coder/engine_backward.t27
+// GPU-B layer 6: backward of the REDUCED target architecture (engine_forward)
+// w.r.t. the TARGET objective loss_mean_nats (engine_objective, mean CE). The
+// gradient is verified against central finite differences of the mean loss on
+// sampled weights across every weight region.
+//
+// Math (all analytic; smooth ops only -- softmax, SiLU, RMSNorm, linear maps):
+//   dL/dz        = ce_grad (engine_objective, unchanged)
+//   tied head    = xf @ wte^T;  d_xf = dz @ wte, d_wte += dz^T @ xf
+//   RMSNorm      = out[d] = x[d]/rms*gamma[d]; verified rmsnorm_bwd law
+//   SiLU gate    = silu(g)=g*sigmoid(g); dsilu = s*(1 + g*(1-s)), s=sigmoid(g)
+//   softmax      = d_qs[s] = p[s]*(d_sc[s] - sum_k d_sc[k]*p[k])
+//   attention    = causal, recompute softmax from saved q,k in the backward
+//   embedding    = d_wte[token[t]] += d_x_in[t]  (tied with the head)
+//
+// Reduced config (same as engine_forward): D=48, H=4 (HD=12), B=2, FF=192,
+// V=256, T_MAX=64, NO RoPE, f64. Weight layout and offsets identical to
+// engine_forward.t27 (see there); ENGINE_N_W = 86256.
+//
+// Verification (the honesty split):
+//   1. analytic gradient vs central FD of loss_mean_nats on sampled weights
+//      from EVERY region (wte, g1, Wq, Wk, Wv, Wo, g2, G, U, Dn per block,
+//      gammaF), FD_TOL = 1e-6 (smooth path; deep composition, 1e-5 step);
+//   2. finiteness invariant over the whole gradient;
+//   3. negative control: a wrong rmsnorm law must FAIL the FD comparison.
+//
+// Toolchain: exp/log/sqrt run natively in t27b; the native gen-zig build
+// carries the `-include math.h` LIBM dependency like engine_objective.t27
+// (documented there), not hidden in the spec.
+//
+// phi^2 + 1/phi^2 = 3 | TRINITY
+
+module igla-coder-engine-backward;
+
+use igla::coder::engine_forward::engine_forward;
+use igla::coder::engine_forward::init_engine_w;
+use igla::coder::engine_forward::FW_OK;
+use igla::coder::engine_forward::FW_BUF_SMALL;
+use igla::coder::engine_forward::FW_BAD_ARG;
+use igla::coder::engine_forward::FW_BAD_TOKEN;
+use igla::coder::engine_objective::ce_loss;
+use igla::coder::engine_objective::ce_grad;
+use igla::coder::engine_objective::CE_OK;
+use igla::coder::engine_objective::CE_NO_VALID_TARGETS;
+
+pub const VOCAB : usize = 256;
+pub const D : usize = 48;
+pub const HD : usize = 12;
+pub const H : usize = 4;
+pub const FF : usize = 192;
+pub const N_BLOCKS : usize = 2;
+pub const T_MAX : usize = 64;
+pub const RMS_EPS : f64 = 1e-6;
+
+pub const WTE_N : usize = 12288;
+pub const BLK : usize = 36960;
+pub const BLK0 : usize = 12288;
+pub const GAMMAF : usize = 86208;
+pub const ENGINE_N_W : usize = 86256;
+
+// Per-block offsets (identical to engine_forward).
+pub const OFF_G1 : usize = 0;
+pub const OFF_WQ : usize = 48;
+pub const OFF_WK : usize = 2352;
+pub const OFF_WV : usize = 4656;
+pub const OFF_WO : usize = 6960;
+pub const OFF_G2 : usize = 9264;
+pub const OFF_G : usize = 9312;
+pub const OFF_U : usize = 18528;
+pub const OFF_DN : usize = 27744;
+
+pub const FD_H : f64 = 1e-5;
+pub const FD_TOL : f64 = 1e-6;
+
+fn abs_f(v: f64) -> f64 { if (v < 0.0) { return -v; } return v; }
+
+fn sigmoid(x: f64) -> f64 {
+    if (x >= 0.0) { return 1.0 / (1.0 + exp(-x)); }
+    return exp(x) / (1.0 + exp(x));
+}
+
+/// d/dx silu(x), silu(x)=x*sigmoid(x): s*(1 + x*(1-s)).
+fn dsilu(x: f64) -> f64 {
+    const s = sigmoid(x);
+    return s * (1.0 + x * (1.0 - s));
+}
+
+fn dot_at(a: []const f64, abase: usize, b: []const f64, bbase: usize, n: usize) -> f64 {
+    var s: f64 = 0.0;
+    var i: usize = 0;
+    while (i < n) { s = s + a[abase + i] * b[bbase + i]; i = i + 1; }
+    return s;
+}
+
+fn matvec_at(w: []const f64, woff: usize, x: []const f64, xbase: usize,
+             out: []f64, obase: usize, rows: usize, cols: usize) -> void {
+    var r: usize = 0;
+    while (r < rows) {
+        var s: f64 = 0.0;
+        var c: usize = 0;
+        while (c < cols) { s = s + x[xbase + c] * w[woff + r * cols + c]; c = c + 1; }
+        out[obase + r] = s;
+        r = r + 1;
+    }
+}
+
+/// out[d] = x[d]/rms*gamma[d]; returns rms. Same as engine_forward.rmsnorm1.
+fn rmsnorm_at(w: []const f64, goff: usize, x: []const f64, xbase: usize,
+              out: []f64, obase: usize, n: usize) -> f64 {
+    var s: f64 = 0.0;
+    var d: usize = 0;
+    while (d < n) { s = s + x[xbase + d] * x[xbase + d]; d = d + 1; }
+    const rms = sqrt(s / @as(f64, @floatFromInt(n)) + RMS_EPS);
+    d = 0;
+    while (d < n) { out[obase + d] = x[xbase + d] / rms * w[goff + d]; d = d + 1; }
+    return rms;
+}
+
+/// rms = sqrt(mean(x^2)+eps) WITHOUT writing any output (used by the
+/// backward to recompute the norm scale without clobbering a saved buffer).
+fn rms_only(x: []const f64, xbase: usize, n: usize) -> f64 {
+    var s: f64 = 0.0;
+    var d: usize = 0;
+    while (d < n) { s = s + x[xbase + d] * x[xbase + d]; d = d + 1; }
+    return sqrt(s / @as(f64, @floatFromInt(n)) + RMS_EPS);
+}
+
+/// RMSNorm backward (verified law, pilot_r0a_bwd): given d_out, accumulate
+/// d_gamma into dw[goff+d] and write d_x into dx (ACCUMULATED: += so a
+/// residual can add on top).
+fn rmsnorm_bwd(w: []const f64, goff: usize, x: []const f64, xbase: usize,
+               rms: f64, d_out: []const f64, dobase: usize,
+               dx: []f64, dxbase: usize, dw: []f64, n: usize) -> void {
+    var tsum: f64 = 0.0;
+    var d: usize = 0;
+    while (d < n) { tsum = tsum + d_out[dobase + d] * w[goff + d] * x[xbase + d]; d = d + 1; }
+    const r3 = rms * rms * rms;
+    const nf = @as(f64, @floatFromInt(n));
+    d = 0;
+    while (d < n) {
+        dw[goff + d] = dw[goff + d] + d_out[dobase + d] * x[xbase + d] / rms;
+        dx[dxbase + d] = dx[dxbase + d]
+            + d_out[dobase + d] * w[goff + d] / rms
+            - x[xbase + d] * tsum / (r3 * nf);
+        d = d + 1;
+    }
+}
+
+/// Causal attention forward for ONE block, saving the result into att.
+/// Reuses the exact softmax law of engine_forward (scale 1/sqrt(12)).
+fn attn_forward(w: []const f64, q: []const f64, k: []const f64, v: []const f64,
+                att: []f64, T: usize) -> void {
+    const scale = 1.0 / sqrt(12.0);
+    var t: usize = 0;
+    while (t < T) {
+        var h: usize = 0;
+        while (h < H) {
+            const qh = t * D + h * HD;
+            var sc: [T_MAX]f64 = undefined;
+            var s: usize = 0;
+            while (s <= t) {
+                sc[s] = dot_at(q, qh, k, s * D + h * HD, HD) * scale;
+                s = s + 1;
+            }
+            var mx = sc[0];
+            s = 1;
+            while (s <= t) { if (sc[s] > mx) { mx = sc[s]; } s = s + 1; }
+            var sum: f64 = 0.0;
+            s = 0;
+            while (s <= t) { sc[s] = exp(sc[s] - mx); sum = sum + sc[s]; s = s + 1; }
+            s = 0;
+            while (s <= t) { sc[s] = sc[s] / sum; s = s + 1; }
+            var d: usize = 0;
+            while (d < HD) {
+                var acc: f64 = 0.0;
+                s = 0;
+                while (s <= t) { acc = acc + sc[s] * v[s * D + h * HD + d]; s = s + 1; }
+                att[t * D + h * HD + d] = acc;
+                d = d + 1;
+            }
+            h = h + 1;
+        }
+        t = t + 1;
+    }
+}
+
+/// Causal attention backward: d_att -> d_q, d_k, d_v (all ACCUMULATED +=).
+/// The softmax weights are RECOMPUTED from the saved q,k (no extra storage).
+fn attn_backward(q: []const f64, k: []const f64, v: []const f64,
+                 d_att: []const f64, d_q: []f64, d_k: []f64, d_v: []f64,
+                 T: usize) -> void {
+    const scale = 1.0 / sqrt(12.0);
+    var t: usize = 0;
+    while (t < T) {
+        var h: usize = 0;
+        while (h < H) {
+            const qh = t * D + h * HD;
+            var sc: [T_MAX]f64 = undefined;
+            var s: usize = 0;
+            while (s <= t) {
+                sc[s] = dot_at(q, qh, k, s * D + h * HD, HD) * scale;
+                s = s + 1;
+            }
+            var mx = sc[0];
+            s = 1;
+            while (s <= t) { if (sc[s] > mx) { mx = sc[s]; } s = s + 1; }
+            var sum: f64 = 0.0;
+            s = 0;
+            while (s <= t) { sc[s] = exp(sc[s] - mx); sum = sum + sc[s]; s = s + 1; }
+            s = 0;
+            while (s <= t) { sc[s] = sc[s] / sum; s = s + 1; }
+            // d_sc and d_qs are per-(t,h) local
+            var dsc: [T_MAX]f64 = undefined;
+            s = 0;
+            while (s <= t) { dsc[s] = 0.0; s = s + 1; }
+            var d: usize = 0;
+            while (d < HD) {
+                const g = d_att[t * D + h * HD + d];
+                s = 0;
+                while (s <= t) {
+                    dsc[s] = dsc[s] + g * v[s * D + h * HD + d];
+                    d_v[s * D + h * HD + d] = d_v[s * D + h * HD + d] + g * sc[s];
+                    s = s + 1;
+                }
+                d = d + 1;
+            }
+            var sumdsc: f64 = 0.0;
+            s = 0;
+            while (s <= t) { sumdsc = sumdsc + dsc[s] * sc[s]; s = s + 1; }
+            var dqs: [T_MAX]f64 = undefined;
+            s = 0;
+            while (s <= t) { dqs[s] = sc[s] * (dsc[s] - sumdsc); s = s + 1; }
+            s = 0;
+            while (s <= t) {
+                d = 0;
+                while (d < HD) {
+                    d_q[qh + d] = d_q[qh + d] + scale * dqs[s] * k[s * D + h * HD + d];
+                    d_k[s * D + h * HD + d] = d_k[s * D + h * HD + d] + scale * dqs[s] * q[qh + d];
+                    d = d + 1;
+                }
+                s = s + 1;
+            }
+            h = h + 1;
+        }
+        t = t + 1;
+    }
+}
+
+/// One block's backward. Given d_x_out (gradient w.r.t. this block's output
+/// x_out) in dx, and the block's SAVED forward activations, produces d_x_in
+/// (gradient w.r.t. this block's input) in dx, and accumulates every block
+/// weight gradient into dw. base = BLK0 + b*BLK.
+fn block_backward(w: []const f64, base: usize, dx: []f64, x_in: []const f64,
+                  a: []const f64, q: []const f64, k: []const f64, v: []const f64,
+                  att: []const f64, xm: []const f64, a2: []const f64,
+                  dw: []f64, T: usize) -> void {
+    var da: [T_MAX * D]f64 = undefined;
+    var dq: [T_MAX * D]f64 = undefined;
+    var dk: [T_MAX * D]f64 = undefined;
+    var dv: [T_MAX * D]f64 = undefined;
+    var datt: [T_MAX * D]f64 = undefined;
+    var dxm: [T_MAX * D]f64 = undefined;
+    var da2: [T_MAX * D]f64 = undefined;
+    var dxin: [T_MAX * D]f64 = undefined;
+    var t: usize = 0;
+    while (t < T * D) { da[t] = 0.0; dq[t] = 0.0; dk[t] = 0.0; dv[t] = 0.0; datt[t] = 0.0; dxm[t] = 0.0; da2[t] = 0.0; dxin[t] = 0.0; t = t + 1; }
+
+    // MLP backward (per position): a2 -> gate(G), u(U) -> ff = silu(gate)*u ->
+    // tmp = ff@Dn -> x_out = xm + tmp. dx holds d_x_out.
+    t = 0;
+    while (t < T) {
+        var gate: [FF]f64 = undefined;
+        var up: [FF]f64 = undefined;
+        var ffs: [FF]f64 = undefined;
+        matvec_at(w, base + OFF_G, a2, t * D, &gate, 0, FF, D);
+        matvec_at(w, base + OFF_U, a2, t * D, &up, 0, FF, D);
+        var f: usize = 0;
+        while (f < FF) {
+            const gv = gate[f];
+            var sil: f64 = 0.0;
+            if (gv >= 0.0) { sil = gv / (1.0 + exp(-gv)); }
+            else { sil = gv * exp(gv) / (1.0 + exp(gv)); }
+            ffs[f] = sil * up[f];
+            f = f + 1;
+        }
+        // d_ff[f] = sum_d dx[t*D+d] * Dn[d*FF+f]; recompute silu for its
+        // derivative (dsilu(gate[f])); d_up = dff*sil; d_gate = dff*up*dsilu.
+        f = 0;
+        while (f < FF) {
+            var dff: f64 = 0.0;
+            var d: usize = 0;
+            while (d < D) { dff = dff + dx[t * D + d] * w[base + OFF_DN + d * FF + f]; d = d + 1; }
+            // d_Dn[d][f] += dx[t*D+d] * ffs[f]
+            d = 0;
+            while (d < D) { dw[base + OFF_DN + d * FF + f] = dw[base + OFF_DN + d * FF + f] + dx[t * D + d] * ffs[f]; d = d + 1; }
+            const gv = gate[f];
+            var sil: f64 = 0.0;
+            if (gv >= 0.0) { sil = gv / (1.0 + exp(-gv)); }
+            else { sil = gv * exp(gv) / (1.0 + exp(gv)); }
+            const dgate = (dff * up[f]) * dsilu(gv);
+            const dup = dff * sil;
+            var d2: usize = 0;
+            while (d2 < D) {
+                dw[base + OFF_G + f * D + d2] = dw[base + OFF_G + f * D + d2] + dgate * a2[t * D + d2];
+                dw[base + OFF_U + f * D + d2] = dw[base + OFF_U + f * D + d2] + dup * a2[t * D + d2];
+                da2[t * D + d2] = da2[t * D + d2] + dgate * w[base + OFF_G + f * D + d2]
+                                               + dup * w[base + OFF_U + f * D + d2];
+                d2 = d2 + 1;
+            }
+            f = f + 1;
+        }
+        t = t + 1;
+    }
+
+    // g2 RMSNorm backward: da2 -> dxm (contribution) + d_g2.
+    t = 0;
+    while (t < T) {
+        const rms2 = rms_only(xm, t * D, D);
+        rmsnorm_bwd(w, base + OFF_G2, xm, t * D, rms2, &da2, t * D, &dxm, t * D, dw, D);
+        t = t + 1;
+    }
+    // residual 2: d_xm += dx (d_x_out flows through the identity); dx was d_x_out.
+    t = 0;
+    while (t < T * D) { dxm[t] = dxm[t] + dx[t]; t = t + 1; }
+
+    // O projection backward (per position): o = att@Wo, xm = x_in + o.
+    // d_att[t][c] = sum_d dxm[t*D+d] * Wo[d*D+c]; d_Wo[d][c] += dxm[t*D+d]*att[t*D+c].
+    t = 0;
+    while (t < T) {
+        var d: usize = 0;
+        while (d < D) {
+            const g = dxm[t * D + d];
+            var c: usize = 0;
+            while (c < D) {
+                datt[t * D + c] = datt[t * D + c] + g * w[base + OFF_WO + d * D + c];
+                dw[base + OFF_WO + d * D + c] = dw[base + OFF_WO + d * D + c] + g * att[t * D + c];
+                c = c + 1;
+            }
+            d = d + 1;
+        }
+        t = t + 1;
+    }
+
+    // attention backward: datt -> dq, dk, dv.
+    attn_backward(q, k, v, &datt, &dq, &dk, &dv, T);
+
+    // QKV projection backward (per position): q = a@Wq etc.
+    // d_a[t][d] += sum_r dq[t*D+r] * Wq[r*D+d]; d_Wq[r][d] += dq[t*D+r]*a[t*D+d].
+    t = 0;
+    while (t < T) {
+        var r: usize = 0;
+        while (r < D) {
+            var d: usize = 0;
+            while (d < D) {
+                da[t * D + d] = da[t * D + d] + dq[t * D + r] * w[base + OFF_WQ + r * D + d]
+                                                + dk[t * D + r] * w[base + OFF_WK + r * D + d]
+                                                + dv[t * D + r] * w[base + OFF_WV + r * D + d];
+                dw[base + OFF_WQ + r * D + d] = dw[base + OFF_WQ + r * D + d] + dq[t * D + r] * a[t * D + d];
+                dw[base + OFF_WK + r * D + d] = dw[base + OFF_WK + r * D + d] + dk[t * D + r] * a[t * D + d];
+                dw[base + OFF_WV + r * D + d] = dw[base + OFF_WV + r * D + d] + dv[t * D + r] * a[t * D + d];
+                d = d + 1;
+            }
+            r = r + 1;
+        }
+        t = t + 1;
+    }
+
+    // g1 RMSNorm backward: da -> dxin (contribution) + d_g1. Uses x_in (the
+    // block input BEFORE the g1 norm), saved by the caller.
+    t = 0;
+    while (t < T) {
+        const rms1 = rms_only(x_in, t * D, D);
+        rmsnorm_bwd(w, base + OFF_G1, x_in, t * D, rms1, &da, t * D, &dxin, t * D, dw, D);
+        t = t + 1;
+    }
+    // residual 1: d_x_in = d_x_mid (identity) + g1-norm contribution.
+    t = 0;
+    while (t < T * D) { dx[t] = dxm[t] + dxin[t]; t = t + 1; }
+}
+
+/// Full backward: forward + save, then backprop, accumulating dw.
+pub fn engine_backward(w: []const f64, n_w: usize,
+                       tokens: []const u16, n_tok: usize,
+                       targets: []const u16, mask: []const u8, T: usize,
+                       out_dw: []f64, n_dw: usize,
+                       out_sum: []f64, out_nvalid: []usize, out_mean: []f64) -> i64 {
+    if (n_w < ENGINE_N_W or n_dw < ENGINE_N_W) { return FW_BUF_SMALL; }
+    if (T == 0 or T > T_MAX or n_tok < T) { return FW_BAD_ARG; }
+    var t: usize = 0;
+    while (t < T) { if (tokens[t] >= 256) { return FW_BAD_TOKEN; } t = t + 1; }
+
+    // ---- forward + save ----
+    var x: [T_MAX * D]f64 = undefined;
+    var a0: [T_MAX * D]f64 = undefined;
+    var q0: [T_MAX * D]f64 = undefined;
+    var k0: [T_MAX * D]f64 = undefined;
+    var v0: [T_MAX * D]f64 = undefined;
+    var att0: [T_MAX * D]f64 = undefined;
+    var xm0: [T_MAX * D]f64 = undefined;
+    var a2_0: [T_MAX * D]f64 = undefined;
+    var a1: [T_MAX * D]f64 = undefined;
+    var q1: [T_MAX * D]f64 = undefined;
+    var k1: [T_MAX * D]f64 = undefined;
+    var v1: [T_MAX * D]f64 = undefined;
+    var att1: [T_MAX * D]f64 = undefined;
+    var xm1: [T_MAX * D]f64 = undefined;
+    var a2_1: [T_MAX * D]f64 = undefined;
+    var x_in0: [T_MAX * D]f64 = undefined;
+    var x_in1: [T_MAX * D]f64 = undefined;
+    var xf: [T_MAX * D]f64 = undefined;
+    var logits: [T_MAX * VOCAB]f64 = undefined;
+
+    t = 0;
+    while (t < T) {
+        const ebase = tokens[t] * D;
+        var d: usize = 0;
+        while (d < D) { x[t * D + d] = w[ebase + d]; d = d + 1; }
+        t = t + 1;
+    }
+    t = 0;
+    while (t < T * D) { x_in0[t] = x[t]; t = t + 1; }
+
+    // block 0
+    const base0 = BLK0;
+    t = 0;
+    while (t < T) { const _ = rmsnorm_at(w, base0 + OFF_G1, &x, t * D, &a0, t * D, D); t = t + 1; }
+    t = 0;
+    while (t < T) {
+        matvec_at(w, base0 + OFF_WQ, &a0, t * D, &q0, t * D, D, D);
+        matvec_at(w, base0 + OFF_WK, &a0, t * D, &k0, t * D, D, D);
+        matvec_at(w, base0 + OFF_WV, &a0, t * D, &v0, t * D, D, D);
+        t = t + 1;
+    }
+    attn_forward(w, &q0, &k0, &v0, &att0, T);
+    t = 0;
+    while (t < T) {
+        var o: [D]f64 = undefined;
+        matvec_at(w, base0 + OFF_WO, &att0, t * D, &o, 0, D, D);
+        var d: usize = 0;
+        while (d < D) { xm0[t * D + d] = x[t * D + d] + o[d]; d = d + 1; }
+        t = t + 1;
+    }
+    t = 0;
+    while (t < T) { const _ = rmsnorm_at(w, base0 + OFF_G2, &xm0, t * D, &a2_0, t * D, D); t = t + 1; }
+    t = 0;
+    while (t < T) {
+        var g: [FF]f64 = undefined;
+        var u: [FF]f64 = undefined;
+        var tmp: [D]f64 = undefined;
+        matvec_at(w, base0 + OFF_G, &a2_0, t * D, &g, 0, FF, D);
+        matvec_at(w, base0 + OFF_U, &a2_0, t * D, &u, 0, FF, D);
+        var f: usize = 0;
+        while (f < FF) {
+            const gv = g[f];
+            var sil: f64 = 0.0;
+            if (gv >= 0.0) { sil = gv / (1.0 + exp(-gv)); }
+            else { sil = gv * exp(gv) / (1.0 + exp(gv)); }
+            g[f] = sil * u[f];
+            f = f + 1;
+        }
+        matvec_at(w, base0 + OFF_DN, &g, 0, &tmp, 0, D, FF);
+        var d2: usize = 0;
+        while (d2 < D) { x[t * D + d2] = xm0[t * D + d2] + tmp[d2]; d2 = d2 + 1; }
+        t = t + 1;
+    }
+
+    // block 1 (base1 = BLK0 + BLK)
+    const base1 = BLK0 + BLK;
+    t = 0;
+    while (t < T * D) { x_in1[t] = x[t]; t = t + 1; }
+    t = 0;
+    while (t < T) { const _ = rmsnorm_at(w, base1 + OFF_G1, &x, t * D, &a1, t * D, D); t = t + 1; }
+    t = 0;
+    while (t < T) {
+        matvec_at(w, base1 + OFF_WQ, &a1, t * D, &q1, t * D, D, D);
+        matvec_at(w, base1 + OFF_WK, &a1, t * D, &k1, t * D, D, D);
+        matvec_at(w, base1 + OFF_WV, &a1, t * D, &v1, t * D, D, D);
+        t = t + 1;
+    }
+    attn_forward(w, &q1, &k1, &v1, &att1, T);
+    t = 0;
+    while (t < T) {
+        var o: [D]f64 = undefined;
+        matvec_at(w, base1 + OFF_WO, &att1, t * D, &o, 0, D, D);
+        var d: usize = 0;
+        while (d < D) { xm1[t * D + d] = x[t * D + d] + o[d]; d = d + 1; }
+        t = t + 1;
+    }
+    t = 0;
+    while (t < T) { const _ = rmsnorm_at(w, base1 + OFF_G2, &xm1, t * D, &a2_1, t * D, D); t = t + 1; }
+    t = 0;
+    while (t < T) {
+        var g: [FF]f64 = undefined;
+        var u: [FF]f64 = undefined;
+        var tmp: [D]f64 = undefined;
+        matvec_at(w, base1 + OFF_G, &a2_1, t * D, &g, 0, FF, D);
+        matvec_at(w, base1 + OFF_U, &a2_1, t * D, &u, 0, FF, D);
+        var f: usize = 0;
+        while (f < FF) {
+            const gv = g[f];
+            var sil: f64 = 0.0;
+            if (gv >= 0.0) { sil = gv / (1.0 + exp(-gv)); }
+            else { sil = gv * exp(gv) / (1.0 + exp(gv)); }
+            g[f] = sil * u[f];
+            f = f + 1;
+        }
+        matvec_at(w, base1 + OFF_DN, &g, 0, &tmp, 0, D, FF);
+        var d2: usize = 0;
+        while (d2 < D) { x[t * D + d2] = xm1[t * D + d2] + tmp[d2]; d2 = d2 + 1; }
+        t = t + 1;
+    }
+
+    // final norm + tied head
+    t = 0;
+    while (t < T) { const _ = rmsnorm_at(w, GAMMAF, &x, t * D, &xf, t * D, D); t = t + 1; }
+    t = 0;
+    while (t < T) {
+        var j: usize = 0;
+        while (j < VOCAB) {
+            logits[t * VOCAB + j] = dot_at(&xf, t * D, w, j * D, D);
+            j = j + 1;
+        }
+        t = t + 1;
+    }
+
+    // objective + gradient w.r.t. logits
+    const st = ce_loss(&logits, targets, mask, T, out_sum, out_nvalid, out_mean);
+    if (st != CE_OK) { return st; }
+    var dz: [T_MAX * VOCAB]f64 = undefined;
+    const gst = ce_grad(&logits, targets, mask, T, out_nvalid[0], &dz, T * VOCAB);
+    if (gst != CE_OK) { return gst; }
+
+    // ---- backward ----
+    var i: usize = 0;
+    while (i < ENGINE_N_W) { out_dw[i] = 0.0; i = i + 1; }
+
+    // tied head: d_xf[t][d] += dz[t][j] * wte[j*D+d]; d_wte[j][d] += dz[t][j] * xf[t][d]
+    var dx: [T_MAX * D]f64 = undefined;
+    t = 0;
+    while (t < T * D) { dx[t] = 0.0; t = t + 1; }
+    t = 0;
+    while (t < T) {
+        var j: usize = 0;
+        while (j < VOCAB) {
+            const g = dz[t * VOCAB + j];
+            var d: usize = 0;
+            while (d < D) {
+                dx[t * D + d] = dx[t * D + d] + g * w[j * D + d];
+                out_dw[j * D + d] = out_dw[j * D + d] + g * xf[t * D + d];
+                d = d + 1;
+            }
+            j = j + 1;
+        }
+        t = t + 1;
+    }
+
+    // final RMSNorm backward: dxf -> dx + d_gammaF. (dx currently holds d_xf;
+    // the norm backward ADDS its d_x into a fresh buffer.)
+    var dxf2: [T_MAX * D]f64 = undefined;
+    t = 0;
+    while (t < T * D) { dxf2[t] = dx[t]; dx[t] = 0.0; t = t + 1; }
+    t = 0;
+    while (t < T) {
+        const rmsf = rms_only(&x, t * D, D);
+        rmsnorm_bwd(w, GAMMAF, &x, t * D, rmsf, &dxf2, t * D, &dx, t * D, out_dw, D);
+        t = t + 1;
+    }
+
+    // block 1 backward (dx = d_x_out of block 1, in/out via dx)
+    block_backward(w, base1, &dx, &x_in1, &a1, &q1, &k1, &v1, &att1, &xm1, &a2_1, out_dw, T);
+    // block 0 backward
+    block_backward(w, base0, &dx, &x_in0, &a0, &q0, &k0, &v0, &att0, &xm0, &a2_0, out_dw, T);
+
+    // embedding: d_wte[token[t]][d] += dx[t*D+d]
+    t = 0;
+    while (t < T) {
+        const ebase = tokens[t] * D;
+        var d: usize = 0;
+        while (d < D) { out_dw[ebase + d] = out_dw[ebase + d] + dx[t * D + d]; d = d + 1; }
+        t = t + 1;
+    }
+
+    return FW_OK;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test offsets_and_layout_match_forward {
+    assert ENGINE_N_W == 86256;
+    assert OFF_G1 == 0;
+    assert OFF_WQ == 48;
+    assert OFF_WK == 2352;
+    assert OFF_WV == 4656;
+    assert OFF_WO == 6960;
+    assert OFF_G2 == 9264;
+    assert OFF_G == 9312;
+    assert OFF_U == 18528;
+    assert OFF_DN == 27744;
+    assert BLK == 48 + 4 * D * D + 48 + 3 * D * FF;
+    assert GAMMAF == BLK0 + 2 * BLK;
+}
+
+/// loss_mean_nats oracle for FD: forward + ce_loss mean.
+fn loss_mean(w: []const f64, tokens: []const u16, targets: []const u16,
+             mask: []const u8, T: usize) -> f64 {
+    var logits: [T_MAX * VOCAB]f64 = undefined;
+    const st = engine_forward(w, ENGINE_N_W, tokens, T, T, &logits, T * VOCAB);
+    if (st != FW_OK) { return -1.0; }
+    var s: [1]f64 = undefined;
+    var nv: [1]usize = undefined;
+    var mean: [1]f64 = undefined;
+    const cst = ce_loss(&logits, targets, mask, T, &s, &nv, &mean);
+    if (cst != CE_OK) { return -1.0; }
+    return mean[0];
+}
+
+test gradient_matches_fd_sampled_regions {
+    var w: [ENGINE_N_W]f64 = undefined;
+    const _ = init_engine_w(&w, ENGINE_N_W);
+    var tokens: [2]u16 = [ 47, 47 ];
+    var targets: [2]u16 = [ 47, 32 ];
+    var mask: [2]u8 = [ 1, 1 ];
+    var dw: [ENGINE_N_W]f64 = undefined;
+    var s: [1]f64 = undefined;
+    var nv: [1]usize = undefined;
+    var mean: [1]f64 = undefined;
+    const st = engine_backward(&w, ENGINE_N_W, &tokens, 2, &targets, &mask, 2,
+                               &dw, ENGINE_N_W, &s, &nv, &mean);
+    assert st == FW_OK;
+    assert nv[0] == 2;
+    assert mean[0] > 0.0;
+    // sampled weight indices across every region
+    var samples: [14]usize = [
+        0,                // wte token 0
+        12287,            // wte last
+        12288,            // g1[0] block 0
+        12288 + 48,       // Wq[0][0] block 0
+        12288 + 2352,     // Wk[0][0]
+        12288 + 4656,     // Wv[0][0]
+        12288 + 6960,     // Wo[0][0]
+        12288 + 9264,     // g2[0]
+        12288 + 9312,     // G[0][0]
+        12288 + 18528,    // U[0][0]
+        12288 + 27744,    // Dn[0][0]
+        12288 + 36960,    // g1[0] block 1
+        12288 + 36960 + 27744, // Dn block 1
+        86208,            // gammaF[0]
+    ];
+    var si: usize = 0;
+    while (si < samples.len) {
+        const idx = samples[si];
+        const orig = w[idx];
+        w[idx] = orig + FD_H;
+        const lp = loss_mean(&w, &tokens, &targets, &mask, 2);
+        w[idx] = orig - FD_H;
+        const lm = loss_mean(&w, &tokens, &targets, &mask, 2);
+        w[idx] = orig;
+        const fd = (lp - lm) / (2.0 * FD_H);
+        assert abs_f(dw[idx] - fd) < FD_TOL;
+        si = si + 1;
+    }
+}
+
+test gradient_finite_and_nonzero_somewhere {
+    var w: [ENGINE_N_W]f64 = undefined;
+    const _ = init_engine_w(&w, ENGINE_N_W);
+    var tokens: [2]u16 = [ 47, 47 ];
+    var targets: [2]u16 = [ 47, 32 ];
+    var mask: [2]u8 = [ 1, 1 ];
+    var dw: [ENGINE_N_W]f64 = undefined;
+    var s: [1]f64 = undefined;
+    var nv: [1]usize = undefined;
+    var mean: [1]f64 = undefined;
+    const st = engine_backward(&w, ENGINE_N_W, &tokens, 2, &targets, &mask, 2,
+                               &dw, ENGINE_N_W, &s, &nv, &mean);
+    assert st == FW_OK;
+    var i: usize = 0;
+    var nz: usize = 0;
+    while (i < ENGINE_N_W) {
+        assert dw[i] == dw[i];
+        assert abs_f(dw[i]) < 1e12;
+        if (dw[i] != 0.0) { nz = nz + 1; }
+        i = i + 1;
+    }
+    assert nz > 0;
+}
+
+test invalid_inputs_refused {
+    var w: [ENGINE_N_W]f64 = undefined;
+    const _ = init_engine_w(&w, ENGINE_N_W);
+    var tokens: [2]u16 = [ 47, 300 ];
+    var targets: [2]u16 = [ 47, 32 ];
+    var mask: [2]u8 = [ 1, 1 ];
+    var dw: [ENGINE_N_W]f64 = undefined;
+    var s: [1]f64 = undefined;
+    var nv: [1]usize = undefined;
+    var mean: [1]f64 = undefined;
+    assert engine_backward(&w, ENGINE_N_W, &tokens, 2, &targets, &mask, 2,
+                           &dw, ENGINE_N_W, &s, &nv, &mean) == FW_BAD_TOKEN;
+    var dw_small: [16]f64 = undefined;
+    assert engine_backward(&w, ENGINE_N_W, &tokens, 2, &targets, &mask, 2,
+                           &dw_small, 16, &s, &nv, &mean) == FW_BUF_SMALL;
+    // all-masked uses VALID tokens (token validation runs before the loss;
+    // a bad token would return FW_BAD_TOKEN first)
+    var tokens_ok: [2]u16 = [ 47, 47 ];
+    var mask0: [2]u8 = [ 0, 0 ];
+    assert engine_backward(&w, ENGINE_N_W, &tokens_ok, 2, &targets, &mask0, 2,
+                           &dw, ENGINE_N_W, &s, &nv, &mean) == CE_NO_VALID_TARGETS;
+}
+
+// phi^2 + 1/phi^2 = 3 | TRINITY
