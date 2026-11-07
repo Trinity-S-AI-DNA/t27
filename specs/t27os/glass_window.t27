@@ -614,6 +614,7 @@ use t27os::statusbar::header_text;
 use t27os::statusbar::hdr_btn_x;
 use t27os::statusbar::upd_right;
 use t27os::statusbar::hdr_text_right;
+use t27os::statusbar::hdr_text_right_chip;
 use t27os::statusbar::on_hdr_btn;
 use t27os::statusbar::on_god_switch;
 use t27os::statusbar::god_x;
@@ -765,6 +766,8 @@ use t27os::chat_surface::CK_USER;
 use t27os::chat_surface::CK_QUEEN;
 use t27os::chat_surface::CK_ERROR;
 use t27os::chat_surface::CK_AGENT;
+use t27os::chat_surface::CK_STATUS;
+use t27os::chat_surface::CS_ST_NONE;
 use t27os::chat_surface::CS_MARK_W;
 use t27os::chat_surface::CS_ST_FIXTURE;
 use t27os::chat_surface::cs_has_mark;
@@ -802,6 +805,19 @@ use t27os::chat_surface::cs_style;
 use t27os::chat_surface::cs_first_visible;
 use t27os::chat_surface::cs_menu_rect;
 use t27os::chat_surface::on_cs_menu;
+use t27os::queen_receiver::QR_BYTES;
+use t27os::queen_receiver::QS_NONE;
+use t27os::queen_receiver::qr_init;
+use t27os::queen_receiver::qr_accept;
+use t27os::queen_receiver::qr_lookup;
+use t27os::queen_receiver::qr_next_msg;
+use t27os::queen_receiver::qr_stage;
+use t27os::queen_receiver::qr_handoff;
+use t27os::queen_receiver::qr_card_text;
+use t27os::queen_receiver::qr_seal;
+use t27os::queen_receiver::qr_sealed_ok;
+use t27os::queen_receiver::qr_restore;
+use t27os::pane_slots::WHY_LIVE_SESSION;
 use t27os::queen_chats::qd_link;
 use t27os::queen_chats::qd_decide;
 use t27os::queen_chats::qd_reply_ok;
@@ -814,6 +830,29 @@ use t27os::queen_chats::qd_status_text;
 use t27os::queen_chats::qd_row_rect;
 use t27os::queen_chats::qd_send_rect;
 use t27os::queen_chats::on_qd_send;
+use t27os::queen_chats::rc_term_rect_d;
+use t27os::queen_chats::rc_field_rect;
+use t27os::queen_chats::qd_det_rect;
+use t27os::queen_chats::on_qd_status;
+use t27os::queen_chats::RC_DET_MAX;
+use t27os::queen_chats::RC_FIELD_X;
+use t27os::queen_chats::RC_FIELD_Y;
+use t27os::chat_surface::CS_ST_SAVED;
+use t27os::chat_surface::cs_lines;
+use t27os::queen_receiver::qr_last_id;
+use t27os::chat_status::CSO_IDLE;
+use t27os::chat_status::CSO_RESET;
+use t27os::chat_status::CSO_NOT_SENT;
+use t27os::chat_status::CSG_RING;
+use t27os::chat_status::CSG_DOT;
+use t27os::chat_status::CSG_BANG;
+use t27os::chat_status::cso_kind;
+use t27os::chat_status::cso_retry;
+use t27os::chat_status::cso_glyph;
+use t27os::chat_status::cso_text;
+use t27os::chat_status::cso_subline;
+use t27os::chat_status::cso_details;
+use t27os::chat_status::cso_pane;
 use t27os::queen_chats::ctr_line;
 use t27os::queen_chats::ctr_push;
 use t27os::shell_dock::SdShell;
@@ -3560,7 +3599,8 @@ fn draw_titlebar(c: u64, kit: [48]u64, sw: f64, full: bool, ma: f64, tg: []const
     draw_template_logo(c, logo_at(0, k, hx + 0.5 * lw), logo_at(1, k, mid), k);
     cg_fill_rgba(c, 1.0, 1.0, 1.0, lv(kit, THV_TEXT_WHITE));
     draw_text(c, kit, kit[K_TRINITY], row_next(hx, lw, ROW_GAP), baseline_for(mid, 11.0), 11.0, WEIGHT_SEMIBOLD, false);
-    draw_header_cluster(c, kit, tg, sw, god, brand_right_at(sw, lw, tw));
+    const chip_on : bool = ma < 1.0 and clears_brand(qc_chip_x(hdr_right(sw)), brand_right_at(sw, lw, tw));
+    draw_header_cluster(c, kit, tg, sw, god, brand_right_at(sw, lw, tw), chip_on);
     // RC. the QUEEN CHAT chip: on the home, where the foot (and its CHAT link) is not drawn, the same press
     // opens the dock. It fades out as the menu fades in.
     if (ma < 1.0 and clears_brand(qc_chip_x(hdr_right(sw)), brand_right_at(sw, lw, tw))) {
@@ -6002,15 +6042,18 @@ fn draw_term(c: u64, kit: [48]u64, st: []const u32, cells: []const u32, curon: b
     if (tg[TPG_T_MENU] != 0) { draw_term_menu(c, kit, @as(f64, @floatFromInt(tg[TPG_T_MX])), @as(f64, @floatFromInt(tg[TPG_T_MY])), mx, my, has_sel, a); }
 }
 
-/// P0 (owner, 2026-11-03). One send of the dock's draft into the Queen's pane: read the native field, decide
-/// (queen_chats qd_decide), write the text plus CR in chunks of at most 4000 bytes, and count a chunk as taken only when
-/// the pane server answered it with RE_OK. Until now only "no reply at all" was a failure, so an RE_ERR frame (her pane
-/// gone) counted as delivered and the draft was erased. The field is cleared only when every chunk was taken; any other
-/// outcome keeps the draft. `sent[0]` receives the bytes written. The result is a queen_chats QD_* state.
-fn rc_send(fld: u64, s_get: u64, s_set: u64, tfd: i32, rpid: u32, link: u32, brp: bool, clip: []u8, paste: []u8, tout: []u8, sent: []u64) -> u32 {
-    const n : usize = ns_bytes(msg0(fld, s_get), clip[0..262144]);
-    // sent[1]: the draft's length, so the caller can read it back from `clip` for the transcript card (any outcome)
-    sent[1] = @as(u64, n);
+/// Read the dock's draft out of the native field into `clip` and return its length. The field is not touched: the
+/// caller clears it only once the Queen receiver has saved the message as a task.
+fn rc_take(fld: u64, s_get: u64, clip: []u8) -> usize {
+    return ns_bytes(msg0(fld, s_get), clip[0..262144]);
+}
+
+/// P0 (owner, 2026-11-03). The pane handoff of a saved task: decide (queen_chats qd_decide), write the text plus CR in
+/// chunks of at most 4000 bytes, and count a chunk as taken only when the pane server answered it with RE_OK. Until now
+/// only "no reply at all" was a failure, so an RE_ERR frame (her pane gone) counted as delivered. The field is not
+/// touched here (the receiver save decides that). `sent[0]` receives the bytes written. The result is a queen_chats QD_*
+/// state: ACCEPTED, or the link's refusal.
+fn rc_write(tfd: i32, rpid: u32, link: u32, brp: bool, n: usize, clip: []u8, paste: []u8, tout: []u8, sent: []u64) -> u32 {
     const st : u32 = qd_decide(n, link);
     if (st != QD_SENDING) { return st; }
     var ml : bool = false;
@@ -6039,7 +6082,6 @@ fn rc_send(fld: u64, s_get: u64, s_set: u64, tfd: i32, rpid: u32, link: u32, brp
     }
     const done : u32 = qd_after_write(ok);
     sent[0] = @as(u64, pl);
-    if (qd_clears_draft(done)) { msg1(fld, s_set, cf("")); }
     return done;
 }
 
@@ -6194,16 +6236,34 @@ fn draw_cs_menu(c: u64, sw: f64, hot: bool, on: bool, ma: f64) -> void {
 fn draw_rc(c: u64, kit: [48]u64, sw: f64, sh: f64, mx: f64, my: f64, full: bool, ma: f64, tst: []const u32, tcells: []const u32, tcur: bool, topen: u32, tb: []const u8, pfimg: u64) -> void {
     const l : f64 = rc_left(sw);
     const diag : bool = tb[TBO_RC + RC_DIAG] != 0;
+    const kind : u8 = tb[TBO_RC + RC_KIND];
+    const link : u32 = tb[TBO_RC + RC_QDL] as u32;
+    // the header (owner, 2026-11-04): the Queen's mark and name, then what she is -- never a terminal title
+    draw_cs_mark(c, kit, CK_QUEEN, AGENT_QUEEN, l + QP_PAD + 8.0, WS_TOP + 17.0, 8.0, pfimg, tb[TBO_PF + PF_SAVED .. TBO_PF + PF_SAVED + PRF_NICK_MAX_BYTES], 0, ma);
     cg_fill_rgba(c, 1.0, 1.0, 1.0, lv(kit, THV_TEXT_WHITE) * ma);
-    draw_bytes(c, kit, "QUEEN CHAT", 10, l + QP_PAD, WS_TOP + 20.0, 9.5, WEIGHT_SEMIBOLD, true);
+    draw_bytes(c, kit, "Queen", 5, l + QP_PAD + 24.0, WS_TOP + 21.0, 12.5, WEIGHT_SEMIBOLD, false);
+    var sb : [48]u8 = undefined;
+    var sn : usize = 0;
+    var sx : f64 = l + QP_PAD + 24.0;
+    cg_fill_rgba(c, 1.0, 1.0, 1.0, 0.6 * ma);
     if (diag) {
-        cg_fill_rgba(c, 1.0, 1.0, 1.0, 0.5 * ma);
-        draw_bytes(c, kit, "raw terminal", 12, l + QP_PAD + 76.0, WS_TOP + 20.0, 9.0, 0.0, false);
+        sn = put_bytes(sb[0..48], 0, "Diagnostics - raw terminal");
+        draw_bytes(c, kit, sb[0..sn], sn, sx, WS_TOP + 36.0, 9.0, 0.0, false);
+    } else {
+        const aw : f64 = bytes_w(kit, "Assistant", 9, 9.0, 0.0, false);
+        draw_bytes(c, kit, "Assistant", 9, sx, WS_TOP + 36.0, 9.0, 0.0, false);
+        cg_arc(c, sx + aw + 6.0, WS_TOP + 33.0, 1.3, 0.0, TAU, 0);
+        cg_fill_path(c);
+        sn = cso_subline(sb[0..48], kind, link);
+        draw_bytes(c, kit, sb[0..sn], sn, sx + aw + 12.0, WS_TOP + 36.0, 9.0, 0.0, false);
     }
+    cg_fill_rgba(c, 1.0, 1.0, 1.0, 0.1 * ma);
+    cg_fill_rect(c, l + QP_PAD, WS_TOP + 44.0, QP_W - 2.0 * QP_PAD, 1.0);
     draw_cs_menu(c, sw, on_cs_menu(mx, my, sw, WS_TOP), diag, ma);
     draw_close_x(c, sw - QP_PAD - 8.0, WS_TOP + 20.0, on_panel_close(mx, my, sw, WS_TOP), ma);
+    const det : f64 = rc_det_h(tb);
     var r : [4]f64 = undefined;
-    if (rc_term_rect(sw, sh, WS_TOP, SB_H, r[0..4])) {
+    if (rc_term_rect_d(sw, sh, WS_TOP, SB_H, det, r[0..4])) {
         const ring : []const u8 = tb[TBO_CS .. TBO_CS + CS_BYTES];
         const cnt : usize = cs_count(ring);
         if (diag) {
@@ -6214,13 +6274,10 @@ fn draw_rc(c: u64, kit: [48]u64, sw: f64, sh: f64, mx: f64, my: f64, full: bool,
                 draw_bytes(c, kit, "The Queen's panel is not open yet.", 34, r[0], r[1] + 20.0, 10.0, 0.0, false);
             }
         } else if (cnt == 0) {
+            // the link is the status row's to say; the empty transcript only invites the first message
             cg_fill_rgba(c, 1.0, 1.0, 1.0, 0.5 * ma);
-            if (topen != PANE_NONE) {
-                draw_bytes(c, kit, "No messages yet.", 16, r[0], r[1] + 20.0, 10.0, 0.0, false);
-                draw_bytes(c, kit, "Type below and press Return.", 28, r[0], r[1] + 36.0, 10.0, 0.0, false);
-            } else {
-                draw_bytes(c, kit, "The Queen's panel is not open yet.", 34, r[0], r[1] + 20.0, 10.0, 0.0, false);
-            }
+            draw_bytes(c, kit, "No messages yet.", 16, r[0], r[1] + 20.0, CS_FONT, 0.0, false);
+            draw_bytes(c, kit, "Ask the Queen below; Return sends.", 34, r[0], r[1] + 36.0, CS_FONT, 0.0, false);
         } else {
             // the newest cards sit at the foot of the transcript once they outgrow it; a short one starts at the top
             cg_save(c);
@@ -6240,29 +6297,85 @@ fn draw_rc(c: u64, kit: [48]u64, sw: f64, sh: f64, mx: f64, my: f64, full: bool,
             cg_restore(c);
         }
     }
-    // P0 (owner, 2026-11-03). The delivery row between the transcript and the input: what became of the last press of Send
-    // or Return, in words (never colour alone), and the Send button, which reads Retry after a refusal. The button is dim
-    // while the native field is not up, because there is no draft to send.
+    // The details strip (only while open): the receiver's own words about the newest task, wrapped, above the status row.
+    var dr : [4]f64 = undefined;
+    if (det > 0.0 and qd_det_rect(sw, sh, WS_TOP, SB_H, det, dr[0..4])) {
+        var dt : [512]u8 = undefined;
+        const dn : usize = cso_details(dt[0..512], tb[TBO_QR .. TBO_QR + QR_BYTES], kind, link);
+        round_rect(c, dr[0], dr[1], dr[2], dr[3] - 4.0, CS_RADIUS);
+        cg_fill_rgba(c, 1.0, 1.0, 1.0, 0.04 * ma);
+        cg_fill_path(c);
+        round_rect(c, dr[0], dr[1], dr[2], dr[3] - 4.0, CS_RADIUS);
+        cg_line_width(c, 1.0);
+        cg_stroke_rgba(c, 1.0, 1.0, 1.0, 0.14 * ma);
+        cg_stroke_path(c);
+        cg_save(c);
+        cg_clip_rect(c, dr[0], dr[1], dr[2], dr[3] - 4.0);
+        cg_fill_rgba(c, 1.0, 1.0, 1.0, 0.8 * ma);
+        const dcols : usize = cs_cols(dr[2]);
+        var dfrom : usize = 0;
+        var dby : f64 = dr[1] + CS_CARD_PAD + 8.0;
+        while (dfrom < dn) {
+            const de : usize = cs_line_end(dt[0..512], dfrom, dn, dcols);
+            if (de > dfrom) {
+                draw_bytes(c, kit, dt[dfrom .. de], de - dfrom, dr[0] + CS_CARD_PAD, dby, CS_FONT, 0.0, false);
+            }
+            dby = dby + CS_LINE_H;
+            dfrom = cs_line_next(dt[0..512], de, dn);
+        }
+        cg_restore(c);
+    }
+    // The status row (owner, 2026-11-04): one compact line between the transcript and the composer that says where the
+    // newest message stands -- a ring (waiting), a dot (moving) or a bang (needs you), then the words, then a chevron.
+    // The whole row opens the details. Delivery status is here and only here: no card in the conversation repeats it.
     var q : [4]f64 = undefined;
     if (qd_row_rect(sw, sh, WS_TOP, SB_H, q[0..4])) {
-        const qs : u32 = tb[TBO_RC + RC_QDS] as u32;
-        const qm : u32 = (tb[TBO_RC + RC_QDM] as u32) + 256 * (tb[TBO_RC + RC_QDM + 1] as u32);
-        var qt : [48]u8 = undefined;
-        const qn : usize = qd_status_text(qt[0..48], qs, qm, tb[TBO_RC + RC_QDL] as u32);
-        var qa : f64 = 0.6;
-        if (qd_retry(qs)) { qa = 1.0; }
-        cg_fill_rgba(c, 1.0, 1.0, 1.0, qa * ma);
-        draw_bytes(c, kit, qt[0..qn], qn, q[0], q[1] + 17.0, 9.5, 0.0, false);
-        var qb : [4]f64 = undefined;
-        if (qd_send_rect(sw, sh, WS_TOP, SB_H, qb[0..4])) {
-            const qhot : bool = on_qd_send(mx, my, sw, sh, WS_TOP, SB_H);
-            const qon : bool = tb[TBO_RC + RC_GF] != 0;
-            if (qd_retry(qs)) {
-                tg_button(c, kit, qb[0], qb[1], qb[2], qb[3], "Retry", qhot, qon, ma);
-            } else {
-                tg_button(c, kit, qb[0], qb[1], qb[2], qb[3], "Send", qhot, qon, ma);
+        const qhot : bool = on_qd_status(mx, my, sw, sh, WS_TOP, SB_H);
+        if (qhot) {
+            round_rect(c, q[0], q[1] + 1.0, q[2], q[3] - 2.0, 6.0);
+            cg_fill_rgba(c, 1.0, 1.0, 1.0, 0.06 * ma);
+            cg_fill_path(c);
+        }
+        const tk : u32 = (tb[TBO_RC + RC_TASK] as u32) + 256 * (tb[TBO_RC + RC_TASK + 1] as u32);
+        var qt : [64]u8 = undefined;
+        const qn : usize = cso_text(qt[0..64], kind, tk, tb[TBO_RC + RC_PANE] as u32);
+        const gl : u8 = cso_glyph(kind);
+        var qa : f64 = 0.7;
+        if (gl == CSG_BANG or qhot) { qa = 1.0; }
+        const gx : f64 = q[0] + 11.0;
+        const gy : f64 = q[1] + 0.5 * q[3];
+        if (gl == CSG_DOT) {
+            cg_arc(c, gx, gy, 3.2, 0.0, TAU, 0);
+            cg_fill_rgba(c, 1.0, 1.0, 1.0, qa * ma);
+            cg_fill_path(c);
+        } else {
+            cg_arc(c, gx, gy, 4.2, 0.0, TAU, 0);
+            cg_line_width(c, 1.2);
+            cg_stroke_rgba(c, 1.0, 1.0, 1.0, qa * ma);
+            cg_stroke_path(c);
+            if (gl == CSG_BANG) {
+                cg_move(c, gx, gy - 2.2);
+                cg_line(c, gx, gy + 0.6);
+                cg_stroke_rgba(c, 1.0, 1.0, 1.0, qa * ma);
+                cg_stroke_path(c);
+                cg_arc(c, gx, gy + 2.3, 0.6, 0.0, TAU, 0);
+                cg_fill_rgba(c, 1.0, 1.0, 1.0, qa * ma);
+                cg_fill_path(c);
             }
         }
+        cg_fill_rgba(c, 1.0, 1.0, 1.0, qa * ma);
+        draw_bytes(c, kit, qt[0..qn], qn, q[0] + 24.0, q[1] + 17.0, 9.5, 0.0, false);
+        // the chevron points up while the details are closed (they open upward) and down while they are open
+        const chx : f64 = q[0] + q[2] - 12.0;
+        const chy : f64 = q[1] + 0.5 * q[3];
+        var cd : f64 = -2.0;
+        if (det > 0.0) { cd = 2.0; }
+        cg_move(c, chx - 3.5, chy - cd * 0.5 + cd);
+        cg_line(c, chx, chy - cd * 0.5);
+        cg_line(c, chx + 3.5, chy - cd * 0.5 + cd);
+        cg_line_width(c, 1.3);
+        cg_stroke_rgba(c, 1.0, 1.0, 1.0, (qa - 0.1) * ma);
+        cg_stroke_path(c);
     }
     var i : [4]f64 = undefined;
     if (rc_input_rect(sw, sh, WS_TOP, SB_H, i[0..4])) {
@@ -6270,26 +6383,74 @@ fn draw_rc(c: u64, kit: [48]u64, sw: f64, sh: f64, mx: f64, my: f64, full: bool,
         // itself, and the box's ring brightens while it has the focus (RC_GFF), so the focus is visible
         const gfu : bool = tb[TBO_RC + RC_GF] != 0;
         const ln : usize = tb[TBO_RC + RC_TEXT_MAX] as usize;
-        var rga : f64 = 0.35;
-        if (gfu and tb[TBO_RC + RC_GFF] != 0) { rga = 0.8; }
-        round_rect(c, i[0], i[1], i[2], i[3], 6.0);
+        var rga : f64 = 0.28;
+        if (gfu and tb[TBO_RC + RC_GFF] != 0) { rga = 0.75; }
+        round_rect(c, i[0], i[1], i[2], i[3], CS_RADIUS);
         cg_fill_rgba(c, 0.0, 0.0, 0.0, 0.35 * ma);
         cg_fill_path(c);
-        round_rect(c, i[0], i[1], i[2], i[3], 6.0);
+        round_rect(c, i[0], i[1], i[2], i[3], CS_RADIUS);
         cg_line_width(c, 1.0);
         cg_stroke_rgba(c, 1.0, 1.0, 1.0, rga * ma);
         cg_stroke_path(c);
         if (ln > 0 and gfu == false) {
             cg_fill_rgba(c, 1.0, 1.0, 1.0, lv(kit, THV_TEXT_WHITE) * ma);
-            draw_bytes(c, kit, tb[TBO_RC .. TBO_RC + ln], ln, i[0] + 10.0, i[1] + 0.5 * i[3] + 3.5, 11.0, 0.0, false);
+            draw_bytes(c, kit, tb[TBO_RC .. TBO_RC + ln], ln, i[0] + RC_FIELD_X + 2.0, i[1] + RC_FIELD_Y + 18.0, 11.0, 0.0, false);
         }
         // the caret: one hairline right of the last unit, while the line has room to type more
         if (ln < RC_TEXT_MAX and gfu == false) {
-            const cx : f64 = i[0] + 10.0 + (ln as f64) * 7.2;
+            const cx : f64 = i[0] + RC_FIELD_X + 2.0 + (ln as f64) * 7.2;
             cg_fill_rgba(c, 1.0, 1.0, 1.0, 0.7 * ma);
-            cg_fill_rect(c, cx, i[1] + 10.0, 1.0, i[3] - 20.0);
+            cg_fill_rect(c, cx, i[1] + RC_FIELD_Y + 6.0, 1.0, 16.0);
+        }
+        // the foot of the composer: what Return does, and the Send button (Retry only for a message no task holds)
+        cg_fill_rgba(c, 1.0, 1.0, 1.0, 0.4 * ma);
+        draw_bytes(c, kit, "Return sends, Shift+Return new line", 35, i[0] + RC_FIELD_X, i[1] + i[3] - RC_FIELD_Y - 7.0, CS_LABEL_FONT, 0.0, false);
+        var qb : [4]f64 = undefined;
+        if (qd_send_rect(sw, sh, WS_TOP, SB_H, qb[0..4])) {
+            const bhot : bool = on_qd_send(mx, my, sw, sh, WS_TOP, SB_H);
+            var ba : f64 = 0.12;
+            if (gfu) { ba = 0.88; }
+            if (gfu and bhot) { ba = 1.0; }
+            round_rect(c, qb[0], qb[1], qb[2], qb[3], 11.0);
+            cg_fill_rgba(c, 1.0, 1.0, 1.0, ba * ma);
+            cg_fill_path(c);
+            var ta : f64 = 0.4;
+            if (gfu) { ta = 1.0; }
+            var bw : usize = 4;
+            var bl : []const u8 = "Send";
+            if (cso_retry(kind)) {
+                bw = 5;
+                bl = "Retry";
+            }
+            const tw : f64 = bytes_w(kit, bl, bw, 10.0, WEIGHT_SEMIBOLD, false);
+            const bx : f64 = qb[0] + 0.5 * qb[2] - 0.5 * (tw + 12.0);
+            cg_fill_rgba(c, 0.0, 0.0, 0.0, ta * ma);
+            draw_bytes(c, kit, bl, bw, bx, qb[1] + 15.0, 10.0, WEIGHT_SEMIBOLD, false);
+            // the arrow: a stem and a head, drawn as a path
+            const ax : f64 = bx + tw + 7.0;
+            const ay : f64 = qb[1] + 0.5 * qb[3];
+            cg_move(c, ax, ay + 3.5);
+            cg_line(c, ax, ay - 3.5);
+            cg_move(c, ax - 2.8, ay - 0.8);
+            cg_line(c, ax, ay - 3.8);
+            cg_line(c, ax + 2.8, ay - 0.8);
+            cg_line_width(c, 1.4);
+            cg_stroke_rgba(c, 0.0, 0.0, 0.0, ta * ma);
+            cg_stroke_path(c);
         }
     }
+}
+
+/// The height of the details strip: 0 while it is closed, else the wrapped lines of cso_details plus the card padding,
+/// at most RC_DET_MAX. draw_rc and the pane grid's sizing both ask this, so the transcript and the pane agree.
+fn rc_det_h(tb: []const u8) -> f64 {
+    if (tb[TBO_RC + RC_DET] == 0 or tb[TBO_RC + RC_DIAG] != 0) { return 0.0; }
+    var d : [512]u8 = undefined;
+    const n : usize = cso_details(d[0..512], tb[TBO_QR .. TBO_QR + QR_BYTES], tb[TBO_RC + RC_KIND], tb[TBO_RC + RC_QDL] as u32);
+    const lines : usize = cs_lines(d[0..512], n, cs_cols(QP_W - 2.0 * QP_PAD));
+    var h : f64 = 2.0 * CS_CARD_PAD + 4.0 + (lines as f64) * CS_LINE_H;
+    if (h > RC_DET_MAX) { h = RC_DET_MAX; }
+    return h;
 }
 
 /// The transcript: the Queen pane's own grid, drawn cell for cell into the dock's rectangle (the same
@@ -6911,6 +7072,15 @@ pub const RC_QDM : usize = 306;
 // RC_DIAG is 1 while the dock shows the Queen pane's raw terminal grid instead of the message cards (the "..." button
 // toggles it); the cards are the normal view, the grid is for diagnosis
 pub const RC_DIAG : usize = 308;
+// The compact status (owner, 2026-11-04): RC_KIND is the chat_status outcome (CSO_*), RC_TASK and RC_TASK + 1 the newest
+// task's number, RC_PANE its executor pane, RC_NOSAVE 1 when the newest send reached no task (the receiver was full),
+// RC_RESET 1 when the saved table began empty, RC_DET 1 while the details strip is open. draw_rc only reads tb.
+pub const RC_KIND : usize = 309;
+pub const RC_TASK : usize = 310;
+pub const RC_PANE : usize = 312;
+pub const RC_NOSAVE : usize = 313;
+pub const RC_RESET : usize = 314;
+pub const RC_DET : usize = 315;
 pub const RC_CAP : usize = 512;
 // L. LOGS (t27os#23): the loop log tail region, appended at the top of the same convention -- every offset
 // below TBO_LOG keeps its value and old saves read the same. TBO_LOG_N matches the tail job's -c 6144.
@@ -6948,7 +7118,10 @@ pub const TBO_QM_COMETS : usize = TBO_QM_REPLAY + 2;
 pub const TB_QM_END : usize = TBO_QM_COMETS + 33;
 // TBO_CS: the dock's message cards (chat_surface.t27 ring), appended after the drawn-frame block
 pub const TBO_CS : usize = 94272;
-pub const TB_SIZE : usize = TBO_CS + CS_BYTES;
+// TBO_QR: the Queen receiver's task table (queen_receiver.t27), appended after the cards; kept in
+// <Observatory root>/queen-receiver.tbl so a restart restores the unfinished tasks
+pub const TBO_QR : usize = TBO_CS + CS_BYTES;
+pub const TB_SIZE : usize = TBO_QR + QR_BYTES;
 pub const TG_KEY_RETURN : u64 = 36;
 pub const TG_KEY_BACKSPACE : u64 = 51;
 pub const TG_EV_CHAR : u32 = 99;
@@ -11158,7 +11331,7 @@ fn draw_god_strip(c: u64, kit: [48]u64, tg: []const u64, sst: []const u32, sw: f
 
 /// The header's right cluster: [version text] [UPDATE NOW when ready] [GOD MODE switch], each drawn only
 /// where it clears the brand (clears_brand); a narrow window drops them right to left, GOD MODE last.
-fn draw_header_cluster(c: u64, kit: [48]u64, tg: []const u64, sw: f64, god: bool, brand_end: f64) -> void {
+fn draw_header_cluster(c: u64, kit: [48]u64, tg: []const u64, sw: f64, god: bool, brand_end: f64, chip: bool) -> void {
     const r : f64 = hdr_right(sw);
     const mid : f64 = 0.5 * TITLE_H;
     const ready : bool = tg[TPG_U_ON] != 0 and tg[TPG_U_ST] == (U_STAGED as u64);
@@ -11203,7 +11376,10 @@ fn draw_header_cluster(c: u64, kit: [48]u64, tg: []const u64, sw: f64, god: bool
     var h : [64]u8 = undefined;
     const hn : usize = header_text(h[0..64], tg[TPG_U_CUR] as u32, ready, tg[TPG_U_CANDV], tg[TPG_U_CAND] as u32);
     const hw : f64 = bytes_w(kit, h[0..64], hn, 9.0, WEIGHT_SEMIBOLD, false);
-    const hx : f64 = hdr_text_right(r, ready) - hw;
+    // while the QUEEN CHAT chip is drawn the text ends left of it (the chip lay over the version text)
+    var htr : f64 = hdr_text_right(r, ready);
+    if (chip) { htr = hdr_text_right_chip(r); }
+    const hx : f64 = htr - hw;
     if (clears_brand(hx, brand_end)) {
         if (ready) { cg_fill_rgba(c, 1.0, 1.0, 1.0, TEXT_WHITE); } else { cg_fill_rgba(c, 1.0, 1.0, 1.0, MUTED_WHITE); }
         draw_bytes(c, kit, h[0..64], hn, hx, mid + 3.2, 9.0, WEIGHT_SEMIBOLD, false);
@@ -12833,16 +13009,11 @@ fn gf_set(win: u64, gf: []u64, on: bool) -> void {
     }
 }
 
-/// U. The field's scene rectangle: the dock's input box (queen_chats.t27 rc_input_rect) inset GF_IN_X and GF_IN_Y,
-/// so the drawn ring stays visible around it. The click test and the placement use this one rectangle.
-pub const GF_IN_X : f64 = 8.0;
-pub const GF_IN_Y : f64 = 6.0;
+/// U. The field's scene rectangle: the top of the composer box (queen_chats.t27 rc_field_rect), so the hint and the
+/// Send button below it stay clear and the drawn ring stays visible around it. The click test and the placement use
+/// this one rectangle.
 fn gf_rect(sw: f64, sh: f64, out: []f64) -> bool {
-    if (rc_input_rect(sw, sh, WS_TOP, SB_H, out) == false) { return false; }
-    out[0] = out[0] + GF_IN_X;
-    out[1] = out[1] + GF_IN_Y;
-    out[2] = out[2] - 2.0 * GF_IN_X;
-    out[3] = out[3] - 2.0 * GF_IN_Y;
+    if (rc_field_rect(sw, sh, WS_TOP, SB_H, out) == false) { return false; }
     return out[2] > 0.0 and out[3] > 0.0;
 }
 fn on_gf(x: f64, y: f64, sw: f64, sh: f64) -> bool {
@@ -13071,23 +13242,67 @@ fn queen_echo_on() -> bool {
     return one[0] == 49;
 }
 
-/// Add `line` (newline included) to the rolling text file <Observatory root><name>. creat(2) truncates and the host
-/// has no append, so the file is read back, the line is pushed into it by queen_chats ctr_push (the oldest whole lines
-/// fall off at CT_CAP bytes) and the whole is written again: every event stays, not just the last. The root is made
-/// when missing. With no usable root (the fail-closed override) or a file that cannot be written, nothing is written.
-fn trace_append(home: []const u8, name: []const u8, line: []const u8) -> void {
+/// The NUL-ended path <Observatory root><name> into `path`, the root made when missing; its length, or 0 when there is no
+/// usable root (the fail-closed override) or the name does not fit.
+fn obs_file_path(home: []const u8, name: []const u8, path: []u8) -> usize {
     var env_buf : [256]u8 = undefined;
     var is_set_buf : [1]u8 = undefined;
     const env_len : usize = obs_env_root(env_buf[0..256], is_set_buf[0..1]);
     var root : [320]u8 = undefined;
     const rlen : usize = observatory_root(home, env_buf[0..env_len], is_set_buf[0] == 1, root[0..320]);
-    if (rlen == 0 or rlen > 280) { return; }
+    if (rlen == 0 or rlen > 280) { return 0; }
     root[rlen] = 0;
     sys_mkdir(root[0..rlen], 493);
-    var path : [320]u8 = undefined;
-    var pn : usize = put_bytes(path[0..320], 0, root[0..rlen]);
-    pn = put_bytes(path[0..320], pn, name);
+    if (rlen + name.len + 1 > path.len) { return 0; }
+    var pn : usize = put_bytes(path, 0, root[0..rlen]);
+    pn = put_bytes(path, pn, name);
     path[pn] = 0;
+    return pn;
+}
+
+/// The Queen receiver's task table from <Observatory root>/queen-receiver.tbl into `t` (QR_BYTES). A missing file, a short
+/// read or a table that fails its seal starts the table empty; the count of unfinished tasks is returned, and a half-run
+/// check is run again (qr_restore), never assumed.
+fn qr_load(home: []const u8, t: []u8, bad: []u8) -> usize {
+    qr_init(t);
+    bad[0] = 0;
+    var path : [320]u8 = undefined;
+    const pn : usize = obs_file_path(home, "/queen-receiver.tbl", path[0..320]);
+    if (pn == 0) { return 0; }
+    const fd : i32 = sys_open_ro(path[0..pn], 0);
+    if (fd < 0) { return 0; }
+    var buf : [3728]u8 = undefined;
+    const got : i64 = sys_read(fd, buf[0..3728], 3728);
+    sys_close(fd);
+    if (got <= 0) { return 0; }
+    // a file that is there but short or unsealed is not trusted: the table starts empty and the owner is told
+    if (got != 3728 or qr_sealed_ok(buf[0..3728]) == false) { bad[0] = 1; return 0; }
+    var i : usize = 0;
+    while (i < QR_BYTES) { t[i] = buf[i]; i = i + 1; }
+    return qr_restore(t);
+}
+
+/// Seal the table and write it whole to <Observatory root>/queen-receiver.tbl; false when it could not be written.
+fn qr_save(home: []const u8, t: []u8) -> bool {
+    var path : [320]u8 = undefined;
+    const pn : usize = obs_file_path(home, "/queen-receiver.tbl", path[0..320]);
+    if (pn == 0) { return false; }
+    qr_seal(t);
+    const fd : i32 = sys_creat(path[0..pn], 420);
+    if (fd < 0) { return false; }
+    sys_write(fd, t[0..QR_BYTES], @as(u64, QR_BYTES));
+    sys_close(fd);
+    return true;
+}
+
+/// Add `line` (newline included) to the rolling text file <Observatory root><name>. creat(2) truncates and the host
+/// has no append, so the file is read back, the line is pushed into it by queen_chats ctr_push (the oldest whole lines
+/// fall off at CT_CAP bytes) and the whole is written again: every event stays, not just the last. The root is made
+/// when missing. With no usable root (the fail-closed override) or a file that cannot be written, nothing is written.
+fn trace_append(home: []const u8, name: []const u8, line: []const u8) -> void {
+    var path : [320]u8 = undefined;
+    const pn : usize = obs_file_path(home, name, path[0..320]);
+    if (pn == 0) { return; }
     var buf : [4096]u8 = undefined;
     var len : usize = 0;
     const rfd : i32 = sys_open_ro(path[0..pn], 0);
@@ -13523,6 +13738,11 @@ pub fn main() -> void {
     var rc : bool = false;
     // the dock shows the message cards; rdiag swaps them for the Queen pane's raw terminal grid (the "..." button)
     var rdiag : bool = false;
+    // the compact status (chat_status.t27): qnosave = the newest send reached no task (the receiver was full, the draft is
+    // kept), qreset = the saved table failed its check at start, qdet = the details strip is open
+    var qnosave : bool = false;
+    var qreset : bool = false;
+    var qdet : bool = false;
     // SD. the dock's motion and width (shell_dock.t27): `rc` stays the flag the rest of the loop reads, `sds`
     // animates it. draw_rc is laid out for a QP_W wide dock, so that is the width it opens to (Refs #12779)
     var sds : SdShell = sd_new(false);
@@ -13934,6 +14154,18 @@ pub fn main() -> void {
     dpath[dhn + 7] = 0;
     sys_mkdir(dpath[0..300], 493);
     obs_trace_root(dhb[0..dhn]);
+    // the Queen receiver's saved tasks: back from the file, a half-run check run again, a table that fails its seal
+    // started empty and said so in the dock
+    var qrbad : [1]u8 = undefined;
+    const qropen : usize = qr_load(dhb[0..dhn], tbv[TBO_QR .. TBO_QR + QR_BYTES], qrbad[0..1]);
+    // The conversation stays clean: a failed check sets the status row's RESET outcome, and restored tasks show as the
+    // newest task's own stage there ("Task #N saved - waiting for an executor"), never as a card of their own.
+    if (qrbad[0] == 1) {
+        qreset = true;
+        obs_trace(dhb[0..dhn], "receiver_reset");
+    } else if (qropen > 0) {
+        obs_trace(dhb[0..dhn], "receiver_restored");
+    }
     // test aid, read once: T27OS_QUEEN_ECHO=1 makes the dock answer a sent message itself, labelled as a local echo
     const qecho : bool = queen_echo_on();
     obs_trace(dhb[0..dhn], "startup_complete");
@@ -14043,7 +14275,8 @@ pub fn main() -> void {
     // the next message gets, qdmsg the number of the one in flight or last accepted, qdlen the bytes written for it and
     // qdgot the bytes her pane has produced since it was accepted.
     var qds : u32 = QD_IDLE;
-    var qdid : u32 = 1;
+    // the message number starts past every saved task's, so a restart never meets an old task under a new message
+    var qdid : u32 = qr_next_msg(tbv[TBO_QR .. TBO_QR + QR_BYTES]);
     var qdmsg : u32 = 1;
     var qdlen : usize = 0;
     var qdgot : usize = 0;
@@ -14418,6 +14651,9 @@ pub fn main() -> void {
                     } else if (on_cs_menu(mx, my, dsw, WS_TOP)) {
                         // the "..." button: the raw terminal grid in place of the message cards, and back
                         rdiag = !rdiag;
+                    } else if (on_qd_status(mx, my, dsw, sh, WS_TOP, SB_H)) {
+                        // the status row: opens and closes the details strip above it
+                        qdet = !qdet;
                     } else if (gf[2] != 0 and on_qd_send(mx, my, dsw, sh, WS_TOP, SB_H)) {
                         chat_attempt_id = chat_attempt_id + 1;
                         chat_trace(dhb[0..dhn], ubd[0..ubl], chat_attempt_id, "submit_received", rcs, rpid, 0, now, 0);
@@ -15441,35 +15677,49 @@ pub fn main() -> void {
                     qdid = qd_next_id(qdid, QD_ECHO);
                 }
             } else if (qdreq) {
+                // The receiver is first (queen_receiver.t27): a message is saved as a numbered task before anything else is
+                // tried, and a repeat of the same message returns the same task, so Retry never makes a second one. The
+                // pane write is only the handoff; the pane server's acceptance is not an executor's acknowledgement, so
+                // the stage stops at "handed off". The transcript gets ONE card of yours; delivery and receiver state live
+                // in the compact status row (chat_status.t27), never as extra cards.
                 qdb[0] = 0;
                 qdb[1] = 0;
-                const qlk : u32 = qd_link(tfd >= 0, rlink == PANE_LIVE, ropen != PANE_NONE);
-                chat_trace(dhb[0..dhn], ubd[0..ubl], chat_attempt_id, "target_resolved", rcs, rpid, qlk, now, qd_link_error_code(qlk));
-                const qnew : u32 = rc_send(gf[1], s_string, s_set_string, tfd, rpid, qlk, tst[32 + ST_BRPASTE] != 0, tclip[0..262144], tpaste[0..262144], tout[0..4100], qdb[0..2]);
-                chat_trace(dhb[0..dhn], ubd[0..ubl], chat_attempt_id, "transport_write", rcs, rpid, qnew, now, qd_send_error_code(qnew));
-                if (qnew != QD_EMPTY) {
-                    qdmsg = qdid;
-                    qds = qnew;
-                    qdid = qd_next_id(qdid, qnew);
-                    // the transcript: an accepted message is a card of yours; a refusal is an error card that names its cause
-                    // (a repeat of the same refusal bumps its count) and says the draft is still in the field
-                    const qtn : usize = @as(usize, @intCast(qdb[1]));
-                    if (qnew == QD_ACCEPTED) {
-                        cs_push(tbv[TBO_CS .. TBO_CS + CS_BYTES], CK_USER, CS_ST_SENT, qdmsg, tclip[0..qtn], qtn);
+                const qdn : usize = rc_take(gf[1], s_string, tclip[0..262144]);
+                if (qdn > 0) {
+                    const qcount0 : usize = qr_count(tbv[TBO_QR .. TBO_QR + QR_BYTES]);
+                    const qtid : u32 = qr_accept(tbv[TBO_QR .. TBO_QR + QR_BYTES], qdid, tclip[0..qdn], qdn);
+                    if (qtid == 0) {
+                        // not saved: the field keeps the draft, the number is not used, no card is added
+                        qnosave = true;
+                        chat_trace(dhb[0..dhn], ubd[0..ubl], chat_attempt_id, "receiver_refused", rcs, rpid, 0, now, 10);
                     } else {
-                        var qeb : [96]u8 = undefined;
-                        var qew : usize = qd_status_text(qeb[0..96], qnew, qdmsg, qlk);
-                        // the no-connection text already says the text is saved
-                        if (qnew != QD_NO_SERVER) { qew = put_bytes(qeb[0..96], qew, " - draft kept"); }
-                        cs_push_error(tbv[TBO_CS .. TBO_CS + CS_BYTES], @as(u8, @intCast(qd_send_error_code(qnew))), qdmsg, qeb[0..qew], qew);
+                        qnosave = false;
+                        qreset = false;
+                        const qlk : u32 = qd_link(tfd >= 0, rlink == PANE_LIVE, ropen != PANE_NONE);
+                        chat_trace(dhb[0..dhn], ubd[0..ubl], chat_attempt_id, "target_resolved", rcs, rpid, qlk, now, qd_link_error_code(qlk));
+                        const qnew : u32 = rc_write(tfd, rpid, qlk, tst[32 + ST_BRPASTE] != 0, qdn, tclip[0..262144], tpaste[0..262144], tout[0..4100], qdb[0..2]);
+                        chat_trace(dhb[0..dhn], ubd[0..ubl], chat_attempt_id, "transport_write", rcs, rpid, qnew, now, qd_send_error_code(qnew));
+                        var qcs : u8 = CS_ST_SAVED;
+                        if (qnew == QD_ACCEPTED) {
+                            qr_handoff(tbv[TBO_QR .. TBO_QR + QR_BYTES], qtid, rpid, true, WHY_LIVE_SESSION);
+                            qcs = CS_ST_SENT;
+                            qdlen = @as(usize, @intCast(qdb[0]));
+                            qdgot = 0;
+                            ctl = C_QUEEN_SENT;
+                        }
+                        // the pane server did not take the write: dial again, as the read loop does when it hears nothing
+                        if (qnew == QD_WRITE_FAIL) { rlink = PANE_OFFLINE; }
+                        // a repeat of an already saved message finds its card already in the ring: no second card
+                        if (qr_count(tbv[TBO_QR .. TBO_QR + QR_BYTES]) != qcount0) {
+                            cs_push(tbv[TBO_CS .. TBO_CS + CS_BYTES], CK_USER, qcs, qtid, tclip[0..qdn], qdn);
+                        }
+                        msg1(gf[1], s_set_string, cf(""));
+                        qdmsg = qdid;
+                        qds = qnew;
+                        qdid = qdid + 1;
+                        qr_save(dhb[0..dhn], tbv[TBO_QR .. TBO_QR + QR_BYTES]);
+                        chat_trace(dhb[0..dhn], ubd[0..ubl], chat_attempt_id, "receiver_task", rcs, rpid, qtid, now, 0);
                     }
-                    if (qnew == QD_ACCEPTED) {
-                        qdlen = @as(usize, @intCast(qdb[0]));
-                        qdgot = 0;
-                        ctl = C_QUEEN_SENT;
-                    }
-                    // the pane server did not take the write: dial again, as the read loop does when it hears nothing
-                    if (qnew == QD_WRITE_FAIL) { rlink = PANE_OFFLINE; }
                 }
             }
             // Q. every control the user pressed goes into the ring the Queen reads
@@ -15665,6 +15915,20 @@ pub fn main() -> void {
         tbv[TBO_RC + RC_QDM + 1] = @as(u8, @intCast(qdmsg / 256 % 256));
         tbv[TBO_RC + RC_DIAG] = 0;
         if (rdiag) { tbv[TBO_RC + RC_DIAG] = 1; }
+        // the compact status: one outcome from the receiver's newest task first, the standing link second
+        const rqt : u32 = qr_last_id(tbv[TBO_QR .. TBO_QR + QR_BYTES]);
+        var rqs : u8 = QS_NONE;
+        if (rqt != 0) { rqs = qr_stage(tbv[TBO_QR .. TBO_QR + QR_BYTES], rqt); }
+        tbv[TBO_RC + RC_KIND] = cso_kind(qds, qnosave, qreset, rqs, tbv[TBO_RC + RC_QDL] as u32);
+        tbv[TBO_RC + RC_TASK] = @as(u8, @intCast(rqt % 256));
+        tbv[TBO_RC + RC_TASK + 1] = @as(u8, @intCast(rqt / 256 % 256));
+        tbv[TBO_RC + RC_PANE] = @as(u8, @intCast(cso_pane(tbv[TBO_QR .. TBO_QR + QR_BYTES])));
+        tbv[TBO_RC + RC_NOSAVE] = 0;
+        if (qnosave) { tbv[TBO_RC + RC_NOSAVE] = 1; }
+        tbv[TBO_RC + RC_RESET] = 0;
+        if (qreset) { tbv[TBO_RC + RC_RESET] = 1; }
+        tbv[TBO_RC + RC_DET] = 0;
+        if (qdet) { tbv[TBO_RC + RC_DET] = 1; }
         // K. a check button: the frame after the click shows "checking", then one number of the provider is
         // read and probed per frame (a probe blocks up to PROBE_TIMEOUT_S); its HTTP answer sets that key's status
         // and feeds the circuit breaker (keys.t27). Every stored key of the provider is checked, none is skipped.
@@ -16248,6 +16512,9 @@ pub fn main() -> void {
         fk = fg_mix(fg_mix(fk, @as(u64, tbv[TBO_RC + RC_QDS]) * 256 + @as(u64, tbv[TBO_RC + RC_QDL])), @as(u64, tbv[TBO_RC + RC_QDM]) + 256 * @as(u64, tbv[TBO_RC + RC_QDM + 1]));
         // the message cards: any push (the ring's sequence) and the raw-terminal toggle redraw the dock
         fk = fg_mix(fg_mix(fk, @as(u64, cs_seq(tbv[TBO_CS .. TBO_CS + CS_BYTES]))), @as(u64, tbv[TBO_RC + RC_DIAG]));
+        // the compact status: outcome, newest task, its pane, the not-saved and reset flags, the open details strip
+        fk = fg_mix(fg_mix(fk, @as(u64, tbv[TBO_RC + RC_KIND]) * 256 + @as(u64, tbv[TBO_RC + RC_PANE])), @as(u64, tbv[TBO_RC + RC_TASK]) + 256 * @as(u64, tbv[TBO_RC + RC_TASK + 1]));
+        fk = fg_mix(fk, @as(u64, tbv[TBO_RC + RC_NOSAVE]) + 2 * @as(u64, tbv[TBO_RC + RC_RESET]) + 4 * @as(u64, tbv[TBO_RC + RC_DET]));
         var fki2 : usize = 0;
         while (fki2 < PF_GS_DC) {
             fk = fg_mix(fk, @as(u64, tbv[TBO_PF + fki2]));
@@ -17773,7 +18040,7 @@ test the_profile_region_fits_the_text_store_and_its_words_are_free {
     assert TBO_PF + PF_CAP == TBO_RC;
     assert TBO_RC + RC_CAP == TBO_LOG;
     assert TBO_LOG + TBO_LOG_N == TBO_AGENTS;
-    assert TBO_AGENTS + TBO_AGENTS_N == TBO_SV and TBO_SV + TBO_SV_N == TB_SIZE;
+    assert TBO_AGENTS + TBO_AGENTS_N == TBO_SV and TBO_SV + TBO_SV_N <= TBO_QM;
     // the AGENTS page's words sit in the free run between the tail words and the updater, clear of the footer bar
     assert TPG_AG_LAST == TPG_L_TISSUE + 1;
     assert TPG_AG_LOADED < TPG_U_ST;
@@ -17885,7 +18152,7 @@ test the_queen_control_dashboard_is_where_it_is_drawn_and_nothing_overlaps_the_f
     assert qd_open(z[0..560], false, WS_EXPANDED) == false;
     // the dashboard's words and buffers do not collide with the other feeds
     assert TPG_QD_PLANN > TPG_G_NEXT and TPG_QD_FLAGS < TPG_N and SST_QDASH < SST_SIZE and SST_QDASH != SST_DISK;
-    assert TBO_QD_PLAN >= TB_LANES_END and TBO_QD_HIVE + QD_HIVE_CAP == TBO_PF and TBO_PF + PF_CAP == TBO_RC and TBO_RC + RC_CAP == TBO_LOG and TBO_LOG + TBO_LOG_N == TBO_AGENTS and TBO_AGENTS + TBO_AGENTS_N == TBO_SV and TBO_SV + TBO_SV_N == TB_SIZE;
+    assert TBO_QD_PLAN >= TB_LANES_END and TBO_QD_HIVE + QD_HIVE_CAP == TBO_PF and TBO_PF + PF_CAP == TBO_RC and TBO_RC + RC_CAP == TBO_LOG and TBO_LOG + TBO_LOG_N == TBO_AGENTS and TBO_AGENTS + TBO_AGENTS_N == TBO_SV and TBO_SV + TBO_SV_N <= TBO_QM;
     assert TBO_QD_TRIG == TBO_QD_PLAN + QD_PLAN_CAP and TBO_QD_BOARD == TBO_QD_TRIG + QD_TRIG_CAP and TBO_QD_HIVE == TBO_QD_BOARD + QD_BOARD_CAP;
     // the lanes table lists only work rows
     assert qd_lane_index(z[0..560], 0) == LV_NONE;
@@ -17994,7 +18261,7 @@ fn sv_fresh(tg: []u64, tb: []u8) -> void {
 
 test the_specs_page_keeps_its_state_in_a_byte_region_of_its_own_and_names_its_keys {
     // the region ends the text store, right after the AGENTS feed, and holds the whole petal state
-    assert TBO_SV == TBO_AGENTS + TBO_AGENTS_N and TBO_SV + TBO_SV_N == TB_SIZE and TBO_SV_N >= PSV_BYTES;
+    assert TBO_SV == TBO_AGENTS + TBO_AGENTS_N and TBO_SV + TBO_SV_N <= TBO_QM and TBO_SV_N >= PSV_BYTES;
     assert PSV_BYTES == 48;
     assert specs_viz_key_code(SV_KEY_LEFT) == PSV_KEY_LEFT and specs_viz_key_code(SV_KEY_RIGHT) == PSV_KEY_RIGHT;
     assert specs_viz_key_code(SV_KEY_UP) == PSV_KEY_UP and specs_viz_key_code(SV_KEY_DOWN) == PSV_KEY_DOWN;
@@ -19206,13 +19473,19 @@ test obs_path_builds_all_four_names {
 }
 
 test the_dock_message_cards_have_a_byte_region_of_their_own {
-    // chat_surface.t27 ring: after the drawn-frame block, ending at the text store's end, nothing shared
+    // chat_surface.t27 ring: after the drawn-frame block; the Queen receiver's task table follows it and ends the text
+    // store, nothing shared
     assert TBO_CS >= TB_QM_END;
-    assert TBO_CS + CS_BYTES == TB_SIZE;
+    assert TBO_QR == TBO_CS + CS_BYTES;
+    assert TBO_QR + QR_BYTES == TB_SIZE;
     // the raw-terminal flag is a byte inside the dock's own region and is not one of the flag bytes before it
     assert RC_DIAG < RC_CAP;
     assert RC_DIAG != RC_GF and RC_DIAG != RC_GFF and RC_DIAG != RC_QDS and RC_DIAG != RC_QDL;
     assert RC_DIAG != RC_QDM and RC_DIAG != RC_QDM + 1 and RC_DIAG != RC_TEXT_MAX;
+    // the compact status bytes are inside the region, distinct from each other and from the older bytes
+    assert RC_DET < RC_CAP and RC_KIND > RC_DIAG and RC_TASK == RC_KIND + 1 and RC_PANE == RC_TASK + 2;
+    assert RC_NOSAVE == RC_PANE + 1 and RC_RESET == RC_NOSAVE + 1 and RC_DET == RC_RESET + 1;
+    assert RC_KIND > RC_TEXT_MAX and RC_KIND > RC_QDM + 1 and RC_KIND != RC_GF and RC_KIND != RC_GFF;
     // the "..." button does not overlap the close x or the title
     var m : [4]f64 = undefined;
     assert cs_menu_rect(1400.0, WS_TOP, m[0..4]);

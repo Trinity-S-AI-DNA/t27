@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/t27os/chat_status.t27 -- the one compact status of the Queen's chat dock.
+; Owner, 2026-11-04: the dock must not show "Task saved" next to "Queen panel unavailable - Retry", and the
+; conversation must not fill with receiver and executor diagnostics. Three things are told apart:
+;   the task      saved by the receiver (queen_receiver.t27), waiting for an executor, handed, running, ...
+;   the link      the pane server and the Queen's pane (queen_chats.t27 QD_*), a standing fact, never an error
+;                 of a message that the receiver already holds;
+;   the failure   "not sent": the receiver took nothing (its table is full). Only this one offers Retry.
+; So the status is read from the receiver's stage of the newest task first; the link only colours the idle
+; case and the details line. A message that was saved is never a failure, so it never carries Retry.
+; Retry cannot make a second task: a not-saved message keeps its draft and its message number, and the
+; receiver finds a repeat of (number, text) and returns the same task (queen_receiver.t27 test).
+; All pure: integers and byte copies. The drawing is glass_window.t27's.
+
+module T27osChatStatus;
+
+use t27os::queen_chats::QD_READY;
+use t27os::queen_chats::QD_NO_SERVER;
+use t27os::queen_chats::QD_NO_PANE;
+use t27os::queen_chats::QD_ECHO;
+use t27os::queen_receiver::QS_NONE;
+use t27os::queen_receiver::QS_SAVED_NO_EXECUTOR;
+use t27os::queen_receiver::QS_HANDED_OFF;
+use t27os::queen_receiver::QS_EXECUTOR_ACKED;
+use t27os::queen_receiver::QS_RESULT;
+use t27os::queen_receiver::QS_VERIFYING;
+use t27os::queen_receiver::QS_ACCEPTED;
+use t27os::queen_receiver::QS_CHANGES;
+use t27os::queen_receiver::QS_BLOCKED;
+use t27os::queen_receiver::QS_OWNER;
+use t27os::queen_receiver::QS_CANCELLED;
+use t27os::queen_receiver::QR_NO_PANE;
+use t27os::queen_receiver::QR_FULL;
+use t27os::queen_receiver::qr_init;
+use t27os::queen_receiver::qr_accept;
+use t27os::queen_receiver::qr_refusal;
+use t27os::queen_receiver::qr_count;
+use t27os::queen_receiver::qr_stage;
+use t27os::queen_receiver::qr_last_id;
+use t27os::queen_receiver::qr_executor_of;
+use t27os::queen_receiver::qr_card_text;
+use t27os::queen_receiver::qr_boundary;
+use t27os::session_store::put_bytes;
+use t27os::session_store::put_dec;
+
+// ---------------------------------------------------------------- the outcome
+
+pub const CSO_IDLE : u8 = 0;
+pub const CSO_OFFLINE : u8 = 1;
+pub const CSO_SAVED_WAIT : u8 = 2;
+pub const CSO_HANDED : u8 = 3;
+pub const CSO_RUNNING : u8 = 4;
+pub const CSO_REPLY : u8 = 5;
+pub const CSO_DONE : u8 = 6;
+pub const CSO_NEEDS : u8 = 7;
+pub const CSO_NOT_SENT : u8 = 8;
+pub const CSO_ECHO : u8 = 9;
+pub const CSO_RESET : u8 = 10;
+pub const CSO_CANCELLED : u8 = 11;
+
+/// The mark in front of the status text, so colour is never the only signal: 0 a hollow ring (nothing is moving),
+/// 1 a filled dot (something is moving or finished), 2 an exclamation mark (it needs you).
+pub const CSG_RING : u8 = 0;
+pub const CSG_DOT : u8 = 1;
+pub const CSG_BANG : u8 = 2;
+
+/// The outcome the dock shows now.
+///   qds        the delivery state of the newest send (QD_*); only QD_ECHO matters here
+///   not_saved  the newest send reached no task (the receiver was full): the draft is kept
+///   reset      the saved table failed its check at start and began empty
+///   stage      the receiver's stage of the newest task (QS_*)
+///   link       QD_READY, QD_NO_SERVER or QD_NO_PANE
+pub fn cso_kind(qds : u32, not_saved : bool, reset : bool, stage : u8, link : u32) -> u8 {
+    if (qds == QD_ECHO) { return CSO_ECHO; }
+    if (not_saved) { return CSO_NOT_SENT; }
+    if (stage == QS_SAVED_NO_EXECUTOR) { return CSO_SAVED_WAIT; }
+    if (stage == QS_HANDED_OFF) { return CSO_HANDED; }
+    if (stage == QS_EXECUTOR_ACKED) { return CSO_RUNNING; }
+    if (stage == QS_RESULT or stage == QS_VERIFYING) { return CSO_REPLY; }
+    if (stage == QS_ACCEPTED) { return CSO_DONE; }
+    if (stage == QS_CHANGES or stage == QS_BLOCKED or stage == QS_OWNER) { return CSO_NEEDS; }
+    if (stage == QS_CANCELLED) { return CSO_CANCELLED; }
+    if (reset) { return CSO_RESET; }
+    if (link == QD_READY) { return CSO_IDLE; }
+    return CSO_OFFLINE;
+}
+
+/// Only a message that no task holds can be retried.
+pub fn cso_retry(kind : u8) -> bool { return kind == CSO_NOT_SENT; }
+
+pub fn cso_glyph(kind : u8) -> u8 {
+    if (kind == CSO_NOT_SENT or kind == CSO_NEEDS or kind == CSO_RESET) { return CSG_BANG; }
+    if (kind == CSO_HANDED or kind == CSO_RUNNING or kind == CSO_REPLY or kind == CSO_DONE or kind == CSO_ECHO) {
+        return CSG_DOT;
+    }
+    return CSG_RING;
+}
+
+/// The one-line status. `task` is the newest task's number, `pane` its executor pane (QR_NO_PANE when none).
+pub fn cso_text(out : []u8, kind : u8, task : u32, pane : u32) -> usize {
+    var w : usize = 0;
+    if (kind == CSO_IDLE) { return put_bytes(out, 0, "Ready"); }
+    if (kind == CSO_OFFLINE) { return put_bytes(out, 0, "Queen panel not connected"); }
+    if (kind == CSO_NOT_SENT) { return put_bytes(out, 0, "Not sent - nothing was saved"); }
+    if (kind == CSO_ECHO) { return put_bytes(out, 0, "Test echo - not the Queen"); }
+    if (kind == CSO_RESET) { return put_bytes(out, 0, "Saved tasks unreadable - started empty"); }
+    w = put_bytes(out, w, "Task #");
+    w = put_dec(out, w, @as(u64, task));
+    if (kind == CSO_SAVED_WAIT) { return put_bytes(out, w, " saved - waiting for an executor"); }
+    if (kind == CSO_HANDED) {
+        w = put_bytes(out, w, " handed to pane ");
+        return put_dec(out, w, @as(u64, pane));
+    }
+    if (kind == CSO_RUNNING) { return put_bytes(out, w, " running"); }
+    if (kind == CSO_REPLY) { return put_bytes(out, w, " - result received"); }
+    if (kind == CSO_DONE) { return put_bytes(out, w, " done"); }
+    if (kind == CSO_NEEDS) { return put_bytes(out, w, " needs you"); }
+    return put_bytes(out, w, " cancelled");
+}
+
+/// The header's second line, after "Assistant - ". It says what the dock does, never "not connected" beside a saved
+/// task (2026-11-07): the receiver saves in the app whether or not an executor pane exists.
+pub fn cso_subline(out : []u8, kind : u8, link : u32) -> usize {
+    if (kind == CSO_ECHO) { return put_bytes(out, 0, "Test echo"); }
+    if (kind == CSO_NOT_SENT) { return put_bytes(out, 0, "Not sent"); }
+    if (link == QD_READY) { return put_bytes(out, 0, "Connected"); }
+    if (link == QD_NO_SERVER) { return put_bytes(out, 0, "Saves tasks - no pane server"); }
+    return put_bytes(out, 0, "Saves tasks - no executor");
+}
+
+/// The line about the link, shown in the details only.
+pub fn cso_link_line(out : []u8, link : u32) -> usize {
+    if (link == QD_READY) { return put_bytes(out, 0, "Queen panel: connected."); }
+    if (link == QD_NO_SERVER) { return put_bytes(out, 0, "Pane server: not reachable."); }
+    return put_bytes(out, 0, "Queen panel: not connected.");
+}
+
+/// What the details strip says: the receiver's card text for the newest task, what comes next, then the link.
+/// A not-saved message says that nothing holds it and that Retry keeps the same number.
+pub fn cso_details(out : []u8, t : []const u8, kind : u8, link : u32) -> usize {
+    var w : usize = 0;
+    if (kind == CSO_NOT_SENT) {
+        w = put_bytes(out, w, "The task list is full, so this message was not saved. Your text is kept; Retry sends it under the same number once a task is closed.");
+        return w;
+    }
+    if (kind == CSO_ECHO) {
+        return put_bytes(out, 0, "Test mode: a local echo answers. Nothing reaches the receiver or the Queen.");
+    }
+    const task : u32 = qr_last_id(t);
+    if (qr_stage(t, task) != QS_NONE) {
+        w = qr_card_text(out, t, task);
+        out[w] = 32;
+        w = w + 1;
+        var tail : [160]u8 = undefined;
+        const m : usize = qr_boundary(tail[0..160], t, task);
+        var i : usize = 0;
+        while (i < m) {
+            out[w + i] = tail[i];
+            i = i + 1;
+        }
+        w = w + m;
+        out[w] = 32;
+        w = w + 1;
+    }
+    var ln : [40]u8 = undefined;
+    const k : usize = cso_link_line(ln[0..40], link);
+    var j : usize = 0;
+    while (j < k) {
+        out[w + j] = ln[j];
+        j = j + 1;
+    }
+    return w + k;
+}
+
+/// The pane that holds the newest task (QR_NO_PANE when none), for the status text.
+pub fn cso_pane(t : []const u8) -> u32 {
+    const task : u32 = qr_last_id(t);
+    const p : u8 = qr_executor_of(t, task);
+    if (p == QR_NO_PANE) { return 0; }
+    return p as u32;
+}
+
+// ---------------------------------------------------------------- tests
+
+test saved_task_with_a_dead_panel_is_waiting_not_failed {
+    // the owner's complaint: "task saved" next to "panel unavailable - Retry"
+    const k : u8 = cso_kind(0, false, false, QS_SAVED_NO_EXECUTOR, QD_NO_PANE);
+    assert k == CSO_SAVED_WAIT;
+    assert cso_retry(k) == false;
+    assert cso_glyph(k) == CSG_RING;
+    const k2 : u8 = cso_kind(0, false, false, QS_SAVED_NO_EXECUTOR, QD_NO_SERVER);
+    assert k2 == CSO_SAVED_WAIT;
+    assert cso_retry(k2) == false;
+}
+
+test only_an_unsaved_message_offers_retry {
+    var kind : u8 = 0;
+    while (kind < 12) {
+        assert cso_retry(kind) == (kind == CSO_NOT_SENT);
+        kind = kind + 1;
+    }
+    const k : u8 = cso_kind(0, true, false, QS_SAVED_NO_EXECUTOR, QD_READY);
+    assert k == CSO_NOT_SENT;
+    assert cso_glyph(k) == CSG_BANG;
+}
+
+test every_stage_has_one_outcome {
+    assert cso_kind(0, false, false, QS_HANDED_OFF, QD_READY) == CSO_HANDED;
+    assert cso_kind(0, false, false, QS_EXECUTOR_ACKED, QD_READY) == CSO_RUNNING;
+    assert cso_kind(0, false, false, QS_RESULT, QD_READY) == CSO_REPLY;
+    assert cso_kind(0, false, false, QS_VERIFYING, QD_READY) == CSO_REPLY;
+    assert cso_kind(0, false, false, QS_ACCEPTED, QD_READY) == CSO_DONE;
+    assert cso_kind(0, false, false, QS_CHANGES, QD_READY) == CSO_NEEDS;
+    assert cso_kind(0, false, false, QS_BLOCKED, QD_READY) == CSO_NEEDS;
+    assert cso_kind(0, false, false, QS_OWNER, QD_READY) == CSO_NEEDS;
+    assert cso_kind(0, false, false, QS_CANCELLED, QD_READY) == CSO_CANCELLED;
+    assert cso_glyph(CSO_RUNNING) == CSG_DOT;
+    assert cso_glyph(CSO_NEEDS) == CSG_BANG;
+}
+
+test with_no_task_the_link_decides {
+    assert cso_kind(0, false, false, QS_NONE, QD_READY) == CSO_IDLE;
+    assert cso_kind(0, false, false, QS_NONE, QD_NO_PANE) == CSO_OFFLINE;
+    assert cso_kind(0, false, false, QS_NONE, QD_NO_SERVER) == CSO_OFFLINE;
+    assert cso_kind(0, false, true, QS_NONE, QD_READY) == CSO_RESET;
+    // a task that exists outranks a stale reset flag
+    assert cso_kind(0, false, true, QS_SAVED_NO_EXECUTOR, QD_READY) == CSO_SAVED_WAIT;
+}
+
+test the_echo_is_never_taken_for_a_task {
+    // echo wins over everything, so a test run cannot look like a Queen reply
+    assert cso_kind(QD_ECHO, false, false, QS_EXECUTOR_ACKED, QD_READY) == CSO_ECHO;
+    var b : [64]u8 = undefined;
+    const n : usize = cso_text(b[0..64], CSO_ECHO, 7, 0);
+    assert n == 25;
+    assert b[0] == 84 and b[n - 1] == 110;
+}
+
+test the_status_text_names_the_task_and_the_pane {
+    var b : [64]u8 = undefined;
+    var n : usize = cso_text(b[0..64], CSO_SAVED_WAIT, 12, 0);
+    // "Task #12 saved - waiting for an executor"
+    assert n == 40;
+    assert b[6] == 49 and b[7] == 50;
+    n = cso_text(b[0..64], CSO_HANDED, 3, 9);
+    // "Task #3 handed to pane 9"
+    assert n == 24;
+    assert b[n - 1] == 57;
+    n = cso_text(b[0..64], CSO_NOT_SENT, 0, 0);
+    assert n == 28;
+    n = cso_text(b[0..64], CSO_IDLE, 0, 0);
+    assert n == 5;
+}
+
+test the_subline_follows_the_link_not_the_task {
+    var b : [32]u8 = undefined;
+    assert cso_subline(b[0..32], CSO_IDLE, QD_READY) == 9;
+    assert cso_subline(b[0..32], CSO_SAVED_WAIT, QD_NO_PANE) == 25;
+    assert cso_subline(b[0..32], CSO_SAVED_WAIT, QD_NO_SERVER) == 28;
+    assert cso_subline(b[0..32], CSO_NOT_SENT, QD_READY) == 8;
+    assert cso_subline(b[0..32], CSO_ECHO, QD_READY) == 9;
+}
+
+test the_details_say_what_the_receiver_holds {
+    var tab : [3728]u8 = undefined;
+    qr_init(tab[0..3728]);
+    const id : u32 = qr_accept(tab[0..3728], 1, "hello", 5);
+    assert id == 1;
+    const k : u8 = cso_kind(0, false, false, qr_stage(tab[0..3728], id), QD_NO_PANE);
+    assert k == CSO_SAVED_WAIT;
+    var d : [320]u8 = undefined;
+    const n : usize = cso_details(d[0..320], tab[0..3728], k, QD_NO_PANE);
+    // "Task #1 saved by the receiver. ..." and the link line last
+    assert n > 60 and n < 320;
+    assert d[0] == 84 and d[6] == 49;
+    assert d[n - 1] == 46;
+    assert cso_pane(tab[0..3728]) == 0;
+}
+
+test a_retry_makes_no_second_task_saved_or_unsaved {
+    var tab : [3728]u8 = undefined;
+    qr_init(tab[0..3728]);
+    // a saved message pressed again is the same task
+    const first : u32 = qr_accept(tab[0..3728], 1, "do it", 5);
+    assert qr_accept(tab[0..3728], 1, "do it", 5) == first;
+    assert qr_count(tab[0..3728]) == 1;
+    // fill the table, then the next message is not saved and says so
+    var m : u32 = 2;
+    while (m < 17) {
+        assert qr_accept(tab[0..3728], m, "x", 1) != 0;
+        m = m + 1;
+    }
+    assert qr_count(tab[0..3728]) == 16;
+    assert qr_refusal(tab[0..3728], 17, "late", 4) == QR_FULL;
+    assert qr_accept(tab[0..3728], 17, "late", 4) == 0;
+    const k : u8 = cso_kind(0, true, false, qr_stage(tab[0..3728], 16), QD_READY);
+    assert k == CSO_NOT_SENT;
+    assert cso_retry(k);
+    // Retry carries the same number and text: still refused, still 16 tasks, no duplicate
+    assert qr_accept(tab[0..3728], 17, "late", 4) == 0;
+    assert qr_accept(tab[0..3728], 17, "late", 4) == 0;
+    assert qr_count(tab[0..3728]) == 16;
+}
