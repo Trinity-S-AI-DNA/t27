@@ -223,3 +223,5 @@ GENERALIZATION: NOT_ESTABLISHED
 NEXT_ACTION: repeat the gap A/B counterbalanced (ABBA arm order), at least 12 reps per arm, started
              only when the 1-minute load average is below about 50
 ```
+
+Follow-up, done: the counterbalanced ABBA repeat is in [`../2026-11-07-abba/`](../2026-11-07-abba/README.md) (direction YES, 144 of 144 pairs; root cause still unknown).

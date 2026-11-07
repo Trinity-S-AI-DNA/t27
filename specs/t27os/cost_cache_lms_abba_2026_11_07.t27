@@ -1,0 +1,1198 @@
+// SPDX-License-Identifier: Apache-2.0
+; LM Studio post-flush gap A/B, counterbalanced ABBA repeat, 2026-11-07. The first gap A/B
+; (cost_cache_lms_gap_2026_11_07.t27) was inconclusive on direction and did not reproduce the
+; 1400-1800 ms magnitude; its arms alternated (odd reps gap, even reps no gap) on a host loaded at
+; 98-196. This spec holds the repeat with the arms counterbalanced in blocks of four reps (gap,
+; no-gap, no-gap, gap), 12 reps per arm, a host load gate of 50 at the start of the run, and the
+; decision rule fixed before the first send (protocol.txt in the evidence folder). The evidence is
+; docs/t27os/cost-cache-runs/2026-11-07-abba/.
+; --
+; The protocol, 25 repetitions (r0 to r24) of three sends (75 sends), one runner, back to back, with
+; no idle before the flush:
+;   flush   warmup.json (another prompt, 23 tokens, max_tokens 256)
+;   gap     sleep 6 after the flush, in the gap arm only: r1 r4 r5 r8 r9 r12 r13 r16 r17 r20 r21 r24;
+;           the gap realized between the end of the flush and the start of B was 6 s in every one
+;   B       request.json
+;   A       request.json right after B
+; The no-gap arm (r2 r3 r6 r7 r10 r11 r14 r15 r18 r19 r22 r23) has no sleep. r0 primes the model and
+; is left out of both arms. B and A are the same bytes as in the anomaly, idle and gap runs (sha256
+; 5947416f...), the same model, max_tokens 4096, temperature 0, seed 27, no stream.
+; --
+; What it shows:
+;   All 75 sends came back 200 and ran on this model; the log order POST, run, restore holds for
+;   every send; the three log rotations each fell inside a send's token stream, after its three
+;   lines, so every send is valid. Both models stayed loaded; nothing was evicted. Every B had the
+;   same 768 / 2 restore (HIT), every A 770 / 0, so a cache miss does not explain a slow B.
+;   Direction, by the pre-set rule: YES. The gap B is slower than the no-gap B in 144 of 144 pairs
+;   (rule: 102 or more, and a higher gap median), the median is 1589 against 496.5 ms, and the
+;   ranges do not overlap, 1380-2175 ms against 264-1075 ms.
+;   Magnitude, by the pre-set rule: YES. The gap median is in 1400-1800 ms and the no-gap median is
+;   below 1000 ms. The stricter reading of the first run (every B inside the band) is not met: 3 of
+;   12 gap B lie above 1800 ms, 1 of 12 no-gap B is above 1000 ms.
+;   Host load: the gate (18.73) held at the start only. B ran at 14.14-107.05, in the gap arm at a
+;   mean of 34.45 and in the no-gap arm at 44.01; 6 of 24 B ran at 50 or more. In the 9 + 9 B reps
+;   under 50 all 81 pairs point the same way. The flush and A, placebo steps, are not separated.
+; What it does not show: why B is slower after a gap, whether the effect needs a gap of 6 s or any
+; gap, whether it is the sleep or the idle time of the runner, a hit rate, or anything for another
+; model, route or agent. ROOT_CAUSE stays unknown and the generalization is not established.
+; --
+; Confounds, kept as such: the host load was gated at the start only and moved from 14 to 107 while
+; the model generated; the order ABBA cancels a linear drift, not a periodic one; the realized gap
+; has a 1 s resolution; the other loaded model is managed by another actor and another client reads
+; its models every 30 s; the first gap run, on the same prompt, did not show the effect.
+
+module T27osCostCacheLmsAbba20261107;
+
+use t27os::router_cache::RC_HIT;
+use t27os::router_cache::RC_MISS;
+use t27os::router_cache::RC_UNKNOWN;
+use t27os::cost_cache_contract::cc_evidence_class;
+use t27os::cost_cache_contract::CC_ROUTE_LMSTUDIO;
+use t27os::cost_cache_contract::CC_FAIL_OK;
+use t27os::cost_cache_adapters::m_begin;
+use t27os::cost_cache_adapters::m_add_reply;
+use t27os::cost_cache_adapters::M_FIELDS;
+use t27os::cost_cache_adapters::M_TOTAL_IN;
+use t27os::cost_cache_adapters::M_OUTPUT;
+use t27os::cost_cache_adapters::ce_begin;
+use t27os::cost_cache_adapters::ce_from_reply;
+use t27os::cost_cache_adapters::ce_from_log;
+use t27os::cost_cache_adapters::E_SERVER_HIT;
+use t27os::cost_cache_adapters::E_SERVER_TOKENS;
+use t27os::cost_cache_adapters::E_SERVER_UNCACHED;
+use t27os::cost_cache_adapters::E_PROVIDER_REPORTED;
+use t27os::cost_cache_adapters::E_SOURCE;
+use t27os::cost_cache_adapters::E_CONFIDENCE;
+use t27os::cost_cache_adapters::E_FIELDS;
+use t27os::cost_cache_adapters::CE_SRC_SERVER_LOG;
+use t27os::cost_cache_adapters::CE_CONF_MEDIUM;
+use t27os::cost_cache_adapters::rv_request;
+use t27os::cost_cache_adapters::rv_request_valid;
+use t27os::cost_cache_adapters::rv_run_valid;
+use t27os::cost_cache_adapters::RV_VALID;
+use t27os::cost_cache_adapters::RV_NOT_IN_LOG;
+use t27os::cost_cache_adapters::RV_JSON_HEADER;
+use t27os::cost_cache_run_2026_11_07::run_answer_ok;
+use t27os::cost_cache_run_2026_11_07::RUN_TASK_ID;
+use t27os::cost_cache_run_2026_11_07::RUN_MODEL_ALIAS;
+use t27os::cost_cache_run_2026_11_07::RUN_MAX_TOKENS;
+use t27os::cost_cache_lms_behavior_2026_11_07::B_ANSWER;
+use t27os::cost_cache_lms_anomaly_2026_11_07::ab_usage;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_MODEL;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_OTHER_MODEL;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_FLUSH;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_B;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_A;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_STEPS;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_TTFT;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_GEN;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_TOTAL;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_LOAD;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_FIELDS;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_PREFIX_HASH_AVAILABLE;
+use t27os::cost_cache_lms_idle_2026_11_07::id_order_ok;
+use t27os::cost_cache_lms_idle_2026_11_07::id_verdict;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_PRE;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_POST;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_RUN;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_RESTORE;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_POS_FIELDS;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_FILE_UNIT;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_V_NONE;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_V_DIRECTION;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_V_MAGNITUDE;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_BAND_LO_MS;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_BAND_HI_MS;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_HUNDREDS_MS;
+use t27os::cost_cache_lms_gap_2026_11_07::gp_obs;
+use t27os::cost_cache_lms_gap_2026_11_07::gp_arm;
+use t27os::cost_cache_lms_gap_2026_11_07::gp_kth;
+use t27os::cost_cache_lms_gap_2026_11_07::gp_pairs_above;
+use t27os::cost_cache_lms_gap_2026_11_07::GP_REPS;
+use t27os::cost_cache_lms_gap_2026_11_07::GP_ARM_PRIME;
+use t27os::cost_cache_lms_gap_2026_11_07::GP_ARM_GAP;
+use t27os::cost_cache_lms_gap_2026_11_07::GP_ARM_NO_GAP;
+
+; --
+; 1. The plan. Send i is step (i % 3) of repetition (i / 3); rep 0 primes. The reps 1-24 form six
+;    blocks of four (4b+1 .. 4b+4), the arms inside a block in the order gap, no-gap, no-gap, gap.
+
+pub const BA_REPS : usize = 25;
+pub const BA_REQS : usize = 75;
+pub const BA_GAP_S : u32 = 6;
+pub const BA_ARM_REPS : usize = 12;
+pub const BA_BLOCK : usize = 4;
+pub const BA_BLOCKS : usize = 6;
+pub const BA_PRIME_REP : usize = 0;
+
+/// The arm of a repetition: 0 = the priming rep, left out; 1 = 6 s gap after the flush; 2 = none.
+pub const BA_ARM_PRIME : u32 = 0;
+pub const BA_ARM_GAP : u32 = 1;
+pub const BA_ARM_NO_GAP : u32 = 2;
+
+pub fn ba_arm(rep: usize) -> u32 {
+    const k : usize = (rep + BA_BLOCK - 1) % BA_BLOCK;
+    if (rep == BA_PRIME_REP) { return BA_ARM_PRIME; }
+    if (k == 0) { return BA_ARM_GAP; }
+    if (k == 3) { return BA_ARM_GAP; }
+    return BA_ARM_NO_GAP;
+}
+
+/// The gap realized between the end of the flush and B's pre-send time, in whole seconds (pre.txt,
+/// 1 s resolution): 6 in every gap rep, 0 elsewhere.
+pub fn ba_realized_gap_s(rep: usize) -> u32 {
+    if (rep == 1) { return 6; }
+    if (rep == 4) { return 6; }
+    if (rep == 5) { return 6; }
+    if (rep == 8) { return 6; }
+    if (rep == 9) { return 6; }
+    if (rep == 12) { return 6; }
+    if (rep == 13) { return 6; }
+    if (rep == 16) { return 6; }
+    if (rep == 17) { return 6; }
+    if (rep == 20) { return 6; }
+    if (rep == 21) { return 6; }
+    if (rep == 24) { return 6; }
+    return 0;
+}
+
+; --
+; 2. What each send reported, 16:13:26-16:37:35 local time. Time to first token and generation time
+;    (stats, ms), curl time_total (ms, rounded down), and the host's 1-minute load average read just
+;    before the send (sysctl vm.loadavg, pre.txt), times 100. The slots are the anomaly spec's.
+
+fn ba_set(slots: []u64, field: usize, v: u64) -> void {
+    slots[field] = v;
+}
+
+fn ba_put(slots: []u64, ttft_ms: u64, gen_ms: u64, total_ms: u64, load_x100: u64) -> void {
+    ba_set(slots, AB_GEN, gen_ms);
+    ba_set(slots, AB_LOAD, load_x100);
+    ba_set(slots, AB_TTFT, ttft_ms);
+    ba_set(slots, AB_TOTAL, total_ms);
+}
+
+pub fn ba_obs(send: usize, slots: []u64) -> void {
+    ba_put(slots, 0, 0, 0, 0);
+    if (send == 0) { ba_put(slots, 13719, 5627, 19607, 1873); }
+    if (send == 1) { ba_put(slots, 342, 11333, 11758, 2022); }
+    if (send == 2) { ba_put(slots, 45, 10263, 10354, 2195); }
+    if (send == 3) { ba_put(slots, 162, 6372, 6562, 2097); }
+    if (send == 4) { ba_put(slots, 1554, 10614, 12211, 2436); }
+    if (send == 5) { ba_put(slots, 45, 10914, 10994, 2285); }
+    if (send == 6) { ba_put(slots, 191, 4749, 4985, 3210); }
+    if (send == 7) { ba_put(slots, 287, 10308, 10622, 3649); }
+    if (send == 8) { ba_put(slots, 48, 11174, 11280, 3292); }
+    if (send == 9) { ba_put(slots, 192, 5588, 5810, 3268); }
+    if (send == 10) { ba_put(slots, 345, 12420, 12832, 3134); }
+    if (send == 11) { ba_put(slots, 48, 12196, 12268, 3377); }
+    if (send == 12) { ba_put(slots, 246, 6305, 6604, 3482); }
+    if (send == 13) { ba_put(slots, 1661, 9474, 11217, 3471); }
+    if (send == 14) { ba_put(slots, 45, 10919, 10994, 3260); }
+    if (send == 15) { ba_put(slots, 308, 6649, 6975, 2977); }
+    if (send == 16) { ba_put(slots, 1624, 14907, 16597, 3256); }
+    if (send == 17) { ba_put(slots, 58, 17143, 17235, 3568); }
+    if (send == 18) { ba_put(slots, 337, 16262, 16627, 3692); }
+    if (send == 19) { ba_put(slots, 606, 33498, 34173, 3829); }
+    if (send == 20) { ba_put(slots, 137, 33672, 33905, 3108); }
+    if (send == 21) { ba_put(slots, 605, 12119, 12759, 2329); }
+    if (send == 22) { ba_put(slots, 308, 18465, 18827, 2538); }
+    if (send == 23) { ba_put(slots, 75, 18555, 18701, 3107); }
+    if (send == 24) { ba_put(slots, 296, 9054, 9504, 2599); }
+    if (send == 25) { ba_put(slots, 1380, 16373, 17806, 2307); }
+    if (send == 26) { ba_put(slots, 80, 16748, 16885, 2665); }
+    if (send == 27) { ba_put(slots, 321, 8847, 9214, 2425); }
+    if (send == 28) { ba_put(slots, 1408, 15302, 16762, 2183); }
+    if (send == 29) { ba_put(slots, 70, 18556, 18672, 1884); }
+    if (send == 30) { ba_put(slots, 330, 8647, 9042, 1875); }
+    if (send == 31) { ba_put(slots, 384, 18162, 18611, 2000); }
+    if (send == 32) { ba_put(slots, 83, 18504, 18682, 1753); }
+    if (send == 33) { ba_put(slots, 323, 8682, 9056, 1458); }
+    if (send == 34) { ba_put(slots, 264, 18156, 18447, 1414); }
+    if (send == 35) { ba_put(slots, 60, 18402, 18538, 1450); }
+    if (send == 36) { ba_put(slots, 319, 9510, 9898, 1376); }
+    if (send == 37) { ba_put(slots, 1455, 18898, 20396, 1652); }
+    if (send == 38) { ba_put(slots, 89, 21450, 21607, 2015); }
+    if (send == 39) { ba_put(slots, 382, 10528, 10944, 2198); }
+    if (send == 40) { ba_put(slots, 1894, 22355, 24261, 1933); }
+    if (send == 41) { ba_put(slots, 137, 23946, 24213, 3399); }
+    if (send == 42) { ba_put(slots, 400, 12265, 12721, 3717); }
+    if (send == 43) { ba_put(slots, 473, 24879, 25409, 3649); }
+    if (send == 44) { ba_put(slots, 120, 25499, 25696, 2899); }
+    if (send == 45) { ba_put(slots, 296, 11164, 11487, 2617); }
+    if (send == 46) { ba_put(slots, 520, 24760, 25348, 2474); }
+    if (send == 47) { ba_put(slots, 108, 26679, 26838, 2196); }
+    if (send == 48) { ba_put(slots, 425, 9626, 10085, 1981); }
+    if (send == 49) { ba_put(slots, 1725, 20480, 22326, 1578); }
+    if (send == 50) { ba_put(slots, 159, 26692, 27023, 1812); }
+    if (send == 51) { ba_put(slots, 439, 12035, 12708, 2381); }
+    if (send == 52) { ba_put(slots, 1417, 25292, 26855, 1979); }
+    if (send == 53) { ba_put(slots, 103, 26502, 26693, 2080); }
+    if (send == 54) { ba_put(slots, 456, 14057, 14692, 2156); }
+    if (send == 55) { ba_put(slots, 1075, 28626, 29908, 3142); }
+    if (send == 56) { ba_put(slots, 128, 30344, 30693, 4796); }
+    if (send == 57) { ba_put(slots, 291, 11704, 12164, 5430); }
+    if (send == 58) { ba_put(slots, 886, 28276, 29344, 7054); }
+    if (send == 59) { ba_put(slots, 82, 25655, 25826, 7658); }
+    if (send == 60) { ba_put(slots, 475, 16639, 17168, 7552); }
+    if (send == 61) { ba_put(slots, 2175, 27924, 30230, 6795); }
+    if (send == 62) { ba_put(slots, 252, 32258, 32710, 5683); }
+    if (send == 63) { ba_put(slots, 503, 16724, 17488, 5382); }
+    if (send == 64) { ba_put(slots, 1842, 25358, 27323, 7772); }
+    if (send == 65) { ba_put(slots, 83, 28869, 29063, 9030); }
+    if (send == 66) { ba_put(slots, 466, 11801, 12535, 9882); }
+    if (send == 67) { ba_put(slots, 581, 24655, 25293, 10705); }
+    if (send == 68) { ba_put(slots, 90, 27102, 27256, 9657); }
+    if (send == 69) { ba_put(slots, 316, 11454, 11996, 9711); }
+    if (send == 70) { ba_put(slots, 704, 23466, 24359, 9227); }
+    if (send == 71) { ba_put(slots, 116, 27232, 27545, 7423); }
+    if (send == 72) { ba_put(slots, 413, 11312, 11836, 7154); }
+    if (send == 73) { ba_put(slots, 1474, 21967, 23586, 5979); }
+    if (send == 74) { ba_put(slots, 98, 23908, 24115, 4644); }
+}
+
+; --
+; 3. Where each send sits in the server log: the line count before the send (pre.txt), then the
+;    line of its POST, its run line and its restore line, each as file * 1000000 + line, where file
+;    4 is 2026-11-07.4.log and files 5, 6 and 7 follow. The log rotated three times, at 16:13:54,
+;    16:21:00 and 16:31:04, each time during a token stream: r0 B (send 1), r9 A (send 29) and r19 B
+;    (send 58) have their three lines in the old file, the stream after them went to the new one.
+
+pub const BA_ROTATIONS : u32 = 3;
+pub const BA_ROTATION_SEND_1 : usize = 1;
+pub const BA_ROTATION_SEND_2 : usize = 29;
+pub const BA_ROTATION_SEND_3 : usize = 58;
+
+fn ba_pos_put(slots: []u64, pre: u64, post: u64, run: u64, restore: u64) -> void {
+    ba_set(slots, ID_PRE, pre);
+    ba_set(slots, ID_POST, post);
+    ba_set(slots, ID_RUN, run);
+    ba_set(slots, ID_RESTORE, restore);
+}
+
+pub fn ba_pos(send: usize, slots: []u64) -> void {
+    ba_pos_put(slots, 0, 0, 0, 0);
+    if (send == 0) { ba_pos_put(slots, 4013432, 4013433, 4013446, 4013447); }
+    if (send == 1) { ba_pos_put(slots, 4013727, 4013728, 4013745, 4013746); }
+    if (send == 2) { ba_pos_put(slots, 5000161, 5000162, 5000179, 5000180); }
+    if (send == 3) { ba_pos_put(slots, 5000761, 5000762, 5000775, 5000776); }
+    if (send == 4) { ba_pos_put(slots, 5001053, 5001054, 5001071, 5001072); }
+    if (send == 5) { ba_pos_put(slots, 5001606, 5001607, 5001624, 5001625); }
+    if (send == 6) { ba_pos_put(slots, 5002204, 5002205, 5002218, 5002219); }
+    if (send == 7) { ba_pos_put(slots, 5002497, 5002498, 5002515, 5002516); }
+    if (send == 8) { ba_pos_put(slots, 5003048, 5003049, 5003066, 5003067); }
+    if (send == 9) { ba_pos_put(slots, 5003648, 5003649, 5003662, 5003663); }
+    if (send == 10) { ba_pos_put(slots, 5003940, 5003941, 5003958, 5003959); }
+    if (send == 11) { ba_pos_put(slots, 5004491, 5004492, 5004509, 5004510); }
+    if (send == 12) { ba_pos_put(slots, 5005091, 5005092, 5005105, 5005106); }
+    if (send == 13) { ba_pos_put(slots, 5005383, 5005384, 5005401, 5005402); }
+    if (send == 14) { ba_pos_put(slots, 5005937, 5005938, 5005955, 5005956); }
+    if (send == 15) { ba_pos_put(slots, 5006535, 5006536, 5006549, 5006550); }
+    if (send == 16) { ba_pos_put(slots, 5006827, 5006828, 5006845, 5006848); }
+    if (send == 17) { ba_pos_put(slots, 5007380, 5007381, 5007398, 5007399); }
+    if (send == 18) { ba_pos_put(slots, 5007980, 5007981, 5007994, 5007995); }
+    if (send == 19) { ba_pos_put(slots, 5008273, 5008274, 5008291, 5008292); }
+    if (send == 20) { ba_pos_put(slots, 5008826, 5008827, 5008844, 5008845); }
+    if (send == 21) { ba_pos_put(slots, 5009426, 5009427, 5009440, 5009441); }
+    if (send == 22) { ba_pos_put(slots, 5009721, 5009722, 5009739, 5009740); }
+    if (send == 23) { ba_pos_put(slots, 5010272, 5010273, 5010290, 5010291); }
+    if (send == 24) { ba_pos_put(slots, 5010872, 5010873, 5010886, 5010887); }
+    if (send == 25) { ba_pos_put(slots, 5011166, 5011167, 5011184, 5011185); }
+    if (send == 26) { ba_pos_put(slots, 5011718, 5011719, 5011736, 5011737); }
+    if (send == 27) { ba_pos_put(slots, 5012318, 5012319, 5012332, 5012333); }
+    if (send == 28) { ba_pos_put(slots, 5012610, 5012611, 5012628, 5012629); }
+    if (send == 29) { ba_pos_put(slots, 5013163, 5013164, 5013181, 5013182); }
+    if (send == 30) { ba_pos_put(slots, 6000132, 6000133, 6000146, 6000147); }
+    if (send == 31) { ba_pos_put(slots, 6000426, 6000427, 6000444, 6000445); }
+    if (send == 32) { ba_pos_put(slots, 6000977, 6000978, 6000995, 6000996); }
+    if (send == 33) { ba_pos_put(slots, 6001577, 6001578, 6001591, 6001592); }
+    if (send == 34) { ba_pos_put(slots, 6001870, 6001871, 6001888, 6001889); }
+    if (send == 35) { ba_pos_put(slots, 6002423, 6002424, 6002441, 6002442); }
+    if (send == 36) { ba_pos_put(slots, 6003023, 6003024, 6003037, 6003038); }
+    if (send == 37) { ba_pos_put(slots, 6003315, 6003316, 6003333, 6003334); }
+    if (send == 38) { ba_pos_put(slots, 6003869, 6003870, 6003887, 6003888); }
+    if (send == 39) { ba_pos_put(slots, 6004469, 6004470, 6004483, 6004484); }
+    if (send == 40) { ba_pos_put(slots, 6004761, 6004762, 6004779, 6004780); }
+    if (send == 41) { ba_pos_put(slots, 6005315, 6005316, 6005333, 6005334); }
+    if (send == 42) { ba_pos_put(slots, 6005913, 6005914, 6005927, 6005928); }
+    if (send == 43) { ba_pos_put(slots, 6006207, 6006208, 6006225, 6006226); }
+    if (send == 44) { ba_pos_put(slots, 6006759, 6006760, 6006777, 6006778); }
+    if (send == 45) { ba_pos_put(slots, 6007359, 6007360, 6007373, 6007374); }
+    if (send == 46) { ba_pos_put(slots, 6007653, 6007654, 6007671, 6007672); }
+    if (send == 47) { ba_pos_put(slots, 6008205, 6008206, 6008223, 6008224); }
+    if (send == 48) { ba_pos_put(slots, 6008805, 6008806, 6008819, 6008820); }
+    if (send == 49) { ba_pos_put(slots, 6009099, 6009100, 6009117, 6009118); }
+    if (send == 50) { ba_pos_put(slots, 6009653, 6009654, 6009671, 6009672); }
+    if (send == 51) { ba_pos_put(slots, 6010253, 6010254, 6010267, 6010268); }
+    if (send == 52) { ba_pos_put(slots, 6010545, 6010546, 6010563, 6010564); }
+    if (send == 53) { ba_pos_put(slots, 6011099, 6011100, 6011117, 6011118); }
+    if (send == 54) { ba_pos_put(slots, 6011699, 6011700, 6011713, 6011714); }
+    if (send == 55) { ba_pos_put(slots, 6011991, 6011992, 6012009, 6012010); }
+    if (send == 56) { ba_pos_put(slots, 6012545, 6012546, 6012563, 6012564); }
+    if (send == 57) { ba_pos_put(slots, 6013145, 6013146, 6013159, 6013160); }
+    if (send == 58) { ba_pos_put(slots, 6013439, 6013440, 6013457, 6013458); }
+    if (send == 59) { ba_pos_put(slots, 7000085, 7000086, 7000103, 7000104); }
+    if (send == 60) { ba_pos_put(slots, 7000685, 7000686, 7000699, 7000700); }
+    if (send == 61) { ba_pos_put(slots, 7000977, 7000978, 7000995, 7000996); }
+    if (send == 62) { ba_pos_put(slots, 7001531, 7001532, 7001549, 7001550); }
+    if (send == 63) { ba_pos_put(slots, 7002133, 7002134, 7002147, 7002148); }
+    if (send == 64) { ba_pos_put(slots, 7002426, 7002427, 7002444, 7002445); }
+    if (send == 65) { ba_pos_put(slots, 7002979, 7002980, 7002997, 7002998); }
+    if (send == 66) { ba_pos_put(slots, 7003579, 7003580, 7003593, 7003594); }
+    if (send == 67) { ba_pos_put(slots, 7003874, 7003875, 7003892, 7003893); }
+    if (send == 68) { ba_pos_put(slots, 7004425, 7004426, 7004443, 7004444); }
+    if (send == 69) { ba_pos_put(slots, 7005025, 7005026, 7005039, 7005040); }
+    if (send == 70) { ba_pos_put(slots, 7005320, 7005321, 7005338, 7005339); }
+    if (send == 71) { ba_pos_put(slots, 7005871, 7005872, 7005889, 7005890); }
+    if (send == 72) { ba_pos_put(slots, 7006471, 7006472, 7006485, 7006486); }
+    if (send == 73) { ba_pos_put(slots, 7006766, 7006767, 7006784, 7006785); }
+    if (send == 74) { ba_pos_put(slots, 7007319, 7007320, 7007337, 7007338); }
+}
+
+; --
+; 4. The server log, local time UTC+7. Each send's own run line and the restore line under it,
+;    verbatim; then what else the window holds (log_lines_filtered.txt).
+
+pub fn ba_run_line(send: usize) -> []const u8 {
+    if (send == 0) { return "[2026-11-07 16:13:26][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 1) { return "[2026-11-07 16:13:45][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 2) { return "[2026-11-07 16:13:57][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 3) { return "[2026-11-07 16:14:08][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 4) { return "[2026-11-07 16:14:20][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 5) { return "[2026-11-07 16:14:33][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 6) { return "[2026-11-07 16:14:44][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 7) { return "[2026-11-07 16:14:49][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 8) { return "[2026-11-07 16:14:59][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 9) { return "[2026-11-07 16:15:11][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 10) { return "[2026-11-07 16:15:17][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 11) { return "[2026-11-07 16:15:29][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 12) { return "[2026-11-07 16:15:42][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 13) { return "[2026-11-07 16:15:54][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 14) { return "[2026-11-07 16:16:06][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 15) { return "[2026-11-07 16:16:17][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 16) { return "[2026-11-07 16:16:30][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 17) { return "[2026-11-07 16:16:46][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 18) { return "[2026-11-07 16:17:04][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 19) { return "[2026-11-07 16:17:21][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 20) { return "[2026-11-07 16:17:55][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 21) { return "[2026-11-07 16:18:29][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 22) { return "[2026-11-07 16:18:42][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 23) { return "[2026-11-07 16:19:01][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 24) { return "[2026-11-07 16:19:20][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 25) { return "[2026-11-07 16:19:35][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 26) { return "[2026-11-07 16:19:53][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 27) { return "[2026-11-07 16:20:10][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 28) { return "[2026-11-07 16:20:25][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 29) { return "[2026-11-07 16:20:42][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 30) { return "[2026-11-07 16:21:01][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 31) { return "[2026-11-07 16:21:10][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 32) { return "[2026-11-07 16:21:29][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 33) { return "[2026-11-07 16:21:48][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 34) { return "[2026-11-07 16:21:57][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 35) { return "[2026-11-07 16:22:15][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 36) { return "[2026-11-07 16:22:34][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 37) { return "[2026-11-07 16:22:50][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 38) { return "[2026-11-07 16:23:11][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 39) { return "[2026-11-07 16:23:33][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 40) { return "[2026-11-07 16:23:50][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 41) { return "[2026-11-07 16:24:14][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 42) { return "[2026-11-07 16:24:39][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 43) { return "[2026-11-07 16:24:52][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 44) { return "[2026-11-07 16:25:17][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 45) { return "[2026-11-07 16:25:43][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 46) { return "[2026-11-07 16:25:55][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 47) { return "[2026-11-07 16:26:20][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 48) { return "[2026-11-07 16:26:47][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 49) { return "[2026-11-07 16:27:03][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 50) { return "[2026-11-07 16:27:26][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 51) { return "[2026-11-07 16:27:53][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 52) { return "[2026-11-07 16:28:12][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 53) { return "[2026-11-07 16:28:39][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 54) { return "[2026-11-07 16:29:06][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 55) { return "[2026-11-07 16:29:22][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 56) { return "[2026-11-07 16:29:52][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 57) { return "[2026-11-07 16:30:24][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 58) { return "[2026-11-07 16:30:36][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 59) { return "[2026-11-07 16:31:06][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 60) { return "[2026-11-07 16:31:32][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 61) { return "[2026-11-07 16:31:55][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 62) { return "[2026-11-07 16:32:26][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 63) { return "[2026-11-07 16:32:59][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 64) { return "[2026-11-07 16:33:23][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 65) { return "[2026-11-07 16:33:50][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 66) { return "[2026-11-07 16:34:19][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 67) { return "[2026-11-07 16:34:32][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 68) { return "[2026-11-07 16:34:58][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 69) { return "[2026-11-07 16:35:25][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 70) { return "[2026-11-07 16:35:37][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 71) { return "[2026-11-07 16:36:02][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 72) { return "[2026-11-07 16:36:30][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 73) { return "[2026-11-07 16:36:48][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 74) { return "[2026-11-07 16:37:12][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    return "";
+}
+
+pub fn ba_cache_line(send: usize) -> []const u8 {
+    if (send == 0) { return "[2026-11-07 16:13:26][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.24%"; }
+    if (send == 1) { return "[2026-11-07 16:13:46][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.27%"; }
+    if (send == 2) { return "[2026-11-07 16:13:57][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.31%"; }
+    if (send == 3) { return "[2026-11-07 16:14:08][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.27%"; }
+    if (send == 4) { return "[2026-11-07 16:14:22][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.30%"; }
+    if (send == 5) { return "[2026-11-07 16:14:33][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.34%"; }
+    if (send == 6) { return "[2026-11-07 16:14:44][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.30%"; }
+    if (send == 7) { return "[2026-11-07 16:14:49][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.33%"; }
+    if (send == 8) { return "[2026-11-07 16:14:59][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.37%"; }
+    if (send == 9) { return "[2026-11-07 16:15:11][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.33%"; }
+    if (send == 10) { return "[2026-11-07 16:15:17][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.36%"; }
+    if (send == 11) { return "[2026-11-07 16:15:29][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.39%"; }
+    if (send == 12) { return "[2026-11-07 16:15:42][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.36%"; }
+    if (send == 13) { return "[2026-11-07 16:15:56][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.39%"; }
+    if (send == 14) { return "[2026-11-07 16:16:06][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.42%"; }
+    if (send == 15) { return "[2026-11-07 16:16:17][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.39%"; }
+    if (send == 16) { return "[2026-11-07 16:16:31][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.42%"; }
+    if (send == 17) { return "[2026-11-07 16:16:46][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.45%"; }
+    if (send == 18) { return "[2026-11-07 16:17:04][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.42%"; }
+    if (send == 19) { return "[2026-11-07 16:17:21][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.44%"; }
+    if (send == 20) { return "[2026-11-07 16:17:55][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.47%"; }
+    if (send == 21) { return "[2026-11-07 16:18:29][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.44%"; }
+    if (send == 22) { return "[2026-11-07 16:18:42][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.47%"; }
+    if (send == 23) { return "[2026-11-07 16:19:01][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.49%"; }
+    if (send == 24) { return "[2026-11-07 16:19:20][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.47%"; }
+    if (send == 25) { return "[2026-11-07 16:19:36][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.49%"; }
+    if (send == 26) { return "[2026-11-07 16:19:53][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.52%"; }
+    if (send == 27) { return "[2026-11-07 16:20:10][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.49%"; }
+    if (send == 28) { return "[2026-11-07 16:20:27][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.51%"; }
+    if (send == 29) { return "[2026-11-07 16:20:42][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.54%"; }
+    if (send == 30) { return "[2026-11-07 16:21:01][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.51%"; }
+    if (send == 31) { return "[2026-11-07 16:21:10][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.53%"; }
+    if (send == 32) { return "[2026-11-07 16:21:29][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.56%"; }
+    if (send == 33) { return "[2026-11-07 16:21:48][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.53%"; }
+    if (send == 34) { return "[2026-11-07 16:21:57][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.55%"; }
+    if (send == 35) { return "[2026-11-07 16:22:15][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.58%"; }
+    if (send == 36) { return "[2026-11-07 16:22:34][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.55%"; }
+    if (send == 37) { return "[2026-11-07 16:22:51][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.57%"; }
+    if (send == 38) { return "[2026-11-07 16:23:11][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.60%"; }
+    if (send == 39) { return "[2026-11-07 16:23:33][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.57%"; }
+    if (send == 40) { return "[2026-11-07 16:23:51][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.59%"; }
+    if (send == 41) { return "[2026-11-07 16:24:14][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.61%"; }
+    if (send == 42) { return "[2026-11-07 16:24:39][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.59%"; }
+    if (send == 43) { return "[2026-11-07 16:24:52][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.61%"; }
+    if (send == 44) { return "[2026-11-07 16:25:17][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.63%"; }
+    if (send == 45) { return "[2026-11-07 16:25:43][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.61%"; }
+    if (send == 46) { return "[2026-11-07 16:25:55][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.63%"; }
+    if (send == 47) { return "[2026-11-07 16:26:20][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.65%"; }
+    if (send == 48) { return "[2026-11-07 16:26:47][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.62%"; }
+    if (send == 49) { return "[2026-11-07 16:27:05][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.64%"; }
+    if (send == 50) { return "[2026-11-07 16:27:26][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.66%"; }
+    if (send == 51) { return "[2026-11-07 16:27:53][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.64%"; }
+    if (send == 52) { return "[2026-11-07 16:28:13][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.66%"; }
+    if (send == 53) { return "[2026-11-07 16:28:39][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.68%"; }
+    if (send == 54) { return "[2026-11-07 16:29:06][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.66%"; }
+    if (send == 55) { return "[2026-11-07 16:29:22][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.68%"; }
+    if (send == 56) { return "[2026-11-07 16:29:52][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.70%"; }
+    if (send == 57) { return "[2026-11-07 16:30:24][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.67%"; }
+    if (send == 58) { return "[2026-11-07 16:30:37][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.69%"; }
+    if (send == 59) { return "[2026-11-07 16:31:06][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.71%"; }
+    if (send == 60) { return "[2026-11-07 16:31:32][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.69%"; }
+    if (send == 61) { return "[2026-11-07 16:31:57][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.70%"; }
+    if (send == 62) { return "[2026-11-07 16:32:26][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.72%"; }
+    if (send == 63) { return "[2026-11-07 16:32:59][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.70%"; }
+    if (send == 64) { return "[2026-11-07 16:33:24][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.72%"; }
+    if (send == 65) { return "[2026-11-07 16:33:50][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.74%"; }
+    if (send == 66) { return "[2026-11-07 16:34:20][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.72%"; }
+    if (send == 67) { return "[2026-11-07 16:34:32][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.73%"; }
+    if (send == 68) { return "[2026-11-07 16:34:58][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.75%"; }
+    if (send == 69) { return "[2026-11-07 16:35:25][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.73%"; }
+    if (send == 70) { return "[2026-11-07 16:35:38][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.75%"; }
+    if (send == 71) { return "[2026-11-07 16:36:02][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.76%"; }
+    if (send == 72) { return "[2026-11-07 16:36:30][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.74%"; }
+    if (send == 73) { return "[2026-11-07 16:36:49][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.76%"; }
+    if (send == 74) { return "[2026-11-07 16:37:12][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.78%"; }
+    return "";
+}
+
+/// Send i's cache evidence: the reply first (R3), then its server log pair.
+pub fn ba_evidence(send: usize, ev: []u64) -> bool {
+    ce_begin(ev);
+    ce_from_reply(ev, ab_usage(send));
+    return ce_from_log(ev, ba_run_line(send), ba_cache_line(send), AB_MODEL, true);
+}
+
+/// The window from r0's pre-send position to the end position: chat POST lines, run lines, restore
+/// lines, run lines of another model, model load or unload lines, models reads by this runner (v0)
+/// and by another client (v1, every 30 s, no chat; counted up to the last v0 read), and models reads
+/// that found a model not loaded.
+pub const BA_LOG_POST_LINES : u32 = 75;
+pub const BA_LOG_RUN_LINES : u32 = 75;
+pub const BA_LOG_RESTORE_LINES : u32 = 75;
+pub const BA_LOG_OTHER_CHAT_LINES : u32 = 0;
+pub const BA_LOG_LOAD_LINES : u32 = 0;
+pub const BA_MODELS_GETS_V0 : u32 = 25;
+pub const BA_MODELS_GETS_V1_OTHER_CLIENT : u32 = 47;
+pub const BA_NOT_LOADED_READS : u32 = 0;
+/// The prompt cache store reported 21 times in the window, the same each time: 6 records, 216.0 of
+/// 1152.0 MiB, 0.0 MiB evicted over the model's lifetime.
+pub const BA_STORE_LINES : u32 = 21;
+pub const BA_STORE_RECORDS : u32 = 6;
+pub const BA_STORE_EVICTED_MIB : u32 = 0;
+
+; --
+; 5. The replies. Every flush reply reports the flush usage and every B and A reply the task usage;
+;    all 50 task replies carry the anomaly run's answer (content sha256 eb2782ff...) and its one
+;    reasoning trace (9848d41c...); all 25 flush replies carry its flush content (01ba4719...).
+
+pub const BA_STATUS : u32 = 200;
+pub const BA_SENT : u32 = 75;
+pub const BA_TRACES_DISTINCT : u32 = 1;
+pub const BA_TRACE_IS_THE_ANOMALY_TRACE : u32 = 1;
+
+; --
+; 6. The rules fixed in protocol.txt before the first send, and the helpers that read one step of the
+;    75 sends by arm. Direction and magnitude are separate verdicts.
+;    DIRECTION  YES when 102 or more of the 144 (gap B, no-gap B) pairs have the gap B slower and the
+;               gap median is above the no-gap median; NO when 42 or fewer; INCONCLUSIVE otherwise
+;    MAGNITUDE  YES when the direction is YES, the gap median is in 1400-1800 ms and the no-gap
+;               median is below 1000 ms; NO when the direction is YES and either bound fails;
+;               INCONCLUSIVE when the direction is not YES
+;    A median of 12 values is the mean of the 6th and 7th smallest; the helpers keep it doubled.
+
+pub const BA_V_NO : u32 = 0;
+pub const BA_V_YES : u32 = 1;
+pub const BA_V_INCONCLUSIVE : u32 = 2;
+pub const BA_YES_PAIRS : u32 = 102;
+pub const BA_NO_PAIRS : u32 = 42;
+pub const BA_MAG_LO_MS : u64 = 1400;
+pub const BA_MAG_HI_MS : u64 = 1800;
+pub const BA_NO_GAP_BELOW_MS : u64 = 1000;
+pub const BA_LOAD_GATE_X100 : u64 = 5000;
+
+pub fn ba_pairs_class(pairs: u32) -> u32 {
+    if (pairs >= BA_YES_PAIRS) { return BA_V_YES; }
+    if (pairs <= BA_NO_PAIRS) { return BA_V_NO; }
+    return BA_V_INCONCLUSIVE;
+}
+
+/// The direction verdict from the pair count and the two medians (doubled).
+pub fn ba_direction(pairs: u32, gap_med2: u64, no_gap_med2: u64) -> u32 {
+    const cls : u32 = ba_pairs_class(pairs);
+    if (cls == BA_V_YES) {
+        if (gap_med2 > no_gap_med2) { return BA_V_YES; }
+        return BA_V_INCONCLUSIVE;
+    }
+    return cls;
+}
+
+/// The magnitude verdict from the direction verdict and the two medians (doubled).
+pub fn ba_magnitude(direction: u32, gap_med2: u64, no_gap_med2: u64) -> u32 {
+    if (direction != BA_V_YES) { return BA_V_INCONCLUSIVE; }
+    if (gap_med2 < 2 * BA_MAG_LO_MS) { return BA_V_NO; }
+    if (gap_med2 > 2 * BA_MAG_HI_MS) { return BA_V_NO; }
+    if (no_gap_med2 >= 2 * BA_NO_GAP_BELOW_MS) { return BA_V_NO; }
+    return BA_V_YES;
+}
+
+pub const BA_RANGE_FIELDS : usize = 4;
+
+/// One step over one arm: out[0] the lowest time to first token, out[1] the highest, out[2] the sum,
+/// out[3] the sum of the host load readings (times 100).
+pub fn ba_arm_range(step: usize, arm: u32, out: []u64) -> void {
+    var x : [AB_FIELDS]u64 = undefined;
+    out[0] = 0xffffffffffffffff;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 0;
+    var r : usize = 0;
+    while (r < BA_REPS) {
+        if (ba_arm(r) == arm) {
+            ba_obs(r * AB_STEPS + step, x[0..]);
+            if (x[AB_TTFT] < out[0]) { out[0] = x[AB_TTFT]; }
+            if (x[AB_TTFT] > out[1]) { out[1] = x[AB_TTFT]; }
+            out[2] = out[2] + x[AB_TTFT];
+            out[3] = out[3] + x[AB_LOAD];
+        }
+        r = r + 1;
+    }
+}
+
+/// The k-th smallest time to first token (k = 0 is the smallest) of one step over one arm. A tie
+/// would leave a rank empty; the function then returns 0, and the tests assert there is none.
+pub fn ba_kth(step: usize, arm: u32, k: u32) -> u64 {
+    var x : [AB_FIELDS]u64 = undefined;
+    var y : [AB_FIELDS]u64 = undefined;
+    var r : usize = 0;
+    while (r < BA_REPS) {
+        if (ba_arm(r) == arm) {
+            ba_obs(r * AB_STEPS + step, x[0..]);
+            var below : u32 = 0;
+            var q : usize = 0;
+            while (q < BA_REPS) {
+                if (ba_arm(q) == arm) {
+                    ba_obs(q * AB_STEPS + step, y[0..]);
+                    if (y[AB_TTFT] < x[AB_TTFT]) { below = below + 1; }
+                }
+                q = q + 1;
+            }
+            if (below == k) { return x[AB_TTFT]; }
+        }
+        r = r + 1;
+    }
+    return 0;
+}
+
+/// The median of one step over one arm, doubled: the 6th plus the 7th smallest of 12.
+pub fn ba_median2(step: usize, arm: u32) -> u64 {
+    return ba_kth(step, arm, 5) + ba_kth(step, arm, 6);
+}
+
+/// How many pairs (a rep of hi_arm, a rep of lo_arm) have the first one's time to first token
+/// strictly above the second's; at most BA_ARM_REPS * BA_ARM_REPS.
+pub fn ba_pairs_above(step: usize, hi_arm: u32, lo_arm: u32) -> u32 {
+    var x : [AB_FIELDS]u64 = undefined;
+    var y : [AB_FIELDS]u64 = undefined;
+    var n : u32 = 0;
+    var r : usize = 0;
+    while (r < BA_REPS) {
+        if (ba_arm(r) == hi_arm) {
+            ba_obs(r * AB_STEPS + step, x[0..]);
+            var q : usize = 0;
+            while (q < BA_REPS) {
+                if (ba_arm(q) == lo_arm) {
+                    ba_obs(q * AB_STEPS + step, y[0..]);
+                    if (x[AB_TTFT] > y[AB_TTFT]) { n = n + 1; }
+                }
+                q = q + 1;
+            }
+        }
+        r = r + 1;
+    }
+    return n;
+}
+
+pub const BA_CAPPED_FIELDS : usize = 4;
+
+/// The pairs of reps whose host load before the send was under the cap, in both reps: out[0] the
+/// hi_arm reps under the cap, out[1] the lo_arm reps under it, out[2] their pairs, out[3] the pairs
+/// whose hi_arm send is strictly slower.
+pub fn ba_pairs_capped(step: usize, hi_arm: u32, lo_arm: u32, cap_x100: u64, out: []u64) -> void {
+    var x : [AB_FIELDS]u64 = undefined;
+    var y : [AB_FIELDS]u64 = undefined;
+    out[0] = 0;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 0;
+    var r : usize = 0;
+    while (r < BA_REPS) {
+        ba_obs(r * AB_STEPS + step, x[0..]);
+        if (x[AB_LOAD] < cap_x100) {
+            if (ba_arm(r) == hi_arm) { out[0] = out[0] + 1; }
+            if (ba_arm(r) == lo_arm) { out[1] = out[1] + 1; }
+        }
+        if (ba_arm(r) == hi_arm) {
+            if (x[AB_LOAD] < cap_x100) {
+                var q : usize = 0;
+                while (q < BA_REPS) {
+                    ba_obs(q * AB_STEPS + step, y[0..]);
+                    if (ba_arm(q) == lo_arm) {
+                        if (y[AB_LOAD] < cap_x100) {
+                            out[2] = out[2] + 1;
+                            if (x[AB_TTFT] > y[AB_TTFT]) { out[3] = out[3] + 1; }
+                        }
+                    }
+                    q = q + 1;
+                }
+            }
+        }
+        r = r + 1;
+    }
+}
+
+/// How many measured reps (not the priming one) had a host load reading at or above the cap before
+/// the send of this step.
+pub fn ba_count_load_at_least(step: usize, cap_x100: u64) -> u32 {
+    var x : [AB_FIELDS]u64 = undefined;
+    var n : u32 = 0;
+    var r : usize = 0;
+    while (r < BA_REPS) {
+        if (ba_arm(r) != BA_ARM_PRIME) {
+            ba_obs(r * AB_STEPS + step, x[0..]);
+            if (x[AB_LOAD] >= cap_x100) { n = n + 1; }
+        }
+        r = r + 1;
+    }
+    return n;
+}
+
+/// How many reps of one arm have this step's time to first token strictly above the limit.
+pub fn ba_count_ttft_above(step: usize, arm: u32, limit_ms: u64) -> u32 {
+    var x : [AB_FIELDS]u64 = undefined;
+    var n : u32 = 0;
+    var r : usize = 0;
+    while (r < BA_REPS) {
+        if (ba_arm(r) == arm) {
+            ba_obs(r * AB_STEPS + step, x[0..]);
+            if (x[AB_TTFT] > limit_ms) { n = n + 1; }
+        }
+        r = r + 1;
+    }
+    return n;
+}
+
+/// The sum of the repetition numbers of one arm; equal sums over a run mean the arms are balanced
+/// in time against a linear drift.
+pub fn ba_rep_index_sum(arm: u32) -> usize {
+    var s : usize = 0;
+    var r : usize = 0;
+    while (r < BA_REPS) {
+        if (ba_arm(r) == arm) { s = s + r; }
+        r = r + 1;
+    }
+    return s;
+}
+
+/// Block b (0 to 5) holds reps 4b+1 to 4b+4. Sum, lowest and highest time to first token of one
+/// step over the reps of one arm inside the block.
+pub fn ba_block_sum(step: usize, block: usize, arm: u32) -> u64 {
+    var x : [AB_FIELDS]u64 = undefined;
+    var s : u64 = 0;
+    var j : usize = 1;
+    while (j <= BA_BLOCK) {
+        const r : usize = block * BA_BLOCK + j;
+        if (ba_arm(r) == arm) {
+            ba_obs(r * AB_STEPS + step, x[0..]);
+            s = s + x[AB_TTFT];
+        }
+        j = j + 1;
+    }
+    return s;
+}
+
+pub fn ba_block_min(step: usize, block: usize, arm: u32) -> u64 {
+    var x : [AB_FIELDS]u64 = undefined;
+    var m : u64 = 0xffffffffffffffff;
+    var j : usize = 1;
+    while (j <= BA_BLOCK) {
+        const r : usize = block * BA_BLOCK + j;
+        if (ba_arm(r) == arm) {
+            ba_obs(r * AB_STEPS + step, x[0..]);
+            if (x[AB_TTFT] < m) { m = x[AB_TTFT]; }
+        }
+        j = j + 1;
+    }
+    return m;
+}
+
+pub fn ba_block_max(step: usize, block: usize, arm: u32) -> u64 {
+    var x : [AB_FIELDS]u64 = undefined;
+    var m : u64 = 0;
+    var j : usize = 1;
+    while (j <= BA_BLOCK) {
+        const r : usize = block * BA_BLOCK + j;
+        if (ba_arm(r) == arm) {
+            ba_obs(r * AB_STEPS + step, x[0..]);
+            if (x[AB_TTFT] > m) { m = x[AB_TTFT]; }
+        }
+        j = j + 1;
+    }
+    return m;
+}
+
+/// True when send i's three log lines sit in one file and the next send starts in the following
+/// file: the log rotated during its token stream.
+pub fn ba_straddles(send: usize) -> bool {
+    var p : [ID_POS_FIELDS]u64 = undefined;
+    var q : [ID_POS_FIELDS]u64 = undefined;
+    if (send + 1 >= BA_REQS) { return false; }
+    ba_pos(send, p[0..]);
+    ba_pos(send + 1, q[0..]);
+    if (p[ID_RESTORE] / ID_FILE_UNIT != p[ID_PRE] / ID_FILE_UNIT) { return false; }
+    if (q[ID_PRE] / ID_FILE_UNIT != p[ID_PRE] / ID_FILE_UNIT + 1) { return false; }
+    return true;
+}
+
+; --
+; 7. The report of this run. 0 NO, 1 YES, 2 INCONCLUSIVE. The hit count is an observation of one
+;    prompt on one host, never a rate. No cause is named: the A/B varied the gap after the flush and
+;    nothing else on purpose, but the host load was not held and the mechanism was not isolated.
+
+pub const BAR_NO : u32 = 0;
+pub const BAR_YES : u32 = 1;
+pub const BAR_INCONCLUSIVE : u32 = 2;
+pub const BAR_RUN_COMPLETE : u32 = 1;
+pub const BAR_HTTP_200_COUNT : u32 = 75;
+pub const BAR_TOTAL_SENDS : u32 = 75;
+pub const BAR_MODEL_REQUESTS_IN_LOG : u32 = 75;
+pub const BAR_LOG_ROTATION_EVENTS : u32 = 3;
+pub const BAR_R0_EXCLUDED : u32 = 1;
+pub const BAR_PAIRS_SLOWER : u32 = 144;
+pub const BAR_PAIRS_TOTAL : u32 = 144;
+pub const BAR_CACHE_HITS_OBSERVED : u32 = 50;
+pub const BAR_DIRECTION_VERDICT : u32 = 1;
+pub const BAR_MAGNITUDE_VERDICT : u32 = 1;
+pub const BAR_STRICT_BAND_MET : u32 = 0;
+pub const BAR_ROOT_CAUSE_KNOWN : u32 = 0;
+pub const BAR_ARM_ORDER_COUNTERBALANCED : u32 = 1;
+pub const BAR_LOAD_GATE_AT_START : u32 = 1;
+pub const BAR_HOST_LOAD_CONTROLLED : u32 = 0;
+pub const BAR_MECHANISM_CLAIMED : u32 = 0;
+pub const BAR_CACHE_HIT_RATE_CLAIMED : u32 = 0;
+pub const BAR_GENERALIZATION_ESTABLISHED : u32 = 0;
+
+; --
+; Tests.
+
+test "every_send_came_back_200_and_ran_on_this_model" {
+    var counted : u32 = 0;
+    var i : usize = 0;
+    while (i < BA_REQS) {
+        assert rv_request(RV_JSON_HEADER, BA_STATUS, ba_run_line(i), AB_MODEL) == RV_VALID;
+        if (rv_request_valid(RV_JSON_HEADER, BA_STATUS, ba_run_line(i), AB_MODEL)) { counted = counted + 1; }
+        // the same line read for the other loaded model does not count
+        assert rv_request(RV_JSON_HEADER, BA_STATUS, ba_run_line(i), AB_OTHER_MODEL) == RV_NOT_IN_LOG;
+        i = i + 1;
+    }
+    assert counted == BA_SENT and BA_SENT == 75 and BA_REQS == BA_REPS * AB_STEPS;
+    assert BA_LOG_POST_LINES == BA_SENT and BA_LOG_RUN_LINES == BA_SENT and BA_LOG_RESTORE_LINES == BA_SENT;
+    assert rv_run_valid(BA_SENT, counted, BA_LOG_OTHER_CHAT_LINES, BA_LOG_LOAD_LINES, BA_NOT_LOADED_READS);
+    // one foreign chat line, or one load line, would have voided the run
+    assert rv_run_valid(BA_SENT, counted, 1, BA_LOG_LOAD_LINES, BA_NOT_LOADED_READS) == false;
+    assert rv_run_valid(BA_SENT, counted, BA_LOG_OTHER_CHAT_LINES, 1, BA_NOT_LOADED_READS) == false;
+    assert BAR_HTTP_200_COUNT == counted and BAR_MODEL_REQUESTS_IN_LOG == counted and BAR_TOTAL_SENDS == BA_SENT;
+    // the v1 reads (47 up to the last v0 read) are the other client's, every 30 s; none of the 25 v0
+    // reads found a model unloaded
+    assert BA_MODELS_GETS_V0 == BA_REPS and BA_MODELS_GETS_V1_OTHER_CLIENT == 47;
+}
+
+test "every_send_is_attributable_across_three_log_rotations" {
+    var p : [ID_POS_FIELDS]u64 = undefined;
+    var q : [ID_POS_FIELDS]u64 = undefined;
+    var valid : u32 = 0;
+    var file_changes : u32 = 0;
+    var straddlers : u32 = 0;
+    var i : usize = 0;
+    while (i < BA_REQS) {
+        ba_pos(i, p[0..]);
+        var next_pre : u64 = 0xffffffffffffffff;
+        if (i + 1 < BA_REQS) {
+            ba_pos(i + 1, q[0..]);
+            next_pre = q[ID_PRE];
+            if (q[ID_PRE] / ID_FILE_UNIT != p[ID_PRE] / ID_FILE_UNIT) { file_changes = file_changes + 1; }
+        }
+        if (id_order_ok(p[ID_PRE], p[ID_POST], p[ID_RUN], p[ID_RESTORE], next_pre)) { valid = valid + 1; }
+        if (ba_straddles(i)) { straddlers = straddlers + 1; }
+        i = i + 1;
+    }
+    assert valid == BA_SENT;
+    assert file_changes == BA_ROTATIONS and straddlers == BA_ROTATIONS and BA_ROTATIONS == BAR_LOG_ROTATION_EVENTS;
+    // the three sends whose stream the rotation cut: r0 B, r9 A and r19 B; each one's three lines
+    // are in the old file, after its pre-send position, and the next send starts in the new file
+    assert ba_straddles(BA_ROTATION_SEND_1) and ba_straddles(BA_ROTATION_SEND_2) and ba_straddles(BA_ROTATION_SEND_3);
+    assert BA_ROTATION_SEND_1 == 0 * AB_STEPS + AB_B and BA_ROTATION_SEND_2 == 9 * AB_STEPS + AB_A;
+    assert BA_ROTATION_SEND_3 == 19 * AB_STEPS + AB_B;
+    ba_pos(BA_ROTATION_SEND_1, p[0..]);
+    ba_pos(BA_ROTATION_SEND_1 + 1, q[0..]);
+    assert p[ID_PRE] == 4 * ID_FILE_UNIT + 13727 and p[ID_RESTORE] == 4 * ID_FILE_UNIT + 13746;
+    assert q[ID_PRE] == 5 * ID_FILE_UNIT + 161 and q[ID_PRE] > p[ID_RESTORE];
+    ba_pos(BA_ROTATION_SEND_2, p[0..]);
+    ba_pos(BA_ROTATION_SEND_2 + 1, q[0..]);
+    assert p[ID_RESTORE] == 5 * ID_FILE_UNIT + 13182 and q[ID_PRE] == 6 * ID_FILE_UNIT + 132;
+    ba_pos(BA_ROTATION_SEND_3, p[0..]);
+    ba_pos(BA_ROTATION_SEND_3 + 1, q[0..]);
+    assert p[ID_RESTORE] == 6 * ID_FILE_UNIT + 13458 and q[ID_PRE] == 7 * ID_FILE_UNIT + 85;
+    // negative controls: a missing line, a swapped pair, or a line past the next send is refused,
+    // and a send in the middle of a file does not straddle
+    assert id_order_ok(p[ID_PRE], 0, p[ID_RUN], p[ID_RESTORE], q[ID_PRE]) == false;
+    assert id_order_ok(p[ID_PRE], p[ID_POST], p[ID_RESTORE], p[ID_RUN], q[ID_PRE]) == false;
+    assert id_order_ok(p[ID_PRE], p[ID_POST], p[ID_RUN], q[ID_PRE] + 1, q[ID_PRE]) == false;
+    assert ba_straddles(0) == false and ba_straddles(BA_REQS - 1) == false;
+}
+
+test "the_restore_is_the_same_in_every_rep_and_nothing_was_evicted" {
+    var ev : [E_FIELDS]u64 = undefined;
+    var hits : u32 = 0;
+    var i : usize = 0;
+    while (i < BA_REQS) {
+        assert ba_evidence(i, ev[0..]);
+        assert ev[E_PROVIDER_REPORTED] == 0;
+        assert ev[E_SOURCE] == CE_SRC_SERVER_LOG and ev[E_CONFIDENCE] == CE_CONF_MEDIUM;
+        assert cc_evidence_class(ab_usage(i)) == RC_UNKNOWN;
+        const step : usize = i % AB_STEPS;
+        if (step == AB_FLUSH) {
+            assert ev[E_SERVER_HIT] == RC_MISS and ev[E_SERVER_TOKENS] == 1 and ev[E_SERVER_UNCACHED] == 21;
+        }
+        if (step == AB_B) {
+            assert ev[E_SERVER_HIT] == RC_HIT and ev[E_SERVER_TOKENS] == 768 and ev[E_SERVER_UNCACHED] == 2;
+        }
+        if (step == AB_A) {
+            assert ev[E_SERVER_HIT] == RC_HIT and ev[E_SERVER_TOKENS] == 770 and ev[E_SERVER_UNCACHED] == 0;
+        }
+        if (ev[E_SERVER_HIT] == RC_HIT) { hits = hits + 1; }
+        i = i + 1;
+    }
+    assert hits == BAR_CACHE_HITS_OBSERVED;
+    assert BA_STORE_LINES == 21 and BA_STORE_RECORDS == 6 and BA_STORE_EVICTED_MIB == 0;
+}
+
+test "the_gap_arm_slept_6_s_the_no_gap_arm_did_not_and_the_arms_are_counterbalanced" {
+    var gap_lo : u32 = 99;
+    var gap_hi : u32 = 0;
+    var none_hi : u32 = 0;
+    var gap_reps : usize = 0;
+    var none_reps : usize = 0;
+    var r : usize = 0;
+    while (r < BA_REPS) {
+        const g : u32 = ba_realized_gap_s(r);
+        if (ba_arm(r) == BA_ARM_GAP) {
+            gap_reps = gap_reps + 1;
+            if (g < gap_lo) { gap_lo = g; }
+            if (g > gap_hi) { gap_hi = g; }
+        }
+        if (ba_arm(r) == BA_ARM_NO_GAP) {
+            none_reps = none_reps + 1;
+            if (g > none_hi) { none_hi = g; }
+        }
+        r = r + 1;
+    }
+    assert gap_reps == BA_ARM_REPS and none_reps == BA_ARM_REPS;
+    // 6 s asked, 6 s realized in every gap rep at 1 s resolution; no-gap and the priming rep had none
+    assert gap_lo == BA_GAP_S and gap_hi == BA_GAP_S and none_hi == 0;
+    assert ba_realized_gap_s(BA_PRIME_REP) == 0;
+    // ABBA in six blocks of four: gap, no-gap, no-gap, gap
+    var b : usize = 0;
+    while (b < BA_BLOCKS) {
+        assert ba_arm(b * BA_BLOCK + 1) == BA_ARM_GAP and ba_arm(b * BA_BLOCK + 2) == BA_ARM_NO_GAP;
+        assert ba_arm(b * BA_BLOCK + 3) == BA_ARM_NO_GAP and ba_arm(b * BA_BLOCK + 4) == BA_ARM_GAP;
+        b = b + 1;
+    }
+    assert BA_BLOCKS * BA_BLOCK + 1 == BA_REPS and BA_ARM_REPS == 2 * BA_BLOCKS;
+    // the arms have the same mean position in time: equal sums of the rep numbers
+    assert ba_rep_index_sum(BA_ARM_GAP) == 150 and ba_rep_index_sum(BA_ARM_NO_GAP) == 150;
+    assert BAR_ARM_ORDER_COUNTERBALANCED == 1;
+}
+
+test "b_is_slower_in_the_gap_arm_in_144_of_144_pairs_and_the_direction_is_yes" {
+    var gap : [BA_RANGE_FIELDS]u64 = undefined;
+    var none : [BA_RANGE_FIELDS]u64 = undefined;
+    ba_arm_range(AB_B, BA_ARM_GAP, gap[0..]);
+    ba_arm_range(AB_B, BA_ARM_NO_GAP, none[0..]);
+    assert gap[0] == 1380 and gap[1] == 2175 and gap[2] == 19609;
+    assert none[0] == 264 and none[1] == 1075 and none[2] == 6433;
+    // the ranges do not overlap: the slowest no-gap B is faster than the fastest gap B
+    assert gap[0] > none[1] and id_verdict(gap[0], gap[1], none[0], none[1]) != ID_V_NONE;
+    assert gap[2] / BA_ARM_REPS == 1634 and none[2] / BA_ARM_REPS == 536;
+    // no ties, so every rank is filled and the medians are the means of the 6th and 7th smallest
+    assert ba_kth(AB_B, BA_ARM_GAP, 0) == 1380 and ba_kth(AB_B, BA_ARM_GAP, 11) == 2175;
+    assert ba_kth(AB_B, BA_ARM_NO_GAP, 0) == 264 and ba_kth(AB_B, BA_ARM_NO_GAP, 11) == 1075;
+    assert ba_kth(AB_B, BA_ARM_GAP, 5) == 1554 and ba_kth(AB_B, BA_ARM_GAP, 6) == 1624;
+    assert ba_kth(AB_B, BA_ARM_NO_GAP, 5) == 473 and ba_kth(AB_B, BA_ARM_NO_GAP, 6) == 520;
+    assert ba_median2(AB_B, BA_ARM_GAP) == 3178 and ba_median2(AB_B, BA_ARM_NO_GAP) == 993;
+    const above : u32 = ba_pairs_above(AB_B, BA_ARM_GAP, BA_ARM_NO_GAP);
+    const below : u32 = ba_pairs_above(AB_B, BA_ARM_NO_GAP, BA_ARM_GAP);
+    assert above == 144 and below == 0 and above == BAR_PAIRS_SLOWER;
+    assert BA_ARM_REPS * BA_ARM_REPS == BAR_PAIRS_TOTAL;
+    assert ba_direction(above, ba_median2(AB_B, BA_ARM_GAP), ba_median2(AB_B, BA_ARM_NO_GAP)) == BA_V_YES;
+    // the rule has three outcomes: 102 pairs is the YES line, 42 the NO line, and the median must agree
+    assert ba_direction(BA_YES_PAIRS, 3178, 993) == BA_V_YES;
+    assert ba_direction(BA_YES_PAIRS - 1, 3178, 993) == BA_V_INCONCLUSIVE;
+    assert ba_direction(BA_YES_PAIRS, 993, 3178) == BA_V_INCONCLUSIVE;
+    assert ba_direction(BA_YES_PAIRS, 993, 993) == BA_V_INCONCLUSIVE;
+    assert ba_direction(BA_NO_PAIRS, 993, 3178) == BA_V_NO;
+    assert ba_direction(BA_NO_PAIRS + 1, 993, 3178) == BA_V_INCONCLUSIVE;
+    assert ba_direction(0, 993, 3178) == BA_V_NO;
+    assert BAR_DIRECTION_VERDICT == BAR_YES;
+}
+
+test "the_magnitude_is_yes_by_the_pre_set_rule_but_the_strict_band_is_not_met" {
+    var gap : [BA_RANGE_FIELDS]u64 = undefined;
+    var none : [BA_RANGE_FIELDS]u64 = undefined;
+    ba_arm_range(AB_B, BA_ARM_GAP, gap[0..]);
+    ba_arm_range(AB_B, BA_ARM_NO_GAP, none[0..]);
+    const gap_med2 : u64 = ba_median2(AB_B, BA_ARM_GAP);
+    const none_med2 : u64 = ba_median2(AB_B, BA_ARM_NO_GAP);
+    const dir : u32 = ba_direction(ba_pairs_above(AB_B, BA_ARM_GAP, BA_ARM_NO_GAP), gap_med2, none_med2);
+    assert dir == BA_V_YES;
+    // gap median 1589 is inside 1400-1800 and the no-gap median 496.5 is under 1000
+    assert ba_magnitude(dir, gap_med2, none_med2) == BA_V_YES;
+    assert BA_MAG_LO_MS == ID_BAND_LO_MS and BA_MAG_HI_MS == ID_BAND_HI_MS and BA_NO_GAP_BELOW_MS == ID_HUNDREDS_MS;
+    // negative controls: a median above or below the band, a no-gap median at 1000, or a direction
+    // that is not YES, each gives another outcome
+    assert ba_magnitude(dir, 2 * BA_MAG_HI_MS + 1, none_med2) == BA_V_NO;
+    assert ba_magnitude(dir, 2 * BA_MAG_LO_MS - 1, none_med2) == BA_V_NO;
+    assert ba_magnitude(dir, gap_med2, 2 * BA_NO_GAP_BELOW_MS) == BA_V_NO;
+    assert ba_magnitude(BA_V_INCONCLUSIVE, gap_med2, none_med2) == BA_V_INCONCLUSIVE;
+    assert ba_magnitude(BA_V_NO, gap_med2, none_med2) == BA_V_INCONCLUSIVE;
+    // the stricter reading of the first run (every gap B in the band, every no-gap B in the hundreds)
+    // is not met: 3 of 12 gap B are above 1800 ms, 1 of 12 gap B below 1400, 1 no-gap B at 1075 ms
+    assert ba_count_ttft_above(AB_B, BA_ARM_GAP, BA_MAG_HI_MS) == 3;
+    assert ba_count_ttft_above(AB_B, BA_ARM_GAP, BA_MAG_LO_MS - 1) == 11;
+    assert ba_count_ttft_above(AB_B, BA_ARM_NO_GAP, BA_NO_GAP_BELOW_MS - 1) == 1;
+    assert id_verdict(gap[0], gap[1], none[0], none[1]) == ID_V_DIRECTION;
+    assert id_verdict(1450, 1750, 264, 999) == ID_V_MAGNITUDE;
+    assert BAR_MAGNITUDE_VERDICT == BAR_YES and BAR_STRICT_BAND_MET == 0;
+}
+
+test "host_load_was_gated_at_the_start_only_and_does_not_explain_the_direction" {
+    var gap : [BA_RANGE_FIELDS]u64 = undefined;
+    var none : [BA_RANGE_FIELDS]u64 = undefined;
+    var x : [AB_FIELDS]u64 = undefined;
+    var y : [AB_FIELDS]u64 = undefined;
+    ba_arm_range(AB_B, BA_ARM_GAP, gap[0..]);
+    ba_arm_range(AB_B, BA_ARM_NO_GAP, none[0..]);
+    // the gate: 18.73 at the start of r0, under 50
+    ba_obs(0, x[0..]);
+    assert x[AB_LOAD] == 1873 and x[AB_LOAD] < BA_LOAD_GATE_X100 and BAR_LOAD_GATE_AT_START == 1;
+    // the gap arm ran on the less loaded host (mean 34.45 against 44.01) and was slower
+    assert gap[3] == 41341 and none[3] == 52815 and gap[3] < none[3];
+    assert gap[3] / BA_ARM_REPS == 3445 and none[3] / BA_ARM_REPS == 4401;
+    // but the load rose to 107 during the run: 6 of 24 measured B ran at 50 or more, 3 in each arm
+    assert ba_count_load_at_least(AB_B, BA_LOAD_GATE_X100) == 6;
+    ba_obs(67, x[0..]);
+    assert x[AB_LOAD] == 10705 and x[AB_TTFT] == 581 and x[AB_TTFT] < gap[0];
+    ba_obs(34, y[0..]);
+    assert y[AB_LOAD] == 1414 and y[AB_TTFT] == 264 and y[AB_LOAD] < x[AB_LOAD];
+    // the busiest B of all (r22, no-gap) was faster than every gap B
+    // in the 9 + 9 B reps under 50 all 81 pairs still point the same way
+    var c : [BA_CAPPED_FIELDS]u64 = undefined;
+    ba_pairs_capped(AB_B, BA_ARM_GAP, BA_ARM_NO_GAP, BA_LOAD_GATE_X100, c[0..]);
+    assert c[0] == 9 and c[1] == 9 and c[2] == 81 and c[3] == 81;
+    // a gap B at a low load (r13, 19.33) was slower than a gap B at a high load (r21, 77.72)
+    ba_obs(40, x[0..]);
+    ba_obs(64, y[0..]);
+    assert x[AB_TTFT] == 1894 and x[AB_LOAD] == 1933 and y[AB_TTFT] == 1842 and y[AB_LOAD] == 7772;
+    assert x[AB_TTFT] > y[AB_TTFT] and x[AB_LOAD] < y[AB_LOAD];
+    assert BAR_HOST_LOAD_CONTROLLED == 0;
+}
+
+test "inside_every_block_the_gap_pair_is_slower_than_the_no_gap_pair" {
+    // the two gap reps of a block against its two no-gap reps, B time to first token
+    assert ba_block_sum(AB_B, 0, BA_ARM_GAP) == 3215 and ba_block_sum(AB_B, 0, BA_ARM_NO_GAP) == 632;
+    assert ba_block_sum(AB_B, 1, BA_ARM_GAP) == 3004 and ba_block_sum(AB_B, 1, BA_ARM_NO_GAP) == 914;
+    assert ba_block_sum(AB_B, 2, BA_ARM_GAP) == 2863 and ba_block_sum(AB_B, 2, BA_ARM_NO_GAP) == 648;
+    assert ba_block_sum(AB_B, 3, BA_ARM_GAP) == 3619 and ba_block_sum(AB_B, 3, BA_ARM_NO_GAP) == 993;
+    assert ba_block_sum(AB_B, 4, BA_ARM_GAP) == 3592 and ba_block_sum(AB_B, 4, BA_ARM_NO_GAP) == 1961;
+    assert ba_block_sum(AB_B, 5, BA_ARM_GAP) == 3316 and ba_block_sum(AB_B, 5, BA_ARM_NO_GAP) == 1285;
+    var b : usize = 0;
+    var gap_total : u64 = 0;
+    var none_total : u64 = 0;
+    while (b < BA_BLOCKS) {
+        assert ba_block_sum(AB_B, b, BA_ARM_GAP) > ba_block_sum(AB_B, b, BA_ARM_NO_GAP);
+        // in every block the slowest no-gap B is faster than the fastest gap B
+        assert ba_block_min(AB_B, b, BA_ARM_GAP) > ba_block_max(AB_B, b, BA_ARM_NO_GAP);
+        gap_total = gap_total + ba_block_sum(AB_B, b, BA_ARM_GAP);
+        none_total = none_total + ba_block_sum(AB_B, b, BA_ARM_NO_GAP);
+        b = b + 1;
+    }
+    assert gap_total == 19609 and none_total == 6433;
+    // the smallest margin is block 4: fastest gap B 1417 ms against slowest no-gap B 1075 ms
+    assert ba_block_min(AB_B, 4, BA_ARM_GAP) == 1417 and ba_block_max(AB_B, 4, BA_ARM_NO_GAP) == 1075;
+}
+
+test "the_flush_and_a_are_placebo_steps_not_separated_by_the_arm_label" {
+    var gap : [BA_RANGE_FIELDS]u64 = undefined;
+    var none : [BA_RANGE_FIELDS]u64 = undefined;
+    // the flush comes before the gap in its own rep, so the label cannot have acted on it there
+    ba_arm_range(AB_FLUSH, BA_ARM_GAP, gap[0..]);
+    ba_arm_range(AB_FLUSH, BA_ARM_NO_GAP, none[0..]);
+    assert gap[0] == 162 and gap[1] == 503 and gap[2] == 4289;
+    assert none[0] == 191 and none[1] == 605 and none[2] == 4203;
+    assert id_verdict(gap[0], gap[1], none[0], none[1]) == ID_V_NONE;
+    assert ba_pairs_above(AB_FLUSH, BA_ARM_GAP, BA_ARM_NO_GAP) == 76;
+    assert ba_pairs_class(76) == BA_V_INCONCLUSIVE;
+    // A, the send after B: no separation either
+    ba_arm_range(AB_A, BA_ARM_GAP, gap[0..]);
+    ba_arm_range(AB_A, BA_ARM_NO_GAP, none[0..]);
+    assert gap[0] == 45 and gap[1] == 252 and gap[2] == 1219;
+    assert none[0] == 48 and none[1] == 137 and none[2] == 1095;
+    assert id_verdict(gap[0], gap[1], none[0], none[1]) == ID_V_NONE;
+    assert ba_pairs_above(AB_A, BA_ARM_GAP, BA_ARM_NO_GAP) == 69;
+    assert ba_pairs_class(69) == BA_V_INCONCLUSIVE;
+}
+
+test "r0_primed_the_model_and_is_left_out_of_both_arms" {
+    var x : [AB_FIELDS]u64 = undefined;
+    ba_obs(BA_PRIME_REP * AB_STEPS + AB_FLUSH, x[0..]);
+    assert x[AB_TTFT] == 13719;
+    assert ba_arm(BA_PRIME_REP) == BA_ARM_PRIME;
+    var gap_reps : usize = 0;
+    var none_reps : usize = 0;
+    var r : usize = 0;
+    while (r < BA_REPS) {
+        if (ba_arm(r) == BA_ARM_GAP) { gap_reps = gap_reps + 1; }
+        if (ba_arm(r) == BA_ARM_NO_GAP) { none_reps = none_reps + 1; }
+        r = r + 1;
+    }
+    assert gap_reps == BA_ARM_REPS and none_reps == BA_ARM_REPS;
+    assert gap_reps + none_reps + 1 == BA_REPS and BAR_R0_EXCLUDED == 1;
+    // r0's flush is the slowest send of the run; in either arm it would have set the flush range
+    var gap : [BA_RANGE_FIELDS]u64 = undefined;
+    var none : [BA_RANGE_FIELDS]u64 = undefined;
+    ba_arm_range(AB_FLUSH, BA_ARM_GAP, gap[0..]);
+    ba_arm_range(AB_FLUSH, BA_ARM_NO_GAP, none[0..]);
+    assert x[AB_TTFT] > gap[1] and x[AB_TTFT] > none[1];
+}
+
+test "the_first_gap_run_did_not_show_the_effect_and_ran_on_a_busier_host" {
+    // the first gap A/B, 6 reps per arm with alternating arms: 28 of 36 pairs, no separation
+    assert gp_pairs_above(AB_B, GP_ARM_GAP, GP_ARM_NO_GAP) == 28;
+    assert gp_pairs_above(AB_B, GP_ARM_NO_GAP, GP_ARM_GAP) == 8;
+    // its medians were 2507 and 1235 ms; this run's are 1589 and 496.5 ms, both lower
+    assert gp_kth(AB_B, GP_ARM_GAP, 2) + gp_kth(AB_B, GP_ARM_GAP, 3) == 5014;
+    assert gp_kth(AB_B, GP_ARM_NO_GAP, 2) + gp_kth(AB_B, GP_ARM_NO_GAP, 3) == 2470;
+    assert 5014 > ba_median2(AB_B, BA_ARM_GAP) and 2470 > ba_median2(AB_B, BA_ARM_NO_GAP);
+    // its lowest measured B load (111.79) is above this run's highest (107.05)
+    var x : [AB_FIELDS]u64 = undefined;
+    var first_lo : u64 = 0xffffffffffffffff;
+    var r : usize = 0;
+    while (r < GP_REPS) {
+        if (gp_arm(r) != GP_ARM_PRIME) {
+            gp_obs(r * AB_STEPS + AB_B, x[0..]);
+            if (x[AB_LOAD] < first_lo) { first_lo = x[AB_LOAD]; }
+        }
+        r = r + 1;
+    }
+    var this_hi : u64 = 0;
+    r = 0;
+    while (r < BA_REPS) {
+        if (ba_arm(r) != BA_ARM_PRIME) {
+            ba_obs(r * AB_STEPS + AB_B, x[0..]);
+            if (x[AB_LOAD] > this_hi) { this_hi = x[AB_LOAD]; }
+        }
+        r = r + 1;
+    }
+    assert first_lo == 11179 and this_hi == 10705 and first_lo > this_hi;
+}
+
+test "the_decode_did_not_change_in_content_or_tokens" {
+    var x : [AB_FIELDS]u64 = undefined;
+    var m : [M_FIELDS]u64 = undefined;
+    var i : usize = 0;
+    while (i < BA_REQS) {
+        ba_obs(i, x[0..]);
+        assert x[AB_TTFT] > 0 and x[AB_GEN] > 0 and x[AB_TOTAL] > x[AB_GEN];
+        m_begin(m[0..], RUN_TASK_ID, RUN_MODEL_ALIAS, CC_ROUTE_LMSTUDIO, RUN_MAX_TOKENS);
+        m_add_reply(m[0..], ab_usage(i), x[AB_TOTAL], CC_FAIL_OK);
+        if (i % AB_STEPS == AB_FLUSH) {
+            assert m[M_TOTAL_IN] == 23 and m[M_OUTPUT] == 255;
+        }
+        if (i % AB_STEPS != AB_FLUSH) {
+            assert m[M_TOTAL_IN] == 771 and m[M_OUTPUT] == 492;
+        }
+        i = i + 1;
+    }
+    assert BA_TRACES_DISTINCT == 1 and BA_TRACE_IS_THE_ANOMALY_TRACE == 1;
+    assert run_answer_ok(B_ANSWER);
+}
+
+test "the_report_has_direction_yes_magnitude_yes_and_names_no_cause" {
+    assert BAR_RUN_COMPLETE == 1 and BAR_HTTP_200_COUNT == 75 and BAR_MODEL_REQUESTS_IN_LOG == 75;
+    assert BAR_TOTAL_SENDS == 75 and BAR_LOG_ROTATION_EVENTS == 3 and BAR_R0_EXCLUDED == 1;
+    assert BAR_PAIRS_SLOWER == 144 and BAR_PAIRS_TOTAL == 144;
+    assert BAR_CACHE_HITS_OBSERVED == 50 and BAR_CACHE_HIT_RATE_CLAIMED == 0;
+    assert BAR_DIRECTION_VERDICT == BAR_YES and BAR_MAGNITUDE_VERDICT == BAR_YES;
+    assert BAR_STRICT_BAND_MET == 0;
+    // the gap was varied and the arms were counterbalanced, but the load was not held and no
+    // mechanism was isolated: the effect is a gap-before-B effect, nothing more
+    assert BAR_ROOT_CAUSE_KNOWN == 0 and BAR_MECHANISM_CLAIMED == 0 and BAR_HOST_LOAD_CONTROLLED == 0;
+    assert BAR_ARM_ORDER_COUNTERBALANCED == 1 and BAR_LOAD_GATE_AT_START == 1;
+    assert AB_PREFIX_HASH_AVAILABLE == 0 and BAR_GENERALIZATION_ESTABLISHED == 0;
+    assert BAR_NO == 0 and BAR_INCONCLUSIVE == 2;
+}
