@@ -84,9 +84,11 @@ MEASURED_SAVINGS = NOT_MEASURED, IDLE_CONTROL held, no P2, E2 and E4 not approve
 - **Analysis spec.** `specs/t27os/cost_cache_r4_2026_11_07.t27` (owner word `R4_COMPLETE:
   ACCEPTED_AS_MEASUREMENT`) is written: protocol sections 2, 4 and 5 as functions, the run data as
   constants, 9 tests that recompute every figure of `RUN_REPORT.md`. It parses whole (26 constants, 37
-  functions, 9 tests) and its data were compared with `run/`; **its tests have not been run** (the Mac rule
-  denies `t27c test-report`, the lab script it names does not exist). Until an owner run shows them
-  passing, the tally is still the hand tally and MEASURED_SAVINGS = NOT_MEASURED.
+  functions, 9 tests) and its data were compared with `run/`. **Owner run of `t27c test-report` on it
+  (2026-11-07): 9 of 9 pass, 126 runtime asserts, 0 vacuous.** The hand tally of `RUN_REPORT.md` is now
+  reproduced by the spec (K1 FASTER, K2 FASTER, K3 SLOWER, TTFT direction only). MEASURED_SAVINGS stays
+  NOT_MEASURED: a TTFT direction in a fixed order is not a saving, and a savings statement needs the owner's
+  separate word.
 - **Fixed order.** a follows b1 and b2 follows a, so position and restore form cannot be separated; no
   control arm is included. The full run did not change this.
 - **Load.** The host load rose during the full run (1-min 9.94 to 24.40 before sends); b1 TTFT drifts up with

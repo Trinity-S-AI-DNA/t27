@@ -100,9 +100,14 @@ controls (10 of 12 fails the gate, a median of the wrong sign is NOT_SEPARATED, 
 NOT_ENOUGH, a 2/768 line is UNEXPECTED). Status: `t27c parse` reads the whole file (26 constants, 37
 functions, 9 tests); the embedded TTFT arrays equal `pairs.txt`, the class load sums equal 20029, 18868
 and 18497 from `load1.txt`, and the expected p values, medians and gate results were recomputed by hand.
-**The tests have not been run**: the Mac rule denies `t27c test-report` and the lab script the hook names
-does not exist. So this report is still hand-tallied; it becomes spec-reproduced only after a run of
-`t27c test-report specs/t27os/cost_cache_r4_2026_11_07.t27` (an owner or pane run) shows 9 of 9 passing.
+I could not run the tests (the Mac rule denies `t27c test-report`, and the lab script the hook names does
+not exist). **The owner ran `t27c test-report specs/t27os/cost_cache_r4_2026_11_07.t27` (2026-11-07): 9 of 9
+pass, 0 fail, 126 runtime asserts (63, 8, 16, 10, 6, 6, 7, 3, 7 per test), 0 vacuous passes.** The tally
+above is therefore reproduced by the spec: K1 12 of 12 below, p 0.00049, median -5088.5 ms; K2 12 of 12
+below, p 0.00049, median -4782.5 ms; K3 11 of 12 above, p 0.0063, median +292.5 ms; 144-pair counts 144,
+144 and 139/1/4; load 9.94 to 24.40, 9 sends at 20 or above, one LOAD_JUMP, not LOAD_UNBALANCED. This
+reproduces the numbers, not a reading of them: the verdicts stay TTFT directions in a fixed order on a
+loaded host, MEASURED_SAVINGS = NOT_MEASURED, and any savings sentence needs the owner's separate word.
 
 ## State now
 
