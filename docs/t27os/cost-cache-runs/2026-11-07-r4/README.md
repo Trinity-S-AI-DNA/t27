@@ -4,7 +4,10 @@ Refs #12951. Owner scope: "APPROVED: R4_SHAKEDOWN_CYCLE." (2026-11-07): freeze, 
 cycle that is not part of the analysis, then a report; the full 12-cycle run needs a separate word.
 Docs only. No spec, adapter, test, CI or host change, nothing pushed.
 
-Status: **R4 v2 FROZEN (stamped), shakedown CLEAN (21:11:59 to 21:12:51 local), full run not approved.**
+Status: **R4 v2 FROZEN (stamped), shakedown CLEAN (21:11:59 to 21:12:51 local), full run COMPLETE (21:18:19 to
+21:32:59 local, "APPROVED: R4_FULL_RUN."): 12 of 12 cycles, 0 aborts, 0 unexpected restore lines. Contrasts
+K1 FASTER, K2 FASTER, K3 SLOWER (TTFT direction only). MEASURED_SAVINGS = NOT_MEASURED.**
+Run record: [`RUN_REPORT.md`](RUN_REPORT.md), files in [`run/`](run/).
 Shakedown record: [`SHAKEDOWN.md`](SHAKEDOWN.md), files in [`shakedown/`](shakedown/). The rules are in
 [`protocol.txt`](protocol.txt) and are not repeated here. The stamp is
 [`protocol_sha256.txt`](protocol_sha256.txt): line 1 is `shasum -a 256 protocol.txt`, line 2 the stamp time.
@@ -58,7 +61,8 @@ median of the same sign; fewer than 10 usable pairs is NOT_ENOUGH.
     caffeinate -i zsh <(sed -n '/^# RUNNER_BEGIN/,/^# RUNNER_END/p' protocol.txt) 1 shakedown
     caffeinate -i zsh <(sed -n '/^# RUNNER_BEGIN/,/^# RUNNER_END/p' protocol.txt) 12 run
 
-Only the first is approved. The second needs the owner's separate word after a CLEAN shakedown.
+The first ran once (shakedown, CLEAN). The second ran once (full run, complete); it is not to be repeated
+without a new owner word, and the `run/` folder is never overwritten.
 
 ## Tested before the stamp (nothing sent, flushed or reloaded)
 
@@ -80,4 +84,8 @@ MEASURED_SAVINGS = NOT_MEASURED, IDLE_CONTROL held, no P2, E2 and E4 not approve
 - **Analysis spec.** `specs/t27os/cost_cache_r4_2026_11_07.t27`, encoding protocol section 4, is not
   written (spec changes need the owner's word). Until then counts are tallied by hand.
 - **Fixed order.** a follows b1 and b2 follows a, so position and restore form cannot be separated; no
-  control arm is included.
+  control arm is included. The full run did not change this.
+- **Load.** The host load rose during the full run (1-min 9.94 to 24.40 before sends); b1 TTFT drifts up with
+  it. A repeat under a quiet host, or a control arm, would need the owner's word.
+- **Analysis and any savings statement.** Held: a separate analysis and an owner word are needed before any
+  sentence about a saving; until then MEASURED_SAVINGS = NOT_MEASURED.
