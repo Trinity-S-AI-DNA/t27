@@ -9,6 +9,8 @@ written to `protocol.txt` before the first send.
 The question: does B's time to first token (TTFT) change with the length of the gap, and what shape
 does the change take?
 
+Follow-up, done: [`../2026-11-07-fine/`](../2026-11-07-fine/README.md) varies the gap finely (0, 1, 2, 3 s).
+
 The spec is `specs/t27os/cost_cache_lms_dose_2026_11_07.t27`.
 - It passes 10/10 tests. Its helpers reuse the anomaly, idle and ABBA specs' constants and verdict
   functions (`ba_direction`, `ba_magnitude`, `id_order_ok`).
