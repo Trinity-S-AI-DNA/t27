@@ -4,7 +4,8 @@ Refs #12951. Owner scope: "APPROVED: R4_SHAKEDOWN_CYCLE." (2026-11-07): freeze, 
 cycle that is not part of the analysis, then a report; the full 12-cycle run needs a separate word.
 Docs only. No spec, adapter, test, CI or host change, nothing pushed.
 
-Status: **R4 v2 FROZEN (stamped), shakedown pending, full run not approved.** The rules are in
+Status: **R4 v2 FROZEN (stamped), shakedown CLEAN (21:11:59 to 21:12:51 local), full run not approved.**
+Shakedown record: [`SHAKEDOWN.md`](SHAKEDOWN.md), files in [`shakedown/`](shakedown/). The rules are in
 [`protocol.txt`](protocol.txt) and are not repeated here. The stamp is
 [`protocol_sha256.txt`](protocol_sha256.txt): line 1 is `shasum -a 256 protocol.txt`, line 2 the stamp time.
 
