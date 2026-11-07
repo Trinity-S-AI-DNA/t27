@@ -1,0 +1,585 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/t27os/cost_cache_adapters.t27 -- the shared run record and the route adapters of the one cost and
+; cache contract (cost_cache_contract.t27). Owner ONESHOT, 2026-11-07. ASCII only (L3), English.
+; --
+; WHAT THIS SPEC IS: the middleware layer every runtime calls -- the T27 OS stage-2 router and its panes,
+; the DSH compatibility path, a Claude Code transcript reader and any later runtime. It holds no policy of
+; its own: every decision (budget, hint, eligibility, evidence class, failure class, claim) is a call into
+; the contract. What it adds is the run record: the counters of one bounded task, read from the provider's
+; own usage report, and the paired-run claim on them.
+; --
+; WHAT IT IS NOT: no host wiring. Nothing here sends a request, reads a transcript or writes a ledger file;
+; the DSH service, the LM Studio route and the NVIDIA configuration are untouched. A host that adopts it
+; calls m_begin, then m_add_reply per answered request, m_add_decision per tool call or context item,
+; m_end with the task's own check, and writes m_line.
+; --
+; ROUTES, as policy consumers (cc_route_* in the contract):
+;   LM Studio   no native cache assumed (UNVERIFIED); the record counts prompt and completion tokens and the
+;               latency; a saving there is a paired latency or total-input drop, never a cache hit.
+;   NVIDIA      UNVERIFIED until a documented and measured cache exists; its failures keep their classes
+;               (auth, timeout, rate, validation) through cc_fail_of.
+;   Anthropic   Claude Code and the Anthropic route: input, cache_creation, cache_read and output tokens.
+;   DSH         an id mapping onto the routes above (dsh_route_of_provider), no logic of its own.
+
+module T27osCostCacheAdapters;
+
+use t27os::editors::same_bytes;
+use t27os::session_store::put_bytes;
+use t27os::session_store::put_dec;
+use t27os::keys::begins_with;
+use tri::t27b::blockers::fnv64;
+use t27os::router_cache::rc_usage;
+use t27os::router_cache::rc_span;
+use t27os::router_cache::rc_num_good;
+use t27os::router_cache::rc_permille;
+use t27os::router_cache::rc_key_ok;
+use t27os::router_cache::rc_cache_class;
+use t27os::router_cache::RC_HIT;
+use t27os::router_cache::RC_UNKNOWN;
+use t27os::router_cache::U_FIELDS;
+use t27os::router_cache::SCHEMA_NONE;
+use t27os::cost_cache_contract::cc_norm_id;
+use t27os::cost_cache_contract::cc_budget;
+use t27os::cost_cache_contract::cc_budget_max_tokens;
+use t27os::cost_cache_contract::cc_route_compat;
+use t27os::cost_cache_contract::cc_route_may_hint;
+use t27os::cost_cache_contract::cc_route_expected_saving;
+use t27os::cost_cache_contract::cc_fail_of;
+use t27os::cost_cache_contract::cc_fail_action;
+use t27os::cost_cache_contract::cc_claim;
+use t27os::cost_cache_contract::cc_cost_micro;
+use t27os::cost_cache_contract::CC_ID_MAX;
+use t27os::cost_cache_contract::CC_ROUTE_LMSTUDIO;
+use t27os::cost_cache_contract::CC_ROUTE_NVIDIA;
+use t27os::cost_cache_contract::CC_ROUTE_ANTHROPIC;
+use t27os::cost_cache_contract::CC_ROUTE_OPENAI_COMPAT;
+use t27os::cost_cache_contract::CC_ROUTE_COUNT;
+use t27os::cost_cache_contract::CC_PC_ANTHROPIC;
+use t27os::cost_cache_contract::CC_PC_UNVERIFIED;
+use t27os::cost_cache_contract::CC_SAVE_INPUT_TOKENS;
+use t27os::cost_cache_contract::CC_SAVE_LATENCY;
+use t27os::cost_cache_contract::CC_BUDGET_OK;
+use t27os::cost_cache_contract::CC_BUDGET_CLAMP;
+use t27os::cost_cache_contract::CC_BUDGET_COMPACT;
+use t27os::cost_cache_contract::CC_TOOL_REUSE;
+use t27os::cost_cache_contract::CC_TOOL_MISS;
+use t27os::cost_cache_contract::CC_CTX_SEND;
+use t27os::cost_cache_contract::CC_CTX_PRESENT;
+use t27os::cost_cache_contract::CC_FAIL_OK;
+use t27os::cost_cache_contract::CC_FAIL_RATE;
+use t27os::cost_cache_contract::CC_FAIL_TIMEOUT;
+use t27os::cost_cache_contract::CC_ACT_NEXT_ROUTE;
+use t27os::cost_cache_contract::CC_CLAIM_NOT_MEASURED;
+use t27os::cost_cache_contract::CC_CLAIM_NOT_COMPARABLE;
+use t27os::cost_cache_contract::CC_CLAIM_MEANING_CHANGED;
+use t27os::cost_cache_contract::CC_CLAIM_NO_SAVING;
+use t27os::cost_cache_contract::CC_CLAIM_SAVED;
+
+; --
+; 1. The run record of one bounded task: u64 counters, all from provider reports or host timings.
+
+pub const M_TASK_H : usize = 0;
+pub const M_MODEL_H : usize = 1;
+pub const M_ROUTE : usize = 2;
+pub const M_MAX_TOKENS : usize = 3;
+pub const M_REQUESTS : usize = 4;
+pub const M_FAILED : usize = 5;
+pub const M_USAGE_REPLIES : usize = 6;
+pub const M_CLASS_KNOWN : usize = 7;
+pub const M_HITS : usize = 8;
+pub const M_TOTAL_IN : usize = 9;
+pub const M_CACHE_READ : usize = 10;
+pub const M_CACHE_WRITE : usize = 11;
+pub const M_OUTPUT : usize = 12;
+pub const M_LATENCY_MS : usize = 13;
+pub const M_TOOL_CALLS : usize = 14;
+pub const M_TOOL_REUSED : usize = 15;
+pub const M_CTX_ITEMS : usize = 16;
+pub const M_CTX_REUSED : usize = 17;
+pub const M_CHECK : usize = 18;
+pub const M_VALID : usize = 19;
+pub const M_ERR : usize = 20;
+pub const M_FIELDS : usize = 21;
+
+/// Validity bits of M_VALID: the router_cache bits (total 1, read 2, write 4) and the output count. A bit
+/// stays set only when EVERY good reply of the run reported that field.
+pub const MV_TOTAL : u64 = 1;
+pub const MV_READ : u64 = 2;
+pub const MV_WRITE : u64 = 4;
+pub const MV_OUTPUT : u64 = 8;
+
+/// The task's own check on the answer: not run, passed, failed.
+pub const M_CHECK_UNKNOWN : u64 = 0;
+pub const M_CHECK_PASS : u64 = 1;
+pub const M_CHECK_FAIL : u64 = 2;
+
+pub const M_U64_MAX : u64 = 0xffffffffffffffff;
+
+/// Start a record: ids are hashed (fnv64), never stored; route_id is a CC_ROUTE_*; max_tokens the value the
+/// plan sent. Every counter starts at 0.
+pub fn m_begin(m: []u64, task_id: []const u8, model_id: []const u8, route_id: u32, max_tokens: u64) -> void {
+    var i : usize = 0;
+    while (i < M_FIELDS) {
+        m[i] = 0;
+        i = i + 1;
+    }
+    m[M_TASK_H] = fnv64(task_id);
+    m[M_MODEL_H] = fnv64(model_id);
+    m[M_ROUTE] = route_id;
+    m[M_MAX_TOKENS] = max_tokens;
+}
+
+/// Add v to counter i; an overflow marks the whole record as broken (M_ERR), never a wrapped value.
+fn m_put(m: []u64, i: usize, v: u64) -> void {
+    if (m[i] > M_U64_MAX - v) {
+        m[M_ERR] = 1;
+        return;
+    }
+    m[i] = m[i] + v;
+}
+
+/// The output tokens of a reply, as (value, ok) in f: Anthropic's output_tokens or OpenAI's
+/// completion_tokens inside the usage object, refused like any router_cache counter.
+fn m_output_of(body: []const u8, f: []u64) -> void {
+    f[0] = 0;
+    f[1] = 0;
+    var s : [2]u64 = undefined;
+    if (rc_span(body, "usage", s[0..2]) == false) { return; }
+    const a : usize = @as(usize, @intCast(s[0]));
+    const l : usize = @as(usize, @intCast(s[1]));
+    const span : []const u8 = body[a .. a + l];
+    var v : [2]u64 = undefined;
+    if (rc_num_good(span, "output_tokens", v[0..2]) or rc_num_good(span, "completion_tokens", v[0..2])) {
+        f[0] = v[0];
+        f[1] = 1;
+    }
+}
+
+/// One answered request: its body, the host-measured latency and its failure class (cc_fail_of). Every
+/// request counts with its latency; a failed one counts as failed and nothing else (its tokens are not
+/// part of a comparable total). A good reply adds the fields it reported and narrows M_VALID to them.
+pub fn m_add_reply(m: []u64, body: []const u8, latency_ms: u64, fail: u32) -> void {
+    m_put(m, M_REQUESTS, 1);
+    m_put(m, M_LATENCY_MS, latency_ms);
+    if (fail != CC_FAIL_OK) {
+        m_put(m, M_FAILED, 1);
+        return;
+    }
+    var u : [U_FIELDS]u64 = undefined;
+    var bits : u64 = 0;
+    var class : u32 = RC_UNKNOWN;
+    if (rc_usage(body, u[0..]) != SCHEMA_NONE) {
+        bits = u[3];
+        class = rc_cache_class((u[3] & MV_READ) != 0, u[1]);
+    }
+    if ((bits & MV_TOTAL) != 0) { m_put(m, M_TOTAL_IN, u[0]); }
+    if ((bits & MV_READ) != 0) { m_put(m, M_CACHE_READ, u[1]); }
+    if ((bits & MV_WRITE) != 0) { m_put(m, M_CACHE_WRITE, u[2]); }
+    var o : [2]u64 = undefined;
+    m_output_of(body, o[0..2]);
+    if (o[1] == 1) {
+        bits = bits | MV_OUTPUT;
+        m_put(m, M_OUTPUT, o[0]);
+    }
+    if (class != RC_UNKNOWN) { m_put(m, M_CLASS_KNOWN, 1); }
+    if (class == RC_HIT) { m_put(m, M_HITS, 1); }
+    if (m[M_USAGE_REPLIES] == 0) { m[M_VALID] = bits; }
+    else { m[M_VALID] = m[M_VALID] & bits; }
+    m_put(m, M_USAGE_REPLIES, 1);
+}
+
+/// One reuse decision: a tool call (cc_tool_decide, reused on CC_TOOL_REUSE) or a context item
+/// (cc_ctx_decide, reused on CC_CTX_PRESENT).
+pub fn m_add_decision(m: []u64, tool: bool, decision: u32) -> void {
+    if (tool) {
+        m_put(m, M_TOOL_CALLS, 1);
+        if (decision == CC_TOOL_REUSE) { m_put(m, M_TOOL_REUSED, 1); }
+        return;
+    }
+    m_put(m, M_CTX_ITEMS, 1);
+    if (decision == CC_CTX_PRESENT) { m_put(m, M_CTX_REUSED, 1); }
+}
+
+/// Close the record with the task's own check on the final answer.
+pub fn m_end(m: []u64, check_passed: bool) -> void {
+    if (check_passed) { m[M_CHECK] = M_CHECK_PASS; }
+    else { m[M_CHECK] = M_CHECK_FAIL; }
+}
+
+; --
+; 2. Metrics and the paired claim (contract R4).
+
+pub const MET_INPUT : u32 = 0;
+pub const MET_TOTAL_INPUT : u32 = 1;
+pub const MET_LATENCY : u32 = 2;
+
+/// Processed input (total minus cache reads: what the provider had to compute), as (value, ok) in f.
+fn m_processed(m: []const u64, f: []u64) -> void {
+    f[0] = 0;
+    f[1] = 0;
+    const v : u64 = m[M_VALID];
+    if ((v & MV_TOTAL) == 0 or (v & MV_READ) == 0) { return; }
+    if (m[M_CACHE_READ] > m[M_TOTAL_IN]) { return; }
+    f[0] = m[M_TOTAL_IN] - m[M_CACHE_READ];
+    f[1] = 1;
+}
+
+/// One metric of a run, as (value, ok) in f. ok 0 for a broken record, a run with any failed request
+/// (retries change the totals), an empty run, or a field some reply did not report. MET_INPUT is the
+/// processed input and needs a reported cache-read count: on LM Studio it stays unknown, and the claim
+/// there is made on MET_TOTAL_INPUT (context reuse) or MET_LATENCY.
+pub fn m_metric(m: []const u64, metric: u32, f: []u64) -> void {
+    f[0] = 0;
+    f[1] = 0;
+    if (m[M_ERR] != 0 or m[M_FAILED] != 0 or m[M_REQUESTS] == 0) { return; }
+    if (metric == MET_LATENCY) {
+        f[0] = m[M_LATENCY_MS];
+        f[1] = 1;
+        return;
+    }
+    if (metric == MET_TOTAL_INPUT) {
+        if ((m[M_VALID] & MV_TOTAL) == 0) { return; }
+        f[0] = m[M_TOTAL_IN];
+        f[1] = 1;
+        return;
+    }
+    if (metric == MET_INPUT) { m_processed(m, f); }
+}
+
+/// Same task, model, route and max_tokens.
+pub fn m_comparable(b: []const u64, f: []const u64) -> bool {
+    return b[M_TASK_H] == f[M_TASK_H] and b[M_MODEL_H] == f[M_MODEL_H] and b[M_ROUTE] == f[M_ROUTE] and b[M_MAX_TOKENS] == f[M_MAX_TOKENS];
+}
+
+/// The claim on one metric between baseline b and follow-up f, through cc_claim. A run whose check was
+/// never run is NOT_MEASURED (an unknown meaning is not a changed one).
+pub fn m_claim(b: []const u64, f: []const u64, metric: u32) -> u32 {
+    var bv : [2]u64 = undefined;
+    var fv : [2]u64 = undefined;
+    m_metric(b, metric, bv[0..2]);
+    m_metric(f, metric, fv[0..2]);
+    const checked : bool = b[M_CHECK] != M_CHECK_UNKNOWN and f[M_CHECK] != M_CHECK_UNKNOWN;
+    return cc_claim(bv[1] == 1 and checked, bv[0], fv[1] == 1 and checked, fv[0], m_comparable(b, f), b[M_CHECK] == M_CHECK_PASS, f[M_CHECK] == M_CHECK_PASS);
+}
+
+/// Cost of a run in micro-USD, as (value, ok) in f, at the caller's sourced tariffs (micro-USD per million
+/// tokens) for fresh input, output, cache read and cache write; each part is rounded down. A field the
+/// provider did not report is billed as fresh input (no read or write assumed). ok 0 without a known
+/// tariff, for a run metric refuses, or on overflow. No tariff table lives in this repo.
+pub fn m_cost_micro(m: []const u64, f: []u64, p_in: u64, p_out: u64, p_read: u64, p_write: u64, known: bool) -> void {
+    f[0] = 0;
+    f[1] = 0;
+    if (known == false or m[M_ERR] != 0 or m[M_FAILED] != 0 or m[M_REQUESTS] == 0) { return; }
+    const v : u64 = m[M_VALID];
+    if ((v & MV_TOTAL) == 0 or (v & MV_OUTPUT) == 0) { return; }
+    var read : u64 = 0;
+    var write : u64 = 0;
+    if ((v & MV_READ) != 0) { read = m[M_CACHE_READ]; }
+    if ((v & MV_WRITE) != 0) { write = m[M_CACHE_WRITE]; }
+    if (read > m[M_TOTAL_IN] or write > m[M_TOTAL_IN] - read) { return; }
+    var t : [4]u64 = undefined;
+    var r : [4]u64 = undefined;
+    t[0] = m[M_TOTAL_IN] - read - write; r[0] = p_in;
+    t[1] = m[M_OUTPUT]; r[1] = p_out;
+    t[2] = read; r[2] = p_read;
+    t[3] = write; r[3] = p_write;
+    var part : [2]u64 = undefined;
+    var sum : u64 = 0;
+    var i : usize = 0;
+    while (i < 4) {
+        cc_cost_micro(part[0..2], t[i], r[i], true);
+        if (part[1] == 0 or sum > M_U64_MAX - part[0]) { return; }
+        sum = sum + part[0];
+        i = i + 1;
+    }
+    f[0] = sum;
+    f[1] = 1;
+}
+
+; --
+; 3. The ledger line, counters and opaque ids only (never a prompt, a key value or personal data):
+; cc1,task,model,route,max_tokens,requests,failed,usage_replies,class_known,hits,total_in,read,write,
+; processed,output,latency_ms,tool_calls,tool_reused,ctx_items,ctx_reused,check,hit_permille
+; "-" is an unreported field. An id outside router_cache's key alphabet is written empty (use an alias:
+; a model id holding '/' is refused, never escaped).
+
+pub const M_LINE_CAP : usize = 640;
+
+pub fn ad_route_tag(route_id: u64) -> []const u8 {
+    if (route_id == CC_ROUTE_LMSTUDIO) { return "lmstudio"; }
+    if (route_id == CC_ROUTE_NVIDIA) { return "nvidia"; }
+    if (route_id == CC_ROUTE_ANTHROPIC) { return "anthropic"; }
+    if (route_id == CC_ROUTE_OPENAI_COMPAT) { return "openai"; }
+    return "-";
+}
+
+/// A comma, then the decimal value or "-".
+fn m_put_field(out: []u8, at: usize, v: u64, ok: bool) -> usize {
+    out[at] = 44;
+    if (ok == false) {
+        out[at + 1] = 45;
+        return at + 2;
+    }
+    return put_dec(out, at + 1, v);
+}
+
+/// A comma, then the id when it is opaque, else nothing.
+fn m_put_id(out: []u8, at: usize, id: []const u8) -> usize {
+    out[at] = 44;
+    if (rc_key_ok(id) == false) { return at + 1; }
+    return put_bytes(out, at + 1, id);
+}
+
+/// The line of a record; 0 when out is shorter than M_LINE_CAP.
+pub fn m_line(out: []u8, m: []const u64, task_id: []const u8, model_id: []const u8) -> usize {
+    if (out.len < M_LINE_CAP) { return 0; }
+    const v : u64 = m[M_VALID];
+    var p : usize = put_bytes(out, 0, "cc1");
+    p = m_put_id(out, p, task_id);
+    p = m_put_id(out, p, model_id);
+    out[p] = 44;
+    p = put_bytes(out, p + 1, ad_route_tag(m[M_ROUTE]));
+    p = m_put_field(out, p, m[M_MAX_TOKENS], true);
+    p = m_put_field(out, p, m[M_REQUESTS], true);
+    p = m_put_field(out, p, m[M_FAILED], true);
+    p = m_put_field(out, p, m[M_USAGE_REPLIES], true);
+    p = m_put_field(out, p, m[M_CLASS_KNOWN], true);
+    p = m_put_field(out, p, m[M_HITS], true);
+    p = m_put_field(out, p, m[M_TOTAL_IN], (v & MV_TOTAL) != 0);
+    p = m_put_field(out, p, m[M_CACHE_READ], (v & MV_READ) != 0);
+    p = m_put_field(out, p, m[M_CACHE_WRITE], (v & MV_WRITE) != 0);
+    var f : [2]u64 = undefined;
+    m_processed(m, f[0..2]);
+    p = m_put_field(out, p, f[0], f[1] == 1);
+    p = m_put_field(out, p, m[M_OUTPUT], (v & MV_OUTPUT) != 0);
+    p = m_put_field(out, p, m[M_LATENCY_MS], true);
+    p = m_put_field(out, p, m[M_TOOL_CALLS], true);
+    p = m_put_field(out, p, m[M_TOOL_REUSED], true);
+    p = m_put_field(out, p, m[M_CTX_ITEMS], true);
+    p = m_put_field(out, p, m[M_CTX_REUSED], true);
+    out[p] = 44;
+    p = p + 1;
+    if (m[M_CHECK] == M_CHECK_PASS) { p = put_bytes(out, p, "pass"); }
+    else if (m[M_CHECK] == M_CHECK_FAIL) { p = put_bytes(out, p, "fail"); }
+    else { p = put_bytes(out, p, "-"); }
+    var u : [U_FIELDS]u64 = undefined;
+    u[0] = m[M_TOTAL_IN];
+    u[1] = m[M_CACHE_READ];
+    u[2] = m[M_CACHE_WRITE];
+    u[3] = v;
+    rc_permille(f[0..2], u[0..]);
+    return m_put_field(out, p, f[0], f[1] == 1);
+}
+
+; --
+; 4. The request plan: what an adapter sends, decided by the contract.
+
+pub const P_BUDGET : usize = 0;
+pub const P_MAX_TOKENS : usize = 1;
+pub const P_HINT : usize = 2;
+pub const P_COMPAT : usize = 3;
+pub const P_EXPECT : usize = 4;
+pub const P_FIELDS : usize = 5;
+
+/// prompt is the TOTAL input the request carries, capacity the window the route declares (a parameter:
+/// the DSH config stays the only home of qwen's 32768), floor the least useful answer length. P_HINT is 1
+/// only where the route documents a cache (Anthropic); P_MAX_TOKENS is 0 when compaction comes first.
+pub fn ad_plan(p: []u64, route_id: u32, prompt: u64, want: u64, capacity: u64, floor: u64) -> void {
+    p[P_BUDGET] = cc_budget(prompt, want, capacity, floor);
+    p[P_MAX_TOKENS] = cc_budget_max_tokens(prompt, want, capacity, floor);
+    p[P_HINT] = 0;
+    if (cc_route_may_hint(route_id)) { p[P_HINT] = 1; }
+    p[P_COMPAT] = cc_route_compat(route_id);
+    p[P_EXPECT] = cc_route_expected_saving(route_id);
+}
+
+; --
+; 5. The DSH adapter: a provider id onto a contract route. Unknown ids map to CC_ROUTE_COUNT (no route:
+;    no hint, no expectation), never to a guess.
+
+pub fn dsh_route_of_provider(id: []const u8) -> u32 {
+    var b : [CC_ID_MAX]u8 = undefined;
+    const n : usize = cc_norm_id(b[0..], id);
+    if (n == 0) { return CC_ROUTE_COUNT; }
+    const s : []const u8 = b[0..n];
+    if (begins_with(s, "lmstudio") or begins_with(s, "local-lmstudio")) { return CC_ROUTE_LMSTUDIO; }
+    if (begins_with(s, "nvidia")) { return CC_ROUTE_NVIDIA; }
+    if (begins_with(s, "anthropic") or begins_with(s, "claude")) { return CC_ROUTE_ANTHROPIC; }
+    if (begins_with(s, "zai") or begins_with(s, "openrouter") or begins_with(s, "ollama")) { return CC_ROUTE_OPENAI_COMPAT; }
+    if (begins_with(s, "openai") or begins_with(s, "t27-lagger")) { return CC_ROUTE_OPENAI_COMPAT; }
+    return CC_ROUTE_COUNT;
+}
+
+; --
+; 6. The completion report of the 2026-11-07 ONESHOT, machine-readable. 0 NO, 1 YES, 2 DEFERRED.
+;    Integration means a host calls this layer at run time; a spec alone is not integration.
+
+pub const RPT_NO : u32 = 0;
+pub const RPT_YES : u32 = 1;
+pub const RPT_DEFERRED : u32 = 2;
+
+pub const REPORT_SSOT_CONTRACT_CREATED : u32 = 1;
+pub const REPORT_MIDDLEWARE_IMPLEMENTED : u32 = 1;
+pub const REPORT_LM_STUDIO_INTEGRATED : u32 = 0;
+pub const REPORT_NVIDIA_INTEGRATED : u32 = 2;
+pub const REPORT_CLAUDE_CODE_INTEGRATED : u32 = 2;
+pub const REPORT_DSH_ADAPTER_INTEGRATED : u32 = 0;
+pub const REPORT_PAIRED_RUNS : u32 = 0;
+pub const REPORT_MEASURED_SAVINGS : u32 = 0;
+
+; --
+; Tests.
+
+test "lm_studio_reply_counts_tokens_and_reports_no_cache_class" {
+    const body : []const u8 = "{\"id\":\"x\",\"usage\":{\"prompt_tokens\":10373,\"completion_tokens\":256,\"total_tokens\":10629}}";
+    var m : [M_FIELDS]u64 = undefined;
+    m_begin(m[0..], "bounded-1", "qwen", CC_ROUTE_LMSTUDIO, 256);
+    m_add_reply(m[0..], body, 1200, CC_FAIL_OK);
+    assert m[M_TOTAL_IN] == 10373 and m[M_OUTPUT] == 256;
+    assert m[M_CLASS_KNOWN] == 0 and m[M_HITS] == 0;
+    assert (m[M_VALID] & MV_READ) == 0;
+    var f : [2]u64 = undefined;
+    m_metric(m[0..], MET_INPUT, f[0..2]);
+    assert f[1] == 0;
+    m_metric(m[0..], MET_TOTAL_INPUT, f[0..2]);
+    assert f[1] == 1 and f[0] == 10373;
+    m_add_decision(m[0..], true, CC_TOOL_MISS);
+    m_add_decision(m[0..], true, CC_TOOL_REUSE);
+    m_add_decision(m[0..], false, CC_CTX_SEND);
+    m_add_decision(m[0..], false, CC_CTX_PRESENT);
+    m_end(m[0..], true);
+    var out : [M_LINE_CAP]u8 = undefined;
+    const n : usize = m_line(out[0..], m[0..], "bounded-1", "qwen");
+    assert same_bytes(out[0..n], "cc1,bounded-1,qwen,lmstudio,256,1,0,1,0,0,10373,-,-,-,256,1200,2,1,2,1,pass,-");
+    const k : usize = m_line(out[0..], m[0..], "bounded,1", "qwen/qwen3");
+    assert same_bytes(out[0..k], "cc1,,,lmstudio,256,1,0,1,0,0,10373,-,-,-,256,1200,2,1,2,1,pass,-");
+    var short : [8]u8 = undefined;
+    assert m_line(short[0..], m[0..], "bounded-1", "qwen") == 0;
+}
+
+test "the_plan_keeps_the_context_budget_and_hints_only_a_documented_cache" {
+    var p : [P_FIELDS]u64 = undefined;
+    ad_plan(p[0..], CC_ROUTE_LMSTUDIO, 10373, 256, 32768, 64);
+    assert p[P_BUDGET] == CC_BUDGET_OK and p[P_MAX_TOKENS] == 256;
+    assert p[P_HINT] == 0 and p[P_COMPAT] == CC_PC_UNVERIFIED and p[P_EXPECT] == CC_SAVE_LATENCY;
+    ad_plan(p[0..], CC_ROUTE_LMSTUDIO, 32600, 256, 32768, 64);
+    assert p[P_BUDGET] == CC_BUDGET_CLAMP and p[P_MAX_TOKENS] == 168;
+    ad_plan(p[0..], CC_ROUTE_LMSTUDIO, 32760, 256, 32768, 64);
+    assert p[P_BUDGET] == CC_BUDGET_COMPACT and p[P_MAX_TOKENS] == 0;
+    ad_plan(p[0..], CC_ROUTE_ANTHROPIC, 9020, 1024, 200000, 64);
+    assert p[P_HINT] == 1 and p[P_COMPAT] == CC_PC_ANTHROPIC and p[P_EXPECT] == CC_SAVE_INPUT_TOKENS;
+    ad_plan(p[0..], CC_ROUTE_NVIDIA, 100, 100, 4096, 16);
+    assert p[P_HINT] == 0 and p[P_COMPAT] == CC_PC_UNVERIFIED;
+}
+
+test "a_claude_code_pair_shows_the_prefix_read_and_claims_the_input_drop" {
+    const cold : []const u8 = "{\"usage\":{\"input_tokens\":20,\"cache_creation_input_tokens\":9000,\"cache_read_input_tokens\":0,\"output_tokens\":120}}";
+    const warm : []const u8 = "{\"usage\":{\"input_tokens\":20,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":9000,\"output_tokens\":118}}";
+    var b : [M_FIELDS]u64 = undefined;
+    var f : [M_FIELDS]u64 = undefined;
+    m_begin(b[0..], "bounded-1", "sonnet", CC_ROUTE_ANTHROPIC, 1024);
+    m_begin(f[0..], "bounded-1", "sonnet", CC_ROUTE_ANTHROPIC, 1024);
+    m_add_reply(b[0..], cold, 3000, CC_FAIL_OK);
+    m_add_reply(f[0..], warm, 1800, CC_FAIL_OK);
+    m_end(b[0..], true);
+    m_end(f[0..], true);
+    assert b[M_CLASS_KNOWN] == 1 and b[M_HITS] == 0;
+    assert f[M_CLASS_KNOWN] == 1 and f[M_HITS] == 1;
+    var v : [2]u64 = undefined;
+    m_metric(b[0..], MET_INPUT, v[0..2]);
+    assert v[1] == 1 and v[0] == 9020;
+    m_metric(f[0..], MET_INPUT, v[0..2]);
+    assert v[1] == 1 and v[0] == 20;
+    assert m_claim(b[0..], f[0..], MET_INPUT) == CC_CLAIM_SAVED;
+    assert m_claim(b[0..], f[0..], MET_LATENCY) == CC_CLAIM_SAVED;
+    assert m_claim(b[0..], f[0..], MET_TOTAL_INPUT) == CC_CLAIM_NO_SAVING;
+    var out : [M_LINE_CAP]u8 = undefined;
+    const n : usize = m_line(out[0..], f[0..], "bounded-1", "sonnet");
+    assert same_bytes(out[0..n], "cc1,bounded-1,sonnet,anthropic,1024,1,0,1,1,1,9020,9000,0,20,118,1800,0,0,0,0,pass,997");
+    // test tariffs in micro-USD per million tokens -- round numbers, not any provider's price.
+    var c : [2]u64 = undefined;
+    m_cost_micro(f[0..], c[0..2], 1000000, 2000000, 100000, 1250000, true);
+    assert c[1] == 1 and c[0] == 20 + 236 + 900;
+    m_cost_micro(f[0..], c[0..2], 1000000, 2000000, 100000, 1250000, false);
+    assert c[1] == 0;
+}
+
+test "a_claim_needs_a_comparable_checked_failure_free_pair" {
+    const body : []const u8 = "{\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":9000,\"output_tokens\":5}}";
+    const more : []const u8 = "{\"usage\":{\"input_tokens\":30,\"cache_read_input_tokens\":9000,\"output_tokens\":5}}";
+    var b : [M_FIELDS]u64 = undefined;
+    var f : [M_FIELDS]u64 = undefined;
+    m_begin(b[0..], "t", "a", CC_ROUTE_ANTHROPIC, 64);
+    m_begin(f[0..], "t", "b", CC_ROUTE_ANTHROPIC, 64);
+    m_add_reply(b[0..], more, 10, CC_FAIL_OK);
+    m_add_reply(f[0..], body, 10, CC_FAIL_OK);
+    assert m_claim(b[0..], f[0..], MET_INPUT) == CC_CLAIM_NOT_MEASURED;
+    m_end(b[0..], true);
+    m_end(f[0..], true);
+    assert m_claim(b[0..], f[0..], MET_INPUT) == CC_CLAIM_NOT_COMPARABLE;
+    m_begin(f[0..], "t", "a", CC_ROUTE_ANTHROPIC, 64);
+    m_add_reply(f[0..], body, 10, CC_FAIL_OK);
+    m_end(f[0..], false);
+    assert m_claim(b[0..], f[0..], MET_INPUT) == CC_CLAIM_MEANING_CHANGED;
+    m_end(f[0..], true);
+    assert m_claim(b[0..], f[0..], MET_INPUT) == CC_CLAIM_SAVED;
+    assert m_claim(f[0..], b[0..], MET_INPUT) == CC_CLAIM_NO_SAVING;
+    m_begin(f[0..], "t", "a", CC_ROUTE_ANTHROPIC, 128);
+    m_add_reply(f[0..], body, 10, CC_FAIL_OK);
+    m_end(f[0..], true);
+    assert m_claim(b[0..], f[0..], MET_INPUT) == CC_CLAIM_NOT_COMPARABLE;
+    m_begin(f[0..], "t", "a", CC_ROUTE_ANTHROPIC, 64);
+    m_add_reply(f[0..], "", 30000, CC_FAIL_TIMEOUT);
+    m_add_reply(f[0..], body, 10, CC_FAIL_OK);
+    m_end(f[0..], true);
+    assert f[M_REQUESTS] == 2 and f[M_FAILED] == 1 and f[M_USAGE_REPLIES] == 1;
+    assert m_claim(b[0..], f[0..], MET_INPUT) == CC_CLAIM_NOT_MEASURED;
+}
+
+test "a_router_reply_walks_by_its_class_and_a_mixed_report_stays_unknown" {
+    var m : [M_FIELDS]u64 = undefined;
+    m_begin(m[0..], "t", "glm", CC_ROUTE_OPENAI_COMPAT, 64);
+    const st : u32 = cc_fail_of(429, false);
+    assert st == CC_FAIL_RATE and cc_fail_action(st, 0) == CC_ACT_NEXT_ROUTE;
+    m_add_reply(m[0..], "{\"error\":{\"code\":429}}", 40, st);
+    assert m[M_FAILED] == 1 and m[M_USAGE_REPLIES] == 0 and m[M_TOTAL_IN] == 0;
+    m_begin(m[0..], "t", "glm", CC_ROUTE_OPENAI_COMPAT, 64);
+    m_add_reply(m[0..], "{\"usage\":{\"prompt_tokens\":900,\"prompt_tokens_details\":{\"cached_tokens\":600},\"completion_tokens\":7}}", 50, cc_fail_of(200, false));
+    assert (m[M_VALID] & MV_READ) != 0 and m[M_HITS] == 1;
+    m_add_reply(m[0..], "{\"usage\":{\"prompt_tokens\":900,\"completion_tokens\":7}}", 50, CC_FAIL_OK);
+    assert (m[M_VALID] & MV_READ) == 0 and (m[M_VALID] & MV_TOTAL) != 0;
+    assert m[M_CLASS_KNOWN] == 1;
+    var v : [2]u64 = undefined;
+    m_metric(m[0..], MET_INPUT, v[0..2]);
+    assert v[1] == 0;
+    m_add_reply(m[0..], "{\"choices\":[]}", 50, CC_FAIL_OK);
+    assert m[M_VALID] == 0;
+    m[M_LATENCY_MS] = M_U64_MAX;
+    m_add_reply(m[0..], "", 1, CC_FAIL_OK);
+    assert m[M_ERR] == 1;
+    m_metric(m[0..], MET_LATENCY, v[0..2]);
+    assert v[1] == 0;
+}
+
+test "dsh_provider_ids_map_onto_contract_routes_and_unknown_maps_to_none" {
+    assert dsh_route_of_provider("local-lmstudio") == CC_ROUTE_LMSTUDIO;
+    assert dsh_route_of_provider("LMStudio") == CC_ROUTE_LMSTUDIO;
+    assert dsh_route_of_provider("nvidia-nim") == CC_ROUTE_NVIDIA;
+    assert dsh_route_of_provider("anthropic") == CC_ROUTE_ANTHROPIC;
+    assert dsh_route_of_provider("claude-code") == CC_ROUTE_ANTHROPIC;
+    assert dsh_route_of_provider("zai") == CC_ROUTE_OPENAI_COMPAT;
+    assert dsh_route_of_provider("openrouter") == CC_ROUTE_OPENAI_COMPAT;
+    assert dsh_route_of_provider("ollama-cloud") == CC_ROUTE_OPENAI_COMPAT;
+    assert dsh_route_of_provider("t27-lagger") == CC_ROUTE_OPENAI_COMPAT;
+    assert dsh_route_of_provider("mystery") == CC_ROUTE_COUNT;
+    assert dsh_route_of_provider("") == CC_ROUTE_COUNT;
+    assert dsh_route_of_provider("nvidia/nim") == CC_ROUTE_COUNT;
+    assert same_bytes(ad_route_tag(CC_ROUTE_COUNT), "-");
+}
+
+test "the_completion_report_claims_no_saving_without_paired_runs" {
+    assert REPORT_SSOT_CONTRACT_CREATED == RPT_YES;
+    assert REPORT_NVIDIA_INTEGRATED == RPT_DEFERRED and REPORT_CLAUDE_CODE_INTEGRATED == RPT_DEFERRED;
+    assert REPORT_LM_STUDIO_INTEGRATED == RPT_NO and REPORT_DSH_ADAPTER_INTEGRATED == RPT_NO;
+    if (REPORT_PAIRED_RUNS == 0) { assert REPORT_MEASURED_SAVINGS == CC_CLAIM_NOT_MEASURED; }
+}

@@ -1,0 +1,966 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/t27os/cost_cache_contract.t27 -- the ONE cost and cache contract for every agent runtime in T27 OS:
+; the native T27 OS agents (the stage-2 router and its panes), the DSH compatibility path, Claude Code and
+; any later runtime. Owner ONESHOT, 2026-11-07: find the caching practice that already exists, put it under
+; one law, and make every runtime a consumer of that law instead of a second cache. ASCII only (L3), English.
+; --
+; WHAT THIS SPEC IS: decisions only. It names the cache kinds, the key, the scope, the lifetime, the
+; invalidation trigger, the privacy class, the context budget, tool-result reuse, provider cache
+; eligibility, the evidence rule for a cache hit, the rule for a savings claim and the failure fallback.
+; It moves no bytes, opens no socket, reads no file and holds no store: hosts and the route adapters
+; (cost_cache_adapters.t27) call it. The inventory behind it: docs/t27os/cost-cache-inventory-2026-11-07.md.
+; --
+; REUSE, one address each (no parallel implementation):
+;   t27os::router_cache     usage normalization (rc_usage), the cache class (rc_cache_class: UNKNOWN is
+;                           never folded into MISS), the opaque key alphabet (rc_key_ok).
+;   t27os::share            the only redactor in the tree (redact): a text with any redaction hit is never
+;                           cached and never hashed into a key.
+;   tri::t27b::blockers     fnv64, the content hash the t27b reference cache already keys on.
+;   t27os::provider_router  the walk law (pr_retry_status): 429, 529 and 402 go to the next provider.
+;   t27os::keys             the failure classes (FC_*) and the rate cooldown the key master already uses.
+;   t27os::keysync          hexc, the one lower-case hex digit.
+; --
+; RULES no adapter may break:
+;   R1 a cache never changes what the model sees: content is hashed byte-exact, never rewritten, never
+;      reordered, never summarized to make it cacheable (router_cache.t27: the router forwards bytes).
+;   R2 a cache never replaces the context budget: a cached token still occupies the window, so
+;      prompt + max_tokens <= capacity is checked on the TOTAL input, cache reads included.
+;   R3 a hit is a provider report, not an expectation: no usage field means UNKNOWN, never MISS or HIT.
+;   R4 a saving is a paired measurement: a baseline and a comparable follow-up run of the same task,
+;      model, route and max_tokens, both passing the task's own check; otherwise no claim.
+;   R5 secrets, credentials, private data and unredacted tool output are never cached and never keyed.
+;   R6 every cache error falls back to a plain uncached call; an expired entry is never served, even when
+;      the provider is down; a failed reply is never stored.
+;   R7 the semantic (near-match) kind is DISABLED: reusing an answer to a different question changes the
+;      model's semantics. Enabling it needs an owner decision and a measured false-hit rate.
+; --
+; KNOWN SEAM (reported, not changed here): rc_ledger_line.t27 numbers its classes UNKNOWN=0, HIT=1 while
+; router_cache.t27 numbers them MISS=0, HIT=1, UNKNOWN=2. This contract speaks router_cache's numbers only.
+
+module T27osCostCacheContract;
+
+use t27os::editors::same_bytes;
+use t27os::session_store::put_bytes;
+use t27os::session_store::put_dec;
+use t27os::keysync::hexc;
+use tri::t27b::blockers::fnv64;
+use std::text::is_digit;
+use std::text::to_lower;
+use t27os::share::redact;
+use t27os::share::redacted_total;
+use t27os::share::R_KEY;
+use t27os::share::R_ENV;
+use t27os::share::R_HOME;
+use t27os::share::R_EMAIL;
+use t27os::share::R_OVER;
+use t27os::share::R_KINDS;
+use t27os::router_cache::rc_key_ok;
+use t27os::router_cache::rc_usage;
+use t27os::router_cache::rc_cache_class;
+use t27os::router_cache::RC_MISS;
+use t27os::router_cache::RC_HIT;
+use t27os::router_cache::RC_UNKNOWN;
+use t27os::router_cache::RC_V_TOTAL;
+use t27os::router_cache::RC_V_READ;
+use t27os::router_cache::U_FIELDS;
+use t27os::router_cache::SCHEMA_NONE;
+use t27os::provider_router::pr_retry_status;
+use t27os::provider_router::ST_RATE;
+use t27os::provider_router::ST_OVERLOADED;
+use t27os::provider_router::ST_PAYMENT;
+use t27os::keys::FC_NONE;
+use t27os::keys::FC_RATE_LIMITED;
+use t27os::keys::FC_NO_BALANCE;
+use t27os::keys::FC_LOGIN_REJECTED;
+use t27os::keys::FC_OTHER;
+use t27os::keys::FC_OVERLOADED;
+use t27os::keys::RATE_COOLDOWN_S;
+
+; --
+; 1. Cache kinds. A kind fixes the scope, the lifetime, the invalidation trigger, the saving it may bring
+;    and how a reuse is verified; an entry never chooses those for itself.
+
+/// Content-addressed: file digests, seals, gen hashes (verified/digest_cache.t27, gen_hash_cache.t27).
+pub const CC_KIND_IMMUTABLE : u32 = 0;
+/// One host session: the router pin and the session's stable prompt prefix (router_cache.t27).
+pub const CC_KIND_SESSION : u32 = 1;
+/// One bounded task: read-only tool results.
+pub const CC_KIND_TASK : u32 = 2;
+/// The provider's own prompt cache, known only from its usage report.
+pub const CC_KIND_PROVIDER : u32 = 3;
+/// Local near-match answer reuse: DISABLED (R7).
+pub const CC_KIND_SEMANTIC : u32 = 4;
+/// One process: LRU, text and card caches (lru_cache.t27, text_cache.t27, dash.t27), gone on exit.
+pub const CC_KIND_TRANSIENT : u32 = 5;
+pub const CC_KIND_COUNT : u32 = 6;
+
+/// Scopes: who may see an entry.
+pub const CC_SCOPE_CONTENT : u32 = 0;
+pub const CC_SCOPE_SESSION : u32 = 1;
+pub const CC_SCOPE_TASK : u32 = 2;
+pub const CC_SCOPE_PROVIDER : u32 = 3;
+pub const CC_SCOPE_PROCESS : u32 = 4;
+pub const CC_SCOPE_NONE : u32 = 5;
+
+/// Invalidation triggers. Every kind ALSO ends on its TTL and on a version bump (the version is in the key).
+pub const CC_TRIG_HASH : u32 = 0;
+pub const CC_TRIG_SESSION_END : u32 = 1;
+pub const CC_TRIG_WRITE : u32 = 2;
+pub const CC_TRIG_PROVIDER : u32 = 3;
+pub const CC_TRIG_PROCESS_END : u32 = 4;
+pub const CC_TRIG_DISABLED : u32 = 5;
+
+/// The saving a kind may bring (an expectation; R4 decides whether it happened).
+pub const CC_SAVE_NONE : u32 = 0;
+pub const CC_SAVE_REREAD : u32 = 1;
+pub const CC_SAVE_CALL : u32 = 2;
+pub const CC_SAVE_INPUT_TOKENS : u32 = 3;
+pub const CC_SAVE_LATENCY : u32 = 4;
+
+/// How a reuse is verified.
+pub const CC_VERIFY_HASH : u32 = 0;
+pub const CC_VERIFY_BYTES : u32 = 1;
+pub const CC_VERIFY_USAGE : u32 = 2;
+pub const CC_VERIFY_PAIRED : u32 = 3;
+pub const CC_VERIFY_DISABLED : u32 = 4;
+
+/// Lifetimes, in seconds. These are policy ceilings, not measurements; the trigger usually ends an entry
+/// first. The provider ceiling is Anthropic's documented default cache lifetime (5 minutes): a local
+/// expectation never outlives the provider's own cache.
+pub const CC_EXPIRES_NEVER : u64 = 0xffffffffffffffff;
+pub const CC_TTL_SESSION_S : u64 = 14400;
+pub const CC_TTL_TASK_S : u64 = 1800;
+pub const CC_TTL_PROVIDER_S : u64 = 300;
+pub const CC_TTL_TRANSIENT_S : u64 = 60;
+
+pub fn cc_kind_enabled(kind: u32) -> bool {
+    return kind < CC_KIND_COUNT and kind != CC_KIND_SEMANTIC;
+}
+
+pub fn cc_kind_scope(kind: u32) -> u32 {
+    if (kind == CC_KIND_IMMUTABLE) { return CC_SCOPE_CONTENT; }
+    if (kind == CC_KIND_SESSION) { return CC_SCOPE_SESSION; }
+    if (kind == CC_KIND_TASK) { return CC_SCOPE_TASK; }
+    if (kind == CC_KIND_PROVIDER) { return CC_SCOPE_PROVIDER; }
+    if (kind == CC_KIND_TRANSIENT) { return CC_SCOPE_PROCESS; }
+    return CC_SCOPE_NONE;
+}
+
+pub fn cc_kind_trigger(kind: u32) -> u32 {
+    if (kind == CC_KIND_IMMUTABLE) { return CC_TRIG_HASH; }
+    if (kind == CC_KIND_SESSION) { return CC_TRIG_SESSION_END; }
+    if (kind == CC_KIND_TASK) { return CC_TRIG_WRITE; }
+    if (kind == CC_KIND_PROVIDER) { return CC_TRIG_PROVIDER; }
+    if (kind == CC_KIND_TRANSIENT) { return CC_TRIG_PROCESS_END; }
+    return CC_TRIG_DISABLED;
+}
+
+/// 0 means no clock lifetime: an immutable entry ends only when its content hash changes.
+pub fn cc_kind_ttl_s(kind: u32) -> u64 {
+    if (kind == CC_KIND_SESSION) { return CC_TTL_SESSION_S; }
+    if (kind == CC_KIND_TASK) { return CC_TTL_TASK_S; }
+    if (kind == CC_KIND_PROVIDER) { return CC_TTL_PROVIDER_S; }
+    if (kind == CC_KIND_TRANSIENT) { return CC_TTL_TRANSIENT_S; }
+    return 0;
+}
+
+pub fn cc_kind_saving(kind: u32) -> u32 {
+    if (kind == CC_KIND_IMMUTABLE) { return CC_SAVE_REREAD; }
+    if (kind == CC_KIND_SESSION) { return CC_SAVE_INPUT_TOKENS; }
+    if (kind == CC_KIND_TASK) { return CC_SAVE_CALL; }
+    if (kind == CC_KIND_PROVIDER) { return CC_SAVE_INPUT_TOKENS; }
+    if (kind == CC_KIND_TRANSIENT) { return CC_SAVE_LATENCY; }
+    return CC_SAVE_NONE;
+}
+
+pub fn cc_kind_verify(kind: u32) -> u32 {
+    if (kind == CC_KIND_IMMUTABLE) { return CC_VERIFY_HASH; }
+    if (kind == CC_KIND_SESSION) { return CC_VERIFY_USAGE; }
+    if (kind == CC_KIND_TASK) { return CC_VERIFY_BYTES; }
+    if (kind == CC_KIND_PROVIDER) { return CC_VERIFY_USAGE; }
+    if (kind == CC_KIND_TRANSIENT) { return CC_VERIFY_PAIRED; }
+    return CC_VERIFY_DISABLED;
+}
+
+/// The three-letter tag of a kind in a key.
+pub fn cc_kind_tag(kind: u32) -> []const u8 {
+    if (kind == CC_KIND_IMMUTABLE) { return "imm"; }
+    if (kind == CC_KIND_SESSION) { return "ses"; }
+    if (kind == CC_KIND_TASK) { return "tsk"; }
+    if (kind == CC_KIND_PROVIDER) { return "prv"; }
+    if (kind == CC_KIND_SEMANTIC) { return "sem"; }
+    return "run";
+}
+
+; --
+; 2. Privacy (R5).
+
+/// Repo content declared public by its caller; never inferred.
+pub const CC_PRIV_PUBLIC : u32 = 0;
+/// Session text the redactor passes: cacheable, local only.
+pub const CC_PRIV_INTERNAL : u32 = 1;
+/// A home path or an e-mail: personal data, never cached.
+pub const CC_PRIV_PRIVATE : u32 = 2;
+/// A key, a secret env value, or a text not proven clean: never cached, never keyed.
+pub const CC_PRIV_SECRET : u32 = 3;
+
+/// The privacy class of a text by the share redactor. Fail closed: a scratch smaller than the text, a
+/// cut redaction, or any hit the classes below do not name is SECRET (not proven clean).
+pub fn cc_privacy(text: []const u8, scratch: []u8, counts: []u32) -> u32 {
+    if (text.len == 0) { return CC_PRIV_INTERNAL; }
+    if (scratch.len < text.len or counts.len < R_KINDS) { return CC_PRIV_SECRET; }
+    const n : usize = redact(text, scratch, counts);
+    if (n == 0 or counts[R_OVER] != 0) { return CC_PRIV_SECRET; }
+    if (counts[R_KEY] != 0 or counts[R_ENV] != 0) { return CC_PRIV_SECRET; }
+    if (counts[R_HOME] != 0 or counts[R_EMAIL] != 0) { return CC_PRIV_PRIVATE; }
+    if (redacted_total(counts) != 0) { return CC_PRIV_SECRET; }
+    return CC_PRIV_INTERNAL;
+}
+
+pub fn cc_may_cache(privacy: u32) -> bool {
+    return privacy == CC_PRIV_PUBLIC or privacy == CC_PRIV_INTERNAL;
+}
+
+; --
+; 3. The key.
+
+/// The contract's own version: bumping it retires every key at once.
+pub const CC_KEY_VERSION : u32 = 1;
+pub const CC_SCOPE_MAX : usize = 32;
+pub const CC_VERSION_MAX : u32 = 99999;
+pub const CC_KEY_CAP : usize = 64;
+pub const CC_ID_MAX : usize = 32;
+
+/// 16 lower-case hex digits of v at at, most significant first.
+fn cc_put_hex64(out: []u8, at: usize, v: u64) -> usize {
+    var x : u64 = v;
+    var i : usize = 16;
+    while (i > 0) {
+        i = i - 1;
+        out[at + i] = hexc(@as(u8, @intCast(x % 16)));
+        x = x / 16;
+    }
+    return at + 16;
+}
+
+/// An identifier (a tool, provider or model id) in the one spelling keys use: ASCII lower case of the
+/// opaque alphabet. 0 (refused) for anything else. Only identifiers are normalized; content and
+/// arguments never are (R1).
+pub fn cc_norm_id(out: []u8, id: []const u8) -> usize {
+    if (id.len == 0 or id.len > CC_ID_MAX or out.len < id.len) { return 0; }
+    if (rc_key_ok(id) == false) { return 0; }
+    var i : usize = 0;
+    while (i < id.len) {
+        out[i] = to_lower(id[i]);
+        i = i + 1;
+    }
+    return id.len;
+}
+
+/// The key of an entry: tag, contract version, ".", scope, ".v", entry version, ".", fnv64 of the content
+/// as 16 hex digits -- at most 64 bytes of the opaque alphabet. Only the bytes that ARE the context enter
+/// it: no clock, no request id, no attempt, no route, so the same logical context gives the same key on
+/// every run and one changed byte gives another. 0 (refused: cache nothing) for a disabled kind, a scope
+/// that is not an opaque id, a version past CC_VERSION_MAX, or a scope or content the redactor does not
+/// pass -- a secret never enters a key, not even hashed (a short secret's hash can be searched).
+pub fn cc_key(out: []u8, kind: u32, scope: []const u8, version: u32, content: []const u8, scratch: []u8, counts: []u32) -> usize {
+    if (cc_kind_enabled(kind) == false) { return 0; }
+    if (out.len < CC_KEY_CAP) { return 0; }
+    if (scope.len == 0 or scope.len > CC_SCOPE_MAX or rc_key_ok(scope) == false) { return 0; }
+    if (version > CC_VERSION_MAX) { return 0; }
+    if (cc_may_cache(cc_privacy(scope, scratch, counts)) == false) { return 0; }
+    if (cc_may_cache(cc_privacy(content, scratch, counts)) == false) { return 0; }
+    var p : usize = put_bytes(out, 0, cc_kind_tag(kind));
+    p = put_dec(out, p, CC_KEY_VERSION);
+    out[p] = 46;
+    p = p + 1;
+    p = put_bytes(out, p, scope);
+    out[p] = 46;
+    p = p + 1;
+    out[p] = 118;
+    p = p + 1;
+    p = put_dec(out, p, version);
+    out[p] = 46;
+    p = p + 1;
+    p = cc_put_hex64(out, p, fnv64(content));
+    if (p > CC_KEY_CAP or rc_key_ok(out[0..p]) == false) { return 0; }
+    return p;
+}
+
+; --
+; 4. The entry record: every field the brief names, derived from the kind. The key lives beside it.
+
+pub const CC_ENT_KIND : usize = 0;
+pub const CC_ENT_SCOPE : usize = 1;
+pub const CC_ENT_VERSION : usize = 2;
+pub const CC_ENT_HASH : usize = 3;
+pub const CC_ENT_CREATED : usize = 4;
+pub const CC_ENT_EXPIRES : usize = 5;
+pub const CC_ENT_TRIGGER : usize = 6;
+pub const CC_ENT_PRIVACY : usize = 7;
+pub const CC_ENT_PROVIDER : usize = 8;
+pub const CC_ENT_SAVING : usize = 9;
+pub const CC_ENT_VERIFY : usize = 10;
+pub const CC_ENT_FIELDS : usize = 11;
+
+/// Provider compatibility of an entry: local only, Anthropic cache_control breakpoints, an automatic
+/// prefix cache reported as cached_tokens, or a route whose caching is not documented AND verified.
+pub const CC_PC_NONE : u32 = 0;
+pub const CC_PC_ANTHROPIC : u32 = 1;
+pub const CC_PC_OPENAI_AUTO : u32 = 2;
+pub const CC_PC_UNVERIFIED : u32 = 3;
+
+/// Fill entry e. false, with CC_ENT_KIND = CC_KIND_COUNT (the invalid mark), for a disabled kind, an
+/// uncacheable privacy class, a provider class that does not fit the kind (only a provider entry names a
+/// provider, and only a documented one: no expectation is recorded on an unverified route), or a clock
+/// that would overflow.
+pub fn cc_entry(e: []u64, kind: u32, version: u32, hash: u64, privacy: u32, provider: u32, now: u64) -> bool {
+    var i : usize = 0;
+    while (i < CC_ENT_FIELDS) {
+        e[i] = 0;
+        i = i + 1;
+    }
+    e[CC_ENT_KIND] = CC_KIND_COUNT;
+    if (cc_kind_enabled(kind) == false or cc_may_cache(privacy) == false) { return false; }
+    if (version > CC_VERSION_MAX) { return false; }
+    if (kind == CC_KIND_PROVIDER and provider != CC_PC_ANTHROPIC and provider != CC_PC_OPENAI_AUTO) { return false; }
+    if (kind != CC_KIND_PROVIDER and provider != CC_PC_NONE) { return false; }
+    const ttl : u64 = cc_kind_ttl_s(kind);
+    var exp : u64 = CC_EXPIRES_NEVER;
+    if (ttl > 0) {
+        if (now >= CC_EXPIRES_NEVER - ttl) { return false; }
+        exp = now + ttl;
+    }
+    e[CC_ENT_KIND] = kind;
+    e[CC_ENT_SCOPE] = cc_kind_scope(kind);
+    e[CC_ENT_VERSION] = version;
+    e[CC_ENT_HASH] = hash;
+    e[CC_ENT_CREATED] = now;
+    e[CC_ENT_EXPIRES] = exp;
+    e[CC_ENT_TRIGGER] = cc_kind_trigger(kind);
+    e[CC_ENT_PRIVACY] = privacy;
+    e[CC_ENT_PROVIDER] = provider;
+    e[CC_ENT_SAVING] = cc_kind_saving(kind);
+    e[CC_ENT_VERIFY] = cc_kind_verify(kind);
+    return true;
+}
+
+/// Every field consistent with the kind the entry names.
+pub fn cc_entry_valid(e: []const u64) -> bool {
+    if (e.len < CC_ENT_FIELDS or e[CC_ENT_KIND] >= CC_KIND_COUNT) { return false; }
+    const k : u32 = @as(u32, @intCast(e[CC_ENT_KIND]));
+    if (cc_kind_enabled(k) == false) { return false; }
+    if (e[CC_ENT_SCOPE] != cc_kind_scope(k) or e[CC_ENT_TRIGGER] != cc_kind_trigger(k)) { return false; }
+    if (e[CC_ENT_SAVING] != cc_kind_saving(k) or e[CC_ENT_VERIFY] != cc_kind_verify(k)) { return false; }
+    if (e[CC_ENT_PRIVACY] > CC_PRIV_INTERNAL or e[CC_ENT_PROVIDER] > CC_PC_UNVERIFIED) { return false; }
+    return e[CC_ENT_EXPIRES] > e[CC_ENT_CREATED];
+}
+
+/// Valid and inside its lifetime. A clock behind the entry's birth is skew: not live (fail closed).
+pub fn cc_entry_live(e: []const u64, now: u64) -> bool {
+    if (cc_entry_valid(e) == false) { return false; }
+    return now >= e[CC_ENT_CREATED] and now < e[CC_ENT_EXPIRES];
+}
+
+; --
+; 5. The context budget (R2). For the DSH qwen rung (window 32768) a working request of 10373 prompt
+;    tokens and max_tokens 256 fits; a cache read would not make a larger one fit.
+
+pub const CC_BUDGET_OK : u32 = 0;
+pub const CC_BUDGET_CLAMP : u32 = 1;
+pub const CC_BUDGET_COMPACT : u32 = 2;
+pub const CC_BUDGET_UNKNOWN : u32 = 3;
+
+/// prompt is the TOTAL input (cache reads and writes included), want the max_tokens asked for, capacity
+/// the model's window as its route declares it, floor the least useful answer length. OK when both fit,
+/// CLAMP when only a smaller max_tokens of at least floor fits, COMPACT when not even floor fits (compact
+/// or recover the session first), UNKNOWN when the window is not known (learn it, never guess).
+pub fn cc_budget(prompt: u64, want: u64, capacity: u64, floor: u64) -> u32 {
+    if (capacity == 0) { return CC_BUDGET_UNKNOWN; }
+    if (prompt >= capacity) { return CC_BUDGET_COMPACT; }
+    const room : u64 = capacity - prompt;
+    if (want <= room) { return CC_BUDGET_OK; }
+    if (floor <= room) { return CC_BUDGET_CLAMP; }
+    return CC_BUDGET_COMPACT;
+}
+
+/// The max_tokens to send: want when it fits, the room left when clamped, 0 when compaction comes first.
+pub fn cc_budget_max_tokens(prompt: u64, want: u64, capacity: u64, floor: u64) -> u64 {
+    const d : u32 = cc_budget(prompt, want, capacity, floor);
+    if (d == CC_BUDGET_OK) { return want; }
+    if (d == CC_BUDGET_CLAMP) { return capacity - prompt; }
+    return 0;
+}
+
+/// The prompt size a reply proves, as (value, ok) in f: router_cache's total, which already holds the
+/// cache reads and writes. ok 0 when the reply reported no total.
+pub fn cc_budget_prompt_of(body: []const u8, f: []u64) -> void {
+    var u : [U_FIELDS]u64 = undefined;
+    f[0] = 0;
+    f[1] = 0;
+    if (rc_usage(body, u[0..]) == SCHEMA_NONE) { return; }
+    if ((u[3] & RC_V_TOTAL) == 0) { return; }
+    f[0] = u[0];
+    f[1] = 1;
+}
+
+; --
+; 6. Prefix stability. The stable prefix (system prompt, tool schemas, pinned files) is what a provider
+;    cache can reuse; it must be byte-identical from one request to the next.
+
+pub const CC_PREFIX_FIRST : u32 = 0;
+pub const CC_PREFIX_STABLE : u32 = 1;
+pub const CC_PREFIX_BROKEN : u32 = 2;
+
+/// BROKEN is an expected miss with a cause, not a cache fault: the ledger counts it.
+pub fn cc_prefix_state(have_prev: bool, prev: u64, cur: u64) -> u32 {
+    if (have_prev == false) { return CC_PREFIX_FIRST; }
+    if (prev == cur) { return CC_PREFIX_STABLE; }
+    return CC_PREFIX_BROKEN;
+}
+
+/// A time of day (dd:dd:dd) inside a prefix changes every second, so that prefix can never be read from
+/// a cache: move it after the last cache breakpoint. A date alone is allowed (it changes once a day,
+/// longer than any lifetime here).
+pub fn cc_prefix_has_clock(prefix: []const u8) -> bool {
+    var i : usize = 0;
+    while (i + 8 <= prefix.len) {
+        if (is_digit(prefix[i]) and is_digit(prefix[i + 1]) and prefix[i + 2] == 58 and is_digit(prefix[i + 3]) and is_digit(prefix[i + 4]) and prefix[i + 5] == 58 and is_digit(prefix[i + 6]) and is_digit(prefix[i + 7])) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+; --
+; 7. Context reuse: avoid resending unchanged context without hiding it from the model.
+
+pub const CC_CTX_SEND : u32 = 0;
+pub const CC_CTX_PRESENT : u32 = 1;
+pub const CC_CTX_REFRESH : u32 = 2;
+
+/// A file or tool output whose digest is unchanged and which is still in the live context is PRESENT:
+/// point at it, do not paste it again. A changed digest is REFRESH. After a compaction or a session
+/// recovery the old copy is gone, so it is SEND: reuse never assumes the model still sees what it lost.
+pub fn cc_ctx_decide(in_context: bool, then_digest: u64, now_digest: u64, compacted_since: bool) -> u32 {
+    if (in_context == false or compacted_since) { return CC_CTX_SEND; }
+    if (then_digest != now_digest) { return CC_CTX_REFRESH; }
+    return CC_CTX_PRESENT;
+}
+
+; --
+; 8. Tool-result reuse (kind TASK).
+
+pub const CC_TOOL_REUSE : u32 = 0;
+pub const CC_TOOL_MISS : u32 = 1;
+pub const CC_TOOL_CHANGED : u32 = 2;
+pub const CC_TOOL_EXPIRED : u32 = 3;
+pub const CC_TOOL_MUTATING : u32 = 4;
+
+/// The read-only tools, by normalized name (cc_norm_id): no side effect, a result that depends only on the
+/// arguments and the files read. Everything else -- shell, edit, write, network fetch, any tool not
+/// listed -- is mutating and never reused (fail closed).
+pub fn cc_tool_read_only(name: []const u8) -> bool {
+    if (same_bytes(name, "read") or same_bytes(name, "grep") or same_bytes(name, "glob") or same_bytes(name, "ls")) { return true; }
+    if (same_bytes(name, "t27_spec") or same_bytes(name, "t27_find") or same_bytes(name, "t27_grep")) { return true; }
+    return same_bytes(name, "t27_check") or same_bytes(name, "t27_specs") or same_bytes(name, "t27_modules");
+}
+
+/// The request bytes of one tool call: tool, args, the task's write epoch and the digest of the outside
+/// state the tool reads (digest_cache.t27's stat identity of the files, 0 when unknown), separated by
+/// newlines. Its fnv64 locates the entry; the bytes themselves are stored and compared before any reuse,
+/// so a hash collision can never serve the wrong result. 0 when out is too small.
+pub fn cc_tool_request(out: []u8, tool: []const u8, args: []const u8, epoch: u64, world: u64) -> usize {
+    if (out.len < tool.len + args.len + 64) { return 0; }
+    var p : usize = put_bytes(out, 0, tool);
+    out[p] = 10;
+    p = p + 1;
+    p = put_bytes(out, p, args);
+    out[p] = 10;
+    p = p + 1;
+    p = put_dec(out, p, epoch);
+    out[p] = 10;
+    p = p + 1;
+    return cc_put_hex64(out, p, world);
+}
+
+/// Any mutating call bumps the task's write epoch, so every read result taken before it stops matching.
+pub fn cc_tool_epoch_after(epoch: u64, read_only: bool) -> u64 {
+    if (read_only) { return epoch; }
+    return epoch + 1;
+}
+
+/// Serve or refresh one call: MUTATING for a tool with side effects, MISS when the outside state is
+/// unknown or nothing is stored, CHANGED when the stored request bytes differ, EXPIRED past the lifetime
+/// (or under clock skew), REUSE only for the identical read-only call inside its task entry's lifetime.
+pub fn cc_tool_decide(read_only: bool, world: u64, have: bool, stored: []const u8, want: []const u8, e: []const u64, now: u64) -> u32 {
+    if (read_only == false) { return CC_TOOL_MUTATING; }
+    if (world == 0 or have == false) { return CC_TOOL_MISS; }
+    if (same_bytes(stored, want) == false) { return CC_TOOL_CHANGED; }
+    if (cc_entry_live(e, now) == false) { return CC_TOOL_EXPIRED; }
+    if (e[CC_ENT_KIND] != CC_KIND_TASK) { return CC_TOOL_MISS; }
+    return CC_TOOL_REUSE;
+}
+
+/// A result is stored only for a read-only call that succeeded, read a known outside state, and whose
+/// output the redactor passed. Storing a redacted copy instead would show the model different bytes on
+/// reuse (R1), so a dirty output is simply not stored (R5).
+pub fn cc_tool_may_store(read_only: bool, ok: bool, out_privacy: u32, world: u64) -> bool {
+    return read_only and ok and world != 0 and cc_may_cache(out_privacy);
+}
+
+; --
+; 9. Provider routes: eligibility is a policy, evidence is a report.
+
+pub const CC_ROUTE_LMSTUDIO : u32 = 0;
+pub const CC_ROUTE_NVIDIA : u32 = 1;
+pub const CC_ROUTE_ANTHROPIC : u32 = 2;
+pub const CC_ROUTE_OPENAI_COMPAT : u32 = 3;
+pub const CC_ROUTE_COUNT : u32 = 4;
+
+/// LM Studio (local) and NVIDIA have no native prompt cache this repo has documented AND verified, and
+/// the OpenAI-compatible free routes (z.ai, OpenRouter, Ollama cloud) neither: UNVERIFIED. Anthropic
+/// (Claude Code) documents cache_control and reports both cache fields.
+pub fn cc_route_compat(route_id: u32) -> u32 {
+    if (route_id == CC_ROUTE_ANTHROPIC) { return CC_PC_ANTHROPIC; }
+    if (route_id < CC_ROUTE_COUNT) { return CC_PC_UNVERIFIED; }
+    return CC_PC_NONE;
+}
+
+/// Only a documented cache gets cache hints from a runtime this repo builds. The router itself never adds
+/// or moves one in a forwarded body (R1).
+pub fn cc_route_may_hint(route_id: u32) -> bool {
+    return cc_route_compat(route_id) == CC_PC_ANTHROPIC;
+}
+
+/// The saving to look for on a route: input tokens on Anthropic, latency on LM Studio (a local server may
+/// reuse its KV cache, which only a paired timing shows), nothing assumed elsewhere.
+pub fn cc_route_expected_saving(route_id: u32) -> u32 {
+    if (route_id == CC_ROUTE_ANTHROPIC) { return CC_SAVE_INPUT_TOKENS; }
+    if (route_id == CC_ROUTE_LMSTUDIO) { return CC_SAVE_LATENCY; }
+    return CC_SAVE_NONE;
+}
+
+/// R3: the cache class of one reply, from what the provider reported and nothing else -- HIT for a valid
+/// cache-read counter above 0, MISS for a valid 0, UNKNOWN for no field, no usage, a refused or
+/// truncated record. The route's expectation never enters it.
+pub fn cc_evidence_class(body: []const u8) -> u32 {
+    var u : [U_FIELDS]u64 = undefined;
+    if (rc_usage(body, u[0..]) == SCHEMA_NONE) { return RC_UNKNOWN; }
+    return rc_cache_class((u[3] & RC_V_READ) != 0, u[1]);
+}
+
+/// The cache-read tokens a reply reports, as (value, ok) in f; ok 0 when not reported -- never "0 read".
+pub fn cc_evidence_read(body: []const u8, f: []u64) -> void {
+    var u : [U_FIELDS]u64 = undefined;
+    f[0] = 0;
+    f[1] = 0;
+    if (rc_usage(body, u[0..]) == SCHEMA_NONE) { return; }
+    if ((u[3] & RC_V_READ) == 0) { return; }
+    f[0] = u[1];
+    f[1] = 1;
+}
+
+; --
+; 10. Failures and retries. Auth, timeout, rate limit and validation are separate classes, and the walk
+;     agrees with provider_router (the test pins it).
+
+pub const CC_FAIL_OK : u32 = 0;
+pub const CC_FAIL_AUTH : u32 = 1;
+pub const CC_FAIL_TIMEOUT : u32 = 2;
+pub const CC_FAIL_RATE : u32 = 3;
+pub const CC_FAIL_VALIDATION : u32 = 4;
+pub const CC_FAIL_PAYMENT : u32 = 5;
+pub const CC_FAIL_OVERLOADED : u32 = 6;
+pub const CC_FAIL_SERVER : u32 = 7;
+pub const CC_FAIL_COUNT : u32 = 8;
+
+/// One reply's class. Status 0 without a timeout is an unreachable server; 503 is a server fault, not
+/// the 529 overload provider_router walks on.
+pub fn cc_fail_of(status: u32, timed_out: bool) -> u32 {
+    if (timed_out) { return CC_FAIL_TIMEOUT; }
+    if (status >= 200 and status < 300) { return CC_FAIL_OK; }
+    if (status == 401 or status == 403) { return CC_FAIL_AUTH; }
+    if (status == 408 or status == 504) { return CC_FAIL_TIMEOUT; }
+    if (status == ST_RATE) { return CC_FAIL_RATE; }
+    if (status == ST_PAYMENT) { return CC_FAIL_PAYMENT; }
+    if (status == ST_OVERLOADED) { return CC_FAIL_OVERLOADED; }
+    if (status >= 400 and status < 500) { return CC_FAIL_VALIDATION; }
+    return CC_FAIL_SERVER;
+}
+
+/// The key master's failure class of a reply class (keys.t27), so a pane respawn and a router walk read
+/// one classification.
+pub fn cc_fail_fc(fail: u32) -> u32 {
+    if (fail == CC_FAIL_OK) { return FC_NONE; }
+    if (fail == CC_FAIL_RATE) { return FC_RATE_LIMITED; }
+    if (fail == CC_FAIL_PAYMENT) { return FC_NO_BALANCE; }
+    if (fail == CC_FAIL_AUTH) { return FC_LOGIN_REJECTED; }
+    if (fail == CC_FAIL_OVERLOADED) { return FC_OVERLOADED; }
+    return FC_OTHER;
+}
+
+pub const CC_ACT_DONE : u32 = 0;
+pub const CC_ACT_NEXT_ROUTE : u32 = 1;
+pub const CC_ACT_NEXT_KEY : u32 = 2;
+pub const CC_ACT_RETRY_SAME : u32 = 3;
+pub const CC_ACT_FIX_REQUEST : u32 = 4;
+pub const CC_ACT_GIVE_UP : u32 = 5;
+
+/// What follows a reply class after tries earlier attempts of this request on this route. A rate limit,
+/// an overload or no funds walk to the next route (provider_router); a rejected login takes the next key
+/// (keys.t27); a timeout or a server fault is retried once; a validation error is never retried blind --
+/// the request is fixed once (cc_budget: clamp max_tokens or compact) and otherwise reported.
+pub fn cc_fail_action(fail: u32, tries: u32) -> u32 {
+    if (fail == CC_FAIL_OK) { return CC_ACT_DONE; }
+    if (fail == CC_FAIL_RATE or fail == CC_FAIL_OVERLOADED or fail == CC_FAIL_PAYMENT) { return CC_ACT_NEXT_ROUTE; }
+    if (fail == CC_FAIL_AUTH) { return CC_ACT_NEXT_KEY; }
+    if (tries > 0) { return CC_ACT_GIVE_UP; }
+    if (fail == CC_FAIL_VALIDATION) { return CC_ACT_FIX_REQUEST; }
+    return CC_ACT_RETRY_SAME;
+}
+
+/// Seconds to wait before the next attempt: the key master's rate cooldown after a 429, none otherwise.
+pub fn cc_fail_wait_s(fail: u32) -> u64 {
+    if (fail == CC_FAIL_RATE) { return RATE_COOLDOWN_S; }
+    return 0;
+}
+
+/// R6: only a good reply may be stored; an error is never cached (no negative caching).
+pub fn cc_may_store_reply(fail: u32) -> bool {
+    return fail == CC_FAIL_OK;
+}
+
+/// Cache-layer errors.
+pub const CC_CERR_STORE_DOWN : u32 = 0;
+pub const CC_CERR_HASH_MISMATCH : u32 = 1;
+pub const CC_CERR_CLOCK_SKEW : u32 = 2;
+pub const CC_CERR_ENTRY_INVALID : u32 = 3;
+pub const CC_CERR_PRIVACY_UNPROVEN : u32 = 4;
+pub const CC_CERR_KEY_REFUSED : u32 = 5;
+pub const CC_CERR_COUNT : u32 = 6;
+
+pub const CC_FALLBACK_CALL : u32 = 0;
+pub const CC_FALLBACK_CALL_AND_DROP : u32 = 1;
+
+/// R6: every cache error is answered by a plain uncached call -- the request never fails because of the
+/// cache. An entry that proved itself wrong (hash mismatch, invalid, born in the future) is also dropped.
+pub fn cc_on_cache_error(err: u32) -> u32 {
+    if (err == CC_CERR_HASH_MISMATCH or err == CC_CERR_ENTRY_INVALID or err == CC_CERR_CLOCK_SKEW) { return CC_FALLBACK_CALL_AND_DROP; }
+    return CC_FALLBACK_CALL;
+}
+
+; --
+; 11. Claims and cost (R4).
+
+pub const CC_CLAIM_NOT_MEASURED : u32 = 0;
+pub const CC_CLAIM_NOT_COMPARABLE : u32 = 1;
+pub const CC_CLAIM_MEANING_CHANGED : u32 = 2;
+pub const CC_CLAIM_NO_SAVING : u32 = 3;
+pub const CC_CLAIM_SAVED : u32 = 4;
+
+/// One claim on one metric (processed input tokens, latency or cost) between a baseline run b and a
+/// follow-up f. same is true only when task, model, route and max_tokens are identical; b_ok and f_ok
+/// are the task's own check on each answer -- the meaning is kept when both pass the same check.
+pub fn cc_claim(b_valid: bool, b: u64, f_valid: bool, f: u64, same: bool, b_ok: bool, f_ok: bool) -> u32 {
+    if (b_valid == false or f_valid == false) { return CC_CLAIM_NOT_MEASURED; }
+    if (same == false) { return CC_CLAIM_NOT_COMPARABLE; }
+    if (b_ok == false or f_ok == false) { return CC_CLAIM_MEANING_CHANGED; }
+    if (f < b) { return CC_CLAIM_SAVED; }
+    return CC_CLAIM_NO_SAVING;
+}
+
+/// Cost in micro-USD of tokens at a tariff in micro-USD per million tokens, as (value, ok) in f. No tariff
+/// table exists in this repo: ok is 0 unless the caller holds a sourced tariff (known), and on overflow.
+/// A free route is a known tariff of 0, not an unknown one.
+pub fn cc_cost_micro(f: []u64, tokens: u64, micro_per_mtok: u64, known: bool) -> void {
+    f[0] = 0;
+    f[1] = 0;
+    if (known == false) { return; }
+    if (micro_per_mtok > 0 and tokens > CC_EXPIRES_NEVER / micro_per_mtok) { return; }
+    f[0] = tokens * micro_per_mtok / 1000000;
+    f[1] = 1;
+}
+
+; --
+; Tests. Fake secrets are built at run time from a prefix and filler bytes, never written whole.
+
+fn cc_fill(out: []u8, at: usize, c: u8, n: usize) -> usize {
+    var i : usize = 0;
+    while (i < n) {
+        out[at + i] = c;
+        i = i + 1;
+    }
+    return at + n;
+}
+
+test "a_the_contract_tables_are_total_and_the_semantic_kind_is_off" {
+    var k : u32 = 0;
+    while (k < CC_KIND_COUNT) {
+        assert cc_kind_tag(k).len == 3;
+        if (k == CC_KIND_SEMANTIC) {
+            assert cc_kind_enabled(k) == false;
+            assert cc_kind_scope(k) == CC_SCOPE_NONE and cc_kind_trigger(k) == CC_TRIG_DISABLED;
+            assert cc_kind_saving(k) == CC_SAVE_NONE and cc_kind_verify(k) == CC_VERIFY_DISABLED;
+        } else {
+            assert cc_kind_enabled(k);
+            assert cc_kind_scope(k) != CC_SCOPE_NONE and cc_kind_trigger(k) != CC_TRIG_DISABLED;
+            assert cc_kind_verify(k) != CC_VERIFY_DISABLED;
+        }
+        k = k + 1;
+    }
+    assert cc_kind_enabled(CC_KIND_COUNT) == false;
+    assert cc_kind_ttl_s(CC_KIND_IMMUTABLE) == 0 and cc_kind_ttl_s(CC_KIND_PROVIDER) == CC_TTL_PROVIDER_S;
+}
+
+test "b_the_same_context_gives_the_same_key_and_one_byte_gives_another" {
+    var k1 : [64]u8 = undefined;
+    var k2 : [64]u8 = undefined;
+    var sc : [256]u8 = undefined;
+    var cn : [5]u32 = undefined;
+    const c : []const u8 = "system: you are the t27 spec checker. tools: read grep";
+    const n1 : usize = cc_key(k1[0..64], CC_KIND_SESSION, "pane3.web.s42", 1, c, sc[0..256], cn[0..5]);
+    const n2 : usize = cc_key(k2[0..64], CC_KIND_SESSION, "pane3.web.s42", 1, c, sc[0..256], cn[0..5]);
+    assert n1 > 0 and n1 <= CC_KEY_CAP and rc_key_ok(k1[0..n1]);
+    assert same_bytes(k1[0..n1], k2[0..n2]);
+    // one changed byte, another version, another scope, another kind: four other keys
+    assert same_bytes(k1[0..n1], k2[0..cc_key(k2[0..64], CC_KIND_SESSION, "pane3.web.s42", 1, "system: you are the t27 spec checker. tools: read grip", sc[0..256], cn[0..5])]) == false;
+    assert same_bytes(k1[0..n1], k2[0..cc_key(k2[0..64], CC_KIND_SESSION, "pane3.web.s42", 2, c, sc[0..256], cn[0..5])]) == false;
+    assert same_bytes(k1[0..n1], k2[0..cc_key(k2[0..64], CC_KIND_SESSION, "pane4.web.s42", 1, c, sc[0..256], cn[0..5])]) == false;
+    assert same_bytes(k1[0..n1], k2[0..cc_key(k2[0..64], CC_KIND_TASK, "pane3.web.s42", 1, c, sc[0..256], cn[0..5])]) == false;
+    // the key carries the tag and the contract version, and a disabled kind or a bad scope gives none
+    assert k1[0] == 115 and k1[1] == 101 and k1[2] == 115 and k1[3] == 49 and k1[4] == 46;
+    assert cc_key(k2[0..64], CC_KIND_SEMANTIC, "pane3.web.s42", 1, c, sc[0..256], cn[0..5]) == 0;
+    assert cc_key(k2[0..64], CC_KIND_SESSION, "pane 3", 1, c, sc[0..256], cn[0..5]) == 0;
+    assert cc_key(k2[0..64], CC_KIND_SESSION, "", 1, c, sc[0..256], cn[0..5]) == 0;
+    assert cc_key(k2[0..64], CC_KIND_SESSION, "pane3", CC_VERSION_MAX + 1, c, sc[0..256], cn[0..5]) == 0;
+}
+
+test "b_a_secret_never_enters_a_key_not_even_hashed" {
+    var k : [64]u8 = undefined;
+    var src : [200]u8 = undefined;
+    var sc : [256]u8 = undefined;
+    var cn : [5]u32 = undefined;
+    // a fake vendor key inside the content
+    var s : usize = put_bytes(src[0..200], 0, "use ");
+    s = put_bytes(src[0..200], s, "sk-");
+    s = cc_fill(src[0..200], s, 97, 24);
+    assert cc_key(k[0..64], CC_KIND_TASK, "task7", 1, src[0..s], sc[0..256], cn[0..5]) == 0;
+    // the same fake key as the scope id: the opaque alphabet alone would pass it, the redactor does not
+    var t : usize = put_bytes(src[0..200], 0, "sk-");
+    t = cc_fill(src[0..200], t, 97, 24);
+    assert rc_key_ok(src[0..t]);
+    assert cc_key(k[0..64], CC_KIND_TASK, src[0..t], 1, "clean", sc[0..256], cn[0..5]) == 0;
+    // a secret env value
+    var v : usize = put_bytes(src[0..200], 0, "export X_TOKEN=");
+    v = cc_fill(src[0..200], v, 113, 8);
+    assert cc_key(k[0..64], CC_KIND_TASK, "task7", 1, src[0..v], sc[0..256], cn[0..5]) == 0;
+    // negative control: the text without the secret is keyed
+    assert cc_key(k[0..64], CC_KIND_TASK, "task7", 1, "use the key master", sc[0..256], cn[0..5]) > 0;
+}
+
+test "identifiers_are_normalized_and_content_is_not" {
+    var o : [32]u8 = undefined;
+    const n : usize = cc_norm_id(o[0..32], "Read");
+    assert same_bytes(o[0..n], "read") and cc_tool_read_only(o[0..n]);
+    assert cc_norm_id(o[0..32], "web fetch") == 0;
+    assert cc_norm_id(o[0..32], "") == 0;
+    assert cc_tool_read_only("bash") == false and cc_tool_read_only("edit") == false;
+    assert cc_tool_read_only("webfetch") == false and cc_tool_read_only("Read") == false;
+}
+
+test "c_an_identical_read_call_in_scope_is_reused_and_any_change_refreshes" {
+    var r1 : [200]u8 = undefined;
+    var r2 : [200]u8 = undefined;
+    var e : [CC_ENT_FIELDS]u64 = undefined;
+    const world : u64 = 77;
+    const n1 : usize = cc_tool_request(r1[0..200], "read", "specs/t27os/router_cache.t27", 0, world);
+    const n2 : usize = cc_tool_request(r2[0..200], "read", "specs/t27os/router_cache.t27", 0, world);
+    assert n1 > 0 and same_bytes(r1[0..n1], r2[0..n2]);
+    assert cc_entry(e[0..], CC_KIND_TASK, 1, fnv64(r1[0..n1]), CC_PRIV_INTERNAL, CC_PC_NONE, 1000);
+    // identical, inside the lifetime: reused
+    assert cc_tool_decide(true, world, true, r1[0..n1], r2[0..n2], e[0..], 1001) == CC_TOOL_REUSE;
+    // changed arguments: refreshed
+    const n3 : usize = cc_tool_request(r2[0..200], "read", "specs/t27os/router_glue.t27", 0, world);
+    assert cc_tool_decide(true, world, true, r1[0..n1], r2[0..n3], e[0..], 1001) == CC_TOOL_CHANGED;
+    // expired lifetime: refreshed
+    assert cc_tool_decide(true, world, true, r1[0..n1], r1[0..n1], e[0..], 1000 + CC_TTL_TASK_S) == CC_TOOL_EXPIRED;
+    // clock skew (now before birth): refreshed, never served
+    assert cc_tool_decide(true, world, true, r1[0..n1], r1[0..n1], e[0..], 999) == CC_TOOL_EXPIRED;
+    // a write in the task bumps the epoch: the same read is another request afterwards
+    const ep : u64 = cc_tool_epoch_after(cc_tool_epoch_after(0, true), false);
+    assert ep == 1;
+    const n4 : usize = cc_tool_request(r2[0..200], "read", "specs/t27os/router_cache.t27", ep, world);
+    assert cc_tool_decide(true, world, true, r1[0..n1], r2[0..n4], e[0..], 1001) == CC_TOOL_CHANGED;
+    // the file changed on disk (another writer): another world digest, another request
+    const n5 : usize = cc_tool_request(r2[0..200], "read", "specs/t27os/router_cache.t27", 0, world + 1);
+    assert cc_tool_decide(true, world + 1, true, r1[0..n1], r2[0..n5], e[0..], 1001) == CC_TOOL_CHANGED;
+    // a mutating tool or an unknown world is never served from the cache
+    assert cc_tool_decide(false, world, true, r1[0..n1], r1[0..n1], e[0..], 1001) == CC_TOOL_MUTATING;
+    assert cc_tool_decide(true, 0, true, r1[0..n1], r1[0..n1], e[0..], 1001) == CC_TOOL_MISS;
+    assert cc_tool_decide(true, world, false, r1[0..n1], r1[0..n1], e[0..], 1001) == CC_TOOL_MISS;
+}
+
+test "c_only_a_good_clean_read_result_is_stored" {
+    assert cc_tool_may_store(true, true, CC_PRIV_INTERNAL, 5);
+    assert cc_tool_may_store(false, true, CC_PRIV_INTERNAL, 5) == false;
+    assert cc_tool_may_store(true, false, CC_PRIV_INTERNAL, 5) == false;
+    assert cc_tool_may_store(true, true, CC_PRIV_SECRET, 5) == false;
+    assert cc_tool_may_store(true, true, CC_PRIV_PRIVATE, 5) == false;
+    assert cc_tool_may_store(true, true, CC_PRIV_INTERNAL, 0) == false;
+}
+
+test "d_a_provider_cache_hit_is_recorded_only_when_the_provider_reports_it" {
+    var f : [2]u64 = undefined;
+    // LM Studio and NVIDIA style replies: prompt tokens, no cache field -- UNKNOWN, no read tokens
+    const lm : []const u8 = "{\"usage\":{\"prompt_tokens\":10373,\"completion_tokens\":256,\"total_tokens\":10629}}";
+    assert cc_evidence_class(lm) == RC_UNKNOWN;
+    cc_evidence_read(lm, f[0..2]);
+    assert f[1] == 0 and f[0] == 0;
+    // no usage at all: UNKNOWN, never MISS
+    assert cc_evidence_class("{\"choices\":[]}") == RC_UNKNOWN;
+    // Anthropic reported 0 read: MISS; reported reads: HIT with the reported count
+    const a0 : []const u8 = "{\"usage\":{\"input_tokens\":900,\"cache_creation_input_tokens\":4000,\"cache_read_input_tokens\":0,\"output_tokens\":12}}";
+    assert cc_evidence_class(a0) == RC_MISS;
+    const a1 : []const u8 = "{\"usage\":{\"input_tokens\":900,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":4000,\"output_tokens\":12}}";
+    assert cc_evidence_class(a1) == RC_HIT;
+    cc_evidence_read(a1, f[0..2]);
+    assert f[1] == 1 and f[0] == 4000;
+    // an OpenAI-compatible route that reports cached_tokens: the report wins over the route's UNVERIFIED
+    const o1 : []const u8 = "{\"usage\":{\"prompt_tokens\":5000,\"prompt_tokens_details\":{\"cached_tokens\":4096}}}";
+    assert cc_evidence_class(o1) == RC_HIT;
+    // eligibility: hints only where the cache is documented, no expectation recorded on unverified routes
+    assert cc_route_may_hint(CC_ROUTE_ANTHROPIC);
+    assert cc_route_may_hint(CC_ROUTE_LMSTUDIO) == false and cc_route_may_hint(CC_ROUTE_NVIDIA) == false;
+    assert cc_route_compat(CC_ROUTE_NVIDIA) == CC_PC_UNVERIFIED and cc_route_compat(CC_ROUTE_OPENAI_COMPAT) == CC_PC_UNVERIFIED;
+    var e : [CC_ENT_FIELDS]u64 = undefined;
+    assert cc_entry(e[0..], CC_KIND_PROVIDER, 1, 9, CC_PRIV_INTERNAL, cc_route_compat(CC_ROUTE_NVIDIA), 10) == false;
+    assert cc_entry(e[0..], CC_KIND_PROVIDER, 1, 9, CC_PRIV_INTERNAL, cc_route_compat(CC_ROUTE_ANTHROPIC), 10);
+    assert e[CC_ENT_EXPIRES] == 10 + CC_TTL_PROVIDER_S and e[CC_ENT_VERIFY] == CC_VERIFY_USAGE;
+    assert cc_route_expected_saving(CC_ROUTE_LMSTUDIO) == CC_SAVE_LATENCY;
+    assert cc_route_expected_saving(CC_ROUTE_NVIDIA) == CC_SAVE_NONE;
+}
+
+test "f_privacy_classes_fail_closed" {
+    var src : [200]u8 = undefined;
+    var sc : [256]u8 = undefined;
+    var small : [4]u8 = undefined;
+    var cn : [5]u32 = undefined;
+    assert cc_privacy("plain session text", sc[0..256], cn[0..5]) == CC_PRIV_INTERNAL;
+    var s : usize = put_bytes(src[0..200], 0, "ghp_");
+    s = cc_fill(src[0..200], s, 98, 36);
+    assert cc_privacy(src[0..s], sc[0..256], cn[0..5]) == CC_PRIV_SECRET;
+    var h : usize = put_bytes(src[0..200], 0, "cd /Users/");
+    h = put_bytes(src[0..200], h, "alice/t27");
+    assert cc_privacy(src[0..h], sc[0..256], cn[0..5]) == CC_PRIV_PRIVATE;
+    assert cc_privacy("mail dev@example.com now", sc[0..256], cn[0..5]) == CC_PRIV_PRIVATE;
+    // a scratch too small to prove the text clean: SECRET
+    assert cc_privacy("plain session text", small[0..4], cn[0..5]) == CC_PRIV_SECRET;
+    // no entry for a private or secret class
+    var e : [CC_ENT_FIELDS]u64 = undefined;
+    assert cc_entry(e[0..], CC_KIND_TASK, 1, 1, CC_PRIV_PRIVATE, CC_PC_NONE, 5) == false;
+    assert e[CC_ENT_KIND] == CC_KIND_COUNT and cc_entry_valid(e[0..]) == false;
+    assert cc_entry(e[0..], CC_KIND_TASK, 1, 1, CC_PRIV_SECRET, CC_PC_NONE, 5) == false;
+    assert cc_entry(e[0..], CC_KIND_TASK, 1, 1, CC_PRIV_INTERNAL, CC_PC_NONE, 5);
+    assert cc_entry_valid(e[0..]);
+}
+
+test "g_every_cache_error_calls_through_and_nothing_failed_is_stored" {
+    var err : u32 = 0;
+    while (err < CC_CERR_COUNT) {
+        const fb : u32 = cc_on_cache_error(err);
+        assert fb == CC_FALLBACK_CALL or fb == CC_FALLBACK_CALL_AND_DROP;
+        err = err + 1;
+    }
+    assert cc_on_cache_error(CC_CERR_HASH_MISMATCH) == CC_FALLBACK_CALL_AND_DROP;
+    assert cc_on_cache_error(CC_CERR_STORE_DOWN) == CC_FALLBACK_CALL;
+    assert cc_may_store_reply(CC_FAIL_OK);
+    var fl : u32 = 1;
+    while (fl < CC_FAIL_COUNT) {
+        assert cc_may_store_reply(fl) == false;
+        fl = fl + 1;
+    }
+    // an expired entry stays expired when the provider is down: no stale serve
+    var e : [CC_ENT_FIELDS]u64 = undefined;
+    assert cc_entry(e[0..], CC_KIND_TRANSIENT, 1, 3, CC_PRIV_INTERNAL, CC_PC_NONE, 100);
+    assert cc_entry_live(e[0..], 100 + CC_TTL_TRANSIENT_S) == false;
+    // an entry whose fields were tampered with is not valid
+    e[CC_ENT_TRIGGER] = CC_TRIG_HASH;
+    assert cc_entry_valid(e[0..]) == false;
+}
+
+test "g_auth_timeout_rate_and_validation_are_separate_and_the_walk_matches_the_router" {
+    assert cc_fail_of(401, false) == CC_FAIL_AUTH and cc_fail_of(403, false) == CC_FAIL_AUTH;
+    assert cc_fail_of(0, true) == CC_FAIL_TIMEOUT and cc_fail_of(504, false) == CC_FAIL_TIMEOUT;
+    assert cc_fail_of(429, false) == CC_FAIL_RATE and cc_fail_of(400, false) == CC_FAIL_VALIDATION;
+    assert cc_fail_of(422, false) == CC_FAIL_VALIDATION and cc_fail_of(402, false) == CC_FAIL_PAYMENT;
+    assert cc_fail_of(529, false) == CC_FAIL_OVERLOADED and cc_fail_of(503, false) == CC_FAIL_SERVER;
+    assert cc_fail_of(0, false) == CC_FAIL_SERVER and cc_fail_of(200, false) == CC_FAIL_OK;
+    assert cc_fail_action(CC_FAIL_AUTH, 0) == CC_ACT_NEXT_KEY;
+    assert cc_fail_action(CC_FAIL_VALIDATION, 0) == CC_ACT_FIX_REQUEST and cc_fail_action(CC_FAIL_VALIDATION, 1) == CC_ACT_GIVE_UP;
+    assert cc_fail_action(CC_FAIL_TIMEOUT, 0) == CC_ACT_RETRY_SAME and cc_fail_action(CC_FAIL_TIMEOUT, 1) == CC_ACT_GIVE_UP;
+    assert cc_fail_wait_s(CC_FAIL_RATE) == RATE_COOLDOWN_S and cc_fail_wait_s(CC_FAIL_AUTH) == 0;
+    assert cc_fail_fc(CC_FAIL_AUTH) == FC_LOGIN_REJECTED and cc_fail_fc(CC_FAIL_RATE) == FC_RATE_LIMITED;
+    assert cc_fail_fc(CC_FAIL_VALIDATION) == FC_OTHER and cc_fail_fc(CC_FAIL_OK) == FC_NONE;
+    // one walk law: a status walks to the next route here exactly when provider_router walks on it
+    var st : [12]u32 = undefined;
+    st[0] = 200; st[1] = 400; st[2] = 401; st[3] = 402; st[4] = 403; st[5] = 408;
+    st[6] = 422; st[7] = 429; st[8] = 500; st[9] = 503; st[10] = 504; st[11] = 529;
+    var i : usize = 0;
+    while (i < 12) {
+        assert (cc_fail_action(cc_fail_of(st[i], false), 0) == CC_ACT_NEXT_ROUTE) == pr_retry_status(st[i]);
+        i = i + 1;
+    }
+}
+
+test "the_budget_counts_cached_tokens_and_a_cache_never_makes_a_request_fit" {
+    // the DSH qwen rung: window 32768, the working request 10373 + 256
+    assert cc_budget(10373, 256, 32768, 64) == CC_BUDGET_OK;
+    assert cc_budget_max_tokens(10373, 256, 32768, 64) == 256;
+    assert cc_budget(10373, 8192, 32768, 64) == CC_BUDGET_OK;
+    // a long session: clamp max_tokens to the room left, then compact
+    assert cc_budget(30000, 8192, 32768, 256) == CC_BUDGET_CLAMP;
+    assert cc_budget_max_tokens(30000, 8192, 32768, 256) == 2768;
+    assert cc_budget(32600, 8192, 32768, 256) == CC_BUDGET_COMPACT;
+    assert cc_budget_max_tokens(32600, 8192, 32768, 256) == 0;
+    assert cc_budget(40000, 1, 32768, 1) == CC_BUDGET_COMPACT;
+    assert cc_budget(100, 100, 0, 1) == CC_BUDGET_UNKNOWN;
+    // 4000 of 4900 input tokens read from the cache still occupy the window
+    var f : [2]u64 = undefined;
+    cc_budget_prompt_of("{\"usage\":{\"input_tokens\":900,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":4000}}", f[0..2]);
+    assert f[1] == 1 and f[0] == 4900;
+    cc_budget_prompt_of("{\"choices\":[]}", f[0..2]);
+    assert f[1] == 0;
+}
+
+test "prefix_and_context_reuse_rules" {
+    assert cc_prefix_state(false, 0, 5) == CC_PREFIX_FIRST;
+    assert cc_prefix_state(true, 5, 5) == CC_PREFIX_STABLE and cc_prefix_state(true, 5, 6) == CC_PREFIX_BROKEN;
+    assert cc_prefix_has_clock("now is 12:34:56 UTC");
+    assert cc_prefix_has_clock("today is 2026-11-07") == false;
+    assert cc_prefix_has_clock("ratio 1:2:3") == false;
+    assert cc_ctx_decide(true, 9, 9, false) == CC_CTX_PRESENT;
+    assert cc_ctx_decide(true, 9, 10, false) == CC_CTX_REFRESH;
+    assert cc_ctx_decide(true, 9, 9, true) == CC_CTX_SEND;
+    assert cc_ctx_decide(false, 9, 9, false) == CC_CTX_SEND;
+}
+
+test "a_saving_needs_a_baseline_a_comparable_follow_up_and_the_same_meaning" {
+    assert cc_claim(false, 0, true, 10, true, true, true) == CC_CLAIM_NOT_MEASURED;
+    assert cc_claim(true, 100, false, 0, true, true, true) == CC_CLAIM_NOT_MEASURED;
+    assert cc_claim(true, 100, true, 60, false, true, true) == CC_CLAIM_NOT_COMPARABLE;
+    assert cc_claim(true, 100, true, 60, true, true, false) == CC_CLAIM_MEANING_CHANGED;
+    assert cc_claim(true, 100, true, 100, true, true, true) == CC_CLAIM_NO_SAVING;
+    assert cc_claim(true, 100, true, 60, true, true, true) == CC_CLAIM_SAVED;
+    var f : [2]u64 = undefined;
+    cc_cost_micro(f[0..2], 1000000, 150000, false);
+    assert f[1] == 0;
+    // arithmetic only, not a tariff: 2 million tokens at 3 micro-USD per million is 6 micro-USD
+    cc_cost_micro(f[0..2], 2000000, 3, true);
+    assert f[1] == 1 and f[0] == 6;
+    cc_cost_micro(f[0..2], 12345, 0, true);
+    assert f[1] == 1 and f[0] == 0;
+    cc_cost_micro(f[0..2], CC_EXPIRES_NEVER, 2, true);
+    assert f[1] == 0;
+}
