@@ -4,8 +4,9 @@ Refs #12951. Owner scope: "да делай Оба" (do both) (2026-11-07): quiet
 load confound identified in R4. No run data yet. No spec, adapter, test, CI or host change, nothing
 pushed.
 
-Status: **R5 protocol WRITTEN, not yet frozen (protocol_sha256.txt not committed). Shakedown and
-full run held: each requires a separate owner word after the stamp is committed.**
+Status: **R5 v1 FROZEN (stamped 2026-11-07T15:41Z, sha256
+`8f7cf1ddff20b6270c35a6d48f76af077603e1ffef5a1090789bfbf821a50eeb`). Shakedown and full run held:
+each requires a separate owner word.**
 
 The rules are in [`protocol.txt`](protocol.txt). The design constants and cross-R4-R5 comparison
 rule are in [`specs/t27os/cost_cache_r5_design_2026_11_07.t27`](../../../../specs/t27os/cost_cache_r5_design_2026_11_07.t27).
@@ -77,7 +78,7 @@ whatever the R5 verdicts.
 
 ## Open items
 
-- **Freeze.** protocol_sha256.txt must be committed before launch. Status: not yet done.
+- **Freeze.** DONE: sha256 `8f7cf1ddff20b6270c35a6d48f76af077603e1ffef5a1090789bfbf821a50eeb`, stamped 2026-11-07T15:41Z.
 - **Shakedown.** Held: needs owner word after freeze.
 - **Full run.** Held: needs owner word after CLEAN shakedown.
 - **Analysis spec.** After the run: encode run data as constants, protocol sections 2, 4, 5 as
