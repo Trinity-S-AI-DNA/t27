@@ -171,6 +171,8 @@ This was not varied in any run, so it is not a cause.
 - **The post-flush gap.** In the classify run B followed the flush after about 5-7 s. In this run and
   the anomaly run B followed the flush within about 1 s. The next A/B would hold the idle at none and
   vary the gap between the end of the flush and B.
+  - **Follow-up, done:** [`../2026-11-07-gap/`](../2026-11-07-gap/README.md) varied that gap (6 s in
+    6 reps, none in 6). Direction inconclusive, magnitude not reproduced, cause unknown.
 
 ## Effect on the local LM Studio path
 

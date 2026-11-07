@@ -1,0 +1,806 @@
+// SPDX-License-Identifier: Apache-2.0
+; LM Studio post-flush gap A/B, 2026-11-07. The idle A/B (cost_cache_lms_idle_2026_11_07.t27) found
+; no idle effect on B, the send right after a flush, and left one reading untested: in the classify
+; run B followed the flush after about 5-7 s and took 1448-1755 ms, while in the anomaly and idle
+; runs B followed the flush within about 1 s and took 237-868 ms. This spec holds the A/B that varied
+; that one thing, the gap between the end of the flush and the start of B. The evidence is
+; docs/t27os/cost-cache-runs/2026-11-07-gap/.
+; --
+; The protocol, thirteen repetitions of three sends (39 sends), one runner, back to back, with no
+; idle before the flush:
+;   flush   warmup.json (another prompt, 23 tokens, max_tokens 256)
+;   gap     sleep 6 after the flush, in reps r1, r3, r5, r7, r9, r11 only (the gap arm); the gap
+;           realized between the end of the flush and the start of B was 6, 6, 6, 7, 6, 7 s
+;   B       request.json
+;   A       request.json right after B
+; Reps r2, r4, r6, r8, r10, r12 have no sleep (the no-gap arm, realized gap 0). r0 primes the model
+; and is left out of both arms. B and A are the same bytes as in the anomaly and idle runs (sha256
+; 5947416f...), the same model, max_tokens 4096, temperature 0, seed 27, no stream.
+; --
+; What it shows:
+;   All 39 sends came back 200 and ran on this model; the log order POST, run, restore holds for
+;   every send after its own pre-send position; the one log rotation (15:35:36) fell inside r3 A's
+;   token stream, after its three lines, so r3 A is valid. Both models stayed loaded; nothing was
+;   evicted. Every B had the same 768 / 2 restore (HIT), so a cache miss does not explain a slow B.
+;   Direction: the gap arm is slower in the median (2507 against 1235 ms), the mean (2554 against
+;   1668) and in 28 of 36 pairs, but the ranges overlap, 1903-3493 ms against 638-3814 ms: the
+;   pre-set rule (every gap B above every no-gap B) is not met. Direction is inconclusive.
+;   Magnitude: not reproduced. No B of the 12 measured fell in 1400-1800 ms; the gap arm lies above
+;   that band, and the no-gap arm does not stay in the hundreds of ms (4 of 6 above the idle run's
+;   maximum, 868 ms).
+;   Host load: 98-196 at the sends, above the idle run's (every B here above every B there), and
+;   lower in the gap arm than in the no-gap arm, so it does not explain the direction. It does not
+;   order B inside either arm, and the classify B was slow at a load of 44-52.
+; What it does not show: why B was slow in both arms, whether a gap before B matters, the classify
+; cause, a hit rate, or anything for another model, route or agent. ROOT_CAUSE stays unknown and
+; the generalization is not established.
+; --
+; Confounds, kept as such: the arms alternate (odd reps gap, even reps no gap), so the gap arm is
+; mixed with drift; the host load was heavy and moved from 98 to 196; a read-only log scan ran on
+; the host at about 15:35-15:37 (the pre-send times in pre.txt put that at the end of r3 and in r4;
+; the note made during the run named r2 and r3); the realized gap has a 1 s resolution; the other
+; loaded model is managed by another actor.
+
+module T27osCostCacheLmsGap20261107;
+
+use t27os::router_cache::RC_HIT;
+use t27os::router_cache::RC_MISS;
+use t27os::router_cache::RC_UNKNOWN;
+use t27os::cost_cache_contract::cc_evidence_class;
+use t27os::cost_cache_contract::CC_ROUTE_LMSTUDIO;
+use t27os::cost_cache_contract::CC_FAIL_OK;
+use t27os::cost_cache_adapters::m_begin;
+use t27os::cost_cache_adapters::m_add_reply;
+use t27os::cost_cache_adapters::M_FIELDS;
+use t27os::cost_cache_adapters::M_TOTAL_IN;
+use t27os::cost_cache_adapters::M_OUTPUT;
+use t27os::cost_cache_adapters::ce_begin;
+use t27os::cost_cache_adapters::ce_from_reply;
+use t27os::cost_cache_adapters::ce_from_log;
+use t27os::cost_cache_adapters::E_SERVER_HIT;
+use t27os::cost_cache_adapters::E_SERVER_TOKENS;
+use t27os::cost_cache_adapters::E_SERVER_UNCACHED;
+use t27os::cost_cache_adapters::E_PROVIDER_REPORTED;
+use t27os::cost_cache_adapters::E_SOURCE;
+use t27os::cost_cache_adapters::E_CONFIDENCE;
+use t27os::cost_cache_adapters::E_FIELDS;
+use t27os::cost_cache_adapters::CE_SRC_SERVER_LOG;
+use t27os::cost_cache_adapters::CE_CONF_MEDIUM;
+use t27os::cost_cache_adapters::rv_request;
+use t27os::cost_cache_adapters::rv_request_valid;
+use t27os::cost_cache_adapters::rv_run_valid;
+use t27os::cost_cache_adapters::RV_VALID;
+use t27os::cost_cache_adapters::RV_NOT_IN_LOG;
+use t27os::cost_cache_adapters::RV_JSON_HEADER;
+use t27os::cost_cache_run_2026_11_07::run_answer_ok;
+use t27os::cost_cache_run_2026_11_07::RUN_TASK_ID;
+use t27os::cost_cache_run_2026_11_07::RUN_MODEL_ALIAS;
+use t27os::cost_cache_run_2026_11_07::RUN_MAX_TOKENS;
+use t27os::cost_cache_lms_behavior_2026_11_07::b_obs;
+use t27os::cost_cache_lms_behavior_2026_11_07::B_STEPS;
+use t27os::cost_cache_lms_behavior_2026_11_07::B_COLD;
+use t27os::cost_cache_lms_behavior_2026_11_07::B_SEQS;
+use t27os::cost_cache_lms_behavior_2026_11_07::B_ANSWER;
+use t27os::cost_cache_lms_behavior_2026_11_07::B_LOAD_X100_MAX;
+use t27os::cost_cache_lms_behavior_2026_11_07::O_TTFT;
+use t27os::cost_cache_lms_behavior_2026_11_07::O_FIELDS;
+use t27os::cost_cache_lms_anomaly_2026_11_07::ab_obs;
+use t27os::cost_cache_lms_anomaly_2026_11_07::ab_usage;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_MODEL;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_OTHER_MODEL;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_FLUSH;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_B;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_A;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_STEPS;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_REPS;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_TTFT;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_GEN;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_TOTAL;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_LOAD;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_FIELDS;
+use t27os::cost_cache_lms_anomaly_2026_11_07::AB_PREFIX_HASH_AVAILABLE;
+use t27os::cost_cache_lms_idle_2026_11_07::id_obs;
+use t27os::cost_cache_lms_idle_2026_11_07::id_arm;
+use t27os::cost_cache_lms_idle_2026_11_07::id_arm_range;
+use t27os::cost_cache_lms_idle_2026_11_07::id_order_ok;
+use t27os::cost_cache_lms_idle_2026_11_07::id_verdict;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_ARM_PRIME;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_ARM_IDLE;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_ARM_NO_IDLE;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_PRE;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_POST;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_RUN;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_RESTORE;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_POS_FIELDS;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_FILE_UNIT;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_V_NONE;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_V_DIRECTION;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_V_MAGNITUDE;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_BAND_LO_MS;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_BAND_HI_MS;
+use t27os::cost_cache_lms_idle_2026_11_07::ID_HUNDREDS_MS;
+
+; --
+; 1. The plan. Send i is step (i % 3) of repetition (i / 3); rep 0 primes, odd reps sleep after the
+;    flush. The arm numbers are the idle spec's (1 = the manipulated arm, 2 = the other), named here
+;    for what was manipulated.
+
+pub const GP_REPS : usize = 13;
+pub const GP_REQS : usize = 39;
+pub const GP_GAP_S : u32 = 6;
+pub const GP_ARM_REPS : usize = 6;
+pub const GP_PRIME_REP : usize = 0;
+
+/// The arm of a repetition: 0 = the priming rep, left out; 1 = 6 s gap after the flush; 2 = none.
+pub const GP_ARM_PRIME : u32 = 0;
+pub const GP_ARM_GAP : u32 = 1;
+pub const GP_ARM_NO_GAP : u32 = 2;
+
+pub fn gp_arm(rep: usize) -> u32 {
+    const base : u32 = id_arm(rep);
+    if (base == ID_ARM_IDLE) { return GP_ARM_GAP; }
+    if (base == ID_ARM_NO_IDLE) { return GP_ARM_NO_GAP; }
+    return GP_ARM_PRIME;
+}
+
+/// The gap realized between the end of the flush and B's pre-send time, in whole seconds (pre.txt,
+/// 1 s resolution): 6, 6, 6, 7, 6, 7 in the gap arm, 0 elsewhere.
+pub fn gp_realized_gap_s(rep: usize) -> u32 {
+    if (rep == 1) { return 6; }
+    if (rep == 3) { return 6; }
+    if (rep == 5) { return 6; }
+    if (rep == 7) { return 7; }
+    if (rep == 9) { return 6; }
+    if (rep == 11) { return 7; }
+    return 0;
+}
+
+; --
+; 2. What each send reported, 15:29:05-15:50:07 local time. Time to first token and generation time
+;    (stats, ms), curl time_total (ms, rounded down), and the host's 1-minute load average read just
+;    before the send (sysctl vm.loadavg, pre.txt), times 100. The slots are the anomaly spec's.
+
+fn gp_set(slots: []u64, field: usize, v: u64) -> void {
+    slots[field] = v;
+}
+
+fn gp_put(slots: []u64, ttft_ms: u64, gen_ms: u64, total_ms: u64, load_x100: u64) -> void {
+    gp_set(slots, AB_GEN, gen_ms);
+    gp_set(slots, AB_LOAD, load_x100);
+    gp_set(slots, AB_TTFT, ttft_ms);
+    gp_set(slots, AB_TOTAL, total_ms);
+}
+
+pub fn gp_obs(send: usize, slots: []u64) -> void {
+    gp_put(slots, 0, 0, 0, 0);
+    if (send == 0) { gp_put(slots, 17393, 8873, 26691, 6538); }
+    if (send == 1) { gp_put(slots, 634, 20178, 21156, 7298); }
+    if (send == 2) { gp_put(slots, 115, 26865, 27292, 7639); }
+    if (send == 3) { gp_put(slots, 2096, 11354, 13890, 9810); }
+    if (send == 4) { gp_put(slots, 2111, 19549, 21762, 12023); }
+    if (send == 5) { gp_put(slots, 235, 31914, 32442, 11608); }
+    if (send == 6) { gp_put(slots, 510, 20831, 21475, 15616); }
+    if (send == 7) { gp_put(slots, 1118, 37600, 38917, 16405); }
+    if (send == 8) { gp_put(slots, 138, 45256, 45744, 18567); }
+    if (send == 9) { gp_put(slots, 725, 24951, 26045, 19624); }
+    if (send == 10) { gp_put(slots, 2806, 51201, 54413, 19332); }
+    if (send == 11) { gp_put(slots, 302, 50998, 51616, 14092); }
+    if (send == 12) { gp_put(slots, 464, 21377, 22047, 17399); }
+    if (send == 13) { gp_put(slots, 1352, 32916, 34639, 18176); }
+    if (send == 14) { gp_put(slots, 295, 38494, 39290, 17113); }
+    if (send == 15) { gp_put(slots, 676, 16381, 17197, 14784); }
+    if (send == 16) { gp_put(slots, 2538, 32502, 35299, 13863); }
+    if (send == 17) { gp_put(slots, 225, 32133, 32705, 14104); }
+    if (send == 18) { gp_put(slots, 510, 17212, 17915, 13425); }
+    if (send == 19) { gp_put(slots, 2285, 31125, 33631, 14506); }
+    if (send == 20) { gp_put(slots, 160, 34905, 35497, 15952); }
+    if (send == 21) { gp_put(slots, 1194, 33003, 34506, 15233); }
+    if (send == 22) { gp_put(slots, 3493, 35691, 39478, 12237); }
+    if (send == 23) { gp_put(slots, 182, 30291, 30745, 13993); }
+    if (send == 24) { gp_put(slots, 545, 14671, 15301, 12979); }
+    if (send == 25) { gp_put(slots, 801, 29734, 30805, 12687); }
+    if (send == 26) { gp_put(slots, 162, 38708, 39132, 12952); }
+    if (send == 27) { gp_put(slots, 252, 17807, 18418, 14106); }
+    if (send == 28) { gp_put(slots, 2476, 33271, 36152, 13610); }
+    if (send == 29) { gp_put(slots, 140, 44757, 45106, 14262); }
+    if (send == 30) { gp_put(slots, 845, 20586, 21618, 12590); }
+    if (send == 31) { gp_put(slots, 638, 33100, 33960, 11179); }
+    if (send == 32) { gp_put(slots, 561, 31064, 32024, 11727); }
+    if (send == 33) { gp_put(slots, 326, 16014, 16582, 13254); }
+    if (send == 34) { gp_put(slots, 1903, 38381, 40767, 13135); }
+    if (send == 35) { gp_put(slots, 310, 36066, 36674, 16291); }
+    if (send == 36) { gp_put(slots, 467, 16529, 17398, 18410); }
+    if (send == 37) { gp_put(slots, 3814, 29754, 34921, 18465); }
+    if (send == 38) { gp_put(slots, 181, 28241, 28672, 15319); }
+}
+
+; --
+; 3. Where each send sits in the server log: the line count before the send (pre.txt), then the
+;    line of its POST, its run line and its restore line, each as file * 1000000 + line, where file
+;    3 is 2026-11-07.3.log and 4 is 2026-11-07.4.log. The log rotated at 15:35:36, during r3 A's
+;    token stream (send 11): its three lines are in file 3, the stream after them went to file 4.
+
+pub const GP_ROTATIONS : u32 = 1;
+pub const GP_ROTATION_SEND : usize = 11;
+
+fn gp_pos_put(slots: []u64, pre: u64, post: u64, run: u64, restore: u64) -> void {
+    slots[ID_RESTORE] = restore;
+    slots[ID_RUN] = run;
+    slots[ID_POST] = post;
+    slots[ID_PRE] = pre;
+}
+
+pub fn gp_pos(send: usize, slots: []u64) -> void {
+    gp_pos_put(slots, 0, 0, 0, 0);
+    if (send == 0) { gp_pos_put(slots, 3008254, 3008255, 3008268, 3008269); }
+    if (send == 1) { gp_pos_put(slots, 3008551, 3008552, 3008569, 3008570); }
+    if (send == 2) { gp_pos_put(slots, 3009104, 3009105, 3009122, 3009123); }
+    if (send == 3) { gp_pos_put(slots, 3009706, 3009707, 3009720, 3009721); }
+    if (send == 4) { gp_pos_put(slots, 3010001, 3010002, 3010019, 3010020); }
+    if (send == 5) { gp_pos_put(slots, 3010554, 3010555, 3010572, 3010573); }
+    if (send == 6) { gp_pos_put(slots, 3011154, 3011155, 3011168, 3011169); }
+    if (send == 7) { gp_pos_put(slots, 3011449, 3011450, 3011467, 3011468); }
+    if (send == 8) { gp_pos_put(slots, 3012002, 3012003, 3012020, 3012021); }
+    if (send == 9) { gp_pos_put(slots, 3012603, 3012604, 3012617, 3012618); }
+    if (send == 10) { gp_pos_put(slots, 3012899, 3012900, 3012917, 3012918); }
+    if (send == 11) { gp_pos_put(slots, 3013455, 3013456, 3013473, 3013474); }
+    if (send == 12) { gp_pos_put(slots, 4000199, 4000200, 4000213, 4000214); }
+    if (send == 13) { gp_pos_put(slots, 4000492, 4000493, 4000510, 4000511); }
+    if (send == 14) { gp_pos_put(slots, 4001047, 4001048, 4001065, 4001066); }
+    if (send == 15) { gp_pos_put(slots, 4001649, 4001650, 4001663, 4001664); }
+    if (send == 16) { gp_pos_put(slots, 4001946, 4001947, 4001964, 4001965); }
+    if (send == 17) { gp_pos_put(slots, 4002501, 4002502, 4002519, 4002520); }
+    if (send == 18) { gp_pos_put(slots, 4003104, 4003105, 4003118, 4003119); }
+    if (send == 19) { gp_pos_put(slots, 4003398, 4003399, 4003416, 4003419); }
+    if (send == 20) { gp_pos_put(slots, 4003955, 4003956, 4003973, 4003974); }
+    if (send == 21) { gp_pos_put(slots, 4004556, 4004557, 4004570, 4004571); }
+    if (send == 22) { gp_pos_put(slots, 4004852, 4004853, 4004870, 4004871); }
+    if (send == 23) { gp_pos_put(slots, 4005406, 4005407, 4005424, 4005425); }
+    if (send == 24) { gp_pos_put(slots, 4006006, 4006007, 4006020, 4006021); }
+    if (send == 25) { gp_pos_put(slots, 4006299, 4006300, 4006317, 4006318); }
+    if (send == 26) { gp_pos_put(slots, 4006852, 4006853, 4006870, 4006871); }
+    if (send == 27) { gp_pos_put(slots, 4007454, 4007455, 4007468, 4007469); }
+    if (send == 28) { gp_pos_put(slots, 4007747, 4007748, 4007765, 4007768); }
+    if (send == 29) { gp_pos_put(slots, 4008302, 4008303, 4008320, 4008321); }
+    if (send == 30) { gp_pos_put(slots, 4008903, 4008904, 4008917, 4008918); }
+    if (send == 31) { gp_pos_put(slots, 4009197, 4009198, 4009215, 4009216); }
+    if (send == 32) { gp_pos_put(slots, 4009751, 4009752, 4009769, 4009770); }
+    if (send == 33) { gp_pos_put(slots, 4010351, 4010352, 4010365, 4010366); }
+    if (send == 34) { gp_pos_put(slots, 4010646, 4010647, 4010664, 4010665); }
+    if (send == 35) { gp_pos_put(slots, 4011199, 4011200, 4011217, 4011218); }
+    if (send == 36) { gp_pos_put(slots, 4011800, 4011801, 4011814, 4011815); }
+    if (send == 37) { gp_pos_put(slots, 4012092, 4012093, 4012110, 4012111); }
+    if (send == 38) { gp_pos_put(slots, 4012645, 4012646, 4012663, 4012664); }
+}
+
+; --
+; 4. The server log, local time UTC+7. Each send's own run line and the restore line under it,
+;    verbatim; then what else the window holds (log_lines_filtered.txt).
+
+pub fn gp_run_line(send: usize) -> []const u8 {
+    if (send == 0) { return "[2026-11-07 15:29:05][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 1) { return "[2026-11-07 15:29:32][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 2) { return "[2026-11-07 15:29:53][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 3) { return "[2026-11-07 15:30:22][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 4) { return "[2026-11-07 15:30:42][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 5) { return "[2026-11-07 15:31:04][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 6) { return "[2026-11-07 15:31:37][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 7) { return "[2026-11-07 15:32:00][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 8) { return "[2026-11-07 15:32:39][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 9) { return "[2026-11-07 15:33:26][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 10) { return "[2026-11-07 15:33:59][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 11) { return "[2026-11-07 15:34:53][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 12) { return "[2026-11-07 15:35:46][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 13) { return "[2026-11-07 15:36:09][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 14) { return "[2026-11-07 15:36:44][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 15) { return "[2026-11-07 15:37:24][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 16) { return "[2026-11-07 15:37:48][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 17) { return "[2026-11-07 15:38:23][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 18) { return "[2026-11-07 15:38:56][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 19) { return "[2026-11-07 15:39:16][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 20) { return "[2026-11-07 15:39:50][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 21) { return "[2026-11-07 15:40:27][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 22) { return "[2026-11-07 15:41:08][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 23) { return "[2026-11-07 15:41:48][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 24) { return "[2026-11-07 15:42:19][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 25) { return "[2026-11-07 15:42:34][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 26) { return "[2026-11-07 15:43:05][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 27) { return "[2026-11-07 15:43:45][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 28) { return "[2026-11-07 15:44:10][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 29) { return "[2026-11-07 15:44:47][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 30) { return "[2026-11-07 15:45:32][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 31) { return "[2026-11-07 15:45:54][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 32) { return "[2026-11-07 15:46:29][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 33) { return "[2026-11-07 15:47:01][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 34) { return "[2026-11-07 15:47:25][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 35) { return "[2026-11-07 15:48:07][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 36) { return "[2026-11-07 15:48:45][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 37) { return "[2026-11-07 15:49:03][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 38) { return "[2026-11-07 15:49:38][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    return "";
+}
+
+pub fn gp_cache_line(send: usize) -> []const u8 {
+    if (send == 0) { return "[2026-11-07 15:29:05][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=96.55%"; }
+    if (send == 1) { return "[2026-11-07 15:29:33][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=96.62%"; }
+    if (send == 2) { return "[2026-11-07 15:29:53][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=96.68%"; }
+    if (send == 3) { return "[2026-11-07 15:30:23][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=96.63%"; }
+    if (send == 4) { return "[2026-11-07 15:30:44][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=96.69%"; }
+    if (send == 5) { return "[2026-11-07 15:31:04][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=96.75%"; }
+    if (send == 6) { return "[2026-11-07 15:31:38][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=96.70%"; }
+    if (send == 7) { return "[2026-11-07 15:32:01][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=96.76%"; }
+    if (send == 8) { return "[2026-11-07 15:32:40][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=96.82%"; }
+    if (send == 9) { return "[2026-11-07 15:33:27][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=96.77%"; }
+    if (send == 10) { return "[2026-11-07 15:34:01][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=96.82%"; }
+    if (send == 11) { return "[2026-11-07 15:34:54][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=96.88%"; }
+    if (send == 12) { return "[2026-11-07 15:35:46][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=96.83%"; }
+    if (send == 13) { return "[2026-11-07 15:36:10][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=96.88%"; }
+    if (send == 14) { return "[2026-11-07 15:36:44][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=96.93%"; }
+    if (send == 15) { return "[2026-11-07 15:37:24][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=96.89%"; }
+    if (send == 16) { return "[2026-11-07 15:37:50][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=96.94%"; }
+    if (send == 17) { return "[2026-11-07 15:38:24][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=96.99%"; }
+    if (send == 18) { return "[2026-11-07 15:38:57][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=96.94%"; }
+    if (send == 19) { return "[2026-11-07 15:39:18][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=96.99%"; }
+    if (send == 20) { return "[2026-11-07 15:39:50][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.03%"; }
+    if (send == 21) { return "[2026-11-07 15:40:27][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=96.99%"; }
+    if (send == 22) { return "[2026-11-07 15:41:11][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.04%"; }
+    if (send == 23) { return "[2026-11-07 15:41:48][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.08%"; }
+    if (send == 24) { return "[2026-11-07 15:42:19][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.04%"; }
+    if (send == 25) { return "[2026-11-07 15:42:35][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.08%"; }
+    if (send == 26) { return "[2026-11-07 15:43:06][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.12%"; }
+    if (send == 27) { return "[2026-11-07 15:43:45][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.09%"; }
+    if (send == 28) { return "[2026-11-07 15:44:13][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.12%"; }
+    if (send == 29) { return "[2026-11-07 15:44:47][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.16%"; }
+    if (send == 30) { return "[2026-11-07 15:45:32][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.13%"; }
+    if (send == 31) { return "[2026-11-07 15:45:55][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.16%"; }
+    if (send == 32) { return "[2026-11-07 15:46:30][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.20%"; }
+    if (send == 33) { return "[2026-11-07 15:47:02][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.17%"; }
+    if (send == 34) { return "[2026-11-07 15:47:27][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.20%"; }
+    if (send == 35) { return "[2026-11-07 15:48:07][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.24%"; }
+    if (send == 36) { return "[2026-11-07 15:48:45][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=97.20%"; }
+    if (send == 37) { return "[2026-11-07 15:49:07][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=97.24%"; }
+    if (send == 38) { return "[2026-11-07 15:49:38][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=97.27%"; }
+    return "";
+}
+
+/// Send i's cache evidence: the reply first (R3), then its server log pair.
+pub fn gp_evidence(send: usize, ev: []u64) -> bool {
+    ce_begin(ev);
+    ce_from_reply(ev, ab_usage(send));
+    return ce_from_log(ev, gp_run_line(send), gp_cache_line(send), AB_MODEL, true);
+}
+
+/// The window from r0's pre-send position to the end position: chat POST lines, run lines, restore
+/// lines, run lines of another model, model load or unload lines, models reads by this runner (v0)
+/// and by another client (v1, every 30 s, no chat), and models reads that found a model not loaded.
+pub const GP_LOG_POST_LINES : u32 = 39;
+pub const GP_LOG_RUN_LINES : u32 = 39;
+pub const GP_LOG_RESTORE_LINES : u32 = 39;
+pub const GP_LOG_OTHER_CHAT_LINES : u32 = 0;
+pub const GP_LOG_LOAD_LINES : u32 = 0;
+pub const GP_MODELS_GETS_V0 : u32 = 13;
+pub const GP_MODELS_GETS_V1_OTHER_CLIENT : u32 = 51;
+pub const GP_NOT_LOADED_READS : u32 = 0;
+/// The prompt cache store reported 17 times in the window, the same each time: 6 records, 216.0 of
+/// 1152.0 MiB, 0.0 MiB evicted over the model's lifetime.
+pub const GP_STORE_LINES : u32 = 17;
+pub const GP_STORE_RECORDS : u32 = 6;
+pub const GP_STORE_EVICTED_MIB : u32 = 0;
+
+; --
+; 5. The replies. Every flush reply reports the flush usage and every B and A reply the task usage;
+;    all 26 task replies carry the anomaly run's answer (content sha256 eb2782ff...) and its one
+;    reasoning trace (9848d41c...); all 13 flush replies carry its flush content (01ba4719...).
+
+pub const GP_STATUS : u32 = 200;
+pub const GP_SENT : u32 = 39;
+pub const GP_TRACES_DISTINCT : u32 = 1;
+pub const GP_TRACE_IS_THE_ANOMALY_TRACE : u32 = 1;
+
+; --
+; 6. The verdict rule the owner set for this A/B is the idle spec's id_verdict, read for the gap
+;    arm in place of the idle arm: GAP_MAGNITUDE when the gap arm lies in 1400-1800 ms and the no-gap
+;    arm stays under 1000 ms; GAP_DIRECTION when the gap arm is slower (every gap send above every
+;    no-gap send) but not in that band; NONE when the arms are not separated.
+;    The helpers below read one step of the 39 sends by arm.
+
+pub const GP_RANGE_FIELDS : usize = 4;
+
+/// One step over one arm: out[0] the lowest time to first token, out[1] the highest, out[2] the sum,
+/// out[3] the sum of the host load readings (times 100).
+pub fn gp_arm_range(step: usize, arm: u32, out: []u64) -> void {
+    var x : [AB_FIELDS]u64 = undefined;
+    out[0] = 0xffffffffffffffff;
+    out[1] = 0;
+    out[2] = 0;
+    out[3] = 0;
+    var r : usize = 0;
+    while (r < GP_REPS) {
+        if (gp_arm(r) == arm) {
+            gp_obs(r * AB_STEPS + step, x[0..]);
+            if (x[AB_TTFT] < out[0]) { out[0] = x[AB_TTFT]; }
+            if (x[AB_TTFT] > out[1]) { out[1] = x[AB_TTFT]; }
+            out[2] = out[2] + x[AB_TTFT];
+            out[3] = out[3] + x[AB_LOAD];
+        }
+        r = r + 1;
+    }
+}
+
+/// The k-th smallest time to first token (k = 0 is the smallest) of one step over one arm. A tie
+/// would leave a rank empty; the function then returns 0, and the tests assert there is none.
+pub fn gp_kth(step: usize, arm: u32, k: u32) -> u64 {
+    var x : [AB_FIELDS]u64 = undefined;
+    var y : [AB_FIELDS]u64 = undefined;
+    var r : usize = 0;
+    while (r < GP_REPS) {
+        if (gp_arm(r) == arm) {
+            gp_obs(r * AB_STEPS + step, x[0..]);
+            var below : u32 = 0;
+            var q : usize = 0;
+            while (q < GP_REPS) {
+                if (gp_arm(q) == arm) {
+                    gp_obs(q * AB_STEPS + step, y[0..]);
+                    if (y[AB_TTFT] < x[AB_TTFT]) { below = below + 1; }
+                }
+                q = q + 1;
+            }
+            if (below == k) { return x[AB_TTFT]; }
+        }
+        r = r + 1;
+    }
+    return 0;
+}
+
+/// How many pairs (a rep of hi_arm, a rep of lo_arm) have the first one's time to first token
+/// strictly above the second's; at most GP_ARM_REPS * GP_ARM_REPS.
+pub fn gp_pairs_above(step: usize, hi_arm: u32, lo_arm: u32) -> u32 {
+    var x : [AB_FIELDS]u64 = undefined;
+    var y : [AB_FIELDS]u64 = undefined;
+    var n : u32 = 0;
+    var r : usize = 0;
+    while (r < GP_REPS) {
+        if (gp_arm(r) == hi_arm) {
+            gp_obs(r * AB_STEPS + step, x[0..]);
+            var q : usize = 0;
+            while (q < GP_REPS) {
+                if (gp_arm(q) == lo_arm) {
+                    gp_obs(q * AB_STEPS + step, y[0..]);
+                    if (x[AB_TTFT] > y[AB_TTFT]) { n = n + 1; }
+                }
+                q = q + 1;
+            }
+        }
+        r = r + 1;
+    }
+    return n;
+}
+
+; --
+; 7. The report of this run. 0 NO, 1 YES, 2 INCONCLUSIVE. The hit count is an observation of one
+;    prompt on one host, never a rate. No cause is named: the A/B varied only the gap after the
+;    flush, B was slow in both arms, and the host load, the arm order and the scan were not
+;    controlled.
+
+pub const GPR_NO : u32 = 0;
+pub const GPR_YES : u32 = 1;
+pub const GPR_INCONCLUSIVE : u32 = 2;
+pub const GPR_RUN_COMPLETE : u32 = 1;
+pub const GPR_HTTP_200_COUNT : u32 = 39;
+pub const GPR_MODEL_REQUESTS_IN_LOG : u32 = 39;
+pub const GPR_R3_A_VALID : u32 = 1;
+pub const GPR_R0_EXCLUDED : u32 = 1;
+pub const GPR_CACHE_HITS_OBSERVED : u32 = 26;
+pub const GPR_B_PREVIOUS_LO_MS : u64 = 1400;
+pub const GPR_B_PREVIOUS_HI_MS : u64 = 1800;
+pub const GPR_DIRECTION_REPRODUCED : u32 = 2;
+pub const GPR_MAGNITUDE_REPRODUCED : u32 = 0;
+pub const GPR_ROOT_CAUSE_KNOWN : u32 = 0;
+pub const GPR_ARM_ORDER_COUNTERBALANCED : u32 = 0;
+pub const GPR_HOST_LOAD_CONTROLLED : u32 = 0;
+pub const GPR_SCAN_PERTURBATION_RECORDED : u32 = 1;
+pub const GPR_CACHE_HIT_RATE_CLAIMED : u32 = 0;
+pub const GPR_GENERALIZATION_ESTABLISHED : u32 = 0;
+
+; --
+; Tests.
+
+test "every_send_came_back_200_and_ran_on_this_model" {
+    var counted : u32 = 0;
+    var i : usize = 0;
+    while (i < GP_REQS) {
+        assert rv_request(RV_JSON_HEADER, GP_STATUS, gp_run_line(i), AB_MODEL) == RV_VALID;
+        if (rv_request_valid(RV_JSON_HEADER, GP_STATUS, gp_run_line(i), AB_MODEL)) { counted = counted + 1; }
+        // the same line read for the other loaded model does not count
+        assert rv_request(RV_JSON_HEADER, GP_STATUS, gp_run_line(i), AB_OTHER_MODEL) == RV_NOT_IN_LOG;
+        i = i + 1;
+    }
+    assert counted == GP_SENT and GP_SENT == 39 and GP_REQS == GP_REPS * AB_STEPS;
+    assert GP_LOG_POST_LINES == GP_SENT and GP_LOG_RUN_LINES == GP_SENT and GP_LOG_RESTORE_LINES == GP_SENT;
+    assert rv_run_valid(GP_SENT, counted, GP_LOG_OTHER_CHAT_LINES, GP_LOG_LOAD_LINES, GP_NOT_LOADED_READS);
+    // one foreign chat line, or one load line, would have voided the run
+    assert rv_run_valid(GP_SENT, counted, 1, GP_LOG_LOAD_LINES, GP_NOT_LOADED_READS) == false;
+    assert rv_run_valid(GP_SENT, counted, GP_LOG_OTHER_CHAT_LINES, 1, GP_NOT_LOADED_READS) == false;
+    assert GPR_HTTP_200_COUNT == counted and GPR_MODEL_REQUESTS_IN_LOG == counted;
+    // the v1 reads (51) are the other client's, every 30 s; none of the 13 v0 reads found a model unloaded
+    assert GP_MODELS_GETS_V0 == GP_REPS and GP_MODELS_GETS_V1_OTHER_CLIENT == 51;
+}
+
+test "every_send_is_attributable_and_r3_a_is_valid_across_the_rotation" {
+    var p : [ID_POS_FIELDS]u64 = undefined;
+    var q : [ID_POS_FIELDS]u64 = undefined;
+    var valid : u32 = 0;
+    var file_changes : u32 = 0;
+    var i : usize = 0;
+    while (i < GP_REQS) {
+        gp_pos(i, p[0..]);
+        var next_pre : u64 = 0xffffffffffffffff;
+        if (i + 1 < GP_REQS) {
+            gp_pos(i + 1, q[0..]);
+            next_pre = q[ID_PRE];
+            if (q[ID_PRE] / ID_FILE_UNIT != p[ID_PRE] / ID_FILE_UNIT) { file_changes = file_changes + 1; }
+        }
+        if (id_order_ok(p[ID_PRE], p[ID_POST], p[ID_RUN], p[ID_RESTORE], next_pre)) { valid = valid + 1; }
+        i = i + 1;
+    }
+    assert valid == GP_SENT;
+    assert file_changes == GP_ROTATIONS;
+    // r3 A: all three lines in file 3, after its pre-send position 13455; r4's flush starts in file 4
+    gp_pos(GP_ROTATION_SEND, p[0..]);
+    assert p[ID_PRE] == 3 * ID_FILE_UNIT + 13455 and p[ID_RESTORE] == 3 * ID_FILE_UNIT + 13474;
+    gp_pos(GP_ROTATION_SEND + 1, q[0..]);
+    assert q[ID_PRE] == 4 * ID_FILE_UNIT + 199 and q[ID_PRE] > p[ID_RESTORE];
+    assert GP_ROTATION_SEND == 3 * AB_STEPS + AB_A and GPR_R3_A_VALID == 1;
+    // negative controls: a missing line, a swapped pair, or a line past the next send is refused
+    assert id_order_ok(p[ID_PRE], 0, p[ID_RUN], p[ID_RESTORE], q[ID_PRE]) == false;
+    assert id_order_ok(p[ID_PRE], p[ID_POST], p[ID_RESTORE], p[ID_RUN], q[ID_PRE]) == false;
+    assert id_order_ok(p[ID_PRE], p[ID_POST], p[ID_RUN], q[ID_PRE] + 1, q[ID_PRE]) == false;
+}
+
+test "the_restore_is_the_same_in_every_rep_and_nothing_was_evicted" {
+    var ev : [E_FIELDS]u64 = undefined;
+    var hits : u32 = 0;
+    var i : usize = 0;
+    while (i < GP_REQS) {
+        assert gp_evidence(i, ev[0..]);
+        assert ev[E_PROVIDER_REPORTED] == 0;
+        assert ev[E_SOURCE] == CE_SRC_SERVER_LOG and ev[E_CONFIDENCE] == CE_CONF_MEDIUM;
+        assert cc_evidence_class(ab_usage(i)) == RC_UNKNOWN;
+        const step : usize = i % AB_STEPS;
+        if (step == AB_FLUSH) {
+            assert ev[E_SERVER_HIT] == RC_MISS and ev[E_SERVER_TOKENS] == 1 and ev[E_SERVER_UNCACHED] == 21;
+        }
+        if (step == AB_B) {
+            assert ev[E_SERVER_HIT] == RC_HIT and ev[E_SERVER_TOKENS] == 768 and ev[E_SERVER_UNCACHED] == 2;
+        }
+        if (step == AB_A) {
+            assert ev[E_SERVER_HIT] == RC_HIT and ev[E_SERVER_TOKENS] == 770 and ev[E_SERVER_UNCACHED] == 0;
+        }
+        if (ev[E_SERVER_HIT] == RC_HIT) { hits = hits + 1; }
+        i = i + 1;
+    }
+    assert hits == GPR_CACHE_HITS_OBSERVED;
+    assert GP_STORE_LINES == 17 and GP_STORE_RECORDS == 6 and GP_STORE_EVICTED_MIB == 0;
+}
+
+test "the_gap_arm_slept_about_6_s_and_the_no_gap_arm_did_not" {
+    var gap_lo : u32 = 99;
+    var gap_hi : u32 = 0;
+    var none_hi : u32 = 0;
+    var gap_reps : usize = 0;
+    var none_reps : usize = 0;
+    var r : usize = 0;
+    while (r < GP_REPS) {
+        const g : u32 = gp_realized_gap_s(r);
+        if (gp_arm(r) == GP_ARM_GAP) {
+            gap_reps = gap_reps + 1;
+            if (g < gap_lo) { gap_lo = g; }
+            if (g > gap_hi) { gap_hi = g; }
+        }
+        if (gp_arm(r) == GP_ARM_NO_GAP) {
+            none_reps = none_reps + 1;
+            if (g > none_hi) { none_hi = g; }
+        }
+        r = r + 1;
+    }
+    assert gap_reps == GP_ARM_REPS and none_reps == GP_ARM_REPS;
+    // 6 s asked, 6 or 7 s realized at 1 s resolution; the no-gap arm and the priming rep had none
+    assert gap_lo == GP_GAP_S and gap_hi == GP_GAP_S + 1 and none_hi == 0;
+    assert gp_realized_gap_s(GP_PRIME_REP) == 0;
+}
+
+test "b_is_slower_in_the_gap_arm_by_median_mean_and_pairs_but_the_arms_are_not_separated" {
+    var gap : [GP_RANGE_FIELDS]u64 = undefined;
+    var none : [GP_RANGE_FIELDS]u64 = undefined;
+    gp_arm_range(AB_B, GP_ARM_GAP, gap[0..]);
+    gp_arm_range(AB_B, GP_ARM_NO_GAP, none[0..]);
+    assert gap[0] == 1903 and gap[1] == 3493 and gap[2] == 15327;
+    assert none[0] == 638 and none[1] == 3814 and none[2] == 10008;
+    // the ranges overlap both ways; the slowest B of all is a no-gap one (r12)
+    assert gap[0] <= none[1] and none[0] <= gap[1] and none[1] > gap[1];
+    assert id_verdict(gap[0], gap[1], none[0], none[1]) == ID_V_NONE;
+    // yet the central tendency and the pairs point the same way
+    assert gap[2] / GP_ARM_REPS == 2554 and none[2] / GP_ARM_REPS == 1668;
+    assert (gp_kth(AB_B, GP_ARM_GAP, 2) + gp_kth(AB_B, GP_ARM_GAP, 3)) / 2 == 2507;
+    assert (gp_kth(AB_B, GP_ARM_NO_GAP, 2) + gp_kth(AB_B, GP_ARM_NO_GAP, 3)) / 2 == 1235;
+    assert gp_kth(AB_B, GP_ARM_GAP, 0) == 1903 and gp_kth(AB_B, GP_ARM_GAP, 5) == 3493;
+    assert gp_kth(AB_B, GP_ARM_NO_GAP, 0) == 638 and gp_kth(AB_B, GP_ARM_NO_GAP, 5) == 3814;
+    const above : u32 = gp_pairs_above(AB_B, GP_ARM_GAP, GP_ARM_NO_GAP);
+    const below : u32 = gp_pairs_above(AB_B, GP_ARM_NO_GAP, GP_ARM_GAP);
+    assert above == 28 and below == 8 and above + below == 36;
+    // a separated arm would take all 36 pairs; the pre-set rule is not met, so the direction is open
+    assert above < 36;
+    assert GPR_DIRECTION_REPRODUCED == GPR_INCONCLUSIVE;
+}
+
+test "the_1_4_to_1_8_s_magnitude_did_not_come_back_and_the_verdict_rule_has_three_outcomes" {
+    var gap : [GP_RANGE_FIELDS]u64 = undefined;
+    var none : [GP_RANGE_FIELDS]u64 = undefined;
+    gp_arm_range(AB_B, GP_ARM_GAP, gap[0..]);
+    gp_arm_range(AB_B, GP_ARM_NO_GAP, none[0..]);
+    // the gap arm lies wholly above the band and the no-gap arm does not stay in the hundreds
+    assert gap[0] > ID_BAND_HI_MS and none[1] >= ID_HUNDREDS_MS;
+    assert GPR_B_PREVIOUS_LO_MS == ID_BAND_LO_MS and GPR_B_PREVIOUS_HI_MS == ID_BAND_HI_MS;
+    // no B of the 12 measured reps fell in the band at all
+    var x : [AB_FIELDS]u64 = undefined;
+    var in_band : u32 = 0;
+    var r : usize = 0;
+    while (r < GP_REPS) {
+        if (gp_arm(r) != GP_ARM_PRIME) {
+            gp_obs(r * AB_STEPS + AB_B, x[0..]);
+            if (x[AB_TTFT] >= ID_BAND_LO_MS and x[AB_TTFT] <= ID_BAND_HI_MS) { in_band = in_band + 1; }
+        }
+        r = r + 1;
+    }
+    assert in_band == 0;
+    // the classify cold B, 1448-1755 ms: every gap B is above it, and so are 2 of 6 no-gap B
+    var c : [O_FIELDS]u64 = undefined;
+    var cold_lo : u64 = 0xffffffffffffffff;
+    var cold_hi : u64 = 0;
+    var s : usize = 0;
+    while (s < 3) {
+        b_obs(s * B_STEPS + B_COLD, c[0..]);
+        if (c[O_TTFT] < cold_lo) { cold_lo = c[O_TTFT]; }
+        if (c[O_TTFT] > cold_hi) { cold_hi = c[O_TTFT]; }
+        s = s + 1;
+    }
+    assert s == B_SEQS and cold_lo == 1448 and cold_hi == 1755 and gap[0] > cold_hi;
+    // the idle run's no-idle B stayed at 237-868 ms; here 4 of 6 no-gap B are above its maximum
+    var idle_none : [3]u64 = undefined;
+    id_arm_range(AB_B, ID_ARM_NO_IDLE, idle_none[0..]);
+    assert idle_none[0] == 237 and idle_none[1] == 868;
+    var above_idle_max : u32 = 0;
+    var cold_range : u32 = 0;
+    r = 0;
+    while (r < GP_REPS) {
+        if (gp_arm(r) == GP_ARM_NO_GAP) {
+            gp_obs(r * AB_STEPS + AB_B, x[0..]);
+            if (x[AB_TTFT] > idle_none[1]) { above_idle_max = above_idle_max + 1; }
+            if (x[AB_TTFT] >= cold_lo and x[AB_TTFT] <= cold_hi) { cold_range = cold_range + 1; }
+        }
+        r = r + 1;
+    }
+    assert above_idle_max == 4 and cold_range == 0;
+    // the rule itself, with a negative control for each outcome
+    assert id_verdict(gap[0], gap[1], none[0], none[1]) == ID_V_NONE;
+    assert id_verdict(1450, 1750, 638, 999) == ID_V_MAGNITUDE;
+    assert id_verdict(1903, 3493, 638, 999) == ID_V_DIRECTION;
+    assert id_verdict(1450, 1750, 638, 1100) == ID_V_DIRECTION;
+    assert id_verdict(999, 1200, 638, 999) == ID_V_NONE;
+    assert GPR_MAGNITUDE_REPRODUCED == GPR_NO;
+}
+
+test "host_load_does_not_explain_the_direction_or_order_b_inside_an_arm" {
+    var gap : [GP_RANGE_FIELDS]u64 = undefined;
+    var none : [GP_RANGE_FIELDS]u64 = undefined;
+    gp_arm_range(AB_B, GP_ARM_GAP, gap[0..]);
+    gp_arm_range(AB_B, GP_ARM_NO_GAP, none[0..]);
+    // the gap arm ran on the less loaded host (mean 140.33 against 152.36) and was slower
+    assert gap[3] == 84200 and none[3] == 91418 and gap[3] < none[3];
+    assert gap[3] / GP_ARM_REPS == 14033 and none[3] / GP_ARM_REPS == 15236;
+    // this host was busier than the idle run's: its lowest B load is above that run's highest
+    var x : [AB_FIELDS]u64 = undefined;
+    var y : [AB_FIELDS]u64 = undefined;
+    var idle_hi : u64 = 0;
+    var gap_lo : u64 = 0xffffffffffffffff;
+    var r : usize = 0;
+    while (r < GP_REPS) {
+        id_obs(r * AB_STEPS + AB_B, y[0..]);
+        if (y[AB_LOAD] > idle_hi) { idle_hi = y[AB_LOAD]; }
+        if (gp_arm(r) != GP_ARM_PRIME) {
+            gp_obs(r * AB_STEPS + AB_B, x[0..]);
+            if (x[AB_LOAD] < gap_lo) { gap_lo = x[AB_LOAD]; }
+        }
+        r = r + 1;
+    }
+    assert idle_hi == 10392 and gap_lo == 11179 and gap_lo > idle_hi;
+    // the classify B was slow at a load of at most 51.76, so load is no single explanation either
+    assert B_LOAD_X100_MAX == 5176 and B_LOAD_X100_MAX < gap_lo and none[0] < 1448;
+    // inside the no-gap arm the busiest host (r12) had the slowest B and the idlest (r10) the fastest ...
+    gp_obs(12 * AB_STEPS + AB_B, x[0..]);
+    assert x[AB_LOAD] == 18465 and x[AB_TTFT] == 3814;
+    gp_obs(10 * AB_STEPS + AB_B, x[0..]);
+    assert x[AB_LOAD] == 11179 and x[AB_TTFT] == 638;
+    // ... but r6 (load 145.06, 2285 ms) was slower than r4 (181.76, 1352 ms) and r2 (164.05, 1118 ms)
+    gp_obs(6 * AB_STEPS + AB_B, x[0..]);
+    gp_obs(4 * AB_STEPS + AB_B, y[0..]);
+    assert x[AB_LOAD] < y[AB_LOAD] and x[AB_TTFT] > y[AB_TTFT];
+    gp_obs(2 * AB_STEPS + AB_B, y[0..]);
+    assert x[AB_LOAD] < y[AB_LOAD] and x[AB_TTFT] > y[AB_TTFT];
+    // in the gap arm the slowest B (r7, 3493 ms) came at load 122.37, below r3's 193.32 (2806 ms)
+    gp_obs(7 * AB_STEPS + AB_B, x[0..]);
+    gp_obs(3 * AB_STEPS + AB_B, y[0..]);
+    assert x[AB_TTFT] == gap[1] and x[AB_LOAD] == 12237 and y[AB_LOAD] == 19332;
+    assert x[AB_LOAD] < y[AB_LOAD] and x[AB_TTFT] > y[AB_TTFT];
+    assert GPR_HOST_LOAD_CONTROLLED == 0 and GPR_ARM_ORDER_COUNTERBALANCED == 0;
+}
+
+test "the_flush_and_a_are_not_separated_by_the_arm_label" {
+    var gap : [GP_RANGE_FIELDS]u64 = undefined;
+    var none : [GP_RANGE_FIELDS]u64 = undefined;
+    // the flush comes before the gap in its own rep, so the label cannot have acted on it there
+    gp_arm_range(AB_FLUSH, GP_ARM_GAP, gap[0..]);
+    gp_arm_range(AB_FLUSH, GP_ARM_NO_GAP, none[0..]);
+    assert gap[0] == 252 and gap[1] == 2096 and gap[2] == 5269;
+    assert none[0] == 464 and none[1] == 845 and none[2] == 3341;
+    assert id_verdict(gap[0], gap[1], none[0], none[1]) == ID_V_NONE;
+    // A, the send after B: no separation either
+    gp_arm_range(AB_A, GP_ARM_GAP, gap[0..]);
+    gp_arm_range(AB_A, GP_ARM_NO_GAP, none[0..]);
+    assert gap[0] == 140 and gap[1] == 310 and gap[2] == 1394;
+    assert none[0] == 138 and none[1] == 561 and none[2] == 1497;
+    assert id_verdict(gap[0], gap[1], none[0], none[1]) == ID_V_NONE;
+}
+
+test "r0_primed_the_model_and_is_left_out_of_both_arms" {
+    var x : [AB_FIELDS]u64 = undefined;
+    gp_obs(GP_PRIME_REP * AB_STEPS + AB_FLUSH, x[0..]);
+    assert x[AB_TTFT] == 17393;
+    assert gp_arm(GP_PRIME_REP) == GP_ARM_PRIME and id_arm(GP_PRIME_REP) == ID_ARM_PRIME;
+    var gap_reps : usize = 0;
+    var none_reps : usize = 0;
+    var r : usize = 0;
+    while (r < GP_REPS) {
+        if (gp_arm(r) == GP_ARM_GAP) { gap_reps = gap_reps + 1; }
+        if (gp_arm(r) == GP_ARM_NO_GAP) { none_reps = none_reps + 1; }
+        r = r + 1;
+    }
+    assert gap_reps == GP_ARM_REPS and none_reps == GP_ARM_REPS;
+    assert gap_reps + none_reps + 1 == GP_REPS and GPR_R0_EXCLUDED == 1;
+    // r0's flush is the slowest send of the run; in either arm it would have set the flush range
+    var all : [GP_RANGE_FIELDS]u64 = undefined;
+    gp_arm_range(AB_FLUSH, GP_ARM_GAP, all[0..]);
+    assert x[AB_TTFT] > all[1];
+}
+
+test "the_decode_did_not_change_in_content_or_tokens" {
+    var x : [AB_FIELDS]u64 = undefined;
+    var m : [M_FIELDS]u64 = undefined;
+    var i : usize = 0;
+    while (i < GP_REQS) {
+        gp_obs(i, x[0..]);
+        assert x[AB_TTFT] > 0 and x[AB_GEN] > 0 and x[AB_TOTAL] > x[AB_GEN];
+        m_begin(m[0..], RUN_TASK_ID, RUN_MODEL_ALIAS, CC_ROUTE_LMSTUDIO, RUN_MAX_TOKENS);
+        m_add_reply(m[0..], ab_usage(i), x[AB_TOTAL], CC_FAIL_OK);
+        if (i % AB_STEPS == AB_FLUSH) {
+            assert m[M_TOTAL_IN] == 23 and m[M_OUTPUT] == 255;
+        }
+        if (i % AB_STEPS != AB_FLUSH) {
+            assert m[M_TOTAL_IN] == 771 and m[M_OUTPUT] == 492;
+        }
+        i = i + 1;
+    }
+    assert GP_TRACES_DISTINCT == 1 and GP_TRACE_IS_THE_ANOMALY_TRACE == 1;
+    assert run_answer_ok(B_ANSWER);
+}
+
+test "the_report_has_an_open_direction_no_magnitude_and_names_no_cause" {
+    assert GPR_RUN_COMPLETE == 1 and GPR_HTTP_200_COUNT == 39 and GPR_MODEL_REQUESTS_IN_LOG == 39;
+    assert GPR_R3_A_VALID == 1 and GPR_R0_EXCLUDED == 1 and GPR_SCAN_PERTURBATION_RECORDED == 1;
+    assert GPR_CACHE_HITS_OBSERVED == 26 and GPR_CACHE_HIT_RATE_CLAIMED == 0;
+    assert GPR_DIRECTION_REPRODUCED == GPR_INCONCLUSIVE and GPR_MAGNITUDE_REPRODUCED == GPR_NO;
+    // the gap was varied, but B was slow in both arms and nothing else was held fixed
+    assert GPR_ROOT_CAUSE_KNOWN == 0 and GPR_ARM_ORDER_COUNTERBALANCED == 0 and GPR_HOST_LOAD_CONTROLLED == 0;
+    assert AB_PREFIX_HASH_AVAILABLE == 0 and GPR_GENERALIZATION_ESTABLISHED == 0;
+    assert AB_REPS > 0 and GPR_YES == 1;
+}
