@@ -9,6 +9,8 @@ rules written to `protocol.txt` before the first send.
 The question: does a 6 s gap between the end of the flush and the start of B change B's time to
 first token (TTFT)?
 
+Follow-up, done: [`../2026-11-07-dose/`](../2026-11-07-dose/README.md) varies the gap (0, 3, 6, 12 s).
+
 The spec is `specs/t27os/cost_cache_lms_abba_2026_11_07.t27`.
 - It passes 13/13 tests.
 - Negative control: eight asserts were given a wrong value in a copy (pairs 144 became 143, the gap
