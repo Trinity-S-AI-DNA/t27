@@ -208,3 +208,10 @@ OPEN_ANOMALY: 768 restored -> 1448-1755 ms, 770 restored -> 55-94 ms
 GENERALIZATION: NOT_ESTABLISHED
 TESTS_PASSING: 35/35               (adapters 8, contract 14, lms_behavior 7, run 6)
 ```
+
+## Follow-ups to the open anomaly
+
+- Controlled A/B: [`../2026-11-07-anomaly/`](../2026-11-07-anomaly/README.md) (direction 6/6,
+  magnitude not).
+- Idle-gap A/B: [`../2026-11-07-idle/`](../2026-11-07-idle/README.md) (a 40 s idle did not move B;
+  the flush was slower after it in 6 of 6 reps; cause UNKNOWN).

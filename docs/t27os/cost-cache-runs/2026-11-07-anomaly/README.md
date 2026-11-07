@@ -206,3 +206,10 @@ HOST_LOAD_RANGE: 16.12-68.54
 ROOT_CAUSE: UNKNOWN
 NEXT_ACTION: idle-gap A/B as above; the 1540-token block test stays open
 ```
+
+## Follow-up
+
+The idle-gap A/B named above was run: [`../2026-11-07-idle/`](../2026-11-07-idle/README.md). A 40 s
+idle before the flush did not move B (idle arm 448-802 ms, no-idle arm 237-868 ms, overlapping), so
+the 1.4-1.8 s magnitude did not come back. The flush alone was slower after the idle in 6 of 6 reps.
+The cause stays UNKNOWN.
