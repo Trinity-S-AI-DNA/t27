@@ -229,7 +229,7 @@ Until then the right state is: do not connect the cache to this host.
 | id | probe | status | what the source changes |
 |----|-------|--------|-------------------------|
 | E1 | Cold control: load the model, record state, send NO request | DONE 2026-11-07T13:35Z, load only, 0 requests ([record](cost-cache-runs/2026-11-07-e1-reload/README.md)) | Our model was not loaded, so this was a fresh load. The log shows a new temporary disk store with `lifetime=model_load`; no restore line. Hot slot empty and no records: LIKELY, not observed. No TTFT, nothing measured |
-| E1-send | Send B once after a fresh load | not approved, not run | Predicts 0/770 and gives the missing cold TTFT; the first request would show whether the store really starts empty |
+| E1-send | Send B once after a fresh load | DONE 2026-11-07T13:44Z, one request ([record](cost-cache-runs/2026-11-07-e1-reload/E1_SEND.md)) | Restore line 0/770 (0.00%), TTFT 3927 ms at host load 8.8, 36 MiB disk record after prefill. One calibration point, not a distribution; the fresh cold state is spent. 0/770 does not exclude a disk cache |
 | E2 | Length probe: about 900 prompt tokens after the flush | not approved, not run | Prediction is now sharp: cached 768, uncached n - 1 - 768 (block 256). It would confirm that the running engine matches the source read, nothing more |
 | E3 | Read the engine source | DONE 2026-11-07 (this note) | Replaces H2's block question with a fact |
 | E4 | Cold twin (first token differs) | not approved, not run | Shows the miss path without a reload; different bytes, so a probe only |
