@@ -81,8 +81,12 @@ MEASURED_SAVINGS = NOT_MEASURED, IDLE_CONTROL held, no P2, E2 and E4 not approve
 
 - **Launch form.** No runner as a t27 spec or a t27b/T27 OS step exists yet (L7, only-t27): missing
   capability, reported rather than worked around.
-- **Analysis spec.** `specs/t27os/cost_cache_r4_2026_11_07.t27`, encoding protocol section 4, is not
-  written (spec changes need the owner's word). Until then counts are tallied by hand.
+- **Analysis spec.** `specs/t27os/cost_cache_r4_2026_11_07.t27` (owner word `R4_COMPLETE:
+  ACCEPTED_AS_MEASUREMENT`) is written: protocol sections 2, 4 and 5 as functions, the run data as
+  constants, 9 tests that recompute every figure of `RUN_REPORT.md`. It parses whole (26 constants, 37
+  functions, 9 tests) and its data were compared with `run/`; **its tests have not been run** (the Mac rule
+  denies `t27c test-report`, the lab script it names does not exist). Until an owner run shows them
+  passing, the tally is still the hand tally and MEASURED_SAVINGS = NOT_MEASURED.
 - **Fixed order.** a follows b1 and b2 follows a, so position and restore form cannot be separated; no
   control arm is included. The full run did not change this.
 - **Load.** The host load rose during the full run (1-min 9.94 to 24.40 before sends); b1 TTFT drifts up with

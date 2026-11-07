@@ -88,10 +88,21 @@ and rose during the run; the cause was not tested.
 
 Restore lines: the log lines between the `pre.txt` and `post.txt` positions of each send (`restore.txt`).
 TTFT: `1000 * stats.time_to_first_token` of each reply (`ttft.txt`). Differences and the load flags by shell
-integer arithmetic on those files (`pairs.txt`, `load1.txt`). The analysis spec
-`specs/t27os/cost_cache_r4_2026_11_07.t27` is still not written (spec changes need the owner's word), so this
-tally is by hand from the sorted lists above, which anyone can re-check without a tool. This is a missing t27
-capability, reported rather than worked around.
+integer arithmetic on those files (`pairs.txt`, `load1.txt`). The tally above is by hand from the sorted
+lists, which anyone can re-check without a tool.
+
+The analysis spec `specs/t27os/cost_cache_r4_2026_11_07.t27` now exists (owner word
+`R4_COMPLETE: ACCEPTED_AS_MEASUREMENT`). It carries the 60 restore lines, the 36 TTFT values and the 60
+load readings of `run/` as constants, the rule of protocol sections 2, 4 and 5 as functions (class,
+valid pair, d, n_eff, exact two-sided sign test with the integer gate `2*tail*10000 <= 167*2^n`, median,
+decision, LOAD_JUMP, LOAD_UNBALANCED) and 9 tests that assert the figures of this report, with negative
+controls (10 of 12 fails the gate, a median of the wrong sign is NOT_SEPARATED, fewer than 10 pairs is
+NOT_ENOUGH, a 2/768 line is UNEXPECTED). Status: `t27c parse` reads the whole file (26 constants, 37
+functions, 9 tests); the embedded TTFT arrays equal `pairs.txt`, the class load sums equal 20029, 18868
+and 18497 from `load1.txt`, and the expected p values, medians and gate results were recomputed by hand.
+**The tests have not been run**: the Mac rule denies `t27c test-report` and the lab script the hook names
+does not exist. So this report is still hand-tallied; it becomes spec-reproduced only after a run of
+`t27c test-report specs/t27os/cost_cache_r4_2026_11_07.t27` (an owner or pane run) shows 9 of 9 passing.
 
 ## State now
 

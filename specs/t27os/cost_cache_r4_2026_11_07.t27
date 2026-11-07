@@ -1,0 +1,549 @@
+// SPDX-License-Identifier: Apache-2.0
+; LM Studio restore forms, R4 full run, 2026-11-07: the analysis of protocol section 4, as a spec.
+; Twelve cycles of five sends (reload, flush 1, cold B, A, flush 2, B from disk), 60 sends, the frozen
+; protocol text docs/t27os/cost-cache-runs/2026-11-07-r4/protocol.txt (sha256 4b53bf4e...7db3, not
+; edited). The run record is RUN_REPORT.md next to it; the raw files are in run/. Refs #12951.
+; --
+; What this file holds, and nothing else: the 60 restore lines, the time to first token (TTFT) of the
+; three analysed positions, the 1-minute host load before every send, and the rules of protocol
+; sections 2, 4 and 5 written as functions. The tests recompute every number of RUN_REPORT.md from
+; those data, so the hand tally of that report is reproduced by a spec and not by a person.
+; --
+; The rule (protocol section 4), fixed before the run:
+;   classes by the observed restore line: COLD (X <= 1 and X + Y = 770), HOT_TRIM (770 / 0),
+;   DISK (768 / 2), anything else UNEXPECTED; contrasts paired inside the cycle, d = TTFT(X) - TTFT(Y):
+;   K1 a vs b1, K2 b2 vs b1, K3 b2 vs a; a pair is valid when both sends fall in their class; a tie
+;   (d = 0) is dropped; n_eff = pairs left; exact two-sided sign test, gate p <= 0.0167; the verdict
+;   needs the gate AND a median of d with the same sign; fewer than 10 pairs is NOT_ENOUGH.
+; --
+; What the data say, by that rule: K1 (a below b1) FASTER, 12 of 12, p 0.000488, median d -5088.5 ms;
+; K2 (b2 below b1) FASTER, 12 of 12, p 0.000488, median d -4782.5 ms; K3 (b2 above a) SLOWER, 11 of 12,
+; p 0.006347, median d +292.5 ms. 0 unexpected restore lines, 12 valid pairs per contrast. Host load
+; before the sends 9.94 to 24.40, class means 16.69 / 15.72 / 15.41 (spread 1.28, not LOAD_UNBALANCED),
+; one LOAD_JUMP (c3 b1, 15.30 to 24.40).
+; What this does not show: a saving, a cost or a cause. A verdict is the direction of TTFT in this fixed
+; order on this host. The order is fixed (a follows b1, b2 follows a), so position and restore form
+; cannot be separated, no control arm was run, and the load was high and moving. HOT_TRIM and DISK are
+; never pooled. MEASURED_SAVINGS stays NOT_MEASURED; no host calls the cache.
+; --
+; Units: TTFT in whole milliseconds (1000 * stats.time_to_first_token, read from the reply); load times
+; 100 (15.30 is 1530); medians are doubled (median2 = twice the median) so they stay whole numbers;
+; probabilities are in millionths (488 is p 0.000488).
+
+module T27osCostCacheR420261107;
+
+pub const R4_CYCLES : usize = 12;
+pub const R4_STEPS : usize = 5;
+pub const R4_SENDS : usize = 60;
+
+/// The position of a send inside its cycle.
+pub const R4_F1 : usize = 0;
+pub const R4_B1 : usize = 1;
+pub const R4_A : usize = 2;
+pub const R4_F2 : usize = 3;
+pub const R4_B2 : usize = 4;
+
+/// Restore classes (protocol section 2).
+pub const R4_C_UNEXPECTED : u32 = 0;
+pub const R4_C_COLD : u32 = 1;
+pub const R4_C_HOT_TRIM : u32 = 2;
+pub const R4_C_DISK : u32 = 3;
+
+/// Verdicts (protocol section 4).
+pub const R4_V_NOT_SEPARATED : u32 = 0;
+pub const R4_V_FASTER : u32 = 1;
+pub const R4_V_SLOWER : u32 = 2;
+pub const R4_V_NOT_ENOUGH : u32 = 3;
+
+pub const R4_MIN_PAIRS : u64 = 10;
+/// The gate p <= 0.0167 (0.05 over 3 contrasts), as 167 in ten-thousandths.
+pub const R4_GATE_TEN_THOUSANDTHS : u64 = 167;
+/// A load change of more than 5.00 between two consecutive sends is a LOAD_JUMP; class means of the load
+/// that differ by more than 5.00 make the verdicts LOAD_UNBALANCED; a send at 20.00 or above is high.
+pub const R4_LOAD_JUMP_X100 : u64 = 500;
+pub const R4_LOAD_HIGH_X100 : u64 = 2000;
+
+; --
+; 1. The data. The restore line of every send, X = cached_tokens and Y = uncached_tokens, in send order
+;    (cycle 1 f1, b1, a, f2, b2, then cycle 2, and so on); from run/restore.txt, which was cut from the
+;    server log between the pre and post line positions of each send.
+
+pub const R4_RESTORE_X : [60]u64 = [
+    0, 1, 770, 1, 768, 0, 1, 770, 1, 768, 0, 1, 770, 1, 768, 0, 1, 770, 1, 768,
+    0, 1, 770, 1, 768, 0, 1, 770, 1, 768, 0, 1, 770, 1, 768, 0, 1, 770, 1, 768,
+    0, 1, 770, 1, 768, 0, 1, 770, 1, 768, 0, 1, 770, 1, 768, 0, 1, 770, 1, 768];
+
+pub const R4_RESTORE_Y : [60]u64 = [
+    22, 769, 0, 21, 2, 22, 769, 0, 21, 2, 22, 769, 0, 21, 2, 22, 769, 0, 21, 2,
+    22, 769, 0, 21, 2, 22, 769, 0, 21, 2, 22, 769, 0, 21, 2, 22, 769, 0, 21, 2,
+    22, 769, 0, 21, 2, 22, 769, 0, 21, 2, 22, 769, 0, 21, 2, 22, 769, 0, 21, 2];
+
+; --
+; 2. TTFT in ms of the three analysed positions, cycle 1 to 12 (run/pairs.txt, from run/ttft.txt).
+
+pub const R4_TTFT_A : [12]u64 = [47, 62, 49, 64, 51, 6, 73, 94, 73, 105, 68, 57];
+pub const R4_TTFT_B1 : [12]u64 = [2931, 2937, 3814, 4618, 2949, 5108, 5305, 5681, 5682, 5786, 6127, 5132];
+pub const R4_TTFT_B2 : [12]u64 = [369, 294, 356, 361, 538, 321, 361, 381, 68, 346, 348, 354];
+
+; --
+; 3. The 1-minute load average read before every send (sysctl vm.loadavg, run/load1.txt), times 100,
+;    in send order as in section 1.
+
+pub const R4_LOAD_X100 : [60]u64 = [
+    994, 1235, 1296, 1233, 1190, 1183, 1200, 1093, 1296, 1384, 1530, 2440, 2097, 2106, 2073,
+    2062, 2337, 2003, 2303, 2183, 1805, 1757, 1504, 1510, 1485, 1343, 1492, 1614, 1753, 1570,
+    1493, 1746, 1555, 1408, 1302, 1190, 1190, 1620, 1635, 1483, 1380, 1302, 1355, 1244, 1513,
+    1454, 1937, 1635, 1508, 1443, 1275, 1749, 1804, 1780, 1788, 1618, 1644, 1292, 1142, 1083];
+
+; --
+; 4. Restore classes (protocol section 2).
+
+/// The class of one restore line. A line such as 2 / 768 is UNEXPECTED: not COLD (X > 1), not DISK.
+pub fn r4_class(x: u64, y: u64) -> u32 {
+    if (x <= 1 and x + y == 770) { return R4_C_COLD; }
+    if (x == 770 and y == 0) { return R4_C_HOT_TRIM; }
+    if (x == 768 and y == 2) { return R4_C_DISK; }
+    return R4_C_UNEXPECTED;
+}
+
+pub fn r4_send_class(c: usize, step: usize) -> u32 {
+    const i : usize = c * R4_STEPS + step;
+    return r4_class(R4_RESTORE_X[i], R4_RESTORE_Y[i]);
+}
+
+/// The TTFT of position B1, A or B2 in cycle c, in ms.
+pub fn r4_ttft(step: usize, c: usize) -> u64 {
+    if (step == R4_A) { return R4_TTFT_A[c]; }
+    if (step == R4_B2) { return R4_TTFT_B2[c]; }
+    return R4_TTFT_B1[c];
+}
+
+; --
+; 5. The three contrasts: K1 = a vs b1, K2 = b2 vs b1, K3 = b2 vs a. X is the first named, Y the second.
+
+pub fn r4_k_x(k: u32) -> usize {
+    if (k == 1) { return R4_A; }
+    return R4_B2;
+}
+
+pub fn r4_k_y(k: u32) -> usize {
+    if (k == 3) { return R4_A; }
+    return R4_B1;
+}
+
+pub fn r4_class_x(k: u32) -> u32 {
+    if (k == 1) { return R4_C_HOT_TRIM; }
+    return R4_C_DISK;
+}
+
+pub fn r4_class_y(k: u32) -> u32 {
+    if (k == 3) { return R4_C_HOT_TRIM; }
+    return R4_C_COLD;
+}
+
+/// A pair is valid when both sends fall in the class named for them. Validity reads the restore line
+/// only, never a TTFT value.
+pub fn r4_valid(k: u32, c: usize) -> bool {
+    return r4_send_class(c, r4_k_x(k)) == r4_class_x(k) and r4_send_class(c, r4_k_y(k)) == r4_class_y(k);
+}
+
+/// d = TTFT(X) - TTFT(Y) in ms, signed.
+pub fn r4_d(k: u32, c: usize) -> i64 {
+    return @as(i64, @intCast(r4_ttft(r4_k_x(k), c))) - @as(i64, @intCast(r4_ttft(r4_k_y(k), c)));
+}
+
+/// A pair that counts: valid, and not a tie.
+pub fn r4_in(k: u32, c: usize) -> bool {
+    return r4_valid(k, c) and r4_d(k, c) != 0;
+}
+
+pub fn r4_n_valid(k: u32) -> u64 {
+    var n : u64 = 0;
+    var c : usize = 0;
+    while (c < R4_CYCLES) {
+        if (r4_valid(k, c)) { n = n + 1; }
+        c = c + 1;
+    }
+    return n;
+}
+
+/// n_eff: the valid pairs left after dropping ties.
+pub fn r4_n_eff(k: u32) -> u64 {
+    var n : u64 = 0;
+    var c : usize = 0;
+    while (c < R4_CYCLES) {
+        if (r4_in(k, c)) { n = n + 1; }
+        c = c + 1;
+    }
+    return n;
+}
+
+/// How many counted pairs have X above Y (d > 0).
+pub fn r4_n_above(k: u32) -> u64 {
+    var n : u64 = 0;
+    var c : usize = 0;
+    while (c < R4_CYCLES) {
+        if (r4_in(k, c)) {
+            if (r4_d(k, c) > 0) { n = n + 1; }
+        }
+        c = c + 1;
+    }
+    return n;
+}
+
+/// How many counted pairs have X below Y (d < 0).
+pub fn r4_n_below(k: u32) -> u64 {
+    var n : u64 = 0;
+    var c : usize = 0;
+    while (c < R4_CYCLES) {
+        if (r4_in(k, c)) {
+            if (r4_d(k, c) < 0) { n = n + 1; }
+        }
+        c = c + 1;
+    }
+    return n;
+}
+
+/// The value of rank `rank` (0 = smallest) among the counted d of a contrast.
+pub fn r4_kth(k: u32, rank: u64) -> i64 {
+    var i : usize = 0;
+    while (i < R4_CYCLES) {
+        if (r4_in(k, i)) {
+            const v : i64 = r4_d(k, i);
+            var less : u64 = 0;
+            var leq : u64 = 0;
+            var j : usize = 0;
+            while (j < R4_CYCLES) {
+                if (r4_in(k, j)) {
+                    const w : i64 = r4_d(k, j);
+                    if (w < v) { less = less + 1; }
+                    if (w <= v) { leq = leq + 1; }
+                }
+                j = j + 1;
+            }
+            if (less <= rank and rank < leq) { return v; }
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/// Twice the median of the counted d (the sum of the two middle values; both are the median when n is
+/// odd), so a half millisecond stays a whole number.
+pub fn r4_median2(k: u32) -> i64 {
+    const n : u64 = r4_n_eff(k);
+    if (n == 0) { return 0; }
+    return r4_kth(k, (n - 1) / 2) + r4_kth(k, n / 2);
+}
+
+pub fn r4_dmin(k: u32) -> i64 {
+    return r4_kth(k, 0);
+}
+
+pub fn r4_dmax(k: u32) -> i64 {
+    const n : u64 = r4_n_eff(k);
+    if (n == 0) { return 0; }
+    return r4_kth(k, n - 1);
+}
+
+; --
+; 6. The exact two-sided sign test. For n counted pairs with k of them in one direction (k above n/2),
+;    p = 2 * P(X >= k) for X ~ Binomial(n, 1/2), capped at 1.
+
+pub fn r4_pow2(n: u64) -> u64 {
+    var r : u64 = 1;
+    var i : u64 = 0;
+    while (i < n) {
+        r = r * 2;
+        i = i + 1;
+    }
+    return r;
+}
+
+pub fn r4_choose(n: u64, k: u64) -> u64 {
+    if (k > n) { return 0; }
+    var r : u64 = 1;
+    var i : u64 = 0;
+    while (i < k) {
+        r = r * (n - i) / (i + 1);
+        i = i + 1;
+    }
+    return r;
+}
+
+/// The number of outcomes with at least k successes in n fair tosses.
+pub fn r4_tail(n: u64, k: u64) -> u64 {
+    var s : u64 = 0;
+    var i : u64 = k;
+    while (i <= n) {
+        s = s + r4_choose(n, i);
+        i = i + 1;
+    }
+    return s;
+}
+
+/// The two-sided p in millionths, rounded down, capped at 1000000.
+pub fn r4_p_micro(n: u64, k: u64) -> u64 {
+    if (n == 0) { return 1000000; }
+    const p : u64 = 2 * r4_tail(n, k) * 1000000 / r4_pow2(n);
+    if (p > 1000000) { return 1000000; }
+    return p;
+}
+
+/// The gate p <= 0.0167, exact (no rounding): 2 * tail * 10000 <= 167 * 2^n.
+pub fn r4_gate(n: u64, k: u64) -> bool {
+    if (n == 0) { return false; }
+    return 2 * r4_tail(n, k) * 10000 <= R4_GATE_TEN_THOUSANDTHS * r4_pow2(n);
+}
+
+/// The decision of protocol section 4 from its four inputs: the counted pairs, how many fall below and
+/// above, and twice the median of d. "Not separated" never means "the same".
+pub fn r4_decide(n_eff: u64, below: u64, above: u64, median2: i64) -> u32 {
+    if (n_eff < R4_MIN_PAIRS) { return R4_V_NOT_ENOUGH; }
+    if (r4_gate(n_eff, below) and median2 < 0) { return R4_V_FASTER; }
+    if (r4_gate(n_eff, above) and median2 > 0) { return R4_V_SLOWER; }
+    return R4_V_NOT_SEPARATED;
+}
+
+pub fn r4_verdict(k: u32) -> u32 {
+    return r4_decide(r4_n_eff(k), r4_n_below(k), r4_n_above(k), r4_median2(k));
+}
+
+/// The 144-pair count of the older runs, descriptive only: over all 12 x 12 combinations of a cycle of
+/// X and a cycle of Y, how many have X above (dir 1), equal (dir 0) or below (dir 2).
+pub fn r4_pairs_cmp(k: u32, dir: u32) -> u32 {
+    var n : u32 = 0;
+    var i : usize = 0;
+    while (i < R4_CYCLES) {
+        var j : usize = 0;
+        while (j < R4_CYCLES) {
+            const x : u64 = r4_ttft(r4_k_x(k), i);
+            const y : u64 = r4_ttft(r4_k_y(k), j);
+            if (dir == 1 and x > y) { n = n + 1; }
+            if (dir == 0 and x == y) { n = n + 1; }
+            if (dir == 2 and x < y) { n = n + 1; }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+; --
+; 7. Load (protocol section 5): a covariate, never a reason to drop a send.
+
+pub fn r4_load(c: usize, step: usize) -> u64 {
+    return R4_LOAD_X100[c * R4_STEPS + step];
+}
+
+/// The sum over the 12 cycles of the load before one position (all classes have 12 sends, so sums
+/// compare like means).
+pub fn r4_load_sum(step: usize) -> u64 {
+    var s : u64 = 0;
+    var c : usize = 0;
+    while (c < R4_CYCLES) {
+        s = s + r4_load(c, step);
+        c = c + 1;
+    }
+    return s;
+}
+
+pub fn r4_load_class_sum_hi() -> u64 {
+    var m : u64 = r4_load_sum(R4_B1);
+    if (r4_load_sum(R4_A) > m) { m = r4_load_sum(R4_A); }
+    if (r4_load_sum(R4_B2) > m) { m = r4_load_sum(R4_B2); }
+    return m;
+}
+
+pub fn r4_load_class_sum_lo() -> u64 {
+    var m : u64 = r4_load_sum(R4_B1);
+    if (r4_load_sum(R4_A) < m) { m = r4_load_sum(R4_A); }
+    if (r4_load_sum(R4_B2) < m) { m = r4_load_sum(R4_B2); }
+    return m;
+}
+
+/// LOAD_UNBALANCED: the class means (b1, a, b2) of the load differ by more than 5.00.
+pub fn r4_load_unbalanced() -> bool {
+    return r4_load_class_sum_hi() - r4_load_class_sum_lo() > R4_LOAD_JUMP_X100 * @as(u64, @intCast(R4_CYCLES));
+}
+
+pub fn r4_load_min() -> u64 {
+    var m : u64 = R4_LOAD_X100[0];
+    var i : usize = 1;
+    while (i < R4_SENDS) {
+        if (R4_LOAD_X100[i] < m) { m = R4_LOAD_X100[i]; }
+        i = i + 1;
+    }
+    return m;
+}
+
+pub fn r4_load_max() -> u64 {
+    var m : u64 = R4_LOAD_X100[0];
+    var i : usize = 1;
+    while (i < R4_SENDS) {
+        if (R4_LOAD_X100[i] > m) { m = R4_LOAD_X100[i]; }
+        i = i + 1;
+    }
+    return m;
+}
+
+/// Sends at 20.00 or above.
+pub fn r4_n_load_high() -> u64 {
+    var n : u64 = 0;
+    var i : usize = 0;
+    while (i < R4_SENDS) {
+        if (R4_LOAD_X100[i] >= R4_LOAD_HIGH_X100) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+/// |a - b| for unsigned values, without a subtraction that could go below zero.
+pub fn r4_absdiff(a: u64, b: u64) -> u64 {
+    if (a > b) { return a - b; }
+    return b - a;
+}
+
+/// Sends whose load differs by more than 5.00 from the previous send's (across cycle borders too).
+pub fn r4_n_load_jumps() -> u64 {
+    var n : u64 = 0;
+    var i : usize = 1;
+    while (i < R4_SENDS) {
+        if (r4_absdiff(R4_LOAD_X100[i - 1], R4_LOAD_X100[i]) > R4_LOAD_JUMP_X100) { n = n + 1; }
+        i = i + 1;
+    }
+    return n;
+}
+
+/// The send index (0 to 59) of the first LOAD_JUMP, 60 if there is none.
+pub fn r4_first_load_jump() -> usize {
+    var i : usize = 1;
+    while (i < R4_SENDS) {
+        if (r4_absdiff(R4_LOAD_X100[i - 1], R4_LOAD_X100[i]) > R4_LOAD_JUMP_X100) { return i; }
+        i = i + 1;
+    }
+    return R4_SENDS;
+}
+
+; --
+; 8. Tests.
+
+test "every_send_restored_in_the_expected_form_and_no_line_was_unexpected" {
+    var c : usize = 0;
+    var unexpected : u32 = 0;
+    while (c < R4_CYCLES) {
+        // the flush lines are notes only, but they were as expected in all 12 cycles
+        assert R4_RESTORE_X[c * R4_STEPS + R4_F1] == 0 and R4_RESTORE_Y[c * R4_STEPS + R4_F1] == 22;
+        assert R4_RESTORE_X[c * R4_STEPS + R4_F2] == 1 and R4_RESTORE_Y[c * R4_STEPS + R4_F2] == 21;
+        assert r4_send_class(c, R4_B1) == R4_C_COLD;
+        assert r4_send_class(c, R4_A) == R4_C_HOT_TRIM;
+        assert r4_send_class(c, R4_B2) == R4_C_DISK;
+        if (r4_send_class(c, R4_B1) == R4_C_UNEXPECTED) { unexpected = unexpected + 1; }
+        if (r4_send_class(c, R4_A) == R4_C_UNEXPECTED) { unexpected = unexpected + 1; }
+        if (r4_send_class(c, R4_B2) == R4_C_UNEXPECTED) { unexpected = unexpected + 1; }
+        c = c + 1;
+    }
+    assert unexpected == 0;
+    // every contrast has 12 valid pairs; none is dropped for a tie
+    assert r4_n_valid(1) == 12 and r4_n_valid(2) == 12 and r4_n_valid(3) == 12;
+    assert r4_n_eff(1) == 12 and r4_n_eff(2) == 12 and r4_n_eff(3) == 12;
+}
+
+test "the_classifier_can_say_no" {
+    // both COLD forms, and the third form of the protocol's example, which is neither COLD nor DISK
+    assert r4_class(0, 770) == R4_C_COLD;
+    assert r4_class(1, 769) == R4_C_COLD;
+    assert r4_class(2, 768) == R4_C_UNEXPECTED;
+    assert r4_class(770, 0) == R4_C_HOT_TRIM;
+    assert r4_class(768, 2) == R4_C_DISK;
+    assert r4_class(1, 21) == R4_C_UNEXPECTED;
+    assert r4_class(0, 22) == R4_C_UNEXPECTED;
+    assert r4_class(0, 0) == R4_C_UNEXPECTED;
+}
+
+test "the_sign_test_reproduces_the_hand_numbers_of_the_protocol" {
+    // protocol section 4: counts that meet p <= 0.0167, computed by hand before the run
+    assert r4_p_micro(12, 12) == 488;
+    assert r4_p_micro(12, 11) == 6347;
+    assert r4_p_micro(12, 10) == 38574;
+    assert r4_p_micro(11, 10) == 11718;
+    assert r4_p_micro(11, 9) == 65429;
+    assert r4_p_micro(10, 10) == 1953;
+    assert r4_p_micro(10, 9) == 21484;
+    assert r4_gate(12, 12) and r4_gate(12, 11);
+    assert r4_gate(12, 10) == false;
+    assert r4_gate(11, 11) and r4_gate(11, 10);
+    assert r4_gate(11, 9) == false;
+    assert r4_gate(10, 10);
+    assert r4_gate(10, 9) == false;
+    // a split near half is never separated; the p is capped at 1
+    assert r4_p_micro(12, 6) == 1000000;
+    assert r4_gate(12, 6) == false;
+    assert r4_choose(12, 2) == 66 and r4_tail(12, 10) == 79 and r4_tail(12, 11) == 13;
+}
+
+test "the_decision_rule_can_say_not_separated_and_not_enough" {
+    assert r4_decide(12, 12, 0, -10) == R4_V_FASTER;
+    assert r4_decide(12, 11, 1, -10) == R4_V_FASTER;
+    assert r4_decide(12, 1, 11, 10) == R4_V_SLOWER;
+    // 10 of 12 is p 0.0386: the gate is not met, "not separated" is not "the same"
+    assert r4_decide(12, 10, 2, -10) == R4_V_NOT_SEPARATED;
+    // the gate is met but the median disagrees with the direction counted
+    assert r4_decide(12, 11, 1, 10) == R4_V_NOT_SEPARATED;
+    assert r4_decide(12, 11, 1, 0) == R4_V_NOT_SEPARATED;
+    // fewer than 10 counted pairs: no verdict is read
+    assert r4_decide(9, 9, 0, -10) == R4_V_NOT_ENOUGH;
+    assert r4_decide(10, 10, 0, -10) == R4_V_FASTER;
+    assert r4_decide(10, 9, 1, -10) == R4_V_NOT_SEPARATED;
+    assert r4_decide(0, 0, 0, 0) == R4_V_NOT_ENOUGH;
+}
+
+test "k1_a_is_below_b1_in_12_of_12_cycles_faster" {
+    assert r4_n_eff(1) == 12 and r4_n_below(1) == 12 and r4_n_above(1) == 0;
+    assert r4_p_micro(r4_n_eff(1), r4_n_below(1)) == 488;
+    assert r4_median2(1) == -10177;
+    assert r4_dmin(1) == -6059 and r4_dmax(1) == -2875;
+    assert r4_verdict(1) == R4_V_FASTER;
+    // spot checks of d = a - b1, cycle 1, 6 and 12
+    assert r4_d(1, 0) == -2884 and r4_d(1, 5) == -5102 and r4_d(1, 11) == -5075;
+}
+
+test "k2_b2_is_below_b1_in_12_of_12_cycles_faster" {
+    assert r4_n_eff(2) == 12 and r4_n_below(2) == 12 and r4_n_above(2) == 0;
+    assert r4_p_micro(r4_n_eff(2), r4_n_below(2)) == 488;
+    assert r4_median2(2) == -9565;
+    assert r4_dmin(2) == -5779 and r4_dmax(2) == -2411;
+    assert r4_verdict(2) == R4_V_FASTER;
+    assert r4_d(2, 0) == -2562 and r4_d(2, 5) == -4787 and r4_d(2, 11) == -4778;
+}
+
+test "k3_b2_is_above_a_in_11_of_12_cycles_slower" {
+    assert r4_n_eff(3) == 12 and r4_n_above(3) == 11 and r4_n_below(3) == 1;
+    assert r4_p_micro(r4_n_eff(3), r4_n_above(3)) == 6347;
+    assert r4_median2(3) == 585;
+    assert r4_dmin(3) == -5 and r4_dmax(3) == 487;
+    assert r4_verdict(3) == R4_V_SLOWER;
+    // the one pair that goes the other way is cycle 9: b2 68 ms against a 73 ms; it is kept
+    assert r4_d(3, 8) == -5;
+    assert R4_TTFT_B2[8] == 68 and R4_TTFT_A[8] == 73;
+    assert r4_d(3, 0) == 322 and r4_d(3, 4) == 487;
+}
+
+test "the_144_pair_counts_are_the_descriptive_figures_of_the_report" {
+    assert r4_pairs_cmp(1, 2) == 144 and r4_pairs_cmp(1, 1) == 0 and r4_pairs_cmp(1, 0) == 0;
+    assert r4_pairs_cmp(2, 2) == 144 and r4_pairs_cmp(2, 1) == 0 and r4_pairs_cmp(2, 0) == 0;
+    assert r4_pairs_cmp(3, 1) == 139 and r4_pairs_cmp(3, 0) == 1 and r4_pairs_cmp(3, 2) == 4;
+}
+
+test "the_load_was_high_and_moving_but_balanced_across_the_classes" {
+    assert r4_load_min() == 994 and r4_load_max() == 2440;
+    assert r4_n_load_high() == 9;
+    // one LOAD_JUMP over all 59 steps: send 11, cycle 3 b1, 15.30 to 24.40
+    assert r4_n_load_jumps() == 1;
+    assert r4_first_load_jump() == 11;
+    assert R4_LOAD_X100[10] == 1530 and R4_LOAD_X100[11] == 2440;
+    // class sums over 12 sends: b1 16.69, a 15.72, b2 15.41 as means
+    assert r4_load_sum(R4_B1) == 20029 and r4_load_sum(R4_A) == 18868 and r4_load_sum(R4_B2) == 18497;
+    assert r4_load_class_sum_hi() - r4_load_class_sum_lo() == 1532;
+    assert r4_load_unbalanced() == false;
+}
