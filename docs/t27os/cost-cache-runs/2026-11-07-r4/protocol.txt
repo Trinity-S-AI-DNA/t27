@@ -1,0 +1,246 @@
+LM Studio R4 paired cache cycle, 2026-11-07 -- FREEZE CANDIDATE v1
+NOT FROZEN, NOT RUN. The rules freeze when this file is hashed (sha256) and the hash is stamped in
+protocol_sha256.txt before the first send, on the owner's separate execute word. Until then nothing
+is sent, flushed or reloaded. Refs #12951.
+
+Question: for one fixed prompt (B/A request, 770 prompt tokens), how does time to first token (TTFT)
+differ between three restore forms the engine produced in the same cycle: COLD (nothing restored),
+HOT_TRIM (the in-memory slot trimmed to the prompt) and DISK (256-token chunks read from the
+temporary disk store)? Background: restore semantics note
+docs/t27os/cost-cache-lms-restore-semantics-2026-11-07.md (E3, source read); one cold calibration
+point in ../2026-11-07-e1-reload/E1_SEND.md (0/770, TTFT 3927 ms at host load 8.8, one point, a load
+confound, not a norm).
+This run does NOT measure savings. MEASURED_SAVINGS stays NOT_MEASURED whatever the verdicts: a TTFT
+difference in a fixed order is not a cost. Nothing about the paper text changes.
+
+1. Frame
+- Model: qwen/qwen3-4b-thinking-2507 (MLX 1.14.0, context 8192, parallel 4). The other model on the
+  host, qwen/qwen3-4b-2507, belongs to another actor: never touched, never unloaded (no unload -a).
+- Files (byte for byte the earlier runs'): docs/t27os/cost-cache-runs/2026-11-07/request.json
+  sha256 5947416f89f0d8016fc5ae6ff378ca8be521164ffe06d8634f01fd4663ca11e3 (B and A: max_tokens 4096)
+  and warmup.json sha256 19fdc022db96a0ef88a42066d263029446baeeb1454c79010bc5c4e3738b3824 (flush:
+  max_tokens 256). temperature 0, seed 27, no stream. Endpoint
+  POST http://127.0.0.1:1234/api/v0/chat/completions, header Content-Type: application/json.
+- 12 cycles, c1 to c12. Each cycle = 1 reload + 5 sends = 60 sends, 12 reloads of OUR model only.
+  No priming cycle: every cycle starts from a fresh load, so cycle 1 is as cold as cycle 12.
+- Cycle (fixed order, no gap between sends other than the runner's own few ms):
+
+    step  tag  what                                   request    primary
+    ----  ---  -------------------------------------  ---------  -------
+    g     -    load gate (wait only here)             -          -
+    u     -    lms unload (our model only)            -          -
+    l     -    lms load  (fresh model, fresh store)   -          -
+    1     f1   flush 1: first request of the load     warmup     no
+    2     b1   COLD B                                 request    YES
+    3     a    A: same prompt right after b1          request    YES
+    4     f2   flush 2                                warmup     no
+    5     b2   DISK B                                 request    YES
+
+  Why flush 1 exists: the first request after a load may pay one-time start-up cost; f1 absorbs it, so
+  b1 is the second request of the load. b1 is then cold in the engine's sense (nothing useful to
+  restore) but is not the very first request. This differs from E1_SEND, where B was the first.
+  Why order is fixed: A needs a prior B (same prompt) and b2 needs the disk record that b1 wrote. The
+  order cannot be randomized; see Limits.
+
+2. Classes (by the OBSERVED restore line "Prompt cache restore: cached_tokens=X uncached_tokens=Y",
+   fixed now, not after the data)
+- COLD      X <= 1 and X + Y = 770.      Expected for b1: 0/770 (first request form, seen in E1_SEND) or
+            1/769 (one shared start token with the flush prompt in the hot slot; LIKELY, not yet seen).
+- HOT_TRIM  X = 770, Y = 0.              Expected for a (seen in earlier runs).
+- DISK      X = 768, Y = 2.              Expected for b2 (seen in earlier runs; 3 chunks of 256).
+- UNEXPECTED any other line, or no line for the send.
+- f1 expected 0/22, f2 expected 1/21 (f2 seen in earlier runs, f1 LIKELY). Flush lines are never
+  analysed; a different line is reported as a note only.
+- Never pool: HOT_TRIM and DISK are separate classes; A-like (a) and B-like (b1, b2) restores are
+  separate positions. Each contrast below uses one class on each side, and no number is formed across
+  classes.
+
+3. Contrasts (all paired within the cycle; d_c = TTFT(X in cycle c) - TTFT(Y in cycle c), in ms)
+- K1  a   (HOT_TRIM) vs b1 (COLD)
+- K2  b2  (DISK)     vs b1 (COLD)
+- K3  b2  (DISK)     vs a  (HOT_TRIM)
+- Primary metric: TTFT = 1000 * stats.time_to_first_token of the reply (the field is in seconds:
+  3.927 -> 3927 ms). Curl timing is not TTFT: non-streaming, so first byte equals total.
+- Secondary, no verdict: total latency (curl time_total, ms), generation_time, tokens/s, completion
+  tokens, the answer (CC_SAVE_LATENCY expected for b1, a, b2), the 144-pair count pairs_above per
+  contrast for comparability with the older runs (descriptive only).
+- A pair (cycle c) is VALID for a contrast when: the cycle is COMPLETE (all 5 sends HTTP 200 and 5
+  post records); both sends classify into the class named for them above; no request to OUR model
+  other than the runner's appears in the server log between the cycle's first and last send (a
+  foreign request to the other model is flagged LOAD_FOREIGN and kept). Validity is decided from the
+  restore line and the log only, never from a TTFT value.
+- Invalid pairs are listed with their reason; they are not replaced, repeated or re-run.
+
+4. Statistical rule (replaces the 102-of-144 rule of the fine and idle-control protocols)
+- Why the old rule does not carry over: it counted 144 pairs formed from 12 against 12 independent
+  arms (all-vs-all). R4 observations are paired inside a cycle, so the natural unit is the cycle:
+  n = 12 pairs per contrast, not 144. The 144 pairs are not independent (each value appears in 12
+  of them), and 102/144 = 70.8 % would be a much weaker bar in 12 cycles than it looks.
+- Per contrast, over the valid pairs with d != 0 (a tie is dropped; n_eff = pairs left):
+    SLOWER  if the exact two-sided sign test has p <= 0.0167 (0.05 / 3 contrasts) with X above Y in
+            the direction counted, AND the median of d is > 0;
+    FASTER  the same with X below Y and the median of d < 0;
+    NOT_SEPARATED  otherwise ("not separated" never means "the same");
+    NOT_ENOUGH     if n_eff < 10; no verdict is read.
+  Counts that meet p <= 0.0167 (computed by hand now, not from data):
+      n_eff 12 -> 11 or 12 of the same sign   (11/12: p = 0.0063; 10/12: p = 0.0386, not enough)
+      n_eff 11 -> 10 or 11                    (10/11: p = 0.0117;  9/11: p = 0.0654, not enough)
+      n_eff 10 -> 10 only                     (10/10: p = 0.0020;  9/10: p = 0.0215, not enough)
+- A verdict names a direction of TTFT in this fixed cycle. It is not a saving, not a cost and not a
+  cause. "Faster restored B" is never turned into "the cache saves N ms". One pair is never read.
+- No interim analysis: no metric is read before the 60th send returns, or the run is aborted.
+- A pass over all three contrasts is reported with every d_c, the median, min and max, and n_eff.
+
+5. Load
+- Recorded before EVERY send (and at each gate): 1/5/15-minute load average from
+  sysctl -n vm.loadavg, in pre.txt and gate.txt.
+- Gate: before the unload of each cycle the 1-minute load must be below 20; the runner polls every 5 s
+  and waits up to 900 s. Why 20: today's idle host reads 6 to 9 (E1: 6.26 at the load, 8.80 at the
+  send); 20 is above that and well below the 50 of the older runs, which were taken on a busy host.
+  The wait sits before the unload only: never between the unload, the load and the five sends.
+- No send is dropped or repeated for load. The load before each send is a covariate, reported:
+  the mean and spread per class (b1, a, b2) and the number of sends at 20 or above. If the class
+  means of the 1-minute load before the send differ by more than 5 (highest minus lowest), the
+  verdicts are labelled LOAD_UNBALANCED and read as observations, not as a clean test.
+- Free disk is checked at each gate: below 20 GiB the run aborts (the host had 83 GiB at preparation).
+
+6. Runner (the exact commands) and launch
+The runner is plumbing around curl and lms: no analysis, no reading of the server log or the
+replies during the run. It is NOT a committed script file (L7 and the only-t27 rule); its text is
+this section, which is hashed with the protocol. It is launched without writing a file:
+
+    export P=docs/t27os/cost-cache-runs/2026-11-07-r4/protocol.txt
+    caffeinate -i zsh <(sed -n '/^# RUNNER_BEGIN/,/^# RUNNER_END/p' $P)
+
+Syntax check (parses, executes nothing):
+
+    zsh -n <(sed -n '/^# RUNNER_BEGIN/,/^# RUNNER_END/p' $P)
+
+# RUNNER_BEGIN
+zmodload zsh/datetime
+D=docs/t27os/cost-cache-runs
+R=$D/2026-11-07-r4
+O=$R/run
+LOGD=~/.lmstudio/server-logs/2026-11
+LMS=~/.lmstudio/bin/lms
+M=qwen/qwen3-4b-thinking-2507
+U=http://127.0.0.1:1234/api/v0/chat/completions
+stop() { print "ABORT $1 $(date +%T)" | tee -a $O/abort.txt; exit 1; }
+ld() { local a; a=($(sysctl -n vm.loadavg)); print "${a[2]} ${a[3]} ${a[4]}"; }
+lg() { ls -t $LOGD/*.log | head -1; }
+[[ $(shasum -a 256 $R/protocol.txt | cut -d' ' -f1) == $(head -1 $R/protocol_sha256.txt | cut -d" " -f1) ]] || { print "ABORT stamp"; exit 1; }
+mkdir $O || { print "ABORT run folder exists"; exit 1; }
+gate() {
+  local w=0 l a
+  while true; do
+    l=$(ld); l=${l%% *}; a=($(df -k . | tail -1))
+    (( a[4] > 20*1048576 )) || stop "c$1 disk"
+    (( l < 20 )) && break
+    (( w >= 900 )) && stop "c$1 gate load $l"
+    sleep 5; (( w += 5 ))
+  done
+  print "c$1 $(date +%T) load_wait_s $w { $(ld) } kib_free ${a[4]}" >> $O/gate.txt
+}
+send() {
+  local f n h t0 t1
+  f=$(lg); n=$(wc -l < $f)
+  print "$1 $(date +%T) ${f:t} $n { $(ld) }" >> $O/pre.txt
+  t0=$EPOCHREALTIME
+  h=$(curl -s -m 300 -o $O/$1_reply.json -w '%{http_code} %{time_starttransfer} %{time_total}' -H 'Content-Type: application/json' --data-binary @$D/2026-11-07/$2 $U) || stop "$1 curl"
+  t1=$EPOCHREALTIME
+  print "$1 $t0 $t1" >> $O/timing.txt
+  print "$1 $h" >> $O/curl.txt
+  f=$(lg); print "$1 ${f:t} $(wc -l < $f)" >> $O/post.txt
+  [[ ${h%% *} == 200 ]] || stop "$1 http ${h%% *}"
+}
+for c in {1..12}; do
+  gate $c
+  print "c$c unload $(date +%T)" >> $O/steps.txt
+  $LMS unload $M < /dev/null >> $O/lms.txt 2>&1 || stop "c$c unload"
+  print "c$c load $(date +%T)" >> $O/steps.txt
+  $LMS load $M -c 8192 -y < /dev/null >> $O/lms.txt 2>&1 || stop "c$c load"
+  print "c$c loaded $(date +%T)" >> $O/steps.txt
+  $LMS ps < /dev/null >> $O/ps.txt 2>&1
+  send c${c}_f1 warmup.json
+  send c${c}_b1 request.json
+  send c${c}_a request.json
+  send c${c}_f2 warmup.json
+  send c${c}_b2 request.json
+  print "c$c done $(date +%T)" >> $O/steps.txt
+done
+print "RUN_COMPLETE $(date +%T)" >> $O/steps.txt
+# RUNNER_END
+
+7. Preflight (run in this order right before the launch; any failure = HOLD, nothing sent, report)
+ P1  cwd is the worktree root; git status --short is empty (the stamp is committed first); git log -1
+     is recorded in the run notes as the frozen commit.
+ P2  shasum -a 256 $P equals protocol_sha256.txt (the stamp is written first, then checked again by
+     the runner itself).
+ P3  shasum -a 256 of request.json and warmup.json equal section 1.
+ P4  lms ps: qwen/qwen3-4b-thinking-2507 and qwen/qwen3-4b-2507 are both IDLE (nothing in flight).
+ P5  The newest server log has no POST or "Prompt cache restore" line beyond the baseline recorded
+     in README.md (as prepared: 24 POST, 24 restore lines in 2026-11-07.17.log, 12634 lines, models
+     IDLE, load 5.90, 83 GiB free). New lines are listed and explained before launch. The first step
+     of every cycle is an unload, so a foreign request before cycle 1 cannot change cycle 1's state;
+     it is still reported, because it shows who is using the host.
+ P6  sysctl -n vm.loadavg and df -g . are read; the gate (load < 20, disk > 20 GiB) is met or waited.
+ P7  zsh -n on the runner text (section 6) returns 0.
+ P8  Nothing named R4 is already in docs/t27os/cost-cache-runs/2026-11-07-r4/run (the runner's mkdir
+     fails if it is, so no run folder is ever overwritten).
+
+8. Abort, retry and interruption policy
+- The runner can check only: curl exit status, HTTP code, unload and load exit status, the stamp, the
+  load gate and free disk. Everything about restore lines, answers and TTFT is read after the run.
+- NO retry: a failed or non-200 send, a failed unload or load, a gate timeout, low disk or an
+  interrupt stops the run at once (ABORT in abort.txt). The step is not repeated, the cycle is not
+  restarted, nothing is replaced.
+- The cycle that was running is INTERRUPTED and takes no part in any contrast. Completed cycles stay.
+  If fewer than 10 cycles complete, every contrast is NOT_ENOUGH and the run is reported INCOMPLETE.
+- Interruption (terminal closed, Ctrl-C, sleep, power): the same. Detected after the run from the
+  records: a cycle with fewer than 5 post lines is INTERRUPTED. Sleep is prevented with caffeinate -i.
+- No continuation inside this protocol: a run that stopped early is not extended or topped up. A new
+  run needs a new owner word and its own freeze, and its cycles are never pooled with these.
+- After an abort the model state is reported as found (lms ps). Restoring "loaded and idle" is a
+  separate logged step after the report, with no send; the default is one lms load of our model if it
+  is not loaded.
+- Unexpected restore line (class UNEXPECTED, or a class other than the position's expected one): not
+  an abort. The send stays in the record with its TTFT; the pair is invalid for the contrasts that
+  need that class. Recorded as UNEXPECTED_RESTORE with the line text. Cause not guessed. If it is
+  a pair member, the count n_eff drops by the rule in section 4; nothing is repaired.
+- A foreign request to OUR model inside a cycle (seen in the log by model name) voids that cycle for
+  all contrasts. A foreign request to the other model is flagged LOAD_FOREIGN and kept.
+- No post-hoc exclusion: the only exclusions are the ones written in this file, decided from the
+  restore line, the log and the HTTP code. No TTFT value ever removes a send. No change to this file
+  after the stamp; a needed change makes a new protocol, a new hash and a new owner word.
+
+9. Manipulation checks (reported, never used to drop a send)
+- GAP: realized time from the end of f1 to the start of b1, and from the end of f2 to the start of
+  b2, from timing.txt (zsh EPOCHREALTIME). A gap of 0.5 s or more is flagged. Reason: the older runs
+  found B slower after a 2 s idle gap, so a long gap would be a hidden treatment. More than 3 flagged
+  gaps of 24 reads GAP_NOT_AS_ASKED beside every verdict.
+- The restore lines of f1 and f2 against their expected forms (section 2).
+- Load per send (section 5).
+
+10. Expected artifacts (all under docs/t27os/cost-cache-runs/2026-11-07-r4/)
+- Before the first send: protocol_sha256.txt (line 1: shasum -a 256 of this file; line 2: stamp time).
+- run/ (written by the runner): pre.txt, post.txt, curl.txt, timing.txt, gate.txt, steps.txt, lms.txt,
+  ps.txt, abort.txt (only if aborted), and 60 replies c{1..12}_{f1,b1,a,f2,b2}_reply.json.
+- After the run (read only, by position in the server log across any rotation): log_slices.txt (restore
+  line and the cache lines per send, the per-token "Accumulated" lines dropped), reply_hashes.txt,
+  run_records.csv (one row per send: cycle, tag, class, restore line, cached/uncached, TTFT ms,
+  total ms, load, gap, valid flags), result.md (the verdicts of section 4, every d_c, validity list).
+- The analysis that encodes section 4 as a t27 spec is NOT written here (spec changes are outside this
+  preparation); until it exists the counts are tallied by hand and every figure is shown with its
+  inputs.
+
+11. Limits
+- Fixed order. a always follows b1 and b2 always follows a and f2. TTFT differences between positions
+  can come from position (clock, thermal, GPU state) as well as from the restore form. The run cannot
+  separate them; no control arm is included. Hence no cause and no saving.
+- COLD here is b1: the second request of a fresh load, with a 1-token hot slot at most. It is not the
+  first-request cold of E1_SEND (3927 ms, one point at load 8.8).
+- One model, one host, one prompt of 770 tokens, 12 cycles. Not a statement about other prompts,
+  lengths, models or about the T27 OS cache contract. Idle gap effects (the 2 s step of the fine run)
+  are not tested; IDLE_CONTROL and P2 stay held.
+- What the paired design cannot do: a mean saving, a rate, a cost. MEASURED_SAVINGS = NOT_MEASURED.
+- ROOT_CAUSE stays UNKNOWN whatever the verdicts.
