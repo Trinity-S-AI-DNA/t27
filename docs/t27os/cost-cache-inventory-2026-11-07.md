@@ -78,7 +78,7 @@ A spec alone is not integration: integration means a running host calls the laye
 
 | Runtime | Status | What exists | What is left |
 |---|---|---|---|
-| LM Studio | NO | `ad_plan` keeps qwen's budget (10373 + 256 fits 32768; 32600 clamps to 168; 32760 compacts first); the record counts prompt, completion and latency; no native cache assumed (UNVERIFIED) | a host that calls `m_add_reply` per reply and writes `m_line` |
+| LM Studio | NO | `ad_plan` keeps qwen's budget (10373 + 256 fits 32768; 32600 clamps to 168; 32760 compacts first); the record counts prompt, completion and latency; the reply `usage` has no cache field, so the record reports no cache class; the server log does print a `Prompt cache restore` line per send (observed, see section 3), which is not a measured saving | a host that calls `m_add_reply` per reply and writes `m_line` |
 | NVIDIA | DEFERRED | route UNVERIFIED, no hints; auth, timeout, rate and validation classes kept apart (`cc_fail_of`) | a documented and measured NVIDIA cache before any hint; NVIDIA configuration untouched |
 | Claude Code | DEFERRED | the Anthropic record reads input, cache_creation, cache_read and output tokens; the paired test shows a 9020 to 20 processed-input drop | a transcript reader in a host; the system prompt and tools are Claude Code's, not ours to reorder |
 | DSH | NO | `dsh_route_of_provider` maps provider ids onto contract routes (unknown ids map to no route) | a DSH-side call; the working service stays as it is |
@@ -107,6 +107,17 @@ still needed: `cc_budget` is checked on the total input, cache reads included.
    NOT_COMPARABLE or MEANING_CHANGED, never SAVED. Cost needs sourced tariffs (`m_cost_micro`).
 
 Recorded so far: **no paired run**. MEASURED_SAVINGS is NOT_MEASURED.
+
+Observed, not measured (LM Studio): the server log prints a `Prompt cache restore` line per send. The
+six run folders under `docs/t27os/cost-cache-runs/` that hold log lines (`abba`, `anomaly`, `dose`,
+`fine`, `gap`, `idle`) carry 465 such lines in three forms, 155 each: cached/uncached 770/0 (A), 768/2
+(B) and 1/21 (flush), labelled HIT, HIT and MISS by the `server_cache_hit` rule (restored more than
+computed). These are restore observations. They do not establish the meaning of the numbers, a cost
+saving or a valid paired comparison, and the HIT/MISS label is ours, not the server's.
+
+Follow-up (Refs #12951): verify what the restore line means (why B restores 768 and A 770, what the
+1/21 flush restore is) and define the R4 paired measurement for `MET_LATENCY` (fixed task, model, route
+and prefix, baseline and follow-up under `m_comparable`).
 
 ## 4. Acceptance tests
 
