@@ -4,8 +4,12 @@ The first paired run of the cost and cache contract (`specs/t27os/cost_cache_con
 One bounded task, sent twice on the local LM Studio route. The records are built through the adapters'
 run record (`specs/t27os/cost_cache_adapters.t27`). The spec that holds this run is
 `specs/t27os/cost_cache_run_2026_11_07.t27`: 6/6 tests pass, and a negative control (one expected
-output count changed from 380 to 381) fails 5/6. Its seal is
+output count changed from 380 to 381) fails 5/6. That control ran on the first version of the spec;
+the classify follow-up (below) changed one test and kept 6/6. Its seal is
 `.trinity/seals/t27os_T27osCostCacheRun20261107.json`.
+
+The follow-up, three cold -> warm -> warm sequences on the same model, is
+[`../2026-11-07-classify/`](../2026-11-07-classify/README.md).
 
 No host wrote these records. DSH, T27 OS and the router do not call the adapters yet. The test file
 builds the records from the numbers below.
@@ -13,8 +17,9 @@ builds the records from the numbers below.
 ## Task
 
 - **Tool call.** One read-only call, `read specs/t27os/cost_cache_contract.t27:105-118,512-546`
-  (`tool_result.txt`, 49 lines, 2240 bytes). The source file's sha256 is `3ede8e06...`, the same as
-  the contract seal's `spec_hash`.
+  (`tool_result.txt`, 49 lines, 2240 bytes). At run time the source file's sha256 was `3ede8e06...`,
+  the same as the contract seal's `spec_hash` then. The classify follow-up changed the contract, so
+  that sha is no longer the file's, and a rerun of the reuse check would now MISS.
 - **Request.** A fixed system prompt, plus one user message: `msg_head.txt` + `tool_result.txt` +
   `msg_tail.txt`, which together make `user_msg.txt`. The request body is `request.json`, sha256
   `5947416f...`, written by plutil.
@@ -117,9 +122,11 @@ Full hashes are in `hashes.txt`.
   tariff is 0.
 - **Not measured: any host integration.** The records are built in tests; no host writes a ledger.
 - **Not measured: any other route.** NVIDIA, paid providers and others were not used.
-- **Finding.** `cc_fail_of(400, false)` classes the unload reply as `CC_FAIL_VALIDATION`. The request
-  was valid; the model was unloaded under it. The run spec asserts only that the reply is not OK, so
-  this misclassification is not pinned in a test.
+- **Finding, fixed the same day.** `cc_fail_of(400, false)` classed the unload reply as
+  `CC_FAIL_VALIDATION`, but the request was valid: the model was unloaded under it. The contract now
+  reads the body too. `cc_fail_of_body` classes `Model unloaded` as `CC_FAIL_PROVIDER_STATE`, a
+  transient fault that is retried once. The run spec's test `attempt_1_lost_run_2_and_claims_nothing`
+  pins this.
 
 ## Effect on the local LM Studio path
 
@@ -135,11 +142,19 @@ Full hashes are in `hashes.txt`.
 ```
 RUN_1_STATUS: EXECUTED
 RUN_2_STATUS: EXECUTED            (attempt 2; attempt 1 run 2 FAILED, HTTP 400 Model unloaded.)
-INPUT_TOKEN_DELTA: 0              (reply prompt_tokens 771 -> 771; server log uncached 769 -> 0)
-LATENCY_DELTA_MS: -2915           (time to first token; total -4931, confounded by 102 fewer output tokens)
-CACHE_HIT_RATE: NOT_APPLICABLE    (replies report no cache field; server log: 1 of 2 requests)
 TOOL_RESULT_REUSE: 1
-MEASURED_SAVINGS: YES             (prefill latency only, one pair; NO for reported input tokens and cost)
+MEASURED_SAVINGS: PARTIAL
+SAVING_TYPE: PREFILL_LATENCY
+TTFT_DELTA_MS: -2915              (2955 -> 40)
+INPUT_TOKEN_DELTA: 0              (reply prompt_tokens 771 -> 771; server log uncached 769 -> 0)
+COST_DELTA: NOT_APPLICABLE        (local route, known tariff 0)
+CACHE_HIT_RATE: NOT_APPLICABLE    (replies report no cache field; the server log is an observation)
+SAMPLE_SIZE: 1_PAIR
+GENERALIZATION: NOT_ESTABLISHED
 EVIDENCE: docs/t27os/cost-cache-runs/2026-11-07/, specs/t27os/cost_cache_run_2026_11_07.t27
 HOST_INTEGRATION: NO
 ```
+
+Total latency fell by 4931 ms, but that is not a clean cache effect: it mixes the prefill saving with
+102 fewer generated tokens. Time to first token is the only clean metric. Nothing here is claimed for
+another model, route or agent.

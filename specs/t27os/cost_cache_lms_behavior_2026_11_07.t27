@@ -1,0 +1,339 @@
+// SPDX-License-Identifier: Apache-2.0
+; LM Studio cache behaviour, 2026-11-07 (ONESHOT "classify LM Studio cache behavior"). Three bounded
+; sequences on one model, each flush -> cold -> warm -> warm, read through the cache-evidence fields of
+; cost_cache_adapters.t27 (section 6). Every number here was read off a reply, a curl timing or the LM
+; Studio server log. The evidence is docs/t27os/cost-cache-runs/2026-11-07-classify/.
+; --
+; The requests. flush is warmup.json of the first run (another prompt: 23 tokens, max_tokens 256); cold,
+; warm and warm are request.json of the first run (771 prompt tokens, max_tokens 4096, temperature 0,
+; seed 27). Model qwen/qwen3-4b-thinking-2507, POST /api/v0/chat/completions on 127.0.0.1:1234, no
+; stream. The model was loaded before and after (models_before.json, models_after.json).
+; --
+; What the server log says, per step, in all three sequences alike:
+;   flush   restored 1, computed 21    MISS
+;   cold    restored 768, computed 2   HIT: the flush did not evict the task's prefix
+;   warm    restored 770, computed 0   HIT
+; So "cold" here is a stored-prefix restore, not a cold prefill. The only true cold of this task is the
+; first run's run 1 (769 computed, 2955 ms to first token). A true cold would need the model unloaded,
+; and that LM Studio state belongs to another actor; it was not done.
+; --
+; The four effects the sequences have to separate:
+;   server cache     the restore lines above; warm < cold on time to first token in every sequence.
+;   model load       no load or unload line in the window; the flush slowed down from 6600 to 1423 ms
+;                    with the same 1/21 evidence each time, so that drift is not the prompt cache. Its
+;                    cause (page-in, warm-up) is not established.
+;   reasoning length the nine measured replies report the same usage (771 / 492 / 485 reasoning) and
+;                    the same answer and trace sha256: the decode did not change.
+;   other actor      no other request line in the window (12 lines, all this model's); the host load
+;                    average was 44 to 52, and the generation of the same 492 tokens took 12.2 to
+;                    23.1 s. Total latency is confounded by it; time to first token is the clean metric.
+; --
+; What this does not show: a cache-hit rate (twelve observations of one prompt on one host), a saving
+; in reported or billed input tokens (LM Studio reports no cache field), any other model, route or agent.
+
+module T27osCostCacheLmsBehavior20261107;
+
+use t27os::editors::same_bytes;
+use t27os::router_cache::RC_HIT;
+use t27os::router_cache::RC_MISS;
+use t27os::router_cache::RC_UNKNOWN;
+use t27os::cost_cache_contract::cc_claim;
+use t27os::cost_cache_contract::cc_evidence_class;
+use t27os::cost_cache_contract::cc_fail_of_body;
+use t27os::cost_cache_contract::cc_fail_transient;
+use t27os::cost_cache_contract::CC_FAIL_OK;
+use t27os::cost_cache_contract::CC_FAIL_PROVIDER_STATE;
+use t27os::cost_cache_contract::CC_ROUTE_LMSTUDIO;
+use t27os::cost_cache_contract::CC_CLAIM_SAVED;
+use t27os::cost_cache_contract::CC_CLAIM_NO_SAVING;
+use t27os::cost_cache_adapters::m_begin;
+use t27os::cost_cache_adapters::m_add_reply;
+use t27os::cost_cache_adapters::M_FIELDS;
+use t27os::cost_cache_adapters::M_TOTAL_IN;
+use t27os::cost_cache_adapters::M_OUTPUT;
+use t27os::cost_cache_adapters::M_CLASS_KNOWN;
+use t27os::cost_cache_adapters::ce_begin;
+use t27os::cost_cache_adapters::ce_from_reply;
+use t27os::cost_cache_adapters::ce_from_log;
+use t27os::cost_cache_adapters::E_SERVER_HIT;
+use t27os::cost_cache_adapters::E_SERVER_TOKENS;
+use t27os::cost_cache_adapters::E_SERVER_UNCACHED;
+use t27os::cost_cache_adapters::E_PROVIDER_REPORTED;
+use t27os::cost_cache_adapters::E_SOURCE;
+use t27os::cost_cache_adapters::E_CONFIDENCE;
+use t27os::cost_cache_adapters::E_FIELDS;
+use t27os::cost_cache_adapters::CE_SRC_NONE;
+use t27os::cost_cache_adapters::CE_SRC_SERVER_LOG;
+use t27os::cost_cache_adapters::CE_CONF_MEDIUM;
+use t27os::cost_cache_run_2026_11_07::run_answer_ok;
+use t27os::cost_cache_run_2026_11_07::RUN_TASK_ID;
+use t27os::cost_cache_run_2026_11_07::RUN_MODEL_ALIAS;
+use t27os::cost_cache_run_2026_11_07::RUN_MAX_TOKENS;
+use t27os::cost_cache_run_2026_11_07::A2_R1_TTFT_MS;
+use t27os::cost_cache_run_2026_11_07::A2_R1_UNCACHED;
+
+; --
+; 1. The plan. Request i is step (i % 4) of sequence (i / 4).
+
+pub const B_MODEL : []const u8 = "qwen/qwen3-4b-thinking-2507";
+pub const B_FLUSH : usize = 0;
+pub const B_COLD : usize = 1;
+pub const B_WARM1 : usize = 2;
+pub const B_WARM2 : usize = 3;
+pub const B_STEPS : usize = 4;
+pub const B_SEQS : usize = 3;
+pub const B_REQS : usize = 12;
+
+/// The answer every measured reply gave (content sha256 eb2782fff27b3ed0... in all nine).
+pub const B_ANSWER : []const u8 = "\n\nCC_SAVE_LATENCY";
+/// The replies' usage, written compact. All three flush replies report the first, all nine measured
+/// replies the second (read off each reply with plutil).
+pub const B_USAGE_FLUSH : []const u8 = "{\"usage\":{\"prompt_tokens\":23,\"completion_tokens\":255,\"total_tokens\":278,\"completion_tokens_details\":{\"reasoning_tokens\":255}}}";
+pub const B_USAGE_TASK : []const u8 = "{\"usage\":{\"prompt_tokens\":771,\"completion_tokens\":492,\"total_tokens\":1263,\"completion_tokens_details\":{\"reasoning_tokens\":485}}}";
+/// Distinct reasoning-trace sha256 values among the nine measured replies (hashes.txt): one,
+/// 9848d41c86c62207...
+pub const B_TRACES_DISTINCT : u32 = 1;
+/// The server log from the first flush line (3887) to the last restore line (9205): request lines in
+/// all, request lines of another model, and model load or unload lines.
+pub const B_LOG_REQUEST_LINES : u32 = 12;
+pub const B_LOG_OTHER_MODEL_LINES : u32 = 0;
+pub const B_LOG_LOAD_LINES : u32 = 0;
+/// The host's load average (uptime, load.txt), times 100: lowest and highest of three readings.
+pub const B_LOAD_X100_MIN : u64 = 4411;
+pub const B_LOAD_X100_MAX : u64 = 5176;
+
+; --
+; 2. What each request reported: time to first token and generation time (stats, ms), curl time_total
+;    (ms, rounded down), and the reply's prompt, completion and reasoning tokens.
+
+pub const O_TTFT : usize = 0;
+pub const O_GEN : usize = 1;
+pub const O_TOTAL : usize = 2;
+pub const O_PROMPT : usize = 3;
+pub const O_COMPLETION : usize = 4;
+pub const O_REASONING : usize = 5;
+pub const O_FIELDS : usize = 6;
+
+fn b_put(o: []u64, ttft: u64, gen: u64, total: u64, prompt: u64, completion: u64, reasoning: u64) -> void {
+    o[O_TTFT] = ttft;
+    o[O_GEN] = gen;
+    o[O_TOTAL] = total;
+    o[O_PROMPT] = prompt;
+    o[O_COMPLETION] = completion;
+    o[O_REASONING] = reasoning;
+}
+
+pub fn b_obs(i: usize, o: []u64) -> void {
+    b_put(o, 0, 0, 0, 0, 0, 0);
+    if (i == 0) { b_put(o, 6600, 7724, 14672, 23, 255, 255); }
+    if (i == 1) { b_put(o, 1468, 14718, 16360, 771, 492, 485); }
+    if (i == 2) { b_put(o, 75, 13006, 13131, 771, 492, 485); }
+    if (i == 3) { b_put(o, 56, 12222, 12330, 771, 492, 485); }
+    if (i == 4) { b_put(o, 2912, 9763, 13160, 23, 255, 255); }
+    if (i == 5) { b_put(o, 1755, 16106, 17916, 771, 492, 485); }
+    if (i == 6) { b_put(o, 74, 23073, 23201, 771, 492, 485); }
+    if (i == 7) { b_put(o, 94, 22745, 22912, 771, 492, 485); }
+    if (i == 8) { b_put(o, 1423, 6749, 8253, 23, 255, 255); }
+    if (i == 9) { b_put(o, 1448, 13933, 15433, 771, 492, 485); }
+    if (i == 10) { b_put(o, 55, 15699, 15802, 771, 492, 485); }
+    if (i == 11) { b_put(o, 80, 16112, 16256, 771, 492, 485); }
+}
+
+pub fn b_usage(i: usize) -> []const u8 {
+    if (i % B_STEPS == B_FLUSH) { return B_USAGE_FLUSH; }
+    return B_USAGE_TASK;
+}
+
+; --
+; 3. The server log (~/.lmstudio/server-logs/2026-11/2026-11-07.1.log, local time UTC+7), verbatim: each
+;    request's own "Running chat completion" line and the restore line right under it.
+
+pub fn b_run_line(i: usize) -> []const u8 {
+    if (i == 0) { return "[2026-11-07 13:48:51][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (i == 1) { return "[2026-11-07 13:49:13][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (i == 2) { return "[2026-11-07 13:49:29][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (i == 3) { return "[2026-11-07 13:49:42][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (i == 4) { return "[2026-11-07 13:50:31][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (i == 5) { return "[2026-11-07 13:50:49][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (i == 6) { return "[2026-11-07 13:51:07][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (i == 7) { return "[2026-11-07 13:51:30][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (i == 8) { return "[2026-11-07 13:52:14][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (i == 9) { return "[2026-11-07 13:52:28][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (i == 10) { return "[2026-11-07 13:52:43][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (i == 11) { return "[2026-11-07 13:52:59][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    return "";
+}
+
+pub fn b_cache_line(i: usize) -> []const u8 {
+    if (i == 0) { return "[2026-11-07 13:48:51][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=48.74%"; }
+    if (i == 1) { return "[2026-11-07 13:49:14][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=65.42%"; }
+    if (i == 2) { return "[2026-11-07 13:49:29][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=73.94%"; }
+    if (i == 3) { return "[2026-11-07 13:49:42][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=79.10%"; }
+    if (i == 4) { return "[2026-11-07 13:50:31][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=78.68%"; }
+    if (i == 5) { return "[2026-11-07 13:50:51][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=82.14%"; }
+    if (i == 6) { return "[2026-11-07 13:51:07][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=84.66%"; }
+    if (i == 7) { return "[2026-11-07 13:51:30][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=86.56%"; }
+    if (i == 8) { return "[2026-11-07 13:52:14][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=86.27%"; }
+    if (i == 9) { return "[2026-11-07 13:52:29][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=87.75%"; }
+    if (i == 10) { return "[2026-11-07 13:52:43][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=88.96%"; }
+    if (i == 11) { return "[2026-11-07 13:52:59][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=89.95%"; }
+    return "";
+}
+
+/// Request i's cache evidence: the reply first (R3), then its server log pair.
+pub fn b_evidence(i: usize, ev: []u64) -> bool {
+    ce_begin(ev);
+    ce_from_reply(ev, b_usage(i));
+    return ce_from_log(ev, b_run_line(i), b_cache_line(i), B_MODEL, true);
+}
+
+; --
+; 4. The report of this ONESHOT. 0 NO, 1 YES. The hit count is an observation of one prompt on one host,
+;    never a rate; nothing here is claimed for another model, route or agent.
+
+pub const BR_CLASSIFICATION_FIXED : u32 = 1;
+pub const BR_SEQUENCES_EXECUTED : u32 = 3;
+pub const BR_MEASURED_REQUESTS : u32 = 9;
+pub const BR_CACHE_EVIDENCE_SOURCE : u64 = 2;
+pub const BR_CACHE_HIT_RATE_CLAIMED : u32 = 0;
+pub const BR_GENERALIZATION_ESTABLISHED : u32 = 0;
+
+; --
+; Tests.
+
+test "every_request_has_one_server_log_pair_of_this_model_and_no_reply_cache_field" {
+    var ev : [E_FIELDS]u64 = undefined;
+    var hits : u32 = 0;
+    var i : usize = 0;
+    while (i < B_REQS) {
+        assert b_evidence(i, ev[0..]);
+        assert ev[E_PROVIDER_REPORTED] == 0;
+        assert ev[E_SOURCE] == CE_SRC_SERVER_LOG and ev[E_CONFIDENCE] == CE_CONF_MEDIUM;
+        assert cc_evidence_class(b_usage(i)) == RC_UNKNOWN;
+        const step : usize = i % B_STEPS;
+        if (step == B_FLUSH) {
+            assert ev[E_SERVER_HIT] == RC_MISS and ev[E_SERVER_TOKENS] == 1 and ev[E_SERVER_UNCACHED] == 21;
+        }
+        if (step == B_COLD) {
+            assert ev[E_SERVER_HIT] == RC_HIT and ev[E_SERVER_TOKENS] == 768 and ev[E_SERVER_UNCACHED] == 2;
+        }
+        if (step >= B_WARM1) {
+            assert ev[E_SERVER_HIT] == RC_HIT and ev[E_SERVER_TOKENS] == 770 and ev[E_SERVER_UNCACHED] == 0;
+        }
+        if (ev[E_SERVER_HIT] == RC_HIT) { hits = hits + 1; }
+        i = i + 1;
+    }
+    assert hits == 9;
+    assert B_LOG_REQUEST_LINES == 12 and B_LOG_OTHER_MODEL_LINES == 0;
+}
+
+test "the_flush_did_not_evict_the_task_prefix_so_cold_here_is_a_stored_prefix_restore" {
+    var ev : [E_FIELDS]u64 = undefined;
+    var o : [O_FIELDS]u64 = undefined;
+    var w : [O_FIELDS]u64 = undefined;
+    var s : usize = 0;
+    while (s < B_SEQS) {
+        const cold : usize = s * B_STEPS + B_COLD;
+        assert b_evidence(cold, ev[0..]);
+        // 2 tokens computed, not the 769 of the true cold in the first run
+        assert ev[E_SERVER_UNCACHED] == 2 and ev[E_SERVER_UNCACHED] < A2_R1_UNCACHED;
+        b_obs(cold, o[0..]);
+        b_obs(cold + 1, w[0..]);
+        // the stored-prefix restore sits between the true cold and the active-cache repeat
+        assert o[O_TTFT] < A2_R1_TTFT_MS;
+        assert o[O_TTFT] > 10 * w[O_TTFT];
+        s = s + 1;
+    }
+}
+
+test "warm_beats_cold_on_time_to_first_token_in_every_sequence" {
+    var c : [O_FIELDS]u64 = undefined;
+    var w1 : [O_FIELDS]u64 = undefined;
+    var w2 : [O_FIELDS]u64 = undefined;
+    const ok : bool = run_answer_ok(B_ANSWER);
+    assert ok;
+    var s : usize = 0;
+    while (s < B_SEQS) {
+        b_obs(s * B_STEPS + B_COLD, c[0..]);
+        b_obs(s * B_STEPS + B_WARM1, w1[0..]);
+        b_obs(s * B_STEPS + B_WARM2, w2[0..]);
+        assert cc_claim(true, c[O_TTFT], true, w1[O_TTFT], true, ok, ok) == CC_CLAIM_SAVED;
+        assert cc_claim(true, c[O_TTFT], true, w2[O_TTFT], true, ok, ok) == CC_CLAIM_SAVED;
+        assert c[O_TTFT] >= 1400 and c[O_TTFT] <= 1800;
+        assert w1[O_TTFT] < 100 and w2[O_TTFT] < 100;
+        s = s + 1;
+    }
+}
+
+test "the_answer_and_the_reasoning_length_do_not_move" {
+    var o : [O_FIELDS]u64 = undefined;
+    var m : [M_FIELDS]u64 = undefined;
+    var i : usize = 0;
+    while (i < B_REQS) {
+        b_obs(i, o[0..]);
+        m_begin(m[0..], RUN_TASK_ID, RUN_MODEL_ALIAS, CC_ROUTE_LMSTUDIO, RUN_MAX_TOKENS);
+        m_add_reply(m[0..], b_usage(i), o[O_TOTAL], CC_FAIL_OK);
+        // each row agrees with its reply's usage as the ledger reads it
+        assert m[M_TOTAL_IN] == o[O_PROMPT] and m[M_OUTPUT] == o[O_COMPLETION] and m[M_CLASS_KNOWN] == 0;
+        if (i % B_STEPS != B_FLUSH) {
+            assert o[O_PROMPT] == 771 and o[O_COMPLETION] == 492 and o[O_REASONING] == 485;
+        }
+        i = i + 1;
+    }
+    assert same_bytes(b_usage(B_COLD), b_usage(B_WARM2 + 2 * B_STEPS));
+    assert B_TRACES_DISTINCT == 1;
+    assert run_answer_ok(B_ANSWER);
+}
+
+test "total_latency_is_confounded_and_time_to_first_token_is_not" {
+    var o : [O_FIELDS]u64 = undefined;
+    var lo : u64 = 0xffffffffffffffff;
+    var hi : u64 = 0;
+    var i : usize = 0;
+    while (i < B_REQS) {
+        if (i % B_STEPS != B_FLUSH) {
+            b_obs(i, o[0..]);
+            if (o[O_GEN] < lo) { lo = o[O_GEN]; }
+            if (o[O_GEN] > hi) { hi = o[O_GEN]; }
+        }
+        i = i + 1;
+    }
+    // the same 492 tokens, the same trace: generation still spans 12.2 to 23.1 s on a loaded host
+    assert lo == 12222 and hi == 23073 and hi * 2 > lo * 3;
+    assert B_LOAD_X100_MIN >= 4000 and B_LOAD_X100_MAX <= 6000;
+    // sequence 2, cold -> warm1: time to first token saved, total latency not
+    var c : [O_FIELDS]u64 = undefined;
+    var w : [O_FIELDS]u64 = undefined;
+    b_obs(B_STEPS + B_COLD, c[0..]);
+    b_obs(B_STEPS + B_WARM1, w[0..]);
+    assert cc_claim(true, c[O_TTFT], true, w[O_TTFT], true, true, true) == CC_CLAIM_SAVED;
+    assert cc_claim(true, c[O_TOTAL], true, w[O_TOTAL], true, true, true) == CC_CLAIM_NO_SAVING;
+}
+
+test "the_flush_drift_is_not_the_prompt_cache_and_no_model_load_is_logged" {
+    var ev : [E_FIELDS]u64 = undefined;
+    var a : [O_FIELDS]u64 = undefined;
+    var b : [O_FIELDS]u64 = undefined;
+    var c : [O_FIELDS]u64 = undefined;
+    b_obs(0, a[0..]);
+    b_obs(B_STEPS, b[0..]);
+    b_obs(2 * B_STEPS, c[0..]);
+    assert a[O_TTFT] == 6600 and b[O_TTFT] == 2912 and c[O_TTFT] == 1423;
+    // the same evidence every time: 1 restored, 21 computed
+    var s : usize = 0;
+    while (s < B_SEQS) {
+        assert b_evidence(s * B_STEPS, ev[0..]);
+        assert ev[E_SERVER_TOKENS] == 1 and ev[E_SERVER_UNCACHED] == 21;
+        s = s + 1;
+    }
+    assert B_LOG_LOAD_LINES == 0;
+}
+
+test "the_report_fixes_the_class_and_claims_no_rate_and_no_generalization" {
+    // "Model unloaded" under a valid request is the provider's state, a transient fault
+    const st : u32 = cc_fail_of_body(400, false, "{\"error\":\"Model unloaded.\"}");
+    assert BR_CLASSIFICATION_FIXED == 1 and st == CC_FAIL_PROVIDER_STATE and cc_fail_transient(st);
+    assert BR_SEQUENCES_EXECUTED == 3 and BR_MEASURED_REQUESTS == 9;
+    assert BR_CACHE_EVIDENCE_SOURCE == CE_SRC_SERVER_LOG and BR_CACHE_EVIDENCE_SOURCE != CE_SRC_NONE;
+    assert BR_CACHE_HIT_RATE_CLAIMED == 0 and BR_GENERALIZATION_ESTABLISHED == 0;
+}

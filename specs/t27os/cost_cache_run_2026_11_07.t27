@@ -18,6 +18,8 @@
 ; Attempt 1 (13:25-13:26 local time) lost run 2: another actor unloaded the model explicitly
 ; (ExplicitModelUnloadError in the server log) and the request ended with HTTP 400 "Model unloaded."
 ; before any token was generated. Attempt 2 (13:28) ran both. Both attempts are recorded below.
+; The status alone classed that reply VALIDATION; since the classify ONESHOT (same day) the contract
+; reads its body too (cc_fail_of_body): PROVIDER_STATE, a transient fault, retried once.
 ; --
 ; Attempt 2, run 1 -> run 2:
 ;   reply prompt_tokens             771 -> 771       the reply reports no cache field at all
@@ -44,6 +46,9 @@ use tri::t27b::blockers::fnv64;
 use t27os::router_cache::RC_UNKNOWN;
 use t27os::cost_cache_contract::cc_claim;
 use t27os::cost_cache_contract::cc_fail_of;
+use t27os::cost_cache_contract::cc_fail_of_body;
+use t27os::cost_cache_contract::cc_fail_transient;
+use t27os::cost_cache_contract::cc_fail_action;
 use t27os::cost_cache_contract::cc_tool_request;
 use t27os::cost_cache_contract::cc_tool_read_only;
 use t27os::cost_cache_contract::cc_tool_decide;
@@ -54,6 +59,10 @@ use t27os::cost_cache_contract::cc_route_expected_saving;
 use t27os::cost_cache_contract::CC_ROUTE_LMSTUDIO;
 use t27os::cost_cache_contract::CC_SAVE_LATENCY;
 use t27os::cost_cache_contract::CC_FAIL_OK;
+use t27os::cost_cache_contract::CC_FAIL_VALIDATION;
+use t27os::cost_cache_contract::CC_FAIL_PROVIDER_STATE;
+use t27os::cost_cache_contract::CC_ACT_RETRY_SAME;
+use t27os::cost_cache_contract::CC_ACT_GIVE_UP;
 use t27os::cost_cache_contract::CC_TOOL_REUSE;
 use t27os::cost_cache_contract::CC_TOOL_MISS;
 use t27os::cost_cache_contract::CC_CTX_SEND;
@@ -90,7 +99,8 @@ pub const RUN_TASK_ID : []const u8 = "cc-bounded-lms-1";
 pub const RUN_MODEL_ALIAS : []const u8 = "qwen3-4b-thinking-2507";
 pub const RUN_MAX_TOKENS : u64 = 4096;
 pub const RUN_EXPECTED : []const u8 = "CC_SAVE_LATENCY";
-/// The read the task makes: tool, arguments, and the sha256 of the file read (its outside state).
+/// The read the task makes: tool, arguments, and the sha256 of the file read (its outside state) at run
+/// time. The contract changed after the run, so a rerun would hash new bytes and read again (a MISS).
 pub const RUN_TOOL : []const u8 = "read";
 pub const RUN_TOOL_ARGS : []const u8 = "specs/t27os/cost_cache_contract.t27:105-118,512-546";
 pub const RUN_SOURCE_SHA256 : []const u8 = "3ede8e06543f33b72b24d1c80a5b24675170ef93eaafccfaa6e2f2d7dcd5f159";
@@ -130,7 +140,7 @@ pub const A2_R2_AT : u64 = 1794032931;
 /// keeps no conversation), and the check when the run produced an answer.
 fn run_record(m: []u64, usage_body: []const u8, latency_ms: u64, http_status: u32, read_reused: bool, answer_text: []const u8) -> void {
     m_begin(m, RUN_TASK_ID, RUN_MODEL_ALIAS, CC_ROUTE_LMSTUDIO, RUN_MAX_TOKENS);
-    m_add_reply(m, usage_body, latency_ms, cc_fail_of(http_status, false));
+    m_add_reply(m, usage_body, latency_ms, cc_fail_of_body(http_status, false, usage_body));
     if (read_reused) { m_add_decision(m, true, CC_TOOL_REUSE); }
     else { m_add_decision(m, true, CC_TOOL_MISS); }
     m_add_decision(m, false, cc_ctx_decide(false, 0, 0, false));
@@ -215,7 +225,11 @@ test "attempt_1_lost_run_2_and_claims_nothing" {
     var f : [M_FIELDS]u64 = undefined;
     run_record(b[0..], A1_R1_USAGE, A1_R1_LATENCY_MS, 200, false, "\n\nCC_SAVE_LATENCY");
     run_record(f[0..], A1_R2_BODY, A1_R2_LATENCY_MS, 400, true, "");
-    assert cc_fail_of(400, false) != CC_FAIL_OK;
+    // the status alone says VALIDATION; the body says the provider's state changed under a valid request
+    assert cc_fail_of(400, false) == CC_FAIL_VALIDATION;
+    const st : u32 = cc_fail_of_body(400, false, A1_R2_BODY);
+    assert st == CC_FAIL_PROVIDER_STATE and st != CC_FAIL_OK and cc_fail_transient(st);
+    assert cc_fail_action(st, 0) == CC_ACT_RETRY_SAME and cc_fail_action(st, 1) == CC_ACT_GIVE_UP;
     assert f[M_FAILED] == 1;
     assert m_claim(b[0..], f[0..], MET_LATENCY) == CC_CLAIM_NOT_MEASURED;
     assert m_claim(b[0..], f[0..], MET_TOTAL_INPUT) == CC_CLAIM_NOT_MEASURED;

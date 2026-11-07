@@ -563,8 +563,8 @@ pub fn cc_evidence_read(body: []const u8, f: []u64) -> void {
 }
 
 ; --
-; 10. Failures and retries. Auth, timeout, rate limit and validation are separate classes, and the walk
-;     agrees with provider_router (the test pins it).
+; 10. Failures and retries. Auth, timeout, rate limit, validation and provider state are separate
+;     classes, and the walk agrees with provider_router (the test pins it).
 
 pub const CC_FAIL_OK : u32 = 0;
 pub const CC_FAIL_AUTH : u32 = 1;
@@ -574,7 +574,14 @@ pub const CC_FAIL_VALIDATION : u32 = 4;
 pub const CC_FAIL_PAYMENT : u32 = 5;
 pub const CC_FAIL_OVERLOADED : u32 = 6;
 pub const CC_FAIL_SERVER : u32 = 7;
-pub const CC_FAIL_COUNT : u32 = 8;
+/// PROVIDER_STATE, a TRANSIENT_ENVIRONMENT fault: the request was valid and the provider's own state
+/// changed under it. Measured 2026-11-07: another client unloaded the model during a request and LM
+/// Studio answered 400 {"error":"Model unloaded."} (docs/t27os/cost-cache-runs/2026-11-07/).
+pub const CC_FAIL_PROVIDER_STATE : u32 = 8;
+pub const CC_FAIL_COUNT : u32 = 9;
+
+/// The body text of that reply. A 4xx carrying it is PROVIDER_STATE, not VALIDATION.
+pub const CC_LMS_UNLOADED : []const u8 = "Model unloaded";
 
 /// One reply's class. Status 0 without a timeout is an unreachable server; 503 is a server fault, not
 /// the 529 overload provider_router walks on.
@@ -588,6 +595,38 @@ pub fn cc_fail_of(status: u32, timed_out: bool) -> u32 {
     if (status == ST_OVERLOADED) { return CC_FAIL_OVERLOADED; }
     if (status >= 400 and status < 500) { return CC_FAIL_VALIDATION; }
     return CC_FAIL_SERVER;
+}
+
+/// True when needle occurs in hay.
+pub fn cc_has(hay: []const u8, needle: []const u8) -> bool {
+    if (needle.len == 0) { return true; }
+    var i : usize = 0;
+    while (i + needle.len <= hay.len) {
+        var j : usize = 0;
+        while (j < needle.len and hay[i + j] == needle[j]) {
+            j = j + 1;
+        }
+        if (j == needle.len) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// One reply's class from its status and its body. The status alone cannot tell a bad request from a
+/// provider whose state changed under a good one, so a 4xx whose body names that change is
+/// PROVIDER_STATE; every other reply keeps its cc_fail_of class.
+pub fn cc_fail_of_body(status: u32, timed_out: bool, reply_body: []const u8) -> u32 {
+    const by_status : u32 = cc_fail_of(status, timed_out);
+    if (by_status == CC_FAIL_VALIDATION and cc_has(reply_body, CC_LMS_UNLOADED)) {
+        return CC_FAIL_PROVIDER_STATE;
+    }
+    return by_status;
+}
+
+/// TRANSIENT_ENVIRONMENT: the same request may succeed later -- a timeout, a rate limit, an overload,
+/// a server fault or a provider-state change. Validation, auth and payment fail again as they stand.
+pub fn cc_fail_transient(fail: u32) -> bool {
+    return fail == CC_FAIL_TIMEOUT or fail == CC_FAIL_RATE or fail == CC_FAIL_OVERLOADED or fail == CC_FAIL_SERVER or fail == CC_FAIL_PROVIDER_STATE;
 }
 
 /// The key master's failure class of a reply class (keys.t27), so a pane respawn and a router walk read
@@ -610,8 +649,9 @@ pub const CC_ACT_GIVE_UP : u32 = 5;
 
 /// What follows a reply class after tries earlier attempts of this request on this route. A rate limit,
 /// an overload or no funds walk to the next route (provider_router); a rejected login takes the next key
-/// (keys.t27); a timeout or a server fault is retried once; a validation error is never retried blind --
-/// the request is fixed once (cc_budget: clamp max_tokens or compact) and otherwise reported.
+/// (keys.t27); a timeout, a server fault or a provider-state change is retried once; a validation error
+/// is never retried blind -- the request is fixed once (cc_budget: clamp max_tokens or compact) and
+/// otherwise reported.
 pub fn cc_fail_action(fail: u32, tries: u32) -> u32 {
     if (fail == CC_FAIL_OK) { return CC_ACT_DONE; }
     if (fail == CC_FAIL_RATE or fail == CC_FAIL_OVERLOADED or fail == CC_FAIL_PAYMENT) { return CC_ACT_NEXT_ROUTE; }
@@ -912,6 +952,25 @@ test "g_auth_timeout_rate_and_validation_are_separate_and_the_walk_matches_the_r
         assert (cc_fail_action(cc_fail_of(st[i], false), 0) == CC_ACT_NEXT_ROUTE) == pr_retry_status(st[i]);
         i = i + 1;
     }
+}
+
+test "g_a_model_unloaded_under_a_request_is_provider_state_not_validation" {
+    // the reply LM Studio sent on 2026-11-07 (a1_run2_reply.json)
+    const unloaded : u32 = cc_fail_of_body(400, false, "{\"error\":\"Model unloaded.\"}");
+    assert unloaded == CC_FAIL_PROVIDER_STATE and unloaded != CC_FAIL_VALIDATION;
+    assert cc_fail_transient(unloaded) and cc_fail_transient(CC_FAIL_VALIDATION) == false;
+    assert cc_fail_action(unloaded, 0) == CC_ACT_RETRY_SAME and cc_fail_action(unloaded, 1) == CC_ACT_GIVE_UP;
+    assert cc_may_store_reply(unloaded) == false and cc_fail_fc(unloaded) == FC_OTHER;
+    // a bad request keeps its class, and the body text alone does not move another class
+    assert cc_fail_of_body(400, false, "{\"error\":\"max_tokens too large\"}") == CC_FAIL_VALIDATION;
+    assert cc_fail_of_body(422, false, "") == CC_FAIL_VALIDATION;
+    assert cc_fail_of_body(200, false, "Model unloaded") == CC_FAIL_OK;
+    assert cc_fail_of_body(429, false, "Model unloaded") == CC_FAIL_RATE;
+    assert cc_fail_of_body(0, true, "Model unloaded") == CC_FAIL_TIMEOUT;
+    assert cc_fail_of_body(500, false, "Model unloaded") == CC_FAIL_SERVER;
+    // the matcher is exact and case-sensitive
+    assert cc_has("x Model unloaded. y", CC_LMS_UNLOADED) and cc_has("model unloaded", CC_LMS_UNLOADED) == false;
+    assert cc_has("Model unload", CC_LMS_UNLOADED) == false and cc_has("", "") and cc_has("", "a") == false;
 }
 
 test "the_budget_counts_cached_tokens_and_a_cache_never_makes_a_request_fit" {

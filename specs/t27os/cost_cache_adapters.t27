@@ -14,8 +14,9 @@
 ; m_end with the task's own check, and writes m_line.
 ; --
 ; ROUTES, as policy consumers (cc_route_* in the contract):
-;   LM Studio   no native cache assumed (UNVERIFIED); the record counts prompt and completion tokens and the
-;               latency; a saving there is a paired latency or total-input drop, never a cache hit.
+;   LM Studio   no documented cache (UNVERIFIED); its reply has no cache field, so the R3 class stays UNKNOWN.
+;               Its server log's prompt-cache restore line is evidence of another kind (section 6, MEDIUM at
+;               best); a saving there is a paired time-to-first-token drop, one pair one observation.
 ;   NVIDIA      UNVERIFIED until a documented and measured cache exists; its failures keep their classes
 ;               (auth, timeout, rate, validation) through cc_fail_of.
 ;   Anthropic   Claude Code and the Anthropic route: input, cache_creation, cache_read and output tokens.
@@ -35,6 +36,7 @@ use t27os::router_cache::rc_permille;
 use t27os::router_cache::rc_key_ok;
 use t27os::router_cache::rc_cache_class;
 use t27os::router_cache::RC_HIT;
+use t27os::router_cache::RC_MISS;
 use t27os::router_cache::RC_UNKNOWN;
 use t27os::router_cache::U_FIELDS;
 use t27os::router_cache::SCHEMA_NONE;
@@ -48,6 +50,7 @@ use t27os::cost_cache_contract::cc_fail_of;
 use t27os::cost_cache_contract::cc_fail_action;
 use t27os::cost_cache_contract::cc_claim;
 use t27os::cost_cache_contract::cc_cost_micro;
+use t27os::cost_cache_contract::cc_evidence_read;
 use t27os::cost_cache_contract::CC_ID_MAX;
 use t27os::cost_cache_contract::CC_ROUTE_LMSTUDIO;
 use t27os::cost_cache_contract::CC_ROUTE_NVIDIA;
@@ -411,7 +414,127 @@ pub fn dsh_route_of_provider(id: []const u8) -> u32 {
 }
 
 ; --
-; 6. The completion report of the 2026-11-07 ONESHOT, machine-readable. 0 NO, 1 YES, 2 DEFERRED.
+; 6. Cache evidence: where a cache claim comes from, and how sure it is (ONESHOT 2026-11-07, classify).
+;    A reply field (R3) is HIGH. A server log line is MEDIUM when it sits right under the request's own
+;    "Running chat completion" line for the same model, LOW when it is matched by time only. No field and
+;    no line is NONE, and the class stays RC_UNKNOWN. One record is one observation, never a rate.
+
+pub const E_SERVER_HIT : usize = 0;
+pub const E_SERVER_TOKENS : usize = 1;
+pub const E_SERVER_UNCACHED : usize = 2;
+pub const E_PROVIDER_REPORTED : usize = 3;
+pub const E_PROVIDER_TOKENS : usize = 4;
+pub const E_SOURCE : usize = 5;
+pub const E_CONFIDENCE : usize = 6;
+pub const E_FIELDS : usize = 7;
+
+pub const CE_SRC_NONE : u64 = 0;
+pub const CE_SRC_API : u64 = 1;
+pub const CE_SRC_SERVER_LOG : u64 = 2;
+
+pub const CE_CONF_NONE : u64 = 0;
+pub const CE_CONF_LOW : u64 = 1;
+pub const CE_CONF_MEDIUM : u64 = 2;
+pub const CE_CONF_HIGH : u64 = 3;
+
+/// LM Studio's server log, build of 2026-11-07: the request line ends "[<model>] Running chat completion
+/// ...", and the next line says how much of the prompt the server restored from its KV cache.
+pub const CE_LMS_RESTORE : []const u8 = "Prompt cache restore: cached_tokens=";
+pub const CE_LMS_UNCACHED : []const u8 = " uncached_tokens=";
+pub const CE_LMS_RUN : []const u8 = "] Running chat completion";
+
+/// No evidence yet: the class is unknown, the source NONE.
+pub fn ce_begin(ev: []u64) -> void {
+    var i : usize = 0;
+    while (i < E_FIELDS) {
+        ev[i] = 0;
+        i = i + 1;
+    }
+    ev[E_SERVER_HIT] = RC_UNKNOWN;
+}
+
+/// The provider's own report (R3 through cc_evidence_read): a valid cache-read counter in the reply's usage.
+/// A reply without one changes nothing.
+pub fn ce_from_reply(ev: []u64, reply_body: []const u8) -> void {
+    var f : [2]u64 = undefined;
+    cc_evidence_read(reply_body, f[0..2]);
+    if (f[1] == 0) { return; }
+    ev[E_PROVIDER_REPORTED] = 1;
+    ev[E_PROVIDER_TOKENS] = f[0];
+    ev[E_SOURCE] = CE_SRC_API;
+    ev[E_CONFIDENCE] = CE_CONF_HIGH;
+}
+
+/// The index just past the first needle in hay, or hay.len + 1 when there is none.
+fn ce_after(hay: []const u8, needle: []const u8) -> usize {
+    if (needle.len == 0 or needle.len > hay.len) { return hay.len + 1; }
+    var i : usize = 0;
+    while (i + needle.len <= hay.len) {
+        var j : usize = 0;
+        while (j < needle.len and hay[i + j] == needle[j]) { j = j + 1; }
+        if (j == needle.len) { return i + needle.len; }
+        i = i + 1;
+    }
+    return hay.len + 1;
+}
+
+/// The decimal at hay[at..] as (value, ok) in f: 1 to 19 digits, ended by a non-digit or the end.
+fn ce_dec(hay: []const u8, at: usize, f: []u64) -> void {
+    f[0] = 0;
+    f[1] = 0;
+    if (at >= hay.len) { return; }
+    var v : u64 = 0;
+    var n : usize = 0;
+    while (at + n < hay.len and hay[at + n] >= 48 and hay[at + n] <= 57) {
+        if (n == 19) { return; }
+        v = v * 10 + @as(u64, @intCast(hay[at + n] - 48));
+        n = n + 1;
+    }
+    if (n == 0) { return; }
+    f[0] = v;
+    f[1] = 1;
+}
+
+/// Is run_line the request line of exactly this model: "[" model_id "] Running chat completion".
+fn ce_run_of(run_line: []const u8, model_id: []const u8) -> bool {
+    if (model_id.len == 0 or model_id.len > 160) { return false; }
+    var pat : [192]u8 = undefined;
+    pat[0] = 91;
+    var k : usize = put_bytes(pat[0..192], 1, model_id);
+    k = put_bytes(pat[0..192], k, CE_LMS_RUN);
+    return ce_after(run_line, pat[0..k]) <= run_line.len;
+}
+
+/// A server log pair. run_line is the request's own "Running chat completion" line, cache_line the line
+/// after it, and adjacent is true when no other request line lies between them. The class is HIT when the
+/// server restored more of the prompt than it computed, MISS otherwise, UNKNOWN for an empty prompt; both
+/// counts are kept as the evidence. A reply field read before (API, HIGH) keeps its source and confidence.
+/// Returns false, and changes nothing, when cache_line is not a whole restore line.
+pub fn ce_from_log(ev: []u64, run_line: []const u8, cache_line: []const u8, model_id: []const u8, adjacent: bool) -> bool {
+    const a : usize = ce_after(cache_line, CE_LMS_RESTORE);
+    if (a > cache_line.len) { return false; }
+    var c : [2]u64 = undefined;
+    ce_dec(cache_line, a, c[0..2]);
+    if (c[1] == 0) { return false; }
+    const b : usize = ce_after(cache_line, CE_LMS_UNCACHED);
+    if (b > cache_line.len) { return false; }
+    var u : [2]u64 = undefined;
+    ce_dec(cache_line, b, u[0..2]);
+    if (u[1] == 0) { return false; }
+    ev[E_SERVER_TOKENS] = c[0];
+    ev[E_SERVER_UNCACHED] = u[0];
+    ev[E_SERVER_HIT] = RC_MISS;
+    if (c[0] > u[0]) { ev[E_SERVER_HIT] = RC_HIT; }
+    if (c[0] == 0 and u[0] == 0) { ev[E_SERVER_HIT] = RC_UNKNOWN; }
+    if (ev[E_SOURCE] == CE_SRC_API) { return true; }
+    ev[E_SOURCE] = CE_SRC_SERVER_LOG;
+    ev[E_CONFIDENCE] = CE_CONF_LOW;
+    if (adjacent and ce_run_of(run_line, model_id)) { ev[E_CONFIDENCE] = CE_CONF_MEDIUM; }
+    return true;
+}
+
+; --
+; 7. The completion report of the 2026-11-07 ONESHOT, machine-readable. 0 NO, 1 YES, 2 DEFERRED.
 ;    Integration means a host calls this layer at run time; a spec alone is not integration.
 
 pub const RPT_NO : u32 = 0;
@@ -582,4 +705,55 @@ test "the_completion_report_claims_no_saving_without_paired_runs" {
     assert REPORT_NVIDIA_INTEGRATED == RPT_DEFERRED and REPORT_CLAUDE_CODE_INTEGRATED == RPT_DEFERRED;
     assert REPORT_LM_STUDIO_INTEGRATED == RPT_NO and REPORT_DSH_ADAPTER_INTEGRATED == RPT_NO;
     if (REPORT_PAIRED_RUNS == 0) { assert REPORT_MEASURED_SAVINGS == CC_CLAIM_NOT_MEASURED; }
+}
+
+test "cache_evidence_comes_from_a_reply_field_or_a_server_log_line_and_says_how_sure" {
+    // two lines of ~/.lmstudio/server-logs/2026-11/2026-11-07.1.log (log lines 4186 and 4187), verbatim.
+    const run_l : []const u8 = "[2026-11-07 13:49:13][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages.";
+    const hit_l : []const u8 = "[2026-11-07 13:49:14][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=65.42%";
+    const miss_l : []const u8 = "[2026-11-07 13:48:51][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=48.74%";
+    const model : []const u8 = "qwen/qwen3-4b-thinking-2507";
+    var ev : [E_FIELDS]u64 = undefined;
+    ce_begin(ev[0..]);
+    assert ev[E_SERVER_HIT] == RC_UNKNOWN and ev[E_SOURCE] == CE_SRC_NONE and ev[E_CONFIDENCE] == CE_CONF_NONE;
+    // an LM Studio reply carries no cache field: nothing changes.
+    ce_from_reply(ev[0..], "{\"usage\":{\"prompt_tokens\":771,\"completion_tokens\":492,\"total_tokens\":1263}}");
+    assert ev[E_PROVIDER_REPORTED] == 0 and ev[E_SOURCE] == CE_SRC_NONE;
+    assert ce_from_log(ev[0..], run_l, hit_l, model, true);
+    assert ev[E_SERVER_HIT] == RC_HIT and ev[E_SERVER_TOKENS] == 768 and ev[E_SERVER_UNCACHED] == 2;
+    assert ev[E_SOURCE] == CE_SRC_SERVER_LOG and ev[E_CONFIDENCE] == CE_CONF_MEDIUM;
+    assert ev[E_PROVIDER_REPORTED] == 0;
+    // another model, a prefix of the model id, or a line matched by time only: LOW.
+    ce_begin(ev[0..]);
+    assert ce_from_log(ev[0..], run_l, hit_l, "qwen/qwen3-4b-2507", true);
+    assert ev[E_SERVER_HIT] == RC_HIT and ev[E_CONFIDENCE] == CE_CONF_LOW;
+    ce_begin(ev[0..]);
+    assert ce_from_log(ev[0..], run_l, hit_l, "qwen/qwen3-4b", true);
+    assert ev[E_CONFIDENCE] == CE_CONF_LOW;
+    ce_begin(ev[0..]);
+    assert ce_from_log(ev[0..], run_l, miss_l, model, false);
+    assert ev[E_SERVER_HIT] == RC_MISS and ev[E_SERVER_TOKENS] == 1 and ev[E_SERVER_UNCACHED] == 21;
+    assert ev[E_CONFIDENCE] == CE_CONF_LOW;
+    // not a whole restore line: no evidence, nothing changed.
+    ce_begin(ev[0..]);
+    assert ce_from_log(ev[0..], run_l, run_l, model, true) == false;
+    assert ce_from_log(ev[0..], run_l, "Prompt cache restore: cached_tokens=x uncached_tokens=2", model, true) == false;
+    assert ce_from_log(ev[0..], run_l, "Prompt cache restore: cached_tokens=5", model, true) == false;
+    assert ce_from_log(ev[0..], run_l, "Prompt cache restore: cached_tokens=5 uncached_tokens=", model, true) == false;
+    assert ce_from_log(ev[0..], run_l, "Prompt cache restore: cached_tokens=12345678901234567890 uncached_tokens=0", model, true) == false;
+    assert ev[E_SOURCE] == CE_SRC_NONE and ev[E_SERVER_HIT] == RC_UNKNOWN and ev[E_SERVER_TOKENS] == 0;
+    // an empty prompt is no class, still a log record.
+    assert ce_from_log(ev[0..], run_l, "Prompt cache restore: cached_tokens=0 uncached_tokens=0", model, true);
+    assert ev[E_SERVER_HIT] == RC_UNKNOWN and ev[E_SOURCE] == CE_SRC_SERVER_LOG;
+    // equal halves are not a hit: the server computed as much as it restored.
+    ce_begin(ev[0..]);
+    assert ce_from_log(ev[0..], run_l, "Prompt cache restore: cached_tokens=7 uncached_tokens=7", model, true);
+    assert ev[E_SERVER_HIT] == RC_MISS;
+    // a provider field is HIGH, and keeps its source when a log line is added.
+    ce_begin(ev[0..]);
+    ce_from_reply(ev[0..], "{\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":9000,\"output_tokens\":5}}");
+    assert ev[E_PROVIDER_REPORTED] == 1 and ev[E_PROVIDER_TOKENS] == 9000;
+    assert ev[E_SOURCE] == CE_SRC_API and ev[E_CONFIDENCE] == CE_CONF_HIGH;
+    assert ce_from_log(ev[0..], run_l, hit_l, model, true);
+    assert ev[E_SOURCE] == CE_SRC_API and ev[E_CONFIDENCE] == CE_CONF_HIGH and ev[E_SERVER_TOKENS] == 768;
 }
