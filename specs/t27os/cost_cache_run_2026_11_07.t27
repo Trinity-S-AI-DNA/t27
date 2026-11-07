@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: Apache-2.0
+; The first paired run of the cost and cache contract (cost_cache_contract.t27, R4), 2026-11-07: one
+; bounded task, sent twice on the local LM Studio route, recorded through the adapters' run record
+; (cost_cache_adapters.t27). Every number here was read off a reply, a curl timing or the LM Studio
+; server log. The evidence is docs/t27os/cost-cache-runs/2026-11-07/; hashes.txt there pins each file.
+; --
+; The task. The host reads specs/t27os/cost_cache_contract.t27, lines 105-118 and 512-546 (one
+; read-only tool call, tool_result.txt), puts the result into one user message behind a fixed system
+; prompt (request.json, sha256 5947416f89f0d801...) and asks which constant cc_route_expected_saving
+; returns for CC_ROUTE_LMSTUDIO. The one right answer is CC_SAVE_LATENCY. Model
+; qwen/qwen3-4b-thinking-2507 (MLX, 4 bit, loaded context 8192), temperature 0, seed 27, max_tokens
+; 4096, POST /api/v0/chat/completions on 127.0.0.1:1234, no stream.
+; --
+; The protocol. An unrelated warm-up request (warmup.json) loads the model, so the load time stays out
+; of both runs. Run 1 sends request.json with its prefix cold. Run 2 sends the same file 13 s later,
+; after the host has checked the source digest and reused the stored read instead of reading again.
+; --
+; Attempt 1 (13:25-13:26 local time) lost run 2: another actor unloaded the model explicitly
+; (ExplicitModelUnloadError in the server log) and the request ended with HTTP 400 "Model unloaded."
+; before any token was generated. Attempt 2 (13:28) ran both. Both attempts are recorded below.
+; --
+; Attempt 2, run 1 -> run 2:
+;   reply prompt_tokens             771 -> 771       the reply reports no cache field at all
+;   server log, prompt from cache   1 -> 770         uncached 769 -> 0 (of 770 counted there)
+;   time to first token (stats)     2955 ms -> 40 ms
+;   completion tokens               482 -> 380       reasoning 475 -> 373
+;   host total latency (curl)       12759 ms -> 7828 ms
+;   final answer                    CC_SAVE_LATENCY in both, same sha256 eb2782fff27b3ed0...
+;   reasoning trace                 differs: 4fde7ce24c2fefe6... -> 040cc7041d5773b1...
+; The two cold runs (attempt 1 run 1 and attempt 2 run 1) are byte-identical in answer and trace; the
+; warm run is not. The restored KV cache changed the decode but not the answer, so the drop in total
+; latency mixes the prefill saving with 102 fewer generated tokens. Only time to first token isolates
+; the cache. Cold time to first token itself varied between the attempts (4184 ms, 2955 ms); one pair
+; is one observation, not a rate.
+; --
+; What this does not show: any saving in reported or billed input tokens (LM Studio reports none), any
+; host that writes this ledger (the records below are built by these tests, not by DSH or T27 OS), and
+; any route other than LM Studio.
+
+module T27osCostCacheRun20261107;
+
+use t27os::editors::same_bytes;
+use tri::t27b::blockers::fnv64;
+use t27os::router_cache::RC_UNKNOWN;
+use t27os::cost_cache_contract::cc_claim;
+use t27os::cost_cache_contract::cc_fail_of;
+use t27os::cost_cache_contract::cc_tool_request;
+use t27os::cost_cache_contract::cc_tool_read_only;
+use t27os::cost_cache_contract::cc_tool_decide;
+use t27os::cost_cache_contract::cc_entry;
+use t27os::cost_cache_contract::cc_ctx_decide;
+use t27os::cost_cache_contract::cc_evidence_class;
+use t27os::cost_cache_contract::cc_route_expected_saving;
+use t27os::cost_cache_contract::CC_ROUTE_LMSTUDIO;
+use t27os::cost_cache_contract::CC_SAVE_LATENCY;
+use t27os::cost_cache_contract::CC_FAIL_OK;
+use t27os::cost_cache_contract::CC_TOOL_REUSE;
+use t27os::cost_cache_contract::CC_TOOL_MISS;
+use t27os::cost_cache_contract::CC_CTX_SEND;
+use t27os::cost_cache_contract::CC_KIND_TASK;
+use t27os::cost_cache_contract::CC_PRIV_INTERNAL;
+use t27os::cost_cache_contract::CC_PC_NONE;
+use t27os::cost_cache_contract::CC_ENT_FIELDS;
+use t27os::cost_cache_contract::CC_CLAIM_NOT_MEASURED;
+use t27os::cost_cache_contract::CC_CLAIM_NO_SAVING;
+use t27os::cost_cache_contract::CC_CLAIM_SAVED;
+use t27os::cost_cache_adapters::m_begin;
+use t27os::cost_cache_adapters::m_add_reply;
+use t27os::cost_cache_adapters::m_add_decision;
+use t27os::cost_cache_adapters::m_end;
+use t27os::cost_cache_adapters::m_metric;
+use t27os::cost_cache_adapters::m_claim;
+use t27os::cost_cache_adapters::m_comparable;
+use t27os::cost_cache_adapters::m_cost_micro;
+use t27os::cost_cache_adapters::m_line;
+use t27os::cost_cache_adapters::M_FIELDS;
+use t27os::cost_cache_adapters::M_LINE_CAP;
+use t27os::cost_cache_adapters::M_FAILED;
+use t27os::cost_cache_adapters::M_CLASS_KNOWN;
+use t27os::cost_cache_adapters::M_HITS;
+use t27os::cost_cache_adapters::MET_INPUT;
+use t27os::cost_cache_adapters::MET_TOTAL_INPUT;
+use t27os::cost_cache_adapters::MET_LATENCY;
+
+; --
+; 1. The task.
+
+pub const RUN_TASK_ID : []const u8 = "cc-bounded-lms-1";
+/// The model's alias in the ledger: the LM Studio id holds a '/', which the ledger refuses.
+pub const RUN_MODEL_ALIAS : []const u8 = "qwen3-4b-thinking-2507";
+pub const RUN_MAX_TOKENS : u64 = 4096;
+pub const RUN_EXPECTED : []const u8 = "CC_SAVE_LATENCY";
+/// The read the task makes: tool, arguments, and the sha256 of the file read (its outside state).
+pub const RUN_TOOL : []const u8 = "read";
+pub const RUN_TOOL_ARGS : []const u8 = "specs/t27os/cost_cache_contract.t27:105-118,512-546";
+pub const RUN_SOURCE_SHA256 : []const u8 = "3ede8e06543f33b72b24d1c80a5b24675170ef93eaafccfaa6e2f2d7dcd5f159";
+
+/// The task's own check on a final answer: leading blanks and newlines dropped, then exactly the one
+/// expected constant name.
+pub fn run_answer_ok(answer_text: []const u8) -> bool {
+    var i : usize = 0;
+    while (i < answer_text.len and answer_text[i] <= 32) { i = i + 1; }
+    return same_bytes(answer_text[i..], RUN_EXPECTED);
+}
+
+; --
+; 2. What the runs reported. The usage objects are the replies' own, written compact (the reply
+; pretty-prints them); the latencies are curl time_total in ms, rounded down.
+
+pub const A2_R1_USAGE : []const u8 = "{\"usage\":{\"prompt_tokens\":771,\"completion_tokens\":482,\"total_tokens\":1253,\"completion_tokens_details\":{\"reasoning_tokens\":475}}}";
+pub const A2_R2_USAGE : []const u8 = "{\"usage\":{\"prompt_tokens\":771,\"completion_tokens\":380,\"total_tokens\":1151,\"completion_tokens_details\":{\"reasoning_tokens\":373}}}";
+pub const A1_R1_USAGE : []const u8 = "{\"usage\":{\"prompt_tokens\":771,\"completion_tokens\":482,\"total_tokens\":1253,\"completion_tokens_details\":{\"reasoning_tokens\":475}}}";
+pub const A1_R2_BODY : []const u8 = "{\"error\":\"Model unloaded.\"}";
+pub const A2_R1_LATENCY_MS : u64 = 12759;
+pub const A2_R2_LATENCY_MS : u64 = 7828;
+pub const A1_R1_LATENCY_MS : u64 = 13469;
+pub const A1_R2_LATENCY_MS : u64 = 2223;
+/// stats.time_to_first_token of each reply, in ms.
+pub const A2_R1_TTFT_MS : u64 = 2955;
+pub const A2_R2_TTFT_MS : u64 = 40;
+pub const A1_R1_TTFT_MS : u64 = 4184;
+/// The server log's "Prompt cache restore" lines (server_log_cache_lines.txt): uncached prompt tokens.
+pub const A2_R1_UNCACHED : u64 = 769;
+pub const A2_R2_UNCACHED : u64 = 0;
+/// Reply "created" times, seconds since the epoch.
+pub const A2_R1_AT : u64 = 1794032918;
+pub const A2_R2_AT : u64 = 1794032931;
+
+/// One run's record: begin, the reply, the read (reused or not), the context (always sent: the chat API
+/// keeps no conversation), and the check when the run produced an answer.
+fn run_record(m: []u64, usage_body: []const u8, latency_ms: u64, http_status: u32, read_reused: bool, answer_text: []const u8) -> void {
+    m_begin(m, RUN_TASK_ID, RUN_MODEL_ALIAS, CC_ROUTE_LMSTUDIO, RUN_MAX_TOKENS);
+    m_add_reply(m, usage_body, latency_ms, cc_fail_of(http_status, false));
+    if (read_reused) { m_add_decision(m, true, CC_TOOL_REUSE); }
+    else { m_add_decision(m, true, CC_TOOL_MISS); }
+    m_add_decision(m, false, cc_ctx_decide(false, 0, 0, false));
+    if (http_status == 200) { m_end(m, run_answer_ok(answer_text)); }
+}
+
+; --
+; Tests.
+
+test "the_task_has_one_answer_and_the_contract_gives_it" {
+    assert cc_route_expected_saving(CC_ROUTE_LMSTUDIO) == CC_SAVE_LATENCY;
+    assert run_answer_ok("\n\nCC_SAVE_LATENCY");
+    assert run_answer_ok("CC_SAVE_LATENCY");
+    assert run_answer_ok("CC_SAVE_INPUT_TOKENS") == false;
+    assert run_answer_ok("CC_SAVE_LATENCY.") == false;
+    assert run_answer_ok("") == false;
+}
+
+test "the_read_runs_once_and_run_2_reuses_it" {
+    const world : u64 = fnv64(RUN_SOURCE_SHA256);
+    assert cc_tool_read_only(RUN_TOOL);
+    var r1 : [200]u8 = undefined;
+    var r2 : [200]u8 = undefined;
+    var e : [CC_ENT_FIELDS]u64 = undefined;
+    const n1 : usize = cc_tool_request(r1[0..200], RUN_TOOL, RUN_TOOL_ARGS, 0, world);
+    assert n1 > 0;
+    // run 1: nothing stored yet, so the read is made
+    assert cc_tool_decide(true, world, false, r1[0..n1], r1[0..n1], e[0..], A2_R1_AT) == CC_TOOL_MISS;
+    assert cc_entry(e[0..], CC_KIND_TASK, 1, fnv64(r1[0..n1]), CC_PRIV_INTERNAL, CC_PC_NONE, A2_R1_AT);
+    // run 2: the same call on the same file, 13 s later: reused
+    const n2 : usize = cc_tool_request(r2[0..200], RUN_TOOL, RUN_TOOL_ARGS, 0, world);
+    assert cc_tool_decide(true, world, true, r1[0..n1], r2[0..n2], e[0..], A2_R2_AT) == CC_TOOL_REUSE;
+    // the context is sent in full both times: the API holds no conversation
+    assert cc_ctx_decide(false, world, world, false) == CC_CTX_SEND;
+}
+
+test "lm_studio_replies_carry_no_cache_class" {
+    assert cc_evidence_class(A2_R1_USAGE) == RC_UNKNOWN;
+    assert cc_evidence_class(A2_R2_USAGE) == RC_UNKNOWN;
+}
+
+test "the_two_records_give_these_ledger_lines" {
+    var b : [M_FIELDS]u64 = undefined;
+    var f : [M_FIELDS]u64 = undefined;
+    run_record(b[0..], A2_R1_USAGE, A2_R1_LATENCY_MS, 200, false, "\n\nCC_SAVE_LATENCY");
+    run_record(f[0..], A2_R2_USAGE, A2_R2_LATENCY_MS, 200, true, "\n\nCC_SAVE_LATENCY");
+    assert b[M_CLASS_KNOWN] == 0 and f[M_CLASS_KNOWN] == 0 and f[M_HITS] == 0;
+    var out : [M_LINE_CAP]u8 = undefined;
+    var n : usize = m_line(out[0..], b[0..], RUN_TASK_ID, RUN_MODEL_ALIAS);
+    assert same_bytes(out[0..n], "cc1,cc-bounded-lms-1,qwen3-4b-thinking-2507,lmstudio,4096,1,0,1,0,0,771,-,-,-,482,12759,1,0,1,0,pass,-");
+    n = m_line(out[0..], f[0..], RUN_TASK_ID, RUN_MODEL_ALIAS);
+    assert same_bytes(out[0..n], "cc1,cc-bounded-lms-1,qwen3-4b-thinking-2507,lmstudio,4096,1,0,1,0,0,771,-,-,-,380,7828,1,1,1,0,pass,-");
+}
+
+test "the_pair_saves_latency_and_no_reported_input_token" {
+    var b : [M_FIELDS]u64 = undefined;
+    var f : [M_FIELDS]u64 = undefined;
+    run_record(b[0..], A2_R1_USAGE, A2_R1_LATENCY_MS, 200, false, "\n\nCC_SAVE_LATENCY");
+    run_record(f[0..], A2_R2_USAGE, A2_R2_LATENCY_MS, 200, true, "\n\nCC_SAVE_LATENCY");
+    assert m_comparable(b[0..], f[0..]);
+    // the reply's input count: the same 771 both times
+    assert m_claim(b[0..], f[0..], MET_TOTAL_INPUT) == CC_CLAIM_NO_SAVING;
+    // processed input needs a reported cache-read count, which LM Studio does not send
+    assert m_claim(b[0..], f[0..], MET_INPUT) == CC_CLAIM_NOT_MEASURED;
+    // total latency drops, but mixed with 102 fewer generated tokens
+    assert m_claim(b[0..], f[0..], MET_LATENCY) == CC_CLAIM_SAVED;
+    // time to first token isolates the prefill: 2955 ms -> 40 ms
+    assert cc_claim(true, A2_R1_TTFT_MS, true, A2_R2_TTFT_MS, m_comparable(b[0..], f[0..]), true, true) == CC_CLAIM_SAVED;
+    // the server log (not the reply): uncached prompt tokens 769 -> 0
+    assert cc_claim(true, A2_R1_UNCACHED, true, A2_R2_UNCACHED, m_comparable(b[0..], f[0..]), true, true) == CC_CLAIM_SAVED;
+    // a free local route is a known tariff of 0: the cost is 0 both times, so no cost saving
+    var cb : [2]u64 = undefined;
+    var cf : [2]u64 = undefined;
+    m_cost_micro(b[0..], cb[0..2], 0, 0, 0, 0, true);
+    m_cost_micro(f[0..], cf[0..2], 0, 0, 0, 0, true);
+    assert cb[1] == 1 and cb[0] == 0 and cf[1] == 1 and cf[0] == 0;
+    assert cc_claim(cb[1] == 1, cb[0], cf[1] == 1, cf[0], true, true, true) == CC_CLAIM_NO_SAVING;
+}
+
+test "attempt_1_lost_run_2_and_claims_nothing" {
+    var b : [M_FIELDS]u64 = undefined;
+    var f : [M_FIELDS]u64 = undefined;
+    run_record(b[0..], A1_R1_USAGE, A1_R1_LATENCY_MS, 200, false, "\n\nCC_SAVE_LATENCY");
+    run_record(f[0..], A1_R2_BODY, A1_R2_LATENCY_MS, 400, true, "");
+    assert cc_fail_of(400, false) != CC_FAIL_OK;
+    assert f[M_FAILED] == 1;
+    assert m_claim(b[0..], f[0..], MET_LATENCY) == CC_CLAIM_NOT_MEASURED;
+    assert m_claim(b[0..], f[0..], MET_TOTAL_INPUT) == CC_CLAIM_NOT_MEASURED;
+    var v : [2]u64 = undefined;
+    m_metric(f[0..], MET_LATENCY, v[0..2]);
+    assert v[1] == 0;
+    var out : [M_LINE_CAP]u8 = undefined;
+    const n : usize = m_line(out[0..], f[0..], RUN_TASK_ID, RUN_MODEL_ALIAS);
+    assert same_bytes(out[0..n], "cc1,cc-bounded-lms-1,qwen3-4b-thinking-2507,lmstudio,4096,1,1,0,0,0,-,-,-,-,-,2223,1,1,1,0,-,-");
+}

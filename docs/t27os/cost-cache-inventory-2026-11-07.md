@@ -134,7 +134,7 @@ adapters 7 passed, 0 failed.
 - t27b trap met here: in an IMPORTED module, a parameter whose name equals a `pub fn` of any module in
   the import closure (here `route`, from `t27os::share`) resolves to that function and the run stops
   with `unknown name t27os_share__route`; the same file passes as the root module. Parameters were
-  renamed `route_id`. Filed nowhere yet.
+  renamed `route_id`. Filed as t27#13222.
 - The tree-wide duplicate-body scan is red on a `bytes_eq` copy count (11 to 12) that neither new
   spec contains; it predates this work.
 - The foreign cost watchdog under `~/.t27os/bin/` holds its own per-request cost constant: once a host

@@ -20133,3 +20133,25 @@ Sources:
 - Do not run the full `./scripts/tri test --fast` suite as the only check when
   adding a near-MiBit packed-vector witness; rely on targeted t27c gates and the
   dedicated `icarus_lowerable` test instead.
+
+## 2026-11-07 -- t27b: a parameter in an imported module resolves to a pub fn of a module it imports
+
+### What happened
+- `specs/t27os/cost_cache_contract.t27` passed under t27b as the root module (13/13).
+  `specs/t27os/cost_cache_adapters.t27`, which imports it, stopped before any test with
+  `unsupported construct ExprIdentifier(undeclared) ... unknown name t27os_share__route`,
+  once per function (three).
+- The contract had `cc_route_compat(route: u32)`, `cc_route_may_hint(route: u32)` and
+  `cc_route_expected_saving(route: u32)`. It imports `redact` and other names from
+  `t27os::share`, which has `pub fn route(kind, state)`; it never imports `route` itself.
+- Renaming the parameter to `route_id` in both files fixed it: 13/13 and 7/7, and
+  `t27c seal --save` ran the same tests green.
+
+### Patterns to reuse
+- When a spec passes as root but its importer fails with `unknown name <mod>__<x>`,
+  look for a local name `x` that equals a `pub fn` of a module the imported spec uses.
+- t27c (zig test) did not show this trap here; only t27b was affected.
+
+### Anti-patterns to avoid
+- Do not name a parameter after a `pub fn` of a module the spec imports from (for
+  example `route` next to `t27os::share`) until t27#13222 is fixed.
