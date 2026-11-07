@@ -1,0 +1,101 @@
+LM Studio idle control, 2026-11-07 -- DESIGN DRAFT
+NOT FROZEN, NOT RUN. The rules freeze when this file is hashed (sha256) and the hash is stamped
+before the first send, as in ../2026-11-07-fine/. Nothing is sent until the owner gives the word.
+
+Question: after the flush, is B slower because 2 s of idle host time went by (sleep), because 2 s
+went by at all (any 2 s), or because of what the host does in those 2 s?
+Background: the fine-dose run (../2026-11-07-fine/) put the onset at 2 s (D2 108 of 144 pairs,
++193.5 ms median to the 0 s arm; D3 124 of 144, +1004.5 ms). The dose is also idle time, and the
+host load is a live confound (arm means before B 26.27 to 31.47). Cause UNKNOWN. This run separates
+three readings for ONE dose (2 s). It does not find the mechanism and does not scan doses.
+
+Arms (3), by what happens between the end of the flush and the start of B
+- G0  no gap: B starts at once.
+- S2  sleep 2 s: the runner sleeps (sleep 2). The runner is idle.
+- W2  work 2 s: the runner runs a pure-shell arithmetic busy loop until 2 s have passed (no
+  fork, nothing sent to LM Studio). One host core is busy.
+  W2 is a STAND-IN for useful work. It keeps the host CPU busy; it does not touch the GPU or the
+  server. Real useful work (a prefetch request) is a later phase and is not tested here.
+Arm index: 0 = G0, 1 = S2, 2 = W2.
+
+Design
+- Model qwen/qwen3-4b-thinking-2507, kept loaded beside qwen/qwen3-4b-2507 (another actor's).
+- Same files as the gap, ABBA, dose and fine runs, byte for byte: ../2026-11-07/warmup.json (flush)
+  and request.json (B, A). max_tokens 256 and 4096, temperature 0, seed 27, no stream. Their
+  sha256 are recorded per send.
+- 37 reps, r0 to r36, 111 sends. Each rep: [load wait], flush, [gap by arm], B, A.
+  r0 primes (arm G0) and is excluded from every arm. 12 reps per arm.
+- Order: reps 1 to 36 form 12 blocks of three reps (block b = reps 3b+1 .. 3b+3), one rep of each
+  arm per block. Rows are the six orders of three arms (each ordered adjacent pair appears twice
+  in the six):
+      0 1 2
+      1 2 0
+      2 0 1
+      2 1 0
+      0 2 1
+      1 0 2
+  Block b uses row (b mod 6). Each row is used by two blocks.
+- Load gate: before the flush of every rep (r0 included) the 1-minute load average must be below
+  50. The runner polls every 5 s and waits up to 900 s; if the cap is reached it stops and the run
+  is reported INCOMPLETE with the blocks that finished. No rep is dropped for load. The wait sits
+  before the flush only, never between the flush and B. The wait in seconds and the load at the
+  gate are recorded per rep. Load (1/5/15 minute) before every send is recorded.
+- Realized gap: measured with the sub-second clock of the shell (zsh EPOCHREALTIME), from the
+  moment curl returns after the flush to the moment just before B's curl starts. The raw output
+  of the shell builtin times is saved just before and just after the gap, for every rep.
+- Per send: pre-send time, server log file and line count, 1/5/15-minute load, curl status and
+  timings. Per rep: arm, gap kind, load wait, flush end time. After each rep: /api/v0/models.
+  Afterwards: POST, run line and restore line per send, attributed by log position across any
+  rotation of the server log.
+- The harness is a shell loop around curl, as in the earlier runs; it is plumbing and holds no
+  analysis. No interim analysis: no metric is read before the 111th send returns.
+
+Decision rules (primary metric: B TTFT, r0 excluded, 12 against 12)
+- pairs_above(X over Y) = the number of the 144 (X B, Y B) pairs in which the X B is slower.
+- Pairwise verdict for X over Y (the same rule as the fine run):
+    YES           if pairs_above >= 102 and the median B of X is above the median B of Y;
+    NO            if pairs_above <= 42;
+    INCONCLUSIVE  otherwise.
+- Contrasts: C1 = S2 over G0; C2 = W2 over G0; C3 = W2 over S2.
+- BASELINE: the G0 median B below 1000 ms is BASELINE_REPRODUCED; otherwise
+  BASELINE_NOT_REPRODUCED and every verdict is reported as it is, with no class.
+- REPLICATION: C1 must be YES. If it is not, the class is NO_REPLICATION (the 2 s step is absent
+  today); C2 and C3 are reported and no class is read from them.
+- CLASS, only when BASELINE_REPRODUCED and C1 is YES, by the first rule that holds:
+    C2 NO                      -> IDLE_SPECIFIC
+    C2 INCONCLUSIVE            -> UNSEPARATED
+    C2 YES and C3 YES          -> ELAPSED_PLUS_LOAD
+    C2 YES and C3 NO           -> ELAPSED_PLUS_IDLE
+    C2 YES and C3 INCONCLUSIVE -> GAP_ELAPSED
+  What a class supports, one line each. None proves a cause.
+    IDLE_SPECIFIC       the slowdown needs an idle host side; points at power or clock state, or a
+                        scheduler that sleeps when the runner idles. The GPU side is not tested.
+    GAP_ELAPSED         time since the flush matters whatever the host does; points at server or
+                        GPU state that changes with elapsed time. Host CPU idleness is not needed.
+    ELAPSED_PLUS_IDLE   elapsed time slows B, and an idle gap slows it further than a busy one.
+    ELAPSED_PLUS_LOAD   elapsed time slows B, and a busy host slows it further than an idle one.
+    UNSEPARATED         no reading; the extension request below applies.
+  C3 INCONCLUSIVE means "not separated", never "the same".
+- Manipulation checks (a flagged rep stays in every analysis; its number per arm is reported):
+    GAP    realized gap outside [2 s, 2.5 s) for S2 or W2; outside [0, 0.5 s) for G0.
+    CPU    runner CPU time (user + system) across the gap, from the saved times output: below
+           1.5 s for W2, or 0.2 s and above for G0 or S2.
+  If any arm has more than 2 flagged reps the arms are reported NOT_AS_ASKED and no class is read.
+- Load balance: the arm means of the 1-minute load before B. A spread above 5 between the highest
+  and lowest arm is reported as LOAD_UNBALANCED beside the class; the class is then an
+  observation, not a clean test.
+- Secondary, no verdict: medians and median differences to G0 in ms; the number of B at or above
+  1000 ms per arm; the number of blocks in which each arm B is slower than the G0 B; host load
+  before the flush and before B; the same three contrasts for the flush and for A as placebo
+  steps; the same three contrasts with every B at load 50 or above dropped; cache restore from the
+  server log; generation and total latency; the realized gap and the CPU time per arm.
+- ROOT_CAUSE stays UNKNOWN whatever the verdicts.
+
+Power and limits
+- Reference size: the fine run's 2 s step over the 0 s arm was 108 of 144 pairs and +193.5 ms. A
+  12 against 12 run can separate effects of about that size; a smaller W2 against S2 difference
+  will read INCONCLUSIVE. A second run at 24 reps per arm, with its own frozen rules, is a request,
+  not a part of this run.
+- This run cannot separate host CPU idleness from GPU idleness, the sleep process from idleness,
+  or anything on the server side (queue, prefill, decode start: SERVER_TRACE, a later phase). It
+  does not replicate on a second model or host (a later phase).
