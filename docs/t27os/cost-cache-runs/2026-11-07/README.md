@@ -39,7 +39,9 @@ builds the records from the numbers below.
    file's sha256, then reuses the stored read (tool REUSE). The request bytes are identical.
 
 Each send is
-`curl -s -o runN_reply.json -w '%{http_code} %{time_starttransfer} %{time_total}' --data-binary @request.json <endpoint>`.
+`curl -s -H 'Content-Type: application/json' -o runN_reply.json -w '%{http_code} %{time_starttransfer} %{time_total}' --data-binary @request.json <endpoint>`.
+Without the header LM Studio answers HTTP 415 and runs nothing; the anomaly follow-up lost one
+attempt that way (`../2026-11-07-anomaly/attempt1-http415/`).
 The `-w` output is kept in `runN_curl.txt`. The cache figures come from the LM Studio server log
 (`~/.lmstudio/server-logs/2026-11/2026-11-07.1.log`). Its `Prompt cache restore` lines are copied to
 `server_log_cache_lines.txt`. The log's times are local time, UTC+7.

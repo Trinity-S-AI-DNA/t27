@@ -1,0 +1,435 @@
+// SPDX-License-Identifier: Apache-2.0
+; LM Studio cache anomaly, 2026-11-07 (ONESHOT "isolate LM Studio cache anomaly"). The classify run
+; (cost_cache_lms_behavior_2026_11_07.t27) saw a request that restored 768 cached tokens take 1.4 to
+; 1.8 s to first token, while the same request restoring 770 took under 0.1 s. This spec holds the
+; controlled A/B that followed. The evidence is docs/t27os/cost-cache-runs/2026-11-07-anomaly/.
+; --
+; The protocol, six repetitions of three sends, back to back:
+;   flush   warmup.json (another prompt, 23 tokens, max_tokens 256)
+;   B       request.json right after the flush  (the classify "cold")
+;   A       request.json right after B          (the classify "warm")
+; B and A are the same bytes (sha256 5947416f...), the same model, max_tokens 4096, temperature 0,
+; seed 27, no stream, both models loaded throughout. The one thing that differs is the send before.
+; --
+; Two attempts. Attempt 1 sent no Content-Type header: 18 x HTTP 415, nothing reached the model, and it
+; is not evidence (section 2). Attempt 2 sent the header on every chat send: 18 x HTTP 200, 18 run
+; lines of this model in the server log, no other chat request, no load or unload line (section 5).
+; --
+; What attempt 2 shows:
+;   B restored 768 and computed 2 in all six reps; A restored 770 and computed 0 in all six.
+;   B was slower to first token than A in 6 of 6 reps: B 347-758 ms, A 61-127 ms; the ranges do not
+;   overlap. In 3 of the 6 reps A ran at the higher host load and was still faster.
+;   The 1.4-1.8 s of the classify run did not come back: the B maximum here, 758 ms, is under the
+;   classify minimum, 1448 ms, with the same 768 / 2 evidence. The classify flush was slow too (1423 to
+;   6600 ms against 255-348 ms here), so the extra time is not specific to the 768 restore.
+; What it does not show: why B is slower than A (the server log gives counts, not a cause), why the
+; classify session was slower, a hit rate, or anything for another model, route or agent.
+; --
+; Untested readings, kept as such: 768 is 3 x 256, so B may restore whole 256-token blocks of a stored
+; record rather than the active cache. The classify run left about 5-7 s idle before each cold send and
+; 21-37 s before each flush (from second-resolution log times); this run left under about 1 s. The
+; first flush here, after about 30 min idle, took 12587 ms for 21 computed tokens. Neither the block
+; size nor the idle gap was varied, so neither is a cause.
+
+module T27osCostCacheLmsAnomaly20261107;
+
+use t27os::editors::same_bytes;
+use t27os::router_cache::RC_HIT;
+use t27os::router_cache::RC_MISS;
+use t27os::router_cache::RC_UNKNOWN;
+use t27os::cost_cache_contract::cc_evidence_class;
+use t27os::cost_cache_contract::CC_ROUTE_LMSTUDIO;
+use t27os::cost_cache_contract::CC_FAIL_OK;
+use t27os::cost_cache_adapters::m_begin;
+use t27os::cost_cache_adapters::m_add_reply;
+use t27os::cost_cache_adapters::M_FIELDS;
+use t27os::cost_cache_adapters::M_TOTAL_IN;
+use t27os::cost_cache_adapters::M_OUTPUT;
+use t27os::cost_cache_adapters::ce_begin;
+use t27os::cost_cache_adapters::ce_from_reply;
+use t27os::cost_cache_adapters::ce_from_log;
+use t27os::cost_cache_adapters::E_SERVER_HIT;
+use t27os::cost_cache_adapters::E_SERVER_TOKENS;
+use t27os::cost_cache_adapters::E_SERVER_UNCACHED;
+use t27os::cost_cache_adapters::E_PROVIDER_REPORTED;
+use t27os::cost_cache_adapters::E_SOURCE;
+use t27os::cost_cache_adapters::E_CONFIDENCE;
+use t27os::cost_cache_adapters::E_FIELDS;
+use t27os::cost_cache_adapters::CE_SRC_SERVER_LOG;
+use t27os::cost_cache_adapters::CE_CONF_MEDIUM;
+use t27os::cost_cache_adapters::rv_request;
+use t27os::cost_cache_adapters::rv_request_valid;
+use t27os::cost_cache_adapters::rv_run_valid;
+use t27os::cost_cache_adapters::RV_VALID;
+use t27os::cost_cache_adapters::RV_NO_JSON_HEADER;
+use t27os::cost_cache_adapters::RV_HTTP_NOT_OK;
+use t27os::cost_cache_adapters::RV_NOT_IN_LOG;
+use t27os::cost_cache_adapters::RV_JSON_HEADER;
+use t27os::cost_cache_run_2026_11_07::run_answer_ok;
+use t27os::cost_cache_run_2026_11_07::RUN_TASK_ID;
+use t27os::cost_cache_run_2026_11_07::RUN_MODEL_ALIAS;
+use t27os::cost_cache_run_2026_11_07::RUN_MAX_TOKENS;
+use t27os::cost_cache_lms_behavior_2026_11_07::b_obs;
+use t27os::cost_cache_lms_behavior_2026_11_07::b_evidence;
+use t27os::cost_cache_lms_behavior_2026_11_07::B_STEPS;
+use t27os::cost_cache_lms_behavior_2026_11_07::B_FLUSH;
+use t27os::cost_cache_lms_behavior_2026_11_07::B_COLD;
+use t27os::cost_cache_lms_behavior_2026_11_07::B_WARM1;
+use t27os::cost_cache_lms_behavior_2026_11_07::B_SEQS;
+use t27os::cost_cache_lms_behavior_2026_11_07::B_ANSWER;
+use t27os::cost_cache_lms_behavior_2026_11_07::B_USAGE_FLUSH;
+use t27os::cost_cache_lms_behavior_2026_11_07::B_USAGE_TASK;
+use t27os::cost_cache_lms_behavior_2026_11_07::B_TRACES_DISTINCT;
+use t27os::cost_cache_lms_behavior_2026_11_07::B_LOAD_X100_MIN;
+use t27os::cost_cache_lms_behavior_2026_11_07::B_LOAD_X100_MAX;
+use t27os::cost_cache_lms_behavior_2026_11_07::O_TTFT;
+use t27os::cost_cache_lms_behavior_2026_11_07::O_FIELDS;
+
+; --
+; 1. The plan. Send i is step (i % 3) of repetition (i / 3).
+
+pub const AB_MODEL : []const u8 = "qwen/qwen3-4b-thinking-2507";
+pub const AB_OTHER_MODEL : []const u8 = "qwen/qwen3-4b-2507";
+pub const AB_FLUSH : usize = 0;
+pub const AB_B : usize = 1;
+pub const AB_A : usize = 2;
+pub const AB_STEPS : usize = 3;
+pub const AB_REPS : usize = 6;
+pub const AB_REQS : usize = 18;
+/// The server reports token counts, never a hash of the cached prefix: 0 = not available.
+pub const AB_PREFIX_HASH_AVAILABLE : u32 = 0;
+
+; --
+; 2. Attempt 1, 14:21:36-14:21:37 local time: invalid. The chat sends had no Content-Type header and
+;    every one came back 415. The server log grew from line 9991 to 10273, all of it the six
+;    GET /api/v0/models replies the runner read; no run line, no restore line.
+
+pub const AB1_SENT : u32 = 18;
+pub const AB1_HEADER_SENT : []const u8 = "";
+pub const AB1_STATUS : u32 = 415;
+pub const AB1_RUN_LINE : []const u8 = "";
+pub const AB1_RUN_LINES : u32 = 0;
+pub const AB1_RESTORE_LINES : u32 = 0;
+pub const AB1_LOG_LINE_BEFORE : u32 = 9991;
+pub const AB1_LOG_LINE_AFTER : u32 = 10273;
+pub const AB1_MODELS_GETS : u32 = 6;
+
+; --
+; 3. Attempt 2, 14:23:36-14:28:25: what each send reported. Time to first token and generation time
+;    (stats, ms), curl time_total (ms, rounded down), and the host's 1-minute load average read just
+;    before the send (uptime, pre.txt), times 100. Usage is the reply's (section 4).
+
+pub const AB_TTFT : usize = 0;
+pub const AB_GEN : usize = 1;
+pub const AB_TOTAL : usize = 2;
+pub const AB_LOAD : usize = 3;
+pub const AB_FIELDS : usize = 4;
+
+fn ab_put(slots: []u64, ttft_ms: u64, gen_ms: u64, total_ms: u64, load_x100: u64) -> void {
+    slots[AB_TTFT] = ttft_ms;
+    slots[AB_GEN] = gen_ms;
+    slots[AB_TOTAL] = total_ms;
+    slots[AB_LOAD] = load_x100;
+}
+
+pub fn ab_obs(send: usize, slots: []u64) -> void {
+    ab_put(slots, 0, 0, 0, 0);
+    if (send == 0) { ab_put(slots, 12587, 8111, 20921, 1612); }
+    if (send == 1) { ab_put(slots, 596, 13257, 13994, 2545); }
+    if (send == 2) { ab_put(slots, 66, 13281, 13403, 2639); }
+    if (send == 3) { ab_put(slots, 280, 6241, 6569, 3288); }
+    if (send == 4) { ab_put(slots, 347, 12973, 13359, 3353); }
+    if (send == 5) { ab_put(slots, 61, 13560, 13674, 3184); }
+    if (send == 6) { ab_put(slots, 255, 6492, 6829, 3466); }
+    if (send == 7) { ab_put(slots, 375, 15104, 15547, 3444); }
+    if (send == 8) { ab_put(slots, 114, 16682, 16942, 4015); }
+    if (send == 9) { ab_put(slots, 317, 8154, 8510, 4438); }
+    if (send == 10) { ab_put(slots, 413, 19133, 19597, 4199); }
+    if (send == 11) { ab_put(slots, 72, 22534, 22686, 3653); }
+    if (send == 12) { ab_put(slots, 261, 9823, 10188, 4279); }
+    if (send == 13) { ab_put(slots, 497, 20696, 21248, 5054); }
+    if (send == 14) { ab_put(slots, 101, 22356, 22524, 4971); }
+    if (send == 15) { ab_put(slots, 348, 11500, 11902, 4940); }
+    if (send == 16) { ab_put(slots, 758, 24746, 25601, 6488); }
+    if (send == 17) { ab_put(slots, 127, 23894, 24155, 6854); }
+}
+
+; --
+; 4. The replies. Every flush reply reports the classify flush usage and every B and A reply the
+;    classify task usage, byte for byte as plutil reads them; all twelve task replies carry the same
+;    answer (content sha256 eb2782ff...) and the same reasoning trace (9848d41c..., the classify one).
+
+pub const AB2_STATUS : u32 = 200;
+pub const AB2_SENT : u32 = 18;
+pub const AB2_TRACES_DISTINCT : u32 = 1;
+pub const AB2_TRACE_IS_THE_CLASSIFY_TRACE : u32 = 1;
+
+pub fn ab_usage(send: usize) -> []const u8 {
+    if (send % AB_STEPS == AB_FLUSH) { return B_USAGE_FLUSH; }
+    return B_USAGE_TASK;
+}
+
+; --
+; 5. The server log, local time UTC+7. It rotated at 14:26:20: reps 1-4 are in 2026-11-07.1.log
+;    (from line 10282), reps 5-6 in 2026-11-07.2.log. Each send's own "Running chat completion" line
+;    and the restore line under it, verbatim; then what else the window holds.
+
+pub fn ab_run_line(send: usize) -> []const u8 {
+    if (send == 0) { return "[2026-11-07 14:23:36][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 1) { return "[2026-11-07 14:23:57][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 2) { return "[2026-11-07 14:24:11][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 3) { return "[2026-11-07 14:24:24][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 4) { return "[2026-11-07 14:24:31][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 5) { return "[2026-11-07 14:24:44][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 6) { return "[2026-11-07 14:24:58][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 7) { return "[2026-11-07 14:25:05][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 8) { return "[2026-11-07 14:25:21][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 9) { return "[2026-11-07 14:25:38][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 10) { return "[2026-11-07 14:25:46][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 11) { return "[2026-11-07 14:26:06][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 12) { return "[2026-11-07 14:26:29][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 13) { return "[2026-11-07 14:26:39][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 14) { return "[2026-11-07 14:27:00][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 15) { return "[2026-11-07 14:27:23][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 1 messages."; }
+    if (send == 16) { return "[2026-11-07 14:27:35][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    if (send == 17) { return "[2026-11-07 14:28:01][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages."; }
+    return "";
+}
+
+pub fn ab_cache_line(send: usize) -> []const u8 {
+    if (send == 0) { return "[2026-11-07 14:23:36][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=89.73%"; }
+    if (send == 1) { return "[2026-11-07 14:23:57][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=90.56%"; }
+    if (send == 2) { return "[2026-11-07 14:24:11][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=91.27%"; }
+    if (send == 3) { return "[2026-11-07 14:24:24][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=91.09%"; }
+    if (send == 4) { return "[2026-11-07 14:24:31][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=91.70%"; }
+    if (send == 5) { return "[2026-11-07 14:24:44][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=92.24%"; }
+    if (send == 6) { return "[2026-11-07 14:24:58][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=92.08%"; }
+    if (send == 7) { return "[2026-11-07 14:25:05][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=92.55%"; }
+    if (send == 8) { return "[2026-11-07 14:25:21][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=92.99%"; }
+    if (send == 9) { return "[2026-11-07 14:25:38][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=92.84%"; }
+    if (send == 10) { return "[2026-11-07 14:25:46][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=93.22%"; }
+    if (send == 11) { return "[2026-11-07 14:26:06][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=93.57%"; }
+    if (send == 12) { return "[2026-11-07 14:26:29][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=93.44%"; }
+    if (send == 13) { return "[2026-11-07 14:26:39][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=93.75%"; }
+    if (send == 14) { return "[2026-11-07 14:27:00][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=94.04%"; }
+    if (send == 15) { return "[2026-11-07 14:27:23][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=1 uncached_tokens=21 lifetime_efficiency=93.92%"; }
+    if (send == 16) { return "[2026-11-07 14:27:36][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=768 uncached_tokens=2 lifetime_efficiency=94.18%"; }
+    if (send == 17) { return "[2026-11-07 14:28:01][DEBUG][coordinator][INFO]: Prompt cache restore: cached_tokens=770 uncached_tokens=0 lifetime_efficiency=94.43%"; }
+    return "";
+}
+
+/// Send i's cache evidence: the reply first (R3), then its server log pair.
+pub fn ab_evidence(send: usize, ev: []u64) -> bool {
+    ce_begin(ev);
+    ce_from_reply(ev, ab_usage(send));
+    return ce_from_log(ev, ab_run_line(send), ab_cache_line(send), AB_MODEL, true);
+}
+
+/// The window from the first chat send to the last models read (log_lines_filtered.txt): chat POST
+/// lines, run lines, run lines of another model, model load or unload lines, models reads by this
+/// runner (v0) and by another client (v1, no chat), and models reads that found this model not loaded.
+pub const AB2_LOG_POST_LINES : u32 = 18;
+pub const AB2_LOG_RUN_LINES : u32 = 18;
+pub const AB2_LOG_OTHER_CHAT_LINES : u32 = 0;
+pub const AB2_LOG_LOAD_LINES : u32 = 0;
+pub const AB2_MODELS_GETS_V0 : u32 = 6;
+pub const AB2_MODELS_GETS_V1_OTHER_CLIENT : u32 = 10;
+pub const AB2_NOT_LOADED_READS : u32 = 0;
+/// The prompt cache store reported four times in the window, the same each time: 6 records, 216.0 of
+/// 1152.0 MiB, 0.0 MiB evicted over the model's lifetime.
+pub const AB2_STORE_LINES : u32 = 4;
+pub const AB2_STORE_RECORDS : u32 = 6;
+pub const AB2_STORE_EVICTED_MIB : u32 = 0;
+
+; --
+; 6. The report of this ONESHOT. 0 NO, 1 YES. The hit count is an observation of one prompt on one
+;    host, never a rate. No cause is named: the A/B varied only the send before, and the mechanism
+;    behind the difference it found was not varied.
+
+pub const ABR_RUN_COMPLETE : u32 = 1;
+pub const ABR_ATTEMPT1_IS_EVIDENCE : u32 = 0;
+pub const ABR_MODEL_REQUESTS_RECEIVED : u32 = 18;
+pub const ABR_CACHE_HITS_OBSERVED : u32 = 12;
+pub const ABR_DIRECTION_REPRODUCED : u32 = 1;
+pub const ABR_MAGNITUDE_REPRODUCED : u32 = 0;
+pub const ABR_ROOT_CAUSE_KNOWN : u32 = 0;
+pub const ABR_IDLE_GAP_VARIED : u32 = 0;
+pub const ABR_BLOCK_SIZE_VARIED : u32 = 0;
+pub const ABR_CACHE_HIT_RATE_CLAIMED : u32 = 0;
+pub const ABR_GENERALIZATION_ESTABLISHED : u32 = 0;
+
+; --
+; Tests.
+
+test "attempt_1_was_http_415_and_is_not_evidence" {
+    var counted : u32 = 0;
+    var i : u32 = 0;
+    while (i < AB1_SENT) {
+        assert rv_request(AB1_HEADER_SENT, AB1_STATUS, AB1_RUN_LINE, AB_MODEL) == RV_NO_JSON_HEADER;
+        if (rv_request_valid(AB1_HEADER_SENT, AB1_STATUS, AB1_RUN_LINE, AB_MODEL)) { counted = counted + 1; }
+        i = i + 1;
+    }
+    // with the header right, the 415 alone would still refuse the send, and so would the missing run line
+    assert rv_request(RV_JSON_HEADER, AB1_STATUS, AB1_RUN_LINE, AB_MODEL) == RV_HTTP_NOT_OK;
+    assert rv_request(RV_JSON_HEADER, 200, AB1_RUN_LINE, AB_MODEL) == RV_NOT_IN_LOG;
+    assert counted == 0 and AB1_RUN_LINES == 0 and AB1_RESTORE_LINES == 0;
+    assert rv_run_valid(AB1_SENT, counted, 0, 0, 0) == false;
+    assert AB1_LOG_LINE_AFTER - AB1_LOG_LINE_BEFORE == 282 and AB1_MODELS_GETS == 6;
+    assert ABR_ATTEMPT1_IS_EVIDENCE == 0;
+}
+
+test "attempt_2_every_send_went_out_as_json_came_back_200_and_ran_on_this_model" {
+    var counted : u32 = 0;
+    var i : usize = 0;
+    while (i < AB_REQS) {
+        assert rv_request(RV_JSON_HEADER, AB2_STATUS, ab_run_line(i), AB_MODEL) == RV_VALID;
+        if (rv_request_valid(RV_JSON_HEADER, AB2_STATUS, ab_run_line(i), AB_MODEL)) { counted = counted + 1; }
+        // the same line read for the other loaded model does not count
+        assert rv_request(RV_JSON_HEADER, AB2_STATUS, ab_run_line(i), AB_OTHER_MODEL) == RV_NOT_IN_LOG;
+        i = i + 1;
+    }
+    assert counted == AB2_SENT and AB2_SENT == 18;
+    assert AB2_LOG_POST_LINES == AB2_SENT and AB2_LOG_RUN_LINES == AB2_SENT;
+    assert rv_run_valid(AB2_SENT, counted, AB2_LOG_OTHER_CHAT_LINES, AB2_LOG_LOAD_LINES, AB2_NOT_LOADED_READS);
+    // one foreign chat line, or one load line, would have voided the run
+    assert rv_run_valid(AB2_SENT, counted, 1, AB2_LOG_LOAD_LINES, AB2_NOT_LOADED_READS) == false;
+    assert rv_run_valid(AB2_SENT, counted, AB2_LOG_OTHER_CHAT_LINES, 1, AB2_NOT_LOADED_READS) == false;
+    assert ABR_MODEL_REQUESTS_RECEIVED == counted;
+}
+
+test "b_restores_768_and_computes_2_and_a_restores_770_and_computes_0" {
+    var ev : [E_FIELDS]u64 = undefined;
+    var hits : u32 = 0;
+    var i : usize = 0;
+    while (i < AB_REQS) {
+        assert ab_evidence(i, ev[0..]);
+        assert ev[E_PROVIDER_REPORTED] == 0;
+        assert ev[E_SOURCE] == CE_SRC_SERVER_LOG and ev[E_CONFIDENCE] == CE_CONF_MEDIUM;
+        assert cc_evidence_class(ab_usage(i)) == RC_UNKNOWN;
+        const step : usize = i % AB_STEPS;
+        if (step == AB_FLUSH) {
+            assert ev[E_SERVER_HIT] == RC_MISS and ev[E_SERVER_TOKENS] == 1 and ev[E_SERVER_UNCACHED] == 21;
+        }
+        if (step == AB_B) {
+            assert ev[E_SERVER_HIT] == RC_HIT and ev[E_SERVER_TOKENS] == 768 and ev[E_SERVER_UNCACHED] == 2;
+        }
+        if (step == AB_A) {
+            assert ev[E_SERVER_HIT] == RC_HIT and ev[E_SERVER_TOKENS] == 770 and ev[E_SERVER_UNCACHED] == 0;
+        }
+        if (ev[E_SERVER_HIT] == RC_HIT) { hits = hits + 1; }
+        i = i + 1;
+    }
+    assert hits == ABR_CACHE_HITS_OBSERVED;
+    // the classify cold had the same evidence as B here
+    assert b_evidence(B_COLD, ev[0..]);
+    assert ev[E_SERVER_TOKENS] == 768 and ev[E_SERVER_UNCACHED] == 2;
+    assert AB2_STORE_LINES == 4 and AB2_STORE_RECORDS == 6 and AB2_STORE_EVICTED_MIB == 0;
+}
+
+test "b_is_slower_than_a_in_every_rep_and_the_ranges_do_not_overlap" {
+    var b : [AB_FIELDS]u64 = undefined;
+    var a : [AB_FIELDS]u64 = undefined;
+    var b_lo : u64 = 0xffffffffffffffff;
+    var b_hi : u64 = 0;
+    var a_lo : u64 = 0xffffffffffffffff;
+    var a_hi : u64 = 0;
+    var a_at_higher_load : u32 = 0;
+    var r : usize = 0;
+    while (r < AB_REPS) {
+        ab_obs(r * AB_STEPS + AB_B, b[0..]);
+        ab_obs(r * AB_STEPS + AB_A, a[0..]);
+        assert b[AB_TTFT] > a[AB_TTFT];
+        assert b[AB_TTFT] >= 3 * a[AB_TTFT];
+        if (a[AB_LOAD] >= b[AB_LOAD]) { a_at_higher_load = a_at_higher_load + 1; }
+        if (b[AB_TTFT] < b_lo) { b_lo = b[AB_TTFT]; }
+        if (b[AB_TTFT] > b_hi) { b_hi = b[AB_TTFT]; }
+        if (a[AB_TTFT] < a_lo) { a_lo = a[AB_TTFT]; }
+        if (a[AB_TTFT] > a_hi) { a_hi = a[AB_TTFT]; }
+        r = r + 1;
+    }
+    assert b_lo == 347 and b_hi == 758 and a_lo == 61 and a_hi == 127;
+    assert b_lo > a_hi;
+    // host load does not order them: in three reps A ran at the higher load and was still faster
+    assert a_at_higher_load == 3;
+    assert ABR_DIRECTION_REPRODUCED == 1;
+}
+
+test "the_1_4_to_1_8_s_magnitude_did_not_come_back_and_the_flush_was_slow_there_too" {
+    var c : [O_FIELDS]u64 = undefined;
+    var x : [AB_FIELDS]u64 = undefined;
+    var cold_lo : u64 = 0xffffffffffffffff;
+    var flush_lo : u64 = 0xffffffffffffffff;
+    var s : usize = 0;
+    while (s < B_SEQS) {
+        b_obs(s * B_STEPS + B_COLD, c[0..]);
+        if (c[O_TTFT] < cold_lo) { cold_lo = c[O_TTFT]; }
+        b_obs(s * B_STEPS + B_FLUSH, c[0..]);
+        if (c[O_TTFT] < flush_lo) { flush_lo = c[O_TTFT]; }
+        // the classify warm and A here are both under 130 ms
+        b_obs(s * B_STEPS + B_WARM1, c[0..]);
+        assert c[O_TTFT] < 130;
+        s = s + 1;
+    }
+    var b_hi : u64 = 0;
+    var flush_hi : u64 = 0;
+    var r : usize = 0;
+    while (r < AB_REPS) {
+        ab_obs(r * AB_STEPS + AB_B, x[0..]);
+        if (x[AB_TTFT] > b_hi) { b_hi = x[AB_TTFT]; }
+        // rep 1's flush came after about 30 min idle and is left out of the flush range
+        if (r > 0) {
+            ab_obs(r * AB_STEPS + AB_FLUSH, x[0..]);
+            if (x[AB_TTFT] > flush_hi) { flush_hi = x[AB_TTFT]; }
+        }
+        ab_obs(r * AB_STEPS + AB_A, x[0..]);
+        assert x[AB_TTFT] < 130;
+        r = r + 1;
+    }
+    assert cold_lo == 1448 and b_hi == 758 and cold_lo > b_hi;
+    assert flush_lo == 1423 and flush_hi == 348 and flush_lo > flush_hi;
+    // the one B send inside the classify load range (r5, load 50.54) took 497 ms
+    ab_obs(4 * AB_STEPS + AB_B, x[0..]);
+    assert x[AB_LOAD] >= B_LOAD_X100_MIN and x[AB_LOAD] <= B_LOAD_X100_MAX and x[AB_TTFT] == 497;
+    assert ABR_MAGNITUDE_REPRODUCED == 0;
+}
+
+test "the_decode_did_not_move_and_generation_follows_the_host" {
+    var x : [AB_FIELDS]u64 = undefined;
+    var m : [M_FIELDS]u64 = undefined;
+    var gen_lo : u64 = 0xffffffffffffffff;
+    var gen_hi : u64 = 0;
+    var load_lo : u64 = 0xffffffffffffffff;
+    var load_hi : u64 = 0;
+    var i : usize = 0;
+    while (i < AB_REQS) {
+        ab_obs(i, x[0..]);
+        m_begin(m[0..], RUN_TASK_ID, RUN_MODEL_ALIAS, CC_ROUTE_LMSTUDIO, RUN_MAX_TOKENS);
+        m_add_reply(m[0..], ab_usage(i), x[AB_TOTAL], CC_FAIL_OK);
+        if (i % AB_STEPS == AB_FLUSH) {
+            assert m[M_TOTAL_IN] == 23 and m[M_OUTPUT] == 255;
+        }
+        if (i % AB_STEPS != AB_FLUSH) {
+            assert m[M_TOTAL_IN] == 771 and m[M_OUTPUT] == 492;
+            if (x[AB_GEN] < gen_lo) { gen_lo = x[AB_GEN]; }
+            if (x[AB_GEN] > gen_hi) { gen_hi = x[AB_GEN]; }
+        }
+        if (x[AB_LOAD] < load_lo) { load_lo = x[AB_LOAD]; }
+        if (x[AB_LOAD] > load_hi) { load_hi = x[AB_LOAD]; }
+        i = i + 1;
+    }
+    assert same_bytes(ab_usage(AB_B), ab_usage(AB_A + 5 * AB_STEPS));
+    assert AB2_TRACES_DISTINCT == 1 and AB2_TRACE_IS_THE_CLASSIFY_TRACE == 1 and B_TRACES_DISTINCT == 1;
+    assert run_answer_ok(B_ANSWER);
+    // the same 492 tokens and the same trace took 13.0 to 24.7 s while the load rose from 16 to 69
+    assert gen_lo == 12973 and gen_hi == 24746 and gen_hi * 2 > gen_lo * 3;
+    assert load_lo == 1612 and load_hi == 6854;
+}
+
+test "the_report_reproduces_the_direction_bounds_the_magnitude_and_names_no_cause" {
+    assert ABR_RUN_COMPLETE == 1 and ABR_MODEL_REQUESTS_RECEIVED == 18;
+    assert ABR_CACHE_HITS_OBSERVED == 12 and ABR_CACHE_HIT_RATE_CLAIMED == 0;
+    assert ABR_DIRECTION_REPRODUCED == 1 and ABR_MAGNITUDE_REPRODUCED == 0;
+    // the two untested readings were not varied, so the cause stays unknown
+    assert ABR_IDLE_GAP_VARIED == 0 and ABR_BLOCK_SIZE_VARIED == 0 and ABR_ROOT_CAUSE_KNOWN == 0;
+    assert AB_PREFIX_HASH_AVAILABLE == 0 and ABR_GENERALIZATION_ESTABLISHED == 0;
+}

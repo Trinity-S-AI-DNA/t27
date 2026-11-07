@@ -534,7 +534,39 @@ pub fn ce_from_log(ev: []u64, run_line: []const u8, cache_line: []const u8, mode
 }
 
 ; --
-; 7. The completion report of the 2026-11-07 ONESHOT, machine-readable. 0 NO, 1 YES, 2 DEFERRED.
+; 7. Request validity: may a request's numbers be used at all (ONESHOT 2026-11-07, anomaly A/B). A chat
+;    send counts only when it went out as JSON, came back 200, and the server log shows this model ran
+;    it. Any other send is INVALID: its time to first token, cache, token and latency numbers are not
+;    evidence. A run counts only when every send counts and nothing else touched the model meanwhile.
+
+pub const RV_VALID : u32 = 0;
+pub const RV_NO_JSON_HEADER : u32 = 1;
+pub const RV_HTTP_NOT_OK : u32 = 2;
+pub const RV_NOT_IN_LOG : u32 = 3;
+/// The one header a chat send must carry; without it LM Studio answers 415 and runs nothing.
+pub const RV_JSON_HEADER : []const u8 = "Content-Type: application/json";
+
+/// One send. sent_header is the content-type header the runner sent ("" for none), status the HTTP
+/// status, run_line the server log's "Running chat completion" line for it ("" when there is none).
+pub fn rv_request(sent_header: []const u8, status: u32, run_line: []const u8, model_id: []const u8) -> u32 {
+    if (same_bytes(sent_header, RV_JSON_HEADER) == false) { return RV_NO_JSON_HEADER; }
+    if (status != 200) { return RV_HTTP_NOT_OK; }
+    if (ce_run_of(run_line, model_id) == false) { return RV_NOT_IN_LOG; }
+    return RV_VALID;
+}
+
+pub fn rv_request_valid(sent_header: []const u8, status: u32, run_line: []const u8, model_id: []const u8) -> bool {
+    return rv_request(sent_header, status, run_line, model_id) == RV_VALID;
+}
+
+/// One run: every send valid, no chat line of another model or client in the window, no load or unload
+/// line, and the model reported loaded after every repetition.
+pub fn rv_run_valid(sent: u32, valid: u32, other_chat_lines: u32, load_lines: u32, not_loaded_reads: u32) -> bool {
+    return sent > 0 and valid == sent and other_chat_lines == 0 and load_lines == 0 and not_loaded_reads == 0;
+}
+
+; --
+; 8. The completion report of the 2026-11-07 ONESHOT, machine-readable. 0 NO, 1 YES, 2 DEFERRED.
 ;    Integration means a host calls this layer at run time; a spec alone is not integration.
 
 pub const RPT_NO : u32 = 0;
@@ -756,4 +788,29 @@ test "cache_evidence_comes_from_a_reply_field_or_a_server_log_line_and_says_how_
     assert ev[E_SOURCE] == CE_SRC_API and ev[E_CONFIDENCE] == CE_CONF_HIGH;
     assert ce_from_log(ev[0..], run_l, hit_l, model, true);
     assert ev[E_SOURCE] == CE_SRC_API and ev[E_CONFIDENCE] == CE_CONF_HIGH and ev[E_SERVER_TOKENS] == 768;
+}
+
+test "a_send_counts_only_as_json_with_http_200_and_a_run_line_of_its_model" {
+    const model : []const u8 = "qwen/qwen3-4b-thinking-2507";
+    const run_l : []const u8 = "[2026-11-07 14:23:57][INFO][qwen/qwen3-4b-thinking-2507] Running chat completion on conversation with 2 messages.";
+    assert rv_request(RV_JSON_HEADER, 200, run_l, model) == RV_VALID;
+    assert rv_request_valid(RV_JSON_HEADER, 200, run_l, model);
+    // no header: LM Studio answers 415 and the server never runs it
+    assert rv_request("", 415, "", model) == RV_NO_JSON_HEADER;
+    assert rv_request("Content-Type: text/plain", 200, run_l, model) == RV_NO_JSON_HEADER;
+    // a JSON send that did not come back 200 gives no numbers either
+    assert rv_request(RV_JSON_HEADER, 415, run_l, model) == RV_HTTP_NOT_OK;
+    assert rv_request(RV_JSON_HEADER, 400, run_l, model) == RV_HTTP_NOT_OK;
+    // 200 without a run line of this model in the log: not shown to have reached it
+    assert rv_request(RV_JSON_HEADER, 200, "", model) == RV_NOT_IN_LOG;
+    assert rv_request(RV_JSON_HEADER, 200, run_l, "qwen/qwen3-4b-2507") == RV_NOT_IN_LOG;
+    assert rv_request_valid(RV_JSON_HEADER, 200, "", model) == false;
+    // a run counts only whole and alone
+    assert rv_run_valid(18, 18, 0, 0, 0);
+    assert rv_run_valid(18, 0, 0, 0, 0) == false;
+    assert rv_run_valid(18, 17, 0, 0, 0) == false;
+    assert rv_run_valid(18, 18, 1, 0, 0) == false;
+    assert rv_run_valid(18, 18, 0, 1, 0) == false;
+    assert rv_run_valid(18, 18, 0, 0, 1) == false;
+    assert rv_run_valid(0, 0, 0, 0, 0) == false;
 }

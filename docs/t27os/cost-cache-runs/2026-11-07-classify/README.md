@@ -142,6 +142,32 @@ Lines 3887-9205 of `~/.lmstudio/server-logs/2026-11/2026-11-07.1.log`, 13:48:51-
      - Time to first token stayed in 55-94 ms for every warm request under that load. It is the clean
        metric here; total latency is not.
 
+## Open anomaly: 768 restored tokens cost 1.4-1.8 s, 770 cost under 0.1 s
+
+- **What is seen.** The cold step restores 768 of 770 tokens and computes 2, with a time to first
+  token of 1448-1755 ms. The warm step restores 770 of 770 and computes 0, at 55-94 ms. The prompt
+  bytes are the same (`5947416f...`). Two computed tokens cannot cost 1.4 s.
+- **Where the time goes, coarsely.** The log's resolution is one second. On the cold steps the
+  `Prompt cache restore` line is 1-2 s after its `Running chat completion` line (13:49:13 -> 13:49:14,
+  13:50:49 -> 13:50:51, 13:52:28 -> 13:52:29). On every warm step both lines fall in the same second.
+  So the extra time comes before the restore line is written, not in the prefill after it.
+- **The flush shows the opposite signature.** Its two lines fall in the same second each time, yet its
+  time to first token is 1423-6600 ms for 21 computed tokens. Its time goes after the restore line.
+- **Not explained by:** reasoning length (the same usage and trace), a model load (no load or unload
+  line), or the prompt bytes (the same sha).
+- **Candidate causes, none tested:**
+  - partial cache invalidation;
+  - a difference in the stored prefix;
+  - server-side scheduling or background work;
+  - another host process;
+  - a detail of LM Studio's cache implementation.
+- **Status:** direction reproduced, magnitude not, cause UNKNOWN. The controlled A/B is
+  [`../2026-11-07-anomaly/`](../2026-11-07-anomaly/README.md).
+  - It ran six reps of flush -> B (768 / 2) -> A (770 / 0), back to back.
+  - B was slower than A in 6 of 6 reps: 347-758 ms against 61-127 ms.
+  - The 1.4-1.8 s did not come back. The flush was also much faster there (255-348 ms) than here
+    (1423-6600 ms).
+
 ## What is not shown
 
 - **A cache-hit rate.** 9 of 12 server-log lines are HIT. That is an observation of three sequences,
@@ -167,9 +193,18 @@ CLASSIFICATION_FIXED: YES          (Model unloaded -> CC_FAIL_PROVIDER_STATE, tr
 PAIRS_EXECUTED: 3                  (sequences of flush, cold, warm1, warm2; 9 measured requests)
 TTFT_RESULTS: s1 1468/75/56, s2 1755/74/94, s3 1448/55/80 ms   (cold/warm1/warm2)
 CACHE_EVIDENCE_SOURCE: server log  (MEDIUM, adjacent line per request); API: none
+MEASURED_SAVINGS: PARTIAL
+SAVING_TYPE: PREFILL_LATENCY
+TTFT_WARM_RANGE_MS: 55-94
+TTFT_COLD_RANGE_MS: 1448-1755        (cold here restored 768 of 770: not a true cold)
+INPUT_TOKEN_DELTA: 0
+COST_DELTA: NOT_APPLICABLE
 CACHE_HIT_RATE: NOT_APPLICABLE     (observation: 9 of 12 server-log lines HIT)
-COLD_IS_TRUE_COLD: NO              (cold restored 768 of 770; true cold = first run, 2955 ms)
+COLD_IS_TRUE_COLD: NO              (true cold = first run, 2955 ms)
 TOTAL_LATENCY: CONFOUNDED          (host load 44-52; generation 12.2-23.1 s for 492 tokens)
+CONFOUNDERS: HOST_LOAD, MODEL_LOAD_STATE, UNKNOWN_CACHE_EVICTION
+OPEN_ANOMALY: 768 restored -> 1448-1755 ms, 770 restored -> 55-94 ms
+                                   (A/B ../2026-11-07-anomaly/: direction 6/6, magnitude not, cause UNKNOWN)
 GENERALIZATION: NOT_ESTABLISHED
 TESTS_PASSING: 35/35               (adapters 8, contract 14, lms_behavior 7, run 6)
 ```
