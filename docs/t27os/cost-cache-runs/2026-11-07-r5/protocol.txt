@@ -1,0 +1,205 @@
+LM Studio R5 paired cache cycle, 2026-11-07 -- R5 v1
+This file cannot say whether it is frozen: it is frozen exactly when its sha256 is stamped in
+protocol_sha256.txt and the stamp is committed, before the first send. Refs #12951.
+
+Question: same as R4 -- does the restore form (COLD, HOT_TRIM, DISK) predict TTFT? R5 repeats R4
+on a quiet host (1-min load < 5 before each unload) to address the load confound that was open in R4.
+R4 showed K1 FASTER, K2 FASTER, K3 SLOWER (p <= 0.0063, 12 cycles), but the host load rose from 9.94
+to 24.40 during R4 and b1 TTFT drifted from 2931 ms to 6127 ms. If the K1/K2 effect is load-driven,
+R5 on a quiet host should not replicate it.
+
+Order confound note: in this physical setup, COLD always occupies position 1 (fresh reload, empty
+cache) and HOT_TRIM always occupies position 2 (same content fills cache at position 1). They
+co-move and cannot be separated by reordering. This is an inherent limitation, stated here before the
+run. R5 does not resolve the order confound; it isolates the load confound. If K1 remains FASTER on
+a quiet host the order confound remains open; if K1 is not separated the load is a live candidate.
+See specs/t27os/cost_cache_r5_design_2026_11_07.t27, control arm note.
+
+This run does NOT measure savings. MEASURED_SAVINGS stays NOT_MEASURED whatever the verdicts.
+
+1. Frame
+- Model: qwen/qwen3-4b-thinking-2507 (MLX 1.14.0, context 8192, parallel 4). The other model on the
+  host, qwen/qwen3-4b-2507, belongs to another actor: never touched, never unloaded (no unload -a).
+- Files (byte for byte R4's): docs/t27os/cost-cache-runs/2026-11-07/request.json
+  sha256 5947416f89f0d8016fc5ae6ff378ca8be521164ffe06d8634f01fd4663ca11e3 (B and A: max_tokens 4096)
+  and warmup.json sha256 19fdc022db96a0ef88a42066d263029446baeeb1454c79010bc5c4e3738b3824 (flush:
+  max_tokens 256). temperature 0, seed 27, no stream. Endpoint
+  POST http://127.0.0.1:1234/api/v0/chat/completions, header Content-Type: application/json.
+- 12 cycles, c1 to c12. Each cycle = 1 reload + 5 sends = 60 sends, 12 reloads of OUR model only.
+  No priming cycle: every cycle starts from a fresh load, so cycle 1 is as cold as cycle 12.
+  Before the 12, ONE shakedown cycle runs from the same stamped text; it is not one of the 12 and
+  is never counted (section 12).
+- Cycle (fixed order, identical to R4):
+
+    step  tag  what                                   request    primary
+    ----  ---  -------------------------------------  ---------  -------
+    g     -    load gate (wait only here)             -          -
+    u     -    lms unload (our model only)            -          -
+    l     -    lms load  (fresh model, fresh store)   -          -
+    1     f1   flush 1: first request of the load     warmup     no
+    2     b1   COLD B                                 request    YES
+    3     a    A: same prompt right after b1          request    YES
+    4     f2   flush 2                                warmup     no
+    5     b2   DISK B                                 request    YES
+
+2. Classes (identical to R4, section 2)
+- COLD      X <= 1 and X + Y = 770.
+- HOT_TRIM  X = 770, Y = 0.
+- DISK      X = 768, Y = 2.
+- UNEXPECTED any other line, or no line for the send. The pair is invalid; the cycle continues.
+- Flush lines: f1 expected 0/22, f2 expected 1/21. Never analysed; a different line is a note.
+
+3. Contrasts (identical to R4, section 3)
+- K1  a   (HOT_TRIM) vs b1 (COLD)
+- K2  b2  (DISK)     vs b1 (COLD)
+- K3  b2  (DISK)     vs a  (HOT_TRIM)
+- Primary metric: TTFT = 1000 * stats.time_to_first_token (seconds in reply, converted to ms).
+- A pair is VALID when: the cycle is complete; both sends are in the class named; no foreign request
+  to our model appears between the cycle's first and last send.
+
+4. Statistical rule (identical to R4, section 4)
+- Per contrast, over valid pairs with d != 0 (n_eff = pairs after ties dropped):
+    FASTER  exact two-sided sign test p <= 0.0167 (0.05 / 3), X below Y, median d < 0;
+    SLOWER  the same with X above Y and median d > 0;
+    NOT_SEPARATED  otherwise; never means "the same";
+    NOT_ENOUGH     if n_eff < 10.
+- No interim analysis: no metric read before the 60th send returns.
+
+5. Load (key difference from R4: gate is load < 5 instead of < 20)
+- Recorded before EVERY send: sysctl -n vm.loadavg.
+- Gate: before the unload of each cycle the 1-minute load must be below 5.00; the runner polls every
+  5 s and waits up to 1800 s (30 min). If load stays >= 5 after 1800 s the cycle is aborted and not
+  counted (unlike R4 where the whole run aborted). The wait sits before the unload only.
+- LOAD_HIGH: a send at 10.00 or above is flagged (threshold halved from R4's 20.00).
+- LOAD_QUIET verdict: all 36 primary sends (b1, a, b2) have 1-min load < 5.00 at send time.
+  If any primary send is at 5.00 or above, the verdicts are labelled LOAD_BUSY (the R5 replication
+  did not achieve the intended quiet condition; the contrast directions are still reported).
+- LOAD_UNBALANCED: class means of load (b1, a, b2) differ by more than 5.00 (same rule as R4).
+- Disk free: > 20 GiB required at each gate; a cycle is aborted (not the run) if disk is low.
+  Minimum 10 valid cycles for a verdict; fewer is NOT_ENOUGH for all contrasts.
+- A single aborted cycle (gate timeout or low disk) does not stop the run. If 3 or more cycles abort
+  in sequence, the run stops and reports LOAD_UNSTABLE.
+
+6. Runner (the exact commands) and launch
+The runner is plumbing around curl and lms: no analysis, no reading of the server log or the
+replies during the run. Its text is this section, hashed with the protocol. Launched without writing
+a file, from the folder holding this file, with two arguments:
+
+  shakedown, one cycle, never counted (section 12):
+    caffeinate -i zsh <(sed -n '/^# RUNNER_BEGIN/,/^# RUNNER_END/p' protocol.txt) 1 shakedown
+  full run, 12 cycles, only after a completed shakedown under the same stamp and the owner's word:
+    caffeinate -i zsh <(sed -n '/^# RUNNER_BEGIN/,/^# RUNNER_END/p' protocol.txt) 12 run
+
+Syntax check:
+    caffeinate -i zsh -n <(sed -n '/^# RUNNER_BEGIN/,/^# RUNNER_END/p' protocol.txt) 1 shakedown
+
+# RUNNER_BEGIN
+zmodload zsh/datetime
+NC=$1; MODE=$2
+[[ $NC$MODE == 1shakedown || $NC$MODE == 12run ]] || { print "ABORT args: 1 shakedown | 12 run"; exit 1; }
+W=$(git rev-parse --show-toplevel)
+D=$W/docs/t27os/cost-cache-runs
+R=$D/2026-11-07-r5
+O=$R/$MODE
+LOGD=~/.lmstudio/server-logs/2026-11
+LMS=~/.lmstudio/bin/lms
+M=qwen/qwen3-4b-thinking-2507
+U=http://127.0.0.1:1234/api/v0/chat/completions
+stop() { print "ABORT $1 $(date +%T)" | tee -a $O/abort.txt; exit 1; }
+ld() { local a; a=($(sysctl -n vm.loadavg)); print "${a[2]} ${a[3]} ${a[4]}"; }
+lg() { ls -t $LOGD/*.log | head -1; }
+H=$(head -1 $R/protocol_sha256.txt | cut -d" " -f1)
+[[ $(shasum -a 256 $R/protocol.txt | cut -d' ' -f1) == $H ]] || { print "ABORT stamp"; exit 1; }
+[[ $MODE == shakedown ]] || [[ $(head -1 $R/shakedown/stamp.txt 2>/dev/null | cut -d" " -f1) == $H && -n $(grep RUN_COMPLETE $R/shakedown/steps.txt 2>/dev/null) ]] || { print "ABORT no completed shakedown under this stamp"; exit 1; }
+mkdir $O || { print "ABORT run folder exists"; exit 1; }
+cp $R/protocol_sha256.txt $O/stamp.txt
+print "START $MODE cycles $NC $(date +%T) { $(ld) }" >> $O/steps.txt
+aborted=0
+gate() {
+  local w=0 l a
+  while true; do
+    l=$(ld); l=${l%% *}; a=($(df -k $W | tail -1))
+    (( a[4] > 20*1048576 )) || { print "ABORT c$1 disk" | tee -a $O/abort.txt; return 1; }
+    (( l < 5 )) && break
+    (( w >= 1800 )) && { print "ABORT c$1 gate load $l" | tee -a $O/abort.txt; return 1; }
+    sleep 5; (( w += 5 ))
+  done
+  print "c$1 $(date +%T) load_wait_s $w { $(ld) } kib_free ${a[4]}" >> $O/gate.txt
+  return 0
+}
+send() {
+  local f n h t0 t1
+  f=$(lg); n=$(wc -l < $f)
+  print "$1 $(date +%T) ${f:t} $n { $(ld) }" >> $O/pre.txt
+  t0=$EPOCHREALTIME
+  h=$(curl -s -m 300 -o $O/$1_reply.json -w '%{http_code} %{time_starttransfer} %{time_total}' -H 'Content-Type: application/json' --data-binary @$D/2026-11-07/$2 $U) || stop "$1 curl"
+  t1=$EPOCHREALTIME
+  print "$1 $t0 $t1" >> $O/timing.txt
+  print "$1 $h" >> $O/curl.txt
+  f=$(lg); print "$1 ${f:t} $(wc -l < $f)" >> $O/post.txt
+  [[ ${h%% *} == 200 ]] || stop "$1 http ${h%% *}"
+}
+for (( c=1; c<=NC; c++ )); do
+  gate $c || { (( aborted++ )); (( aborted >= 3 )) && { print "LOAD_UNSTABLE 3 consecutive aborts" | tee -a $O/abort.txt; exit 1; }; continue; }
+  aborted=0
+  print "c$c unload $(date +%T)" >> $O/steps.txt
+  $LMS unload $M < /dev/null >> $O/lms.txt 2>&1 || stop "c$c unload"
+  print "c$c load $(date +%T)" >> $O/steps.txt
+  $LMS load $M -c 8192 -y < /dev/null >> $O/lms.txt 2>&1 || stop "c$c load"
+  print "c$c loaded $(date +%T)" >> $O/steps.txt
+  $LMS ps < /dev/null >> $O/ps.txt 2>&1
+  send c${c}_f1 warmup.json
+  send c${c}_b1 request.json
+  send c${c}_a request.json
+  send c${c}_f2 warmup.json
+  send c${c}_b2 request.json
+  print "c$c done $(date +%T)" >> $O/steps.txt
+done
+print "RUN_COMPLETE $MODE $(date +%T)" >> $O/steps.txt
+# RUNNER_END
+
+7. Preflight (run in this order right before the launch; any failure = HOLD)
+ P1  cwd is the folder holding this file; git status --short is empty (stamp committed first).
+ P2  shasum -a 256 protocol.txt equals protocol_sha256.txt.
+ P3  shasum -a 256 of request.json and warmup.json equal section 1 (same files as R4).
+ P4  lms ps: qwen/qwen3-4b-thinking-2507 and qwen/qwen3-4b-2507 are both IDLE.
+ P5  The newest server log has no POST or "Prompt cache restore" line beyond baseline (see README).
+ P6  sysctl -n vm.loadavg reads < 5.00 (not just < 20 as in R4); df -g . reads > 20 GiB.
+ P7  caffeinate -i zsh -n with the launch arguments returns 0.
+ P8  The mode folder (shakedown/ or run/) does not exist.
+
+8. Abort, retry and interruption policy
+Identical to R4 section 8, with one addition:
+- A cycle whose gate times out or runs out of disk is ABORTED and not counted. It is not retried
+  within this run. Three consecutive aborted cycles stop the run as LOAD_UNSTABLE.
+- The abort file (abort.txt) records each cycle abort and the LOAD_UNSTABLE event if reached.
+- Completed cycles (gate passed, all 5 sends returned 200) are always kept regardless of later aborts.
+
+9. Manipulation checks (reported, never used to drop a send)
+Identical to R4 section 9. GAP: > 0.5 s flagged. LOAD_JUMP: 1-min load change > 5.00 between
+consecutive sends (threshold tightened to 2.00 for the LOAD_JUMP_TIGHT report, descriptive only).
+
+10. Artifacts
+Same set as R4 (stamp.txt, gate.txt, pre.txt, post.txt, curl.txt, timing.txt, steps.txt, ps.txt,
+lms.txt, 60 c*_reply.json) plus abort.txt (created on any abort, absent if none).
+
+11. Cross-R4-R5 comparison (descriptive, post-run)
+After R5 completes, the R4 and R5 verdicts are compared per contrast:
+- CONSISTENT: same verdict (both FASTER, both SLOWER, both NOT_SEPARATED)
+- INCONSISTENT: different verdicts
+- UNDECIDED: either run returned NOT_ENOUGH or did not complete
+Consistency is evidence that the R4 effect is not load-driven. Inconsistency means load is a live
+candidate explanation for R4. This comparison is descriptive; it is not a formal test.
+The R4 and R5 runs are on different dates and cannot be pooled.
+
+12. Shakedown (identical structure to R4 section 12)
+One cycle (g, u, l, f1, b1, a, f2, b2), never counted, checks S1-S6 for CLEAN:
+  S1  RUN_COMPLETE is the last line of steps.txt, no abort.txt (or abort.txt absent).
+  S2  gate 1 line; pre, post, curl, timing 5 lines each; 5 replies; stamp present.
+  S3  5 of 5 HTTP 200; every reply carries stats.time_to_first_token.
+  S4  Each slice holds exactly one POST and one restore line, no foreign client.
+  S5  b1 COLD, a HOT_TRIM, b2 DISK.
+  S6  All gaps between sends < 0.5 s.
+NEEDS_FIX: stop, diagnose, fix, re-freeze (new hash and owner word), rename failed folder.
+Key difference from R4 shakedown: S6_LOAD: 1-min load at every shakedown send is < 5.00. If any
+send reads >= 5.00, the shakedown reports LOAD_BUSY and the FULL run should wait for quieter time.

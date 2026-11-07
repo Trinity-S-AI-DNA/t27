@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: Apache-2.0
+; LM Studio restore forms, R5 design, 2026-11-07: protocol design spec for the quiet-host repeat and
+; control-arm follow-up to R4. No run data yet -- R5 has not been run. Refs #12951.
+; --
+; R4 result: K1 FASTER (p=0.00049, median -5088.5 ms), K2 FASTER (p=0.00049, median -4782.5 ms),
+; K3 SLOWER (p=0.0063, median +292.5 ms). But two confounds remain open:
+;   Load confound: host load rose from 9.94 to 24.40 during R4; b1 TTFT drifted from 2931 to 6127 ms
+;     along the run. If COLD TTFT rises with load, the K1/K2 effect mixes restore form with load change.
+;   Order confound: COLD is always at position 1 (after a reload, the cache is empty) and HOT_TRIM is
+;     always at position 2 (the same content fills the cache at position 1). Position and restore form
+;     co-move in this physical setup and cannot be separated by reordering the sends.
+; --
+; R5 addresses the load confound directly: it repeats R4 on a quiet host with a gate of load < 5. The
+; order confound is inherent and is documented here, not resolved.
+; --
+; Control arm note (order confound): because all requests in R4 and R5 use the same 770-token prompt
+; (request.json), and because a fresh reload always starts with an empty cache, it is impossible to
+; have HOT_TRIM at position 1 or COLD at position 2. The two forms always occupy the same positions.
+; A "no-reload arm" (cycles without a reload, so the previous cycle's cache state persists) would put
+; HOT_TRIM at position 1, but it conflates the cycle state with the previous cycle's history. That arm
+; needs its own protocol and owner word; it is not part of R5. R5's control contribution is: if K1
+; remains FASTER on a quiet host with stable load, the K1 direction is not an artifact of load growth.
+; --
+; What this file encodes: the design constants of R5, the quiet-host gate, the cross-R4-R5 comparison
+; rule, and tests that verify the design. No run data is embedded; that belongs in the analysis spec
+; written after the run (following the R4 pattern: cost_cache_r4_2026_11_07.t27).
+
+module T27osCostCacheR5Design20261107;
+
+pub const R5_CYCLES : usize = 12;
+pub const R5_STEPS : usize = 5;
+pub const R5_SENDS : usize = 60;
+
+; The gate for R5: 1-min load must be below 5.00 before each unload (versus 20.00 in R4).
+pub const R5_GATE_LOAD_X100 : u64 = 500;
+; How long to wait for the host to quiet down (seconds): 1800 (30 min, twice R4's 900 s).
+pub const R5_GATE_WAIT_S : u64 = 1800;
+; LOAD_HIGH threshold: a send at 10.00 or above is flagged (vs 20.00 in R4).
+pub const R5_LOAD_HIGH_X100 : u64 = 1000;
+; LOAD_QUIET verdict: all 36 primary sends (b1, a, b2) have 1-min load < 5.00 at send time.
+pub const R5_LOAD_QUIET_X100 : u64 = 500;
+; LOAD_UNBALANCED: class means differ by more than 5.00 (same as R4).
+pub const R5_LOAD_UNBALANCED_SPREAD_X100 : u64 = 500;
+
+; Cycle positions (same tags as R4).
+pub const R5_F1 : usize = 0;
+pub const R5_B1 : usize = 1;
+pub const R5_A : usize = 2;
+pub const R5_F2 : usize = 3;
+pub const R5_B2 : usize = 4;
+
+; Restore classes (same as R4).
+pub const R5_C_UNEXPECTED : u32 = 0;
+pub const R5_C_COLD : u32 = 1;
+pub const R5_C_HOT_TRIM : u32 = 2;
+pub const R5_C_DISK : u32 = 3;
+
+; Expected class per position (same as R4; the cycle structure is identical).
+pub fn r5_expected_class(step: usize) -> u32 {
+    if (step == R5_B1) { return R5_C_COLD; }
+    if (step == R5_A) { return R5_C_HOT_TRIM; }
+    if (step == R5_B2) { return R5_C_DISK; }
+    return R5_C_UNEXPECTED;
+}
+
+; Statistical threshold (same as R4; Bonferroni over 3 contrasts).
+pub const R5_CONTRASTS : u32 = 3;
+pub const R5_GATE_P_TEN_THOUSANDTHS : u64 = 167;
+pub const R5_MIN_PAIRS : u64 = 10;
+
+; R5's load gate is 10 times tighter than R4's.
+pub const R4_GATE_LOAD_X100 : u64 = 2000;
+pub fn r5_gate_tighter_than_r4() -> bool {
+    return R5_GATE_LOAD_X100 < R4_GATE_LOAD_X100;
+}
+
+; --
+; Cross-R4-R5 comparison rule (descriptive, never an inference on its own):
+; If K1 remains FASTER in R5 (quiet host), the direction is not an artifact of load growth.
+; If K1 is NOT_SEPARATED in R5, the R4 K1 effect may have been driven by load.
+; The comparison is across two independent runs (different days, different conditions); the cycle pairs
+; are not matched across runs. This is a replication check, not a formal test.
+; A CONSISTENT verdict (same direction in R4 and R5) is evidence that the effect is not load-driven.
+; An INCONSISTENT verdict (different directions) means load is a live candidate cause for R4's K1 result.
+
+pub const R5_COMPARE_CONSISTENT : u32 = 1;
+pub const R5_COMPARE_INCONSISTENT : u32 = 2;
+pub const R5_COMPARE_UNDECIDED : u32 = 3;
+
+pub fn r5_verdict_code(v: u32) -> u32 {
+    if (v == 0) { return 0; }
+    if (v == 1 or v == 2) { return v; }
+    return 3;
+}
+
+pub fn r5_cross_compare(r4_verdict: u32, r5_verdict: u32) -> u32 {
+    if (r4_verdict == 0 or r5_verdict == 0) { return R5_COMPARE_UNDECIDED; }
+    if (r4_verdict == r5_verdict) { return R5_COMPARE_CONSISTENT; }
+    return R5_COMPARE_INCONSISTENT;
+}
+
+; --
+; Design soundness checks (pre-run; no run data, so these test the design constants).
+
+test "r5_gate_is_tighter_than_r4" {
+    assert R5_GATE_LOAD_X100 < R4_GATE_LOAD_X100;
+    assert r5_gate_tighter_than_r4();
+    assert R5_GATE_WAIT_S > 900;
+}
+
+test "cycle_structure_matches_r4" {
+    assert R5_CYCLES == 12;
+    assert R5_STEPS == 5;
+    assert R5_SENDS == R5_CYCLES * R5_STEPS;
+    assert r5_expected_class(R5_B1) == R5_C_COLD;
+    assert r5_expected_class(R5_A) == R5_C_HOT_TRIM;
+    assert r5_expected_class(R5_B2) == R5_C_DISK;
+    assert r5_expected_class(R5_F1) == R5_C_UNEXPECTED;
+    assert r5_expected_class(R5_F2) == R5_C_UNEXPECTED;
+}
+
+test "statistical_threshold_matches_r4" {
+    assert R5_CONTRASTS == 3;
+    assert R5_GATE_P_TEN_THOUSANDTHS == 167;
+    assert R5_MIN_PAIRS == 10;
+}
+
+test "cross_comparison_rule_is_symmetric_and_complete" {
+    const FASTER : u32 = 1; const SLOWER : u32 = 2; const NOT_SEP : u32 = 3;
+    assert r5_cross_compare(FASTER, FASTER) == R5_COMPARE_CONSISTENT;
+    assert r5_cross_compare(SLOWER, SLOWER) == R5_COMPARE_CONSISTENT;
+    assert r5_cross_compare(FASTER, SLOWER) == R5_COMPARE_INCONSISTENT;
+    assert r5_cross_compare(SLOWER, FASTER) == R5_COMPARE_INCONSISTENT;
+    assert r5_cross_compare(FASTER, NOT_SEP) == R5_COMPARE_INCONSISTENT;
+    assert r5_cross_compare(0, FASTER) == R5_COMPARE_UNDECIDED;
+    assert r5_cross_compare(FASTER, 0) == R5_COMPARE_UNDECIDED;
+}
+
+test "load_thresholds_are_ordered_correctly" {
+    assert R5_LOAD_QUIET_X100 == R5_GATE_LOAD_X100;
+    assert R5_LOAD_HIGH_X100 > R5_GATE_LOAD_X100;
+    assert R5_LOAD_HIGH_X100 < R4_GATE_LOAD_X100;
+}
