@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <assert.h>
+#include <string.h>
 #define t27_assert(c, m) do { if (!(c)) { __builtin_trap(); } } while (0)
 #define assert_eq(a, b) do { if ((a) != (b)) { __builtin_trap(); } } while (0)
 
@@ -329,7 +330,3 @@ static void test_check_all_reports_errors(void) {
 
 #endif /* POLICYLAYERGUARD_H */
 
-uint32_t check_all(uint8_t* buf, size_t n, uint8_t* out, size_t cap) {
-    // Implementation above
-    return 0;
-}
