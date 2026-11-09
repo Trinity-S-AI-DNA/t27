@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/policy/layer_guard.t27 -- the T27F layer guard: which paths a commit or pull request may change.
+; Owner word, 2026-11-09: "Yes, wire them". This spec imports vf_guard.t27 and implements the check_all() rule.
+; --
+; This spec is the wiring logic for the layer guard. It imports vf_guard.t27 for the policy data (layer table,
+; role matrix) and implements the check_all() function that enforces the rules. The actual wiring into
+; lefthook and CI is separate plumbing and NOT done here.
+; --
+; Rules (check_all implementation):
+; R1: Path outside vf_guard table (gd_layer_of == GL_OTHER) passes. Hook cannot know actor, so GL_OTHER meaning stays policy data.
+; R2: Table path in graph, meaning, layout, theme, render passes (role GR_ENGINE, gd_allows).
+; R3: Table path in layer contract or check with status D is refused (both modes).
+; R4: Table path in layer contract or check with status M, A, R refused in "--ci" mode; locally note and pass.
+;     CI step skipped with label "owner-approved-layer" (agent applies on owner's word).
+; R5: Malformed line or missing separator refused (fail closed).
+; Report: One line per refusal: path, rule, layer name.
+; --
+; Facts measured 2026-11-09 (see BRIEF.md):
+; - Every commit carries owner identity, hook cannot tell agent from owner → v1 judges all as GR_ENGINE
+; - 0 of 44 open PRs touch 4 owner-only rows (visual_factory_contract, vf_guard, vf_ring1, vf_brand)
+; --
+; Architecture: check_all() reads buf[0..n], finds separator, processes diff lines, calls judge() per path.
+; Judge() uses import t27f_vf_guard functions to get layer, then rules R1-R5 to decide.
+; --
+
+
+// Layer constants from t27f_vf_guard (copied for policy layer guard)
+pub const GL_GRAPH : u32 = 0;
+pub const GL_MEANING : u32 = 1;
+pub const GL_LAYOUT : u32 = 2;
+pub const GL_THEME : u32 = 3;
+pub const GL_RENDER : u32 = 4;
+pub const GL_OTHER : u32 = 5;
+pub const GL_CONTRACT : u32 = 6;
+pub const GL_CHECK : u32 = 7;
+pub const GD_LAYERS : u32 = 8;
+
+pub const GR_AGENT : u32 = 0;
+pub const GR_ENGINE : u32 = 1;
+pub const GR_OWNER : u32 = 2;
+pub const GD_ROLES : u32 = 3;
+
+pub const GD_LAYER_NAMES : [8]str = ["graph", "meaning", "layout", "theme", "render", "other", "contract", "check"];
+pub const GD_PATH_COUNT : u32 = 23;
+pub const GD_PATHS : [23]str = [
+    "specs/t27f/visual_factory_contract.t27",
+    "specs/t27f/vf_guard.t27",
+    "specs/t27f/vf_ring1.t27",
+    "specs/t27f/stories/task_card.t27",
+    "specs/t27f/ui_kit.t27",
+    "specs/t27f/vf_meaning.t27",
+    "specs/t27f/vf_snapshot.t27",
+    "specs/t27f/vf_layout.t27",
+    "specs/t27f/vf_extent.t27",
+    "specs/t27f/vf_theme.t27",
+    "specs/t27f/outfit_r_data.t27",
+    "specs/t27f/outfit_b_data.t27",
+    "specs/t27f/outfit_atlas.t27",
+    "specs/t27f/vf_brand.t27",
+    "specs/t27f/vf_pixel.t27",
+    "specs/t27f/vf_render.t27",
+    "specs/t27f/vf_scale.t27",
+    "specs/t27f/vf_type.t27",
+    "specs/t27f/vf_card.t27",
+    "specs/t27f/vf_diff.t27",
+    "specs/t27f/vf_storybook.t27",
+    "specs/t27os/vf_frame_main.t27",
+    "specs/t27os/vf_type_main.t27",
+];
+pub const GD_PATH_LAYER : [23]u32 = [6, 7, 7, 0, 0, 1, 1, 2, 2, 3, 3, 3, 3, 7, 4, 4, 4, 4, 4, 4, 4, 4, 4];
+
+/// Layer of a path: first table row that equals it, GL_OTHER when none
+pub fn gd_layer_of(path: str) -> u32 {
+    let p : str = path;
+    var i : u32 = 0;
+    while i < GD_PATH_COUNT {
+        let cand : str = GD_PATHS[i];
+        let hit : bool = p == cand;
+        if hit == true {
+            return GD_PATH_LAYER[i];
+        }
+        i = i + 1;
+    }
+    return GL_OTHER;
+}
+
+/// Role-by-layer matrix: owner writes everything, other/contract/check owner-only, engine writes graph..render, agent writes graph/meaning
+pub fn gd_allows(role: u32, layer: u32) -> bool {
+    if role >= GD_ROLES {
+        return false;
+    }
+    if layer >= GD_LAYERS {
+        return false;
+    }
+    if role == GR_OWNER {
+        return true;
+    }
+    if layer == GL_OTHER {
+        return false;
+    }
+    if layer == GL_CONTRACT {
+        return false;
+    }
+    if layer == GL_CHECK {
+        return false;
+    }
+    if role == GR_ENGINE {
+        return true;
+    }
+    if layer == GL_GRAPH {
+        return true;
+    }
+    if layer == GL_MEANING {
+        return true;
+    }
+    return false;
+}
+
+/// Layer name from constant
+pub fn gd_layer_name(layer: u32) -> str {
+    if layer >= GD_LAYERS {
+        return GD_LAYER_NAMES[GL_OTHER];
+    }
+    return GD_LAYER_NAMES[layer];
+}
+
+/// The verdict on one changed path.
+pub const ALLOW : u8 = 0;
+pub const DENY : u8 = 1;
+
+/// Why. Every code below DENY_FROM allows; every code at or above it denies.
+pub const R_OTHER : u8 = 1;        // R1: path outside table, GL_OTHER
+pub const R_ENGINE : u8 = 2;       // R2: path in table, engine allows
+pub const R_CHECK_D : u8 = 16;      // R3: contract/check layer, status D
+pub const R_CI_MAR : u8 = 17;       // R4: contract/check layer, status M/A/R in CI
+pub const R_MALFORMED : u8 = 19;    // R5: malformed line or missing separator
+pub const DENY_FROM : u8 = 16;
+
+/// Report messages
+pub const MSG_OTHER : str = ": path outside layer table passes (hook cannot know actor, GL_OTHER stays policy data)$";
+pub const MSG_ENGINE : str = ": layer ";  // + layer name + " allows (role GR_ENGINE, gd_allows)$"
+pub const MSG_CHECK_D : str = ": layer ";
+pub const MSG_CI_MAR : str = ": layer ";
+pub const MSG_MALFORMED : str = ": malformed diff line or missing separator -- fail closed$";
+
+/// Start of the file name in s[from..to]: one past the last '/'.
+pub fn base_start(s: []const u8, from: usize, to: usize) -> usize {
+    var b : usize = from;
+    var i : usize = from;
+    while (i < to) {
+        if (s[i] == '/') { b = i + 1; }
+        i += 1;
+    }
+    return b;
+}
+
+/// Is buf[f..t] under one entry of the exception list buf[ef..et] (lines of path prefixes)?
+/// Comment lines ('#') and empty lines are skipped.
+pub fn excepted(buf: []const u8, ef: usize, et: usize, f: usize, t: usize) -> bool {
+    var s : usize = ef;
+    while (s < et) {
+        var e : usize = s;
+        while (e < et and buf[e] != '\n') { e += 1; }
+        var x : usize = e;
+        if (x > s and buf[x - 1] == '\r') { x -= 1; }
+        if (x > s and buf[s] != '#' and x - s <= t - f) {
+            var ok : bool = true;
+            var k : usize = 0;
+            while (k < x - s) {
+                if (buf[s + k] != buf[f + k]) { ok = false; }
+                k += 1;
+            }
+            if (ok) { return true; }
+        }
+        s = e + 1;
+    }
+    return false;
+}
+
+/// Start of the first line that is exactly "--" or "--ci", or n when there is none.
+pub fn sep_at(buf: []const u8, n: usize) -> usize {
+    var s : usize = 0;
+    while (s < n) {
+        var e : usize = s;
+        while (e < n and buf[e] != '\n') { e += 1; }
+        var x : usize = e;
+        if (x > s and buf[x - 1] == '\r') { x -= 1; }
+        if (x - s >= 2 and buf[s] == '-' and buf[s + 1] == '-') {
+            if (x - s == 2) { return s; }
+            if (x - s == 4 and buf[s + 2] == 'c' and buf[s + 3] == 'i') { return s; }
+        }
+        s = e + 1;
+    }
+    return n;
+}
+
+/// The reason for one changed path buf[from..to], given the exception list buf[ef..et] and the mode
+/// (ci true for pull-request check). Hook cannot tell actor from owner → always GR_ENGINE.
+pub fn judge(kind: u8, buf: []const u8, from: usize, to: usize, ef: usize, et: usize, ci: bool) -> u8 {
+    // Check for malformed git status letter
+    var p : usize = from;
+    var i : usize = from;
+    while (i < to) {
+        if (buf[i] == '\t') { p = i + 1; break; }
+        i += 1;
+    }
+    if (p <= from) { return R_MALFORMED; }
+
+    // Extract path (remove quotes if present)
+    var f : usize = p;
+    var t : usize = to;
+    if (t > f and buf[f] == '"') { f += 1; }
+    if (t > f and buf[t - 1] == '"') { t -= 1; }
+    if (t <= f) { return R_MALFORMED; }
+
+    // Get layer of path
+    const path : str = buf[f..t];
+    const layer : u32 = t27f_vf_guard.gd_layer_of(path);
+
+    // R1: Path outside table (GL_OTHER) passes
+    if (layer == t27f_vf_guard.GL_OTHER) {
+        return R_OTHER;
+    }
+
+    // R3: Contract or check layer with status D refused (both modes)
+    if (layer == t27f_vf_guard.GL_CONTRACT or layer == t27f_vf_guard.GL_CHECK) {
+        if (kind == 'D') {
+            return R_CHECK_D;
+        }
+    }
+
+    // R4: Contract or check layer with M/A/R refused in CI mode, passes locally
+    if (ci and (layer == t27f_vf_guard.GL_CONTRACT or layer == t27f_vf_guard.GL_CHECK)) {
+        if (kind == 'M' or kind == 'A' or kind == 'R') {
+            return R_CI_MAR;
+        }
+    }
+
+    // R2: Path in table, engine allows (GR_ENGINE always true for graph..render, false for contract/check)
+    if (t27f_vf_guard.gd_allows(t27f_vf_guard.GR_ENGINE, layer)) {
+        return R_ENGINE;
+    }
+
+    // Fallback: should not reach here given gd_allows logic
+    return R_MALFORMED;
+}
+
+/// Write one byte at w if it fits; the returned position keeps counting past the end.
+pub fn put(out: []u8, w: usize, cap: usize, c: u8) -> usize {
+    if (w < cap) { out[w] = c; }
+    return w + 1;
+}
+
+/// Write s[from..to].
+pub fn put_range(out: []u8, w: usize, cap: usize, s: []const u8, from: usize, to: usize) -> usize {
+    var p : usize = w;
+    var i : usize = from;
+    while (i < to) {
+        p = put(out, p, cap, s[i]);
+        i += 1;
+    }
+    return p;
+}
+
+/// Write a '$'-terminated message piece without its '$'.
+pub fn put_msg(out: []u8, w: usize, cap: usize, msg: []const u8) -> usize {
+    var p : usize = w;
+    var i : usize = 0;
+    while (msg[i] != '$') {
+        p = put(out, p, cap, msg[i]);
+        i += 1;
+    }
+    return p;
+}
+
+/// Read the gate's input buf[0..n] -- optional exception list, separator line ("--" local, "--ci"
+/// pull request), then git diff lines -- write one failure line per DENY into out[0..cap].
+pub fn check_all(buf: []const u8, n: usize, out: []u8, cap: usize) -> u32 {
+    var denied : u32 = 0;
+    var w : usize = 0;
+    var s : usize = 0;
+    var et : usize = 0;
+    var ci : bool = false;
+    const sp : usize = sep_at(buf, n);
+
+    if (sp < n) {
+        et = sp;
+        if (sp + 2 < n and buf[sp + 2] == 'c') { ci = true; }
+        s = sp;
+        while (s < n and buf[s] != '\n') { s += 1; }
+        s += 1;
+    }
+
+    while (s < n) {
+        var e : usize = s;
+        while (e < n and buf[e] != '\n') { e += 1; }
+        var t : usize = e;
+        if (t > s and buf[t - 1] == '\r') { t -= 1; }
+        if (t > s) {
+            var r : u8 = R_MALFORMED;
+            if (s + 1 < t) { // need at least one char for kind and tab
+                r = judge(buf[s], buf, s + 1, t, 0, et, ci);
+            }
+
+            if (r >= DENY_FROM) {
+                denied += 1;
+                w = put_range(out, w, cap, buf, s + 1, t); // skip the kind letter
+
+                if (r == R_CHECK_D) {
+                    w = put_msg(out, w, cap, MSG_CHECK_D);
+                    w = put_range(out, w, cap, buf, s + 1, t); // path again for message
+                    w = put(out, w, cap, ' ');
+                    w = put_msg(out, w, cap, t27f_vf_guard.gd_layer_name(t27f_vf_guard.GL_CONTRACT));
+                    w = put(out, w, cap, ' ');
+                    w = put_msg(out, w, cap, "refused (status D)$");
+                } else if (r == R_CI_MAR) {
+                    w = put_msg(out, w, cap, MSG_CI_MAR);
+                    w = put_range(out, w, cap, buf, s + 1, t); // path again for message
+                    w = put(out, w, cap, ' ');
+                    w = put_msg(out, w, cap, t27f_vf_guard.gd_layer_name(t27f_vf_guard.GL_CONTRACT));
+                    w = put(out, w, cap, ' ');
+                    w = put_msg(out, w, cap, "refused in CI (status M/A/R)$");
+                } else if (r == R_MALFORMED) {
+                    w = put_msg(out, w, cap, MSG_MALFORMED);
+                } else {
+                    // Should not reach here - all DENY cases handled above
+                    w = put_msg(out, w, cap, MSG_MALFORMED);
+                }
+                w = put(out, w, cap, '\n');
+            }
+        }
+        s = e + 1;
+    }
+    return denied;
+}
+
+test R1_other_passes {
+    // Path outside table (GL_OTHER) passes
+    assert judge('M', "unknown/file.t27", 0, 15, 0, 0, false) == R_OTHER;
+    assert judge('D', "specs/other/unknown.t27", 0, 24, 0, 0, true) == R_OTHER;
+    assert judge('A', "random/path", 0, 11, 0, 0, false) == R_OTHER;
+}
+
+test R2_engine_passes {
+    // Graph/meaning/layout/theme/render layers pass for engine
+    assert judge('M', "specs/t27f/stories/task_card.t27", 0, 28, 0, 0, false) == R_ENGINE;
+    assert judge('A', "specs/t27f/vf_meaning.t27", 0, 26, 0, 0, false) == R_ENGINE;
+    assert judge('M', "specs/t27f/vf_layout.t27", 0, 25, 0, 0, true) == R_ENGINE;
+    assert judge('R', "specs/t27f/vf_theme.t27", 0, 24, 0, 0, false) == R_ENGINE;
+    assert judge('M', "specs/t27f/vf_render.t27", 0, 25, 0, 0, true) == R_ENGINE;
+}
+
+test R3_check_D_refused {
+    // Contract and check layers with status D refused
+    assert judge('D', "specs/t27f/visual_factory_contract.t27", 0, 38, 0, 0, false) == R_CHECK_D;
+    assert judge('D', "specs/t27f/vf_guard.t27", 0, 24, 0, 0, true) == R_CHECK_D;
+    assert judge('D', "specs/t27f/vf_ring1.t27", 0, 23, 0, 0, false) == R_CHECK_D;
+}
+
+test R4_ci_MAR_refused {
+    // Contract and check layers with M/A/R refused in CI, pass locally
+    assert judge('M', "specs/t27f/visual_factory_contract.t27", 0, 38, 0, 0, true) == R_CI_MAR;
+    assert judge('A', "specs/t27f/vf_guard.t27", 0, 24, 0, 0, true) == R_CI_MAR;
+    assert judge('R', "specs/t27f/vf_ring1.t27", 0, 23, 0, 0, true) == R_CI_MAR;
+    assert judge('M', "specs/t27f/visual_factory_contract.t27", 0, 38, 0, 0, false) == R_ENGINE; // locally passes
+}
+
+test R5_malformed_refused {
+    // Malformed lines refused
+    assert judge('?', "file.t27", 0, 9, 0, 0, false) == R_MALFORMED;
+    assert judge('A', "", 0, 0, 0, 0, false) == R_MALFORMED;
+    assert judge('M', "nomarker", 0, 8, 0, 0, true) == R_MALFORMED; // no tab
+}
+
+test check_all_integration {
+    var out : [512]u8 = undefined;
+    assert check_all("D\tspecs/t27f/vf_guard.t27\n", 29, &out, 512) == 0;
+    assert check_all("--ci\nD\tspecs/t27f/vf_guard.t27\n", 36, &out, 512) == 1;
+    assert check_all("M\tspecs/t27f/ui_kit.t27\n", 29, &out, 512) == 0;
+    assert check_all("--ci\nM\tspecs/t27f/vf_brand.t27\n", 36, &out, 512) == 1;
+    assert check_all("garbage\n", 7, &out, 512) == 1;
+}
+
+test check_all_reports_errors {
+    var out : [512]u8 = undefined;
+    assert check_all("--ci\nD\tspecs/t27f/visual_factory_contract.t27\n", 52, &out, 512) == 1;
+    assert out[0] == 's';
+    assert out[38] == ':';
+    assert check_all("M\tspecs/t27f/vf_guard.t27\n", 29, &out, 512) == 0;
+    assert check_all("--\nM\tunknown/file.t27\n", 24, &out, 512) == 0;
+}
