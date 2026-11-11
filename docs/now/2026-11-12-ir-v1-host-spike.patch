@@ -1,0 +1,133 @@
+diff --git a/cli/t27b/src/lower.rs b/cli/t27b/src/lower.rs
+index ac76a6f5cf..256c51dce8 100644
+--- a/cli/t27b/src/lower.rs
++++ b/cli/t27b/src/lower.rs
+@@ -78,6 +78,14 @@ mod formulti;
+ #[path = "../../../gen/rust/tri/t27b/lencall.rs"]
+ #[allow(dead_code, unused_parens)]
+ mod lencall;
++/// The IR pass interface: `specs/compiler/ir_pass_interface.t27`, t27c gen-rust
++/// (#13617). Mounted for the serialized-statement pass contract; the pass
++/// itself is DISABLED by default (FR-005: outputs stay byte-identical until
++/// the serialized-IR consumer lands on the #5980 capability track). No
++/// hand-written pass logic lives here -- wiring only.
++#[path = "../../../gen/rust/compiler/ir_pass_interface.rs"]
++#[allow(dead_code, unused_parens, unused_variables, non_snake_case, clippy::all)]
++pub mod ir_pass_interface;
+ mod stdmem;
+ mod unanalyzed;
+ use crate::codegen;
+diff --git a/cli/t27b/src/main.rs b/cli/t27b/src/main.rs
+index 9d50ab1a0a..904cd278f8 100644
+--- a/cli/t27b/src/main.rs
++++ b/cli/t27b/src/main.rs
+@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
+ 
+ use t27b::codegen::{self, TrapStyle};
+ use t27b::eval::{Interp, Stop};
+-use t27b::ir::{OverflowMode, Program, Ty};
++use t27b::ir::{Expr, ExprKind, OverflowMode, Program, Ty};
++use t27b::ir as ip;
+ use t27b::jit::Jit;
+ use t27b::timing::Phases;
+ #[path = "../../../gen/rust/tri/t27b/check_budget.rs"] #[allow(dead_code, unused_parens)] mod check_budget; // --check fuel policy, t27c gen-rust of specs/tri/t27b/check_budget.t27 (#6664)
+@@ -67,6 +68,7 @@ struct Opts {
+     json: Option<String>,
+     runner: Vec<String>,
+     blockers: bool,
++    fold_consts: bool,
+     elf: bool,
+     /// `--target wasm32` (`t27b build`): emit a WebAssembly module, not an object file.
+     target: Option<String>,
+@@ -101,6 +103,7 @@ fn parse_args() -> Result<Opts, String> {
+         json: None,
+         runner: Vec::new(),
+         blockers: false,
++            fold_consts: false,
+         elf: cfg!(target_os = "linux"),
+         target: None,
+         reference: None,
+@@ -118,6 +121,7 @@ fn parse_args() -> Result<Opts, String> {
+             "--list" => o.list = true,
+             "--top" => o.top = args.next().ok_or("--top needs a fn name")?,
+             "--blockers" => o.blockers = true,
++            "--fold-consts" => o.fold_consts = true,
+             "--elf" => o.elf = true,
+             "--macho" => o.elf = false,
+             "--target" => {
+@@ -192,6 +196,60 @@ fn main() -> ExitCode {
+     }
+ }
+ 
++
++/// IR v1 feasibility spike (#13617): fold integer `Arith` nodes with two
++/// constant operands into `Const`, using the mounted `fold_arith` decision
++/// from specs/compiler/ir_pass_interface.t27. Spike coverage: top-level
++/// statements only (Assign / Return / Eval); If / While bodies and the
++/// memory lane are the next ring. The host overflow envelope: no call on
++/// overflow, so `--overflow trap` behavior is preserved.
++fn fold_program(p: &mut Program) -> usize {
++    let mut n = 0;
++    for f in &mut p.funcs {
++        for st in &mut f.body {
++            let e = match st {
++                ip::Stmt::Assign { value, .. } | ip::Stmt::Return(Some(value)) | ip::Stmt::Eval(value) => value,
++                _ => continue,
++            };
++            fold_expr(e, &mut n);
++        }
++    }
++    n
++}
++
++fn fold_expr(e: &mut Expr, n: &mut usize) {
++    match &mut e.kind {
++        ExprKind::Arith { op, lhs, rhs, site: _ } => {
++            fold_expr(lhs, n);
++            fold_expr(rhs, n);
++            if let (ExprKind::Const(a), ExprKind::Const(b)) = (&lhs.kind, &rhs.kind) {
++                if matches!(e.ty, Ty::I64 | Ty::I32 | Ty::I16 | Ty::I8 | Ty::Bool) {
++                    let r = match op {
++                        ip::ArithOp::Add => a.checked_add(*b),
++                        ip::ArithOp::Sub => a.checked_sub(*b),
++                        ip::ArithOp::Mul => a.checked_mul(*b),
++                        _ => None,
++                    };
++                    if let (Some(v), Ok(av), Ok(bv)) = (r, i64::try_from(*a), i64::try_from(*b)) {
++                        if lower::ir_pass_interface::fold_arith(*op as u8, av, bv) == 1 {
++                            e.kind = ExprKind::Const(v as i128);
++                            *n += 1;
++                        }
++                    }
++                }
++            }
++        }
++        ExprKind::Call { args, .. } => args.iter_mut().for_each(|a| fold_expr(a, n)),
++        ExprKind::Cmp { lhs, rhs, .. } | ExprKind::And(lhs, rhs) | ExprKind::Or(lhs, rhs) => {
++            fold_expr(lhs, n);
++            fold_expr(rhs, n);
++        }
++        ExprKind::Not(x) | ExprKind::BitNot(x) | ExprKind::FNeg(x) | ExprKind::FSqrt(x)
++        | ExprKind::IntToFloat(x) | ExprKind::FloatCast(x) | ExprKind::Widen(x) => fold_expr(x, n),
++        _ => {}
++    }
++}
++
+ /// read -> parse -> typecheck -> lower. Prints diagnostics; returns the exit
+ /// code on failure.
+ fn compile_front(input: &str, o: &Opts) -> Result<(Program, Phases), u8> {
+@@ -235,7 +293,13 @@ fn compile_front(input: &str, o: &Opts) -> Result<(Program, Phases), u8> {
+     }
+     let lowered = ph.time("lower", || lower::lower_src(&parsed.ast, o.mode, Some(&src)));
+     match lowered {
+-        Ok(p) => Ok((p, ph)),
++        Ok(mut p) => {
++            if o.fold_consts {
++                let folded = fold_program(&mut p);
++                errln!("t27b: folded {} arithmetic constants", folded);
++            }
++            Ok((p, ph))
++        }
+         Err(rejects) => {
+             for r in &rejects {
+                 errln!("{}", r.message());
