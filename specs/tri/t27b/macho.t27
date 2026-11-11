@@ -152,6 +152,11 @@ pub fn reloc_info(sym: u32, pcrel: u32, ty: u32) -> u32 {
     return sym | (pcrel << 24) | (2 << 25) | (1 << 27) | (ty << 28);
 }
 
+/// Same word with an explicit r_length (section-based relocs use length 2, extern 0).
+pub fn reloc_info_len(sym: u32, pcrel: u32, ty: u32, length: u32) -> u32 {
+    return sym | (pcrel << 24) | (length << 25) | (ty << 28);
+}
+
 /// Little-endian writers. Each writes at `at` and returns the position after what it wrote.
 pub fn put_u8(out: []u8, at: usize, v: u8) -> usize {
     out[at] = v;
@@ -1368,7 +1373,7 @@ fn zf_from_placeholder(ndata: usize) -> usize {
 
 /// The load commands with the second segment: __TEXT (1-2 sections) as put_commands_x writes it,
 /// then __DATA,__data when globals exist.
-pub fn put_commands_g(out: []u8, text_size: usize, const_size: usize, glob_vm: usize, glob_file: usize, nglob: usize, nreloc: usize, nlocal: usize, nextdef: usize, nundef: usize, strsize: usize) -> usize {
+pub fn put_commands_g(out: []u8, text_size: usize, const_size: usize, glob_vm: usize, glob_file: usize, nglob: usize, nreloc: usize, rel: usize, nlocal: usize, nextdef: usize, nundef: usize, strsize: usize) -> usize {
     const toff : usize = text_off_g(const_size, nglob);
     const ca : usize = const_addr(text_size);
     const da : usize = data_addr_g(text_size, const_size);
@@ -1394,7 +1399,7 @@ pub fn put_commands_g(out: []u8, text_size: usize, const_size: usize, glob_vm: u
     p = put_u32(out, p, VM_PROT_RWX);
     p = put_u32(out, p, 2);
     p = put_u32(out, p, 0);
-    p = put_section(out, p, "__text", 0, text_size, toff, TEXT_ALIGN_LOG2, 0, nreloc, S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS);
+    p = put_section(out, p, "__text", 0, text_size, toff, TEXT_ALIGN_LOG2, rel, nreloc, S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS);
     p = put_section(out, p, "__const", ca, const_size, toff + ca, CONST_ALIGN_LOG2, 0, 0, S_REGULAR);
     // LC_SEGMENT_64 #2: __DATA with __data (zerofill: vm only, no file bytes)
     p = put_u32(out, p, LC_SEGMENT_64);
@@ -1461,8 +1466,8 @@ pub fn write_object_g(out: []u8, text: []const u8, names: []const u8, fns: []con
     const toff : usize = text_off_g(const_size, nglob);
     const ca : usize = const_addr(text_size);
     const da : usize = data_addr_g(text_size, const_size);
-    put_commands_g(out, text_size, const_size, glob_vm, glob_file_bytes(lens, ndata, nglob, ndata), nglob, nreloc, nlocal, nextdef, nimp, strsize_g(names, fns, refs, ndata, nglob));
-    put_bytes(out, toff, text, 0, text.len);
+    const rel : usize = reloff_g(text_size, const_size, glob_file_bytes(lens, ndata, nglob, ndata), nglob);
+    put_commands_g(out, text_size, const_size, glob_vm, glob_file_bytes(lens, ndata, nglob, ndata), nglob, nreloc, rel, nlocal, nextdef, nimp, strsize_g(names, fns, refs, ndata, nglob));
     put_group(out, toff + ca, blobs, lens, 0, ndata);
     const rel : usize = reloff_g(text_size, const_size, glob_file_bytes(lens, ndata, nglob, ndata), nglob);
     const syo : usize = syms_at_g(text_size, const_size, glob_file_bytes(lens, ndata, nglob, ndata), nglob, nreloc);
@@ -1474,7 +1479,20 @@ pub fn write_object_g(out: []u8, text: []const u8, names: []const u8, fns: []con
         if (blob_used(refs, k)) {
             var i : usize = 0;
             while (i < nrefs) {
-                if (ref_blob(refs, i) == k) { put_reloc_pair(out, rel + RELOC_SIZE * reloc_slot_g(refs, i, ndata), ref_word(refs, i), rank as u32); }
+                if (ref_blob(refs, i) == k) {
+                    const slot : usize = rel + RELOC_SIZE * reloc_slot_g(refs, i, ndata);
+                    if (k >= ndata) {
+                        // zerofill group, section-based (extern 0, symbolnum = __DATA section):
+                        // ld64 reads the embedded addend of each instruction -- the `adrp`'s
+                        // imm21 is pre-filled by the writer, the `add`'s imm12 by the emitter.
+                        put_u32(out, slot, (ref_word(refs, i) * 4) as u32);
+                        put_u32(out, slot + 4, reloc_info_len(SECT_DATA as u32, 1, ARM64_RELOC_PAGE21, 2));
+                        put_u32(out, slot + 8, ((ref_word(refs, i) + 1) * 4) as u32);
+                        put_u32(out, slot + 12, reloc_info_len(SECT_DATA as u32, 0, ARM64_RELOC_PAGEOFF12, 2));
+                    } else {
+                        put_reloc_pair(out, slot, ref_word(refs, i), rank as u32);
+                    }
+                }
                 i = i + 1;
             }
             var value : usize = ca + blob_off(lens, 0, k);

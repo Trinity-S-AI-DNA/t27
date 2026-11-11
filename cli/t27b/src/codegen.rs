@@ -1252,7 +1252,7 @@ impl<'a> Gen<'a> {
             ExprKind::Data(k) => {
                 let (d, t) = self.dest(dst);
                 self.data_refs.push((self.code.len(), *k));
-                self.data_addends.push(0);                self.data_addends.push(0);
+                self.data_addends.push(0);
                 self.emit(a64::adrp(d, 0));
                 self.emit(a64::add_imm(true, d, d, 0));
                 self.done(d, t)
