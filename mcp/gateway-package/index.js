@@ -26,14 +26,26 @@ export function apply() {
     inject: ['webServer'],
     apply(ctx) {
       const serveAudit = () => {
-        let lines = [];
-        try {
-          const raw = readFileSync(findAuditLog(), 'utf8');
-          lines = raw.split('\n').filter(Boolean).slice(-40);
-        } catch {
-          lines = [];
-        }
-        return new Response(JSON.stringify({ lines }), {
+        // Structured events (v0.3.0 shape -- the client panel reads d.events):
+        // each law-encoded audit line is split into the schema fields.
+        // Lines are redacted/allowlisted AT WRITE TIME by the generated law,
+        // so serving them here adds formatting only -- no policy decisions.
+        let raw = '';
+        try { raw = readFileSync(findAuditLog(), 'utf8'); } catch { raw = ''; }
+        const events = raw.split('\n').filter(Boolean).map(line => {
+          const f = line.split('\t');
+          return {
+            timestamp: Number(f[0]) || 0,
+            host: 'local',
+            source: 'gateway-audit',
+            component: f[2] || '',
+            status: Number(f[4]) || 0,
+            reason: f[5] || '',
+            request_hash: f[6] || '',
+            line,
+          };
+        });
+        return new Response(JSON.stringify({ host: 'local', count: events.length, events }), {
           headers: { 'content-type': 'application/json' },
         });
       };
