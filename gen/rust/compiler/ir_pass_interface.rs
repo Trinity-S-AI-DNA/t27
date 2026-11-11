@@ -26,8 +26,7 @@ pub fn parse_lit(src: &[u8], lo: usize, hi: usize) -> usize {
             if !(is_digit(src[(p) as usize])) {
                 return 0;
             }
-            let mut d: i64 = ((src[(p) as usize] - 48) as i64);
-            v = ((v * 10) + (d * neg));
+            v = ((v * 10) + ((src[(p) as usize] - 48) * neg));
             p = (p + 1);
         }
         ip_val[0] = v;
@@ -91,21 +90,38 @@ pub fn fold_line(line: &[u8], out: &mut [u8]) -> usize {
         w = (w + 3);
         let mut rhs_lo: usize = (eq + 1);
         let mut rhs_hi: usize = trim_hi(line, rhs_lo, line.len());
+        let mut st: usize = rhs_lo;
+        while (((st < line.len()) && (line[(st) as usize] != 59)) && (line[(st) as usize] != 0)) {
+            st = (st + 1);
+        }
+        if (st < rhs_hi) {
+            rhs_hi = st;
+        }
         let mut a_lo: usize = trim_lo(line, rhs_lo, rhs_hi);
+        if (a_lo >= rhs_hi) {
+            return (w - 1);
+        }
         let mut mid: usize = a_lo;
         while (((((mid < rhs_hi) && (line[(mid) as usize] != 43)) && (line[(mid) as usize] != 45)) && (line[(mid) as usize] != 42)) && (line[(mid) as usize] != 47)) {
             mid = (mid + 1);
         }
         let mut a_hi: usize = trim_hi(line, a_lo, mid);
-        if ((parse_lit(line, a_lo, a_hi) == 0) || (a_hi != mid)) {
-            return copy_range(line, rhs_lo, rhs_hi, out, w);
+        if (parse_lit(line, a_lo, a_hi) == 0) {
+            let mut q2: usize = copy_range(line, a_lo, rhs_hi, out, w);
+            out[(q2) as usize] = 59;
+            return (q2 + 1);
         }
         let mut av: i64 = ip_val[0];
         let mut op: u8 = line[(mid) as usize];
         let mut b_lo: usize = (mid + 1);
+        while ((b_lo < rhs_hi) && (line[(b_lo) as usize] == 32)) {
+            b_lo = (b_lo + 1);
+        }
         let mut b_hi: usize = trim_hi(line, b_lo, rhs_hi);
         if (parse_lit(line, b_lo, b_hi) == 0) {
-            return copy_range(line, rhs_lo, rhs_hi, out, w);
+            let mut q2: usize = copy_range(line, a_lo, rhs_hi, out, w);
+            out[(q2) as usize] = 59;
+            return (q2 + 1);
         }
         let mut bv: i64 = ip_val[0];
         let mut rv: i64 = 0;
@@ -118,7 +134,9 @@ pub fn fold_line(line: &[u8], out: &mut [u8]) -> usize {
                 if (op == 42) {
                     rv = (av * bv);
                 } else {
-                    return copy_range(line, rhs_lo, rhs_hi, out, w);
+                    let mut q2: usize = copy_range(line, a_lo, rhs_hi, out, w);
+                    out[(q2) as usize] = 59;
+                    return (q2 + 1);
                 }
             }
         }
@@ -173,21 +191,30 @@ pub fn fold_rejected(line: &[u8]) -> bool {
     if (eq == 0) {
         return false;
     }
-    let mut q: usize = (eq + 1);
+    let mut eq1: usize = (eq + 1);
+    let mut q: usize = eq1;
     while ((q < line.len()) && (line[(q) as usize] != 47)) {
         q = (q + 1);
     }
     if (q >= line.len()) {
         return false;
     }
-    let mut lo: usize = q;
-    while ((lo > (eq + 1)) && is_digit(line[((lo - 1)) as usize])) {
+    let mut sp: usize = q;
+    while ((sp > eq1) && (line[((sp - 1)) as usize] == 32)) {
+        sp = (sp - 1);
+    }
+    let mut lo: usize = sp;
+    while ((lo > eq1) && is_digit(line[((lo - 1)) as usize])) {
         lo = (lo - 1);
     }
-    let mut hi: usize = (q + 1);
+    let mut rq: usize = (q + 1);
+    while ((rq < line.len()) && (line[(rq) as usize] == 32)) {
+        rq = (rq + 1);
+    }
+    let mut hi: usize = rq;
     while ((hi < line.len()) && is_digit(line[(hi) as usize])) {
         hi = (hi + 1);
     }
-    return (((hi > lo) && (lo < q)) && (lo >= (eq + 1)));
+    return ((hi > rq) && (lo < sp));
 }
 
