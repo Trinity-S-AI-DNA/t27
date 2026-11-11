@@ -45,7 +45,9 @@ export function apply() {
             line,
           };
         });
-        return new Response(JSON.stringify({ host: 'local', count: events.length, events }), {
+        // `policy` is the display constant of the law version (bump with
+        // mcp/gateway/policy.t27 POLICY_VERSION).
+        return new Response(JSON.stringify({ host: 'local', policy: 3, count: events.length, events }), {
           headers: { 'content-type': 'application/json' },
         });
       };
