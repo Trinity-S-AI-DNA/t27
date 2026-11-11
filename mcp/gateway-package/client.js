@@ -1,5 +1,5 @@
-// T27 gateway dashboard: self-contained container (own full-width row in
-// the composer dock), filters, live tail, detail view.
+// T27 gateway dashboard: self-contained floating container in shell.overlay
+// (frame-wide layer, replaceRisk none) -- NOT in the shared composer strip.
 // Presentation only: the stream is law-encoded at write time (specs/mcp
 // policy + log contract); this panel filters and renders.
 window.__ModuleLoader__.load({
@@ -13,14 +13,16 @@ window.__ModuleLoader__.load({
     const CTRL = { fontSize: 11, padding: '2px 6px',
       background: 'var(--dsw-alias-color-background-primary, transparent)',
       color: 'inherit', border: '1px solid var(--dsw-alias-color-border, transparent)',
-      borderRadius: 4 };
-    const BOX = { width: '100%', flex: '0 0 100%', boxSizing: 'border-box',
+      borderRadius: 4, cursor: 'pointer' };
+    const PANEL = { position: 'fixed', left: 12, bottom: 44, zIndex: 60, width: 460,
+      maxHeight: '55vh', overflowY: 'auto', boxSizing: 'border-box',
       border: '1px solid var(--dsw-alias-color-border, transparent)',
-      borderRadius: 8, padding: '8px 10px', margin: '6px 0',
+      borderRadius: 8, padding: '8px 10px',
       background: 'var(--dsw-alias-color-background-secondary, transparent)',
-      fontFamily: 'inherit' };
+      fontFamily: 'inherit', boxShadow: '0 8px 24px rgba(0,0,0,0.35)' };
 
-    function Dashboard() {
+    function GatewayDashboard() {
+      const [collapsed, setCollapsed] = React.useState(false);
       const [events, setEvents] = React.useState([]);
       const [meta, setMeta] = React.useState({ host: 'local', policy: 3 });
       const [live, setLive] = React.useState(true);
@@ -31,37 +33,45 @@ window.__ModuleLoader__.load({
       const [error, setError] = React.useState('');
 
       React.useEffect(() => {
-        let alive = true;
+        if (collapsed || !live) return undefined;
         const tick = () => {
           fetch('/api/t27-gateway/audit').then(r => {
             if (!r.ok) throw new Error('HTTP ' + r.status);
             return r.json();
           }).then(d => {
-            if (!alive) return;
             setEvents(d.events || []);
             setMeta({ host: d.host || 'local', policy: d.policy || 3 });
             setError('');
-          }).catch(e => { if (alive) setError(String(e.message || e)); });
+          }).catch(e => setError(String(e.message || e)));
         };
-        if (live) tick();
-        const t = live ? setInterval(tick, 10000) : null;
-        return () => { alive = false; if (t) clearInterval(t); };
-      }, [live]);
+        tick();
+        const t = setInterval(tick, 10000);
+        return () => clearInterval(t);
+      }, [collapsed, live]);
 
       const filtered = events.filter(e =>
         (!tool || e.component === tool) &&
         (!status || String(e.status) === status) &&
         (!text || (e.line || '').indexOf(text) !== -1));
 
-      const sel = { ...CTRL, cursor: 'pointer' };
-      const inp = { ...CTRL, flex: '1 1 120px', minWidth: 100 };
+      if (collapsed) {
+        return h('button', { onClick: () => setCollapsed(false),
+          title: 'Open T27 gateway dashboard',
+          style: { position: 'fixed', left: 12, bottom: 12, zIndex: 60, ...CTRL } },
+          'T27 gateway');
+      }
 
-      return h('div', { role: 'region', 'aria-label': 'T27 gateway dashboard', style: BOX },
+      const sel = { ...CTRL };
+      const inp = { ...CTRL, flex: '1 1 120px', minWidth: 110 };
+
+      return h('div', { role: 'region', 'aria-label': 'T27 gateway dashboard', style: PANEL },
         h('div', { style: { display: 'flex', justifyContent: 'space-between',
           alignItems: 'baseline', marginBottom: 6 } },
           h('strong', { style: { fontSize: 12 } }, 'T27 gateway'),
           h('span', { style: { fontSize: 11, opacity: 0.7 } },
-            `${filtered.length}/${events.length} · host:${meta.host} · policy v${meta.policy}`)),
+            `${filtered.length}/${events.length} · host:${meta.host} · policy v${meta.policy}`),
+          h('button', { onClick: () => setCollapsed(true), title: 'Collapse',
+            style: { ...CTRL, marginLeft: 6 } }, '–')),
         error && h('div', { style: { fontSize: 11, color: DENYC, marginBottom: 4 } },
           'fetch error: ' + error),
         h('div', { style: { display: 'flex', gap: 6, marginBottom: 6,
@@ -79,7 +89,7 @@ window.__ModuleLoader__.load({
           h('input', { value: text, placeholder: 'filter text…',
             onChange: e => setText(e.target.value), style: inp }),
           h('button', { onClick: () => setLive(!live), title: 'live tail refreshes every 10s',
-            style: { ...sel, cursor: 'pointer' } }, live ? 'live ⏸' : 'paused ▶')),
+            style: { ...CTRL } }, live ? 'live ⏸' : 'paused ▶')),
         h('div', { style: { maxHeight: 168, overflowY: 'auto' } },
           filtered.length === 0
             ? h('div', { style: { fontSize: 11, opacity: 0.6, padding: '4px 0' } },
@@ -103,9 +113,9 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots'],
       apply(ctx) {
-        ctx.slots.inject('conversation.composer.dock', () => ctx.slots.register({
-          name: 'conversation.composer.dock', id: 't27-gateway-dashboard', order: 6,
-        }, Dashboard));
+        ctx.slots.inject('shell.overlay', () => ctx.slots.register({
+          id: 't27-gateway-dashboard', order: 6, label: 'T27 gateway',
+        }, GatewayDashboard));
       },
     };
   },
