@@ -1343,3 +1343,37 @@ mod vps_ingestion_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod gateway_package_tests {
+    use super::*;
+
+    /// Regression: cordis.patch.json MUST contain both registrations
+    /// (t27-gateway mcp-client, t27-gateway-ui dashboard), each exactly
+    /// once, with no duplicate ids. The patch file is read from the repo
+    /// tree; if it is missing or malformed the test fails with evidence.
+    #[test]
+    fn cordis_patch_json_has_both_registrations_exactly_once() {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let patch_path = std::path::Path::new(manifest)
+            .join("../../mcp/gateway-package/cordis.patch.json");
+        let raw = std::fs::read_to_string(&patch_path)
+            .unwrap_or_else(|e| panic!("cannot read {}: {e}", patch_path.display()));
+        let v: Value = serde_json::from_str(&raw)
+            .unwrap_or_else(|e| panic!("cordis.patch.json is not valid JSON: {e}"));
+        let mut ids = Vec::new();
+        for entry in v.as_array().expect("patch root is an array") {
+            for row in entry.get("insert").and_then(|x| x.as_array())
+                .expect("insert is an array") {
+                let id = row.get("id").and_then(|x| x.as_str())
+                    .unwrap_or_else(|| panic!("row without id")).to_string();
+                ids.push(id);
+            }
+        }
+        ids.sort();
+        assert_eq!(ids, vec![
+            "t27-gateway".to_string(),
+            "t27-gateway-ui".to_string(),
+        ], "unexpected patch ids: {ids:?}");
+    }
+}
