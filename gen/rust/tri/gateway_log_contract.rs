@@ -48,53 +48,52 @@ pub fn pattern_byte(row: usize, k: usize) -> u8 {
     return PATTERNS[(((row * PATTERN_MAX) + k)) as usize];
 }
 
-pub fn put_lit(out: &mut [u8], cap: usize, w: usize, s: &'static str, slen: usize) -> usize {
-    let mut k: usize = 0;
-    while (k < slen) {
+pub fn emit_tag(out: &mut [u8], cap: usize, w: usize, s: &'static str, slen: usize) -> usize {
+    let mut k: usize = slen;
+    while (k > 0) {
+        k -= 1;
         if ((w + k) < cap) {
             out[((w + k)) as usize] = s.as_bytes()[(k) as usize];
         }
-        k += 1;
     }
     return (w + slen);
 }
 
-pub fn put_u64(out: &mut [u8], cap: usize, w: usize, v_in: u64) -> usize {
-    let mut v: u64 = v_in;
-    if (v == 0) {
-        if (w < cap) {
-            out[(w) as usize] = b'0';
-        }
-        return (w + 1);
-    }
-    let mut buf: [u8; 20] = [0; 20];
-    let mut n: usize = 0;
-    while (v > 0) {
-        buf[(n) as usize] = ((b'0' as u8) + ((v % 10) as u8));
+pub fn put_u64(out: &mut [u8], cap: usize, w: usize, v: u64) -> usize {
+    let mut n: usize = 1;
+    let mut t: u64 = v;
+    while (t >= 10) {
+        t = (t / 10);
         n += 1;
-        v = (v / 10);
     }
-    let mut k: usize = 0;
+    let mut div: u64 = 1;
+    let mut k: usize = 1;
     while (k < n) {
-        if ((w + k) < cap) {
-            out[((w + k)) as usize] = buf[(((n - 1) - k)) as usize];
-        }
+        div = (div * 10);
         k += 1;
     }
-    return (w + n);
+    let mut r: usize = w;
+    let mut d = v;
+    while (n > 0) {
+        let digit = ((d / div) % 10);
+        if (r < cap) {
+            out[(r) as usize] = ((b'0' as u8) + (digit as u8));
+        }
+        r += 1;
+        div = (div / 10);
+        n -= 1;
+    }
+    return r;
 }
 
 pub fn starts_with(s: impl AsRef<[u8]>, slen: usize, p: &'static str, plen: usize) -> bool {
     let s: &[u8] = s.as_ref();
-    if (slen < plen) {
-        return false;
-    }
-    let mut i: usize = 0;
-    while (i < plen) {
-        if (s[(i) as usize] != p.as_bytes()[(i) as usize]) {
+    let mut j: usize = plen;
+    while (j > 0) {
+        j -= 1;
+        if (s[(j) as usize] != p.as_bytes()[(j) as usize]) {
             return false;
         }
-        i += 1;
     }
     return true;
 }
@@ -203,7 +202,7 @@ pub fn redact_line(s: impl AsRef<[u8]>, slen: usize, out: &mut [u8], cap: usize)
             k += 1;
         }
         if (m > 0) {
-            w = put_lit(out, cap, w, REDACT_MARK, REDACT_MARK_LEN);
+            w = emit_tag(out, cap, w, REDACT_MARK, REDACT_MARK_LEN);
             i += m;
             while (((i < slen) && (s[(i) as usize] != 32)) && (s[(i) as usize] != 9)) {
                 i += 1;
@@ -239,21 +238,21 @@ pub fn audit_line_to_event(line: impl AsRef<[u8]>, llen: usize, out: &mut [u8], 
         return 0;
     }
     let mut w: usize = 0;
-    w = put_lit(out, cap, w, "{\"timestamp\":", 13);
+    w = emit_tag(out, cap, w, "{\"timestamp\":", 13);
     w = put_u64(out, cap, w, digits_to_u64(line, f[0], fl[0]));
-    w = put_lit(out, cap, w, ",\"component\":\"", 14);
+    w = emit_tag(out, cap, w, ",\"component\":\"", 14);
     w = put_span(out, cap, w, line, f[1], fl[1]);
-    w = put_lit(out, cap, w, "\",\"tool\":\"", 10);
+    w = emit_tag(out, cap, w, "\",\"tool\":\"", 10);
     w = put_span(out, cap, w, line, f[2], fl[2]);
-    w = put_lit(out, cap, w, "\",\"scope\":\"", 11);
+    w = emit_tag(out, cap, w, "\",\"scope\":\"", 11);
     w = put_span(out, cap, w, line, f[3], fl[3]);
-    w = put_lit(out, cap, w, "\",\"status\":", 11);
+    w = emit_tag(out, cap, w, "\",\"status\":", 11);
     w = put_span(out, cap, w, line, f[4], fl[4]);
-    w = put_lit(out, cap, w, ",\"reason\":", 10);
+    w = emit_tag(out, cap, w, ",\"reason\":", 10);
     w = put_span(out, cap, w, line, f[5], fl[5]);
-    w = put_lit(out, cap, w, ",\"request_hash\":", 16);
+    w = emit_tag(out, cap, w, ",\"request_hash\":", 16);
     w = put_span(out, cap, w, line, f[6], fl[6]);
-    w = put_lit(out, cap, w, "}", 1);
+    w = emit_tag(out, cap, w, "}", 1);
     return w;
 }
 

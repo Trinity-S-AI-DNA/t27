@@ -214,17 +214,17 @@ fn vps_line_to_event(line: &[u8], out: &mut [u8], cap: usize) -> usize {
     let msg_bytes = msg.as_bytes();
     let rn = gateway_log_contract::redact_line(msg_bytes, msg.len(), &mut rbuf, 1024);
     let mut w = 0usize;
-    w = gateway_log_contract::put_lit(out, cap, w, "{\"timestamp\":", 13);
+    w = gateway_log_contract::emit_tag(out, cap, w, "{\"timestamp\":", 13);
     w = gateway_log_contract::put_u64(out, cap, w, ts_us);
-    w = gateway_log_contract::put_lit(out, cap, w, ",\"host\":\"vps\",\"source\":\"", 24);
-    w = gateway_log_contract::put_lit(out, cap, w, source, source.len());
-    w = gateway_log_contract::put_lit(out, cap, w, "\",\"component\":\"", 15);
+    w = gateway_log_contract::emit_tag(out, cap, w, ",\"host\":\"vps\",\"source\":\"", 24);
+    w = gateway_log_contract::emit_tag(out, cap, w, source, source.len());
+    w = gateway_log_contract::emit_tag(out, cap, w, "\",\"component\":\"", 15);
     w = gateway_log_contract::put_span(out, cap, w, &unit, 0, unit.len());
-    w = gateway_log_contract::put_lit(out, cap, w, "\",\"level\":", 10);
+    w = gateway_log_contract::emit_tag(out, cap, w, "\",\"level\":", 10);
     w = gateway_log_contract::put_u64(out, cap, w, level as u64);
-    w = gateway_log_contract::put_lit(out, cap, w, ",\"message\":\"", 12);
+    w = gateway_log_contract::emit_tag(out, cap, w, ",\"message\":\"", 12);
     w = gateway_log_contract::put_span(out, cap, w, &rbuf[..rn], 0, rn);
-    gateway_log_contract::put_lit(out, cap, w, "\"}", 2)
+    gateway_log_contract::emit_tag(out, cap, w, "\"}", 2)
 }
 
 /// E3: parse journald JSON lines (bounded count) into law events.
