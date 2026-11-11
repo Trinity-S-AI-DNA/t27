@@ -26,11 +26,17 @@ pub const MINOS_11_0: u32 = 0x000b0000;
 
 pub const VM_PROT_RWX: u32 = 7;
 
+pub const VM_PROT_READ: u32 = 1;
+
+pub const VM_PROT_WRITE: u32 = 2;
+
 pub const S_ATTR_PURE_INSTRUCTIONS: u32 = 0x80000000;
 
 pub const S_ATTR_SOME_INSTRUCTIONS: u32 = 0x00000400;
 
 pub const S_REGULAR: u32 = 0;
+
+pub const S_ZEROFILL: u32 = 1;
 
 pub const N_SECT: u8 = 0xe;
 
@@ -39,6 +45,8 @@ pub const N_EXT: u8 = 1;
 pub const SECT_TEXT: u8 = 1;
 
 pub const SECT_CONST: u8 = 2;
+
+pub const SECT_DATA: u8 = 3;
 
 pub const ARM64_RELOC_PAGE21: u32 = 3;
 
@@ -745,6 +753,262 @@ pub fn bytes_are(out: impl AsRef<[u8]>, at: usize, hex: &'static str) -> bool {
 pub fn put_row(t: &mut [u8], i: usize, a: usize, b: usize) -> () {
     put_u64(t, (ROW * i), (a as u64));
     put_u64(t, ((ROW * i) + 8), (b as u64));
+}
+
+pub fn put_section_seg(out: &mut [u8], at: usize, sect: &'static str, seg: &'static str, addr: usize, size: usize, off: usize, align: u32, rel: usize, nreloc: usize, flags: u32) -> usize {
+    let mut p: usize = put_name16(out, at, sect);
+    p = put_name16(out, p, seg);
+    p = put_u64(out, p, (addr as u64));
+    p = put_u64(out, p, (size as u64));
+    p = put_u32(out, p, (off as u32));
+    p = put_u32(out, p, align);
+    p = put_u32(out, p, (rel as u32));
+    p = put_u32(out, p, (nreloc as u32));
+    p = put_u32(out, p, flags);
+    p = put_u32(out, p, 0);
+    p = put_u32(out, p, 0);
+    return put_u32(out, p, 0);
+}
+
+pub fn cmds_size_g(const_size: usize, nglob: usize) -> usize {
+    let mut cmds: usize = (((segment_cmdsize(const_size) + BUILD_VERSION_SIZE) + SYMTAB_SIZE) + DYSYMTAB_SIZE);
+    if (nglob > 0) {
+        cmds = ((cmds + SEGMENT_SIZE) + SECTION_SIZE);
+    }
+    return cmds;
+}
+
+pub fn text_off_g(const_size: usize, nglob: usize) -> usize {
+    return align_up((HEADER_SIZE + cmds_size_g(const_size, nglob)), 16);
+}
+
+pub fn data_addr_g(text_size: usize, const_size: usize) -> usize {
+    return align_up((const_addr(text_size) + const_size), 16);
+}
+
+pub fn glob_file_bytes(lens: &[u8], ndata: usize, nglob: usize, zf_from: usize) -> usize {
+    if (nglob == 0) {
+        return 0;
+    }
+    if (zf_from <= ndata) {
+        return 0;
+    }
+    return group_size(lens, ndata, (ndata + nglob));
+}
+
+pub fn glob_group_size(lens: &[u8], ndata: usize, nglob: usize) -> usize {
+    if (nglob == 0) {
+        return 0;
+    }
+    return group_size(lens, ndata, (ndata + nglob));
+}
+
+pub fn reloff_g(text_size: usize, const_size: usize, glob_file: usize, nglob: usize) -> usize {
+    return align_up(((text_off_g(const_size, nglob) + data_addr_g(text_size, const_size)) + glob_file), 8);
+}
+
+pub fn syms_at_g(text_size: usize, const_size: usize, glob_file: usize, nglob: usize, nreloc: usize) -> usize {
+    return (reloff_g(text_size, const_size, glob_file, nglob) + (RELOC_SIZE * nreloc));
+}
+
+pub fn stroff_g(text_size: usize, const_size: usize, glob_file: usize, nglob: usize, nreloc: usize, nsyms: usize) -> usize {
+    return (syms_at_g(text_size, const_size, glob_file, nglob, nreloc) + (NLIST_SIZE * nsyms));
+}
+
+pub fn strsize_g(names: &[u8], fns: &[u8], refs: &[u8], ndata: usize, nglob: usize) -> usize {
+    let mut n: usize = 1;
+    let mut k: usize = 0;
+    while (k < (ndata + nglob)) {
+        if blob_used(refs, k) {
+            n = ((n + 13) + dec_len(k));
+        }
+        k = (k + 1);
+    }
+    return align_up((((n + export_bytes(names, fns)) + export_count(names, fns)) + import_bytes(names, fns)), 8);
+}
+
+pub fn relocs_of_g(refs: &[u8], j: usize) -> usize {
+    if is_call(refs, j) {
+        return 1;
+    }
+    return 2;
+}
+
+pub fn reloc_slot_g(refs: &[u8], i: usize, ndata: usize) -> usize {
+    let mut n: usize = 0;
+    let mut j: usize = 0;
+    while (j < i) {
+        n = (n + relocs_of_g(refs, j));
+        j = (j + 1);
+    }
+    return n;
+}
+
+pub fn object_len_g(names: &[u8], fns: &[u8], refs: &[u8], lens: &[u8], text_len: usize, ndata: usize, nglob: usize) -> usize {
+    let nsyms: usize = ((used_count(refs, (ndata + nglob)) + export_count(names, fns)) + import_count(names, fns));
+    let const_size: usize = group_size(lens, 0, ndata);
+    let glob_file: usize = glob_file_bytes(lens, ndata, nglob, zf_from_placeholder(ndata));
+    let at: usize = stroff_g(text_len, const_size, glob_file, nglob, reloc_slot_g(refs, ref_count(refs), ndata), nsyms);
+    return (at + strsize_g(names, fns, refs, ndata, nglob));
+}
+
+pub fn zf_from_placeholder(ndata: usize) -> usize {
+    return ndata;
+}
+
+pub fn put_commands_g(out: &mut [u8], text_size: usize, const_size: usize, glob_vm: usize, glob_file: usize, nglob: usize, nreloc: usize, nlocal: usize, nextdef: usize, nundef: usize, strsize: usize) -> usize {
+    let toff: usize = text_off_g(const_size, nglob);
+    let ca: usize = const_addr(text_size);
+    let da: usize = data_addr_g(text_size, const_size);
+    let nsyms: usize = ((nlocal + nextdef) + nundef);
+    let mut p: usize = put_u32(out, 0, MH_MAGIC_64);
+    p = put_u32(out, p, CPU_TYPE_ARM64);
+    p = put_u32(out, p, CPU_SUBTYPE_ARM64_ALL);
+    p = put_u32(out, p, MH_OBJECT);
+    p = put_u32(out, p, 5);
+    p = put_u32(out, p, 512);
+    p = put_u32(out, p, 0);
+    p = put_u32(out, p, 0);
+    p = put_u32(out, p, LC_SEGMENT_64);
+    p = put_u32(out, p, (segment_cmdsize(const_size) as u32));
+    p = put_name16(out, p, "");
+    p = put_u64(out, p, 0);
+    p = put_u64(out, p, (da as u64));
+    p = put_u64(out, p, (toff as u64));
+    p = put_u64(out, p, (0 as u64));
+    p = put_u32(out, p, VM_PROT_RWX);
+    p = put_u32(out, p, VM_PROT_RWX);
+    p = put_u32(out, p, 2);
+    p = put_u32(out, p, 0);
+    p = put_section(out, p, "__text", 0, text_size, toff, TEXT_ALIGN_LOG2, 0, nreloc, (S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS));
+    p = put_section(out, p, "__const", ca, const_size, (toff + ca), CONST_ALIGN_LOG2, 0, 0, S_REGULAR);
+    p = put_u32(out, p, LC_SEGMENT_64);
+    p = put_u32(out, p, ((SEGMENT_SIZE + SECTION_SIZE) as u32));
+    p = put_name16(out, p, "__DATA");
+    p = put_u64(out, p, (da as u64));
+    p = put_u64(out, p, (glob_vm as u64));
+    p = put_u64(out, p, (toff as u64));
+    p = put_u64(out, p, (0 as u64));
+    p = put_u32(out, p, (VM_PROT_READ | VM_PROT_WRITE));
+    p = put_u32(out, p, (VM_PROT_READ | VM_PROT_WRITE));
+    p = put_u32(out, p, 1);
+    p = put_u32(out, p, 0);
+    p = put_section_seg(out, p, "__data", "__DATA", da, glob_vm, 0, CONST_ALIGN_LOG2, 0, 0, S_ZEROFILL);
+    p = put_u32(out, p, LC_BUILD_VERSION);
+    p = put_u32(out, p, (BUILD_VERSION_SIZE as u32));
+    p = put_u32(out, p, PLATFORM_MACOS);
+    p = put_u32(out, p, MINOS_11_0);
+    p = put_u32(out, p, 0);
+    p = put_u32(out, p, 0);
+    p = put_u32(out, p, LC_SYMTAB);
+    p = put_u32(out, p, (SYMTAB_SIZE as u32));
+    p = put_u32(out, p, (syms_at_g(text_size, const_size, glob_file, nglob, nreloc) as u32));
+    p = put_u32(out, p, (nsyms as u32));
+    p = put_u32(out, p, ((syms_at_g(text_size, const_size, glob_file, nglob, nreloc) + (NLIST_SIZE * nsyms)) as u32));
+    p = put_u32(out, p, (strsize as u32));
+    p = put_u32(out, p, LC_DYSYMTAB);
+    p = put_u32(out, p, (DYSYMTAB_SIZE as u32));
+    p = put_u32(out, p, 0);
+    p = put_u32(out, p, (nlocal as u32));
+    p = put_u32(out, p, (nlocal as u32));
+    p = put_u32(out, p, (nextdef as u32));
+    p = put_u32(out, p, ((nlocal + nextdef) as u32));
+    p = put_u32(out, p, (nundef as u32));
+    let mut k: usize = 0;
+    while (k < 12) {
+        p = put_u32(out, p, 0);
+        k = (k + 1);
+    }
+    return p;
+}
+
+pub fn write_object_g(out: &mut [u8], text: &[u8], names: &[u8], fns: &[u8], refs: &[u8], blobs: &[u8], lens: &[u8], ndata: usize, nglob: usize) -> usize {
+    let size: usize = object_len_g(names, fns, refs, lens, text.len(), ndata, nglob);
+    let mut z: usize = 0;
+    while (z < size) {
+        out[(z) as usize] = 0;
+        z = (z + 1);
+    }
+    let text_size: usize = text.len();
+    let const_size: usize = group_size(lens, 0, ndata);
+    let glob_vm: usize = glob_group_size(lens, ndata, nglob);
+    let nrefs: usize = ref_count(refs);
+    let nlocal: usize = used_count(refs, (ndata + nglob));
+    let nextdef: usize = export_count(names, fns);
+    let nreloc: usize = reloc_slot_g(refs, nrefs, ndata);
+    let nimp: usize = import_count(names, fns);
+    let toff: usize = text_off_g(const_size, nglob);
+    let ca: usize = const_addr(text_size);
+    let da: usize = data_addr_g(text_size, const_size);
+    put_commands_g(out, text_size, const_size, glob_vm, glob_file_bytes(lens, ndata, nglob, ndata), nglob, nreloc, nlocal, nextdef, nimp, strsize_g(names, fns, refs, ndata, nglob));
+    put_bytes(out, toff, text, 0, text.len());
+    put_group(out, (toff + ca), blobs, lens, 0, ndata);
+    let rel: usize = reloff_g(text_size, const_size, glob_file_bytes(lens, ndata, nglob, ndata), nglob);
+    let syo: usize = syms_at_g(text_size, const_size, glob_file_bytes(lens, ndata, nglob, ndata), nglob, nreloc);
+    let sto: usize = (syo + (NLIST_SIZE * ((nlocal + nextdef) + nimp)));
+    let mut strx: usize = 1;
+    let mut rank: usize = 0;
+    let mut k: usize = 0;
+    while (k < (ndata + nglob)) {
+        if blob_used(refs, k) {
+            let mut i: usize = 0;
+            while (i < nrefs) {
+                if (ref_blob(refs, i) == k) {
+                    put_reloc_pair(out, (rel + (RELOC_SIZE * reloc_slot_g(refs, i, ndata))), ref_word(refs, i), (rank as u32));
+                }
+                i = (i + 1);
+            }
+            let mut value: usize = (ca + blob_off(lens, 0, k));
+            let mut sect: u8 = SECT_CONST;
+            if (k >= ndata) {
+                value = (da + blob_off(lens, ndata, k));
+                sect = SECT_DATA;
+            }
+            put_nlist(out, (syo + (NLIST_SIZE * rank)), (strx as u32), N_SECT, sect, (value as u64));
+            let q: usize = put_text(out, (sto + strx), "l_t27b_data.");
+            strx = ((put_dec(out, q, k) + 1) - sto);
+            rank = (rank + 1);
+        }
+        k = (k + 1);
+    }
+    let mut f: usize = next_export(names, fns, fn_count(fns));
+    let mut j: usize = 0;
+    while (f < fn_count(fns)) {
+        put_nlist(out, (syo + (NLIST_SIZE * (nlocal + j))), (strx as u32), (N_SECT | N_EXT), SECT_TEXT, (((fn_at(fns, f) - 1) * 4) as u64));
+        out[((sto + strx)) as usize] = 95;
+        strx = (put_name(out, ((sto + strx) + 1), names, name_at(names, f)) - sto);
+        f = next_export(names, fns, f);
+        j = (j + 1);
+    }
+    let mut hat: usize = next_import(names, fns, NO_NAME);
+    let mut u: usize = 0;
+    while (hat != NO_NAME) {
+        put_nlist(out, (syo + (NLIST_SIZE * ((nlocal + nextdef) + u))), (strx as u32), N_EXT, 0, 0);
+        out[((sto + strx)) as usize] = 95;
+        strx = (put_name(out, ((sto + strx) + 1), names, (hat + 1)) - sto);
+        let mut h: usize = 0;
+        let mut ha: usize = 0;
+        while (h < fn_count(fns)) {
+            if (names[(ha) as usize] == AT) {
+                if (!(key_before(names, ha, 0, hat, 0)) && !(key_before(names, hat, 0, ha, 0))) {
+                    let mut c: usize = 0;
+                    while (c < nrefs) {
+                        if (ref_blob(refs, c) == (EXT_REF + h)) {
+                            let r: usize = (rel + (RELOC_SIZE * reloc_slot_g(refs, c, ndata)));
+                            put_u32(out, r, ((ref_word(refs, c) * 4) as u32));
+                            put_u32(out, (r + 4), reloc_info((((nlocal + nextdef) + u) as u32), 1, ARM64_RELOC_BRANCH26));
+                        }
+                        c = (c + 1);
+                    }
+                }
+            }
+            ha = ((ha + name_len(names, ha)) + 1);
+            h = (h + 1);
+        }
+        hat = next_import(names, fns, hat);
+        u = (u + 1);
+    }
+    return size;
 }
 
 pub const B_DOT: u8 = 46;

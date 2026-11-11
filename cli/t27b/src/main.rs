@@ -453,7 +453,7 @@ fn cmd_build(prog: &Program, ph: &mut Phases, o: &Opts) -> ExitCode {
     let (names, notes) = macho::symbols(prog); // which fns get a symbol: specs/tri/t27b/elf.t27, "the C ABI"
     notes.iter().for_each(|n| errln!("t27b: note: {}", n));
     let obj = ph.time("emit", || {
-        codegen::link(Vec::new(), None, &code, prog.funcs.len()).map(|l| (if o.elf { macho::elf_object(&l, &names, &prog.data, &prog.globals) } else { macho::object(&l, &names, &prog.data) }, l.code.len()))
+        codegen::link(Vec::new(), None, &code, prog.funcs.len()).map(|l| (if o.elf { macho::elf_object(&l, &names, &prog.data, &prog.globals) } else { macho::object_g(&l, &names, &prog.data, &prog.globals) }, l.code.len()))
     });
     let (obj, words) = match obj {
         Ok(x) => x,

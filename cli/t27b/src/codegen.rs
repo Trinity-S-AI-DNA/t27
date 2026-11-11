@@ -68,6 +68,7 @@ pub struct FuncCode {
     pub trap_jumps: Vec<usize>,
     /// Word index of every `adrp` (followed by its `add`), with the blob.
     pub data_refs: Vec<(usize, u32)>,
+    pub data_addends: Vec<u32>,
 }
 const GLOBAL_IN_OBJECT: &str = "module-level var in an object file";
 /// A function the generator cannot encode (frame or branch range limits).
@@ -171,6 +172,7 @@ struct Gen<'a> {
     /// Some parameter arrives on the stack (read from x29, so a frame).
     stack_params: bool,
     data_refs: Vec<(usize, u32)>,
+    data_addends: Vec<u32>,
     /// middle_end.t27 LICM_CONST: constants built once in the prologue (canonical value, sf, register).
     hoist: Vec<(u64, bool, Reg)>,
 }
@@ -215,6 +217,7 @@ pub fn compile_func(prog: &Program, id: FuncId, style: TrapStyle) -> Result<Func
         uses_lr: false,
         stack_params: false,
         data_refs: Vec::new(),
+        data_addends: Vec::new(),
         hoist: Vec::new(),
     };
     let mut top = 0u32;
@@ -633,6 +636,7 @@ impl<'a> Gen<'a> {
             calls: self.calls.iter().map(|&(p, c)| (p + shift, c)).collect(),
             trap_jumps: self.trap_jumps.iter().map(|&p| p + shift).collect(),
             data_refs: self.data_refs.iter().map(|&(p, k)| (p + shift, k)).collect(),
+            data_addends: self.data_addends.clone(),
         }
     }
     // ------------------------------------------------------- temp stack
@@ -1248,6 +1252,7 @@ impl<'a> Gen<'a> {
             ExprKind::Data(k) => {
                 let (d, t) = self.dest(dst);
                 self.data_refs.push((self.code.len(), *k));
+                self.data_addends.push(0);                self.data_addends.push(0);
                 self.emit(a64::adrp(d, 0));
                 self.emit(a64::add_imm(true, d, d, 0));
                 self.done(d, t)
@@ -1255,20 +1260,37 @@ impl<'a> Gen<'a> {
             ExprKind::Global(k) => {
                 // The JIT appends one more blob after `Program::data`: a
                 // table of the absolute address of every global, which live
-                // in writable memory outside the executable image. An ELF object
-                // carries it in .data; a Mach-O object has none (no __DATA section yet).
-                if self.style == TrapStyle::Brk {
-                    self.fail(format!("{} (no writable data section)", GLOBAL_IN_OBJECT));
-                }
+                // in writable memory outside the executable image.
+                // A Mach-O object now carries the globals in __DATA (specs/tri/t27b/macho.t27,
+                // the zerofill group): the `adrp`+`add` names the blob's symbol and the load
+                // reaches the var at its byte offset in the group. ELF keeps the .data blob.
                 if *k >= 4096 {
                     self.fail("more than 4096 module-level vars".into());
                 }
                 let (d, t) = self.dest(dst);
-                self.data_refs.push((self.code.len(), self.prog.data.len() as u32));
-                self.emit(a64::adrp(d, 0));
-                self.emit(a64::add_imm(true, d, d, 0));
-                self.emit(a64::ldr_x(d, d, (*k).min(4095) * 8));
-                self.done(d, t)
+                if self.style == TrapStyle::Brk {
+                    // object mode: the blob is the __DATA zerofill group (vm-only). `adrp` names
+                    // the var's page (PAGE21), the `ldr`'s scaled imm12 carries the page offset
+                    // (PAGEOFF12 -- vars are 8-aligned, so the field stays within 12 bits), and
+                    // the load/store reaches the var directly: no pointer table.
+                    let (g_offs, _) = crate::codegen::data_layout(&self.prog.globals);
+                    let var_off = g_offs[*k as usize] as u32;
+                    self.data_addends.push(var_off);
+                    self.data_refs.push((self.code.len(), self.prog.data.len() as u32));
+                    // `adrp` names the page (PAGE21), the `add`'s imm12 carries the page offset
+                    // (PAGEOFF12/ADD12): d is the var's ADDRESS, which is what Global(k) as a
+                    // memory-lane expr means; the consumer's load/store dereferences it.
+                    self.emit(a64::adrp(d, 0));
+                    self.emit(a64::add_imm(true, d, d, var_off % 4096));
+                    self.done(d, t)
+                } else {
+                    self.data_refs.push((self.code.len(), self.prog.data.len() as u32));
+                    self.data_addends.push(0);
+                    self.emit(a64::adrp(d, 0));
+                    self.emit(a64::add_imm(true, d, d, 0));
+                    self.emit(a64::ldr_x(d, d, (*k).min(4095) * 8));
+                    self.done(d, t)
+                }
             }
             ExprKind::Load { addr, off } => {
                 if let ExprKind::Slot(k) = addr.kind {
@@ -2107,6 +2129,9 @@ pub struct Linked {
     pub sizes: Vec<usize>,
     /// Word index in `code` of every `adrp` + `add` pair, with its blob.
     pub data_refs: Vec<(usize, u32)>,
+    /// The addend of every data ref (0 except globals whose var sits past the page start; the
+    /// Mach-O writer lowers it as an ARM64_RELOC_ADDEND before the PAGE21/PAGEOFF12 pair).
+    pub data_addends: Vec<u32>,
 }
 
 /// Lay the functions out after `prefix`, resolve every `bl` and every
@@ -2117,6 +2142,7 @@ pub fn link(prefix: Vec<u32>, trap_common: Option<usize>, funcs: &[FuncCode], nf
     let mut sizes = vec![0; nfuncs];
     let mut starts = Vec::with_capacity(funcs.len());
     let mut data_refs = Vec::new();
+    let mut data_addends = Vec::new();
     for fc in funcs {
         // Keep function starts 16-byte aligned, like the system toolchain.
         while code.len() % 4 != 0 {
@@ -2138,6 +2164,7 @@ pub fn link(prefix: Vec<u32>, trap_common: Option<usize>, funcs: &[FuncCode], nf
             code[at] = a64::bl(off as i32);
         }
         data_refs.extend(fc.data_refs.iter().map(|&(p, k)| (start + p, k)));
+        data_addends.extend(fc.data_addends.iter().copied());
         for &p in &fc.trap_jumps {
             let at = start + p;
             let tc = trap_common.ok_or("trap stub without trap_common")?;
@@ -2148,7 +2175,7 @@ pub fn link(prefix: Vec<u32>, trap_common: Option<usize>, funcs: &[FuncCode], nf
             code[at] = a64::b(off as i32);
         }
     }
-    Ok(Linked { code, offsets, sizes, data_refs })
+    Ok(Linked { code, offsets, sizes, data_refs, data_addends })
 }
 
 /// Byte offset of each blob of `data` when laid out from offset 0, each
