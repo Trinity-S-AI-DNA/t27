@@ -1,0 +1,295 @@
+// specs/compiler/ir_pass_interface.t27 -- the IR pass interface contract
+// (issue #13617, epic #5980). Lowered by `t27c gen-rust`; never hand-edit
+// the generated file.
+//
+// The serialized IR form for the interface is one statement per line:
+//   `name = expr;`
+// The first pass over this form is constant folding of literal integer
+// arithmetic (`+`, `-`, `*`). The contract:
+//   - a line of the form `name = <int> <op> <int>;` folds to
+//     `name = <result>;`
+//   - a line whose operands are not both integer literals is copied
+//     unchanged (the pass never guesses);
+//   - integer division is NOT folded (division by zero and truncation
+//     semantics belong to the target, not the pass) and is reported by
+//     `fold_rejected` so the driver can decide;
+//   - folding is idempotent: fold(fold(x)) == fold(x);
+//   - the left-hand side is copied verbatim.
+// Byte-identical outputs for non-folded lines keep FR-005: with no pass
+// enabled the module outputs are unchanged.
+
+module IrPassInterface;
+
+fn is_digit(c: u8) -> bool {
+    return c >= 48 and c <= 57;
+}
+
+/// Parse the integer literal in src[lo..hi]: an optional leading `-`
+/// followed by digits. Returns the value through the module scratch and
+/// 1 for ok, 0 for not a literal.
+var ip_val: [1]i64 = [_]i64{0} ** 1;
+
+fn parse_lit(src: []const u8, lo: usize, hi: usize) -> usize {
+    var p: usize = lo;
+    var neg: i64 = 1;
+    if (p < hi and src[p] == 45) {
+        neg = 0 - 1;
+        p = p + 1;
+    }
+    if (p >= hi) {
+        return 0;
+    }
+    var v: i64 = 0;
+    while (p < hi) {
+        if (!is_digit(src[p])) {
+            return 0;
+        }
+        v = v * 10 + (src[p] - 48) * neg;
+        p = p + 1;
+    }
+    ip_val[0] = v;
+    return 1;
+}
+
+fn trim_lo(line: []const u8, lo: usize, hi: usize) -> usize {
+    var p: usize = lo;
+    while (p < hi and (src_line(line, p) == 32 or src_line(line, p) == 9)) {
+        p = p + 1;
+    }
+    return p;
+}
+
+fn src_line(line: []const u8, p: usize) -> u8 {
+    return line[p];
+}
+
+fn trim_hi(line: []const u8, lo: usize, hi: usize) -> usize {
+    var e: usize = hi;
+    while (e > lo and (line[e - 1] == 32 or line[e - 1] == 9)) {
+        e = e - 1;
+    }
+    return e;
+}
+
+/// Fold one statement line into `out`; returns the written length. Lines
+/// that do not fold are copied byte-identically.
+pub fn fold_line(line: []const u8, out: []u8) -> usize {
+    var eq: usize = 0;
+    var found: usize = 0;
+    var p: usize = 0;
+    while (p < line.len) {
+        if (line[p] == 61 and (p == 0 or line[p - 1] != 61) and (p + 1 >= line.len or line[p + 1] != 61)) {
+            eq = p;
+            found = 1;
+            p = line.len;
+        }
+        p = p + 1;
+    }
+    if (found == 0) {
+        var k: usize = 0;
+        while (k < line.len) {
+            out[k] = line[k];
+            k = k + 1;
+        }
+        return line.len;
+    }
+    // left-hand side, trimmed: copied verbatim
+    var lhs_lo: usize = trim_lo(line, 0, eq);
+    var lhs_hi: usize = trim_hi(line, lhs_lo, eq);
+    var w: usize = 0;
+    var i: usize = lhs_lo;
+    while (i < lhs_hi) {
+        out[w] = line[i];
+        w = w + 1;
+        i = i + 1;
+    }
+    out[w] = 32;
+    out[w + 1] = 61;
+    out[w + 2] = 32;
+    w = w + 3;
+    // right-hand side: `<int> <op> <int>` folds; anything else copies.
+    var rhs_lo: usize = eq + 1;
+    var rhs_hi: usize = trim_hi(line, rhs_lo, line.len);
+    var a_lo: usize = trim_lo(line, rhs_lo, rhs_hi);
+    var mid: usize = a_lo;
+    while (mid < rhs_hi and line[mid] != 43 and line[mid] != 45 and line[mid] != 42 and line[mid] != 47) {
+        mid = mid + 1;
+    }
+    var a_hi: usize = trim_hi(line, a_lo, mid);
+    if (parse_lit(line, a_lo, a_hi) == 0 or a_hi != mid) {
+        return copy_range(line, rhs_lo, rhs_hi, out, w);
+    }
+    var av: i64 = ip_val[0];
+    var op: u8 = line[mid];
+    var b_lo: usize = mid + 1;
+    var b_hi: usize = trim_hi(line, b_lo, rhs_hi);
+    if (parse_lit(line, b_lo, b_hi) == 0) {
+        return copy_range(line, rhs_lo, rhs_hi, out, w);
+    }
+    var bv: i64 = ip_val[0];
+    var rv: i64 = 0;
+    if (op == 43) {
+        rv = av + bv;
+    } else if (op == 45) {
+        rv = av - bv;
+    } else if (op == 42) {
+        rv = av * bv;
+    } else {
+        // division and unknown operators are not folded
+        return copy_range(line, rhs_lo, rhs_hi, out, w);
+    }
+    // write `<result>;` -- sign then decimal digits
+    if (rv < 0) {
+        out[w] = 45;
+        w = w + 1;
+        rv = 0 - rv;
+    }
+    var digits: [24]i64 = [_]i64{0} ** 24;
+    var nd: usize = 0;
+    if (rv == 0) {
+        digits[0] = 48;
+        nd = 1;
+    }
+    while (rv > 0) {
+        digits[nd] = rv % 10 + 48;
+        nd = nd + 1;
+        rv = rv / 10;
+    }
+    var d: usize = nd;
+    while (d > 0) {
+        d = d - 1;
+        out[w] = digits[d] as u8;
+        w = w + 1;
+    }
+    out[w] = 59;
+    return w + 1;
+}
+
+fn copy_range(line: []const u8, lo: usize, hi: usize, out: []u8, w: usize) -> usize {
+    var k: usize = lo;
+    var q: usize = w;
+    while (k < hi) {
+        out[q] = line[k];
+        q = q + 1;
+        k = k + 1;
+    }
+    return q;
+}
+
+/// Is this line a literal-arithmetic statement that the pass refuses to
+/// fold (division)? The driver decides what to do with rejections.
+pub fn fold_rejected(line: []const u8) -> bool {
+    var eq: usize = 0;
+    var p: usize = 0;
+    while (p < line.len) {
+        if (line[p] == 61 and (p == 0 or line[p - 1] != 61) and (p + 1 >= line.len or line[p + 1] != 61)) {
+            eq = p;
+            p = line.len;
+        }
+        p = p + 1;
+    }
+    if (eq == 0) {
+        return false;
+    }
+    var q: usize = eq + 1;
+    while (q < line.len and line[q] != 47) {
+        q = q + 1;
+    }
+    if (q >= line.len) {
+        return false;
+    }
+    // a `/` on the right-hand side with digit operands around it: division
+    var lo: usize = q;
+    while (lo > eq + 1 and is_digit(line[lo - 1])) {
+        lo = lo - 1;
+    }
+    var hi: usize = q + 1;
+    while (hi < line.len and is_digit(line[hi])) {
+        hi = hi + 1;
+    }
+    return hi > lo and lo < q and lo >= eq + 1;
+}
+
+// ----------------------------------------------------------------
+// Tests
+
+
+
+
+
+test folds_addition {
+    var line: [11]u8 = [120, 32, 61, 32, 50, 32, 43, 32, 51, 59, 32];
+    var out: [32]u8 = [_]u8{0} ** 32;
+    var n: usize = fold_line(line[0..], out[0..]);
+    // "x = 5;" -- 6 bytes
+    assert(n == 6);
+    assert(out[4] == 53);
+}
+
+test folds_subtraction_and_multiplication {
+    var line1: [11]u8 = [121, 32, 61, 32, 49, 48, 32, 45, 32, 52, 59];
+    var out: [32]u8 = [_]u8{0} ** 32;
+    var n1: usize = fold_line(line1[0..], out[0..]);
+    assert(n1 == 6);
+    assert(out[4] == 54);
+    var line2: [11]u8 = [122, 32, 61, 32, 51, 32, 42, 32, 52, 59, 0];
+    var n2: usize = fold_line(line2[0..], out[0..]);
+    assert(n2 == 7);
+    assert(out[4] == 49 and out[5] == 50);
+}
+
+test copies_non_literal_lines_unchanged {
+    var line: [12]u8 = [97, 32, 61, 32, 98, 32, 43, 32, 49, 59, 0, 0];
+    var out: [32]u8 = [_]u8{0} ** 32;
+    var n: usize = fold_line(line[0..], out[0..]);
+    assert(n == 10);
+    assert(out[4] == 98);
+}
+
+test division_is_reported_rejected {
+    var line: [12]u8 = [113, 32, 61, 32, 54, 32, 47, 32, 50, 59, 0, 0];
+    assert(fold_rejected(line[0..]));
+}
+
+test folding_is_idempotent {
+    var line: [11]u8 = [120, 32, 61, 32, 50, 32, 43, 32, 51, 59, 32];
+    var out1: [32]u8 = [_]u8{0} ** 32;
+    var out2: [32]u8 = [_]u8{0} ** 32;
+    var n1: usize = fold_line(line[0..], out1[0..]);
+    var n2: usize = fold_line(out1[0..n1], out2[0..]);
+    assert(n2 == n1);
+    var k: usize = 0;
+    while (k < n1) {
+        assert(out1[k] == out2[k]);
+        k = k + 1;
+    }
+}
+
+test lhs_is_copied_verbatim {
+    var line: [18]u8 = [110, 111, 100, 101, 115, 95, 108, 111, 110, 103, 95, 110, 97, 109, 101, 32, 61, 0];
+    // "nodes_long_name =" -- no rhs value, copied unchanged
+    var out: [32]u8 = [_]u8{0} ** 32;
+    var n: usize = fold_line(line[0..], out[0..]);
+    assert(n == 17);
+    assert(out[0] == 110 and out[5] == 115);
+}
+
+// specs/compiler/ir_pass_interface.t27 -- the IR pass interface contract
+// (issue #13617, epic #5980). Lowered by `t27c gen-rust`; never hand-edit
+// the generated file.
+//
+// The serialized IR form for the interface is one statement per line:
+//   `name = expr;`
+// The first pass over this form is constant folding of literal integer
+// arithmetic (`+`, `-`, `*`). The contract:
+//   - a line of the form `name = <int> <op> <int>;` folds to
+//     `name = <result>;`
+//   - a line whose operands are not both integer literals is copied
+//     unchanged (the pass never guesses);
+//   - integer division is NOT folded (division by zero and truncation
+//     semantics belong to the target, not the pass) and is reported by
+//     `fold_rejected` so the driver can decide;
+//   - folding is idempotent: fold(fold(x)) == fold(x);
+//   - the left-hand side is copied verbatim.
+// Byte-identical outputs for non-folded lines keep FR-005: with no pass
+// enabled the module outputs are unchanged.
