@@ -137,7 +137,7 @@ pub fn has_f32(b: u8) -> bool {
 }
 
 pub fn has_f64(b: u8) -> bool {
-    return ((((b <= CEIL) || (b == ROUND)) || ((b >= INF) && (b <= LOG_E))) || (b == COS));
+    return (((((b <= CEIL) || (b == ROUND)) || ((b >= INF) && (b <= LOG_E))) || (b == COS)) || (b == SIN));
 }
 
 pub fn arity(b: u8) -> usize {
@@ -313,6 +313,9 @@ pub fn routine(b: u8, act: u8) -> &'static str {
     }
     if ((b == SIN) && (act == CALL_F32)) {
         return "__t27b_libm_sinf";
+    }
+    if ((b == SIN) && (act == CALL_F64)) {
+        return "__t27b_libm_sin";
     }
     if ((b == TANH) && (act == CALL_F64)) {
         return "__t27b_libm_tanh";

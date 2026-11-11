@@ -5184,7 +5184,9 @@ impl<'a> Lower<'a> {
             LTy::Arr(inner, n) => {
                 let (es, ea) = self.size_align(inner)?;
                 match es.checked_mul(*n) {
-                    Some(size) if size < 1 << 30 => Ok((size, ea)),
+                    // 4 GiB (CL-spike restore, 2026-11-11): ml/train_hslm.t27's win_g gradient
+                    // buffer is 1.125 GiB and the lab toolchain lowered it; 1 GiB refused it.
+                    Some(size) if size < (2u32 << 30) => Ok((size, ea)), // 2 GiB: win_g (1.125 GiB) must lower; size is u32
                     _ => {
                         let what = self.type_name(t);
                         self.reject("type [N]T", format!("`{}` is too large", what))
