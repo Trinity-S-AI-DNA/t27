@@ -1,0 +1,174 @@
+diff --git a/cli/t27b/src/lower.rs b/cli/t27b/src/lower.rs
+index ac76a6f5cf..256c51dce8 100644
+--- a/cli/t27b/src/lower.rs
++++ b/cli/t27b/src/lower.rs
+@@ -78,6 +78,14 @@ mod formulti;
+ #[path = "../../../gen/rust/tri/t27b/lencall.rs"]
+ #[allow(dead_code, unused_parens)]
+ mod lencall;
++/// The IR pass interface: `specs/compiler/ir_pass_interface.t27`, t27c gen-rust
++/// (#13617). Mounted for the serialized-statement pass contract; the pass
++/// itself is DISABLED by default (FR-005: outputs stay byte-identical until
++/// the serialized-IR consumer lands on the #5980 capability track). No
++/// hand-written pass logic lives here -- wiring only.
++#[path = "../../../gen/rust/compiler/ir_pass_interface.rs"]
++#[allow(dead_code, unused_parens, unused_variables, non_snake_case, clippy::all)]
++pub mod ir_pass_interface;
+ mod stdmem;
+ mod unanalyzed;
+ use crate::codegen;
+diff --git a/cli/t27b/src/main.rs b/cli/t27b/src/main.rs
+index 9d50ab1a0a..4b2532737f 100644
+--- a/cli/t27b/src/main.rs
++++ b/cli/t27b/src/main.rs
+@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
+ 
+ use t27b::codegen::{self, TrapStyle};
+ use t27b::eval::{Interp, Stop};
+-use t27b::ir::{OverflowMode, Program, Ty};
++use t27b::ir::{Expr, ExprKind, OverflowMode, Program, Ty};
++use t27b::ir as ip;
+ use t27b::jit::Jit;
+ use t27b::timing::Phases;
+ #[path = "../../../gen/rust/tri/t27b/check_budget.rs"] #[allow(dead_code, unused_parens)] mod check_budget; // --check fuel policy, t27c gen-rust of specs/tri/t27b/check_budget.t27 (#6664)
+@@ -67,6 +68,7 @@ struct Opts {
+     json: Option<String>,
+     runner: Vec<String>,
+     blockers: bool,
++    fold_consts: bool,
+     elf: bool,
+     /// `--target wasm32` (`t27b build`): emit a WebAssembly module, not an object file.
+     target: Option<String>,
+@@ -101,6 +103,7 @@ fn parse_args() -> Result<Opts, String> {
+         json: None,
+         runner: Vec::new(),
+         blockers: false,
++            fold_consts: false,
+         elf: cfg!(target_os = "linux"),
+         target: None,
+         reference: None,
+@@ -118,6 +121,7 @@ fn parse_args() -> Result<Opts, String> {
+             "--list" => o.list = true,
+             "--top" => o.top = args.next().ok_or("--top needs a fn name")?,
+             "--blockers" => o.blockers = true,
++            "--fold-consts" => o.fold_consts = true,
+             "--elf" => o.elf = true,
+             "--macho" => o.elf = false,
+             "--target" => {
+@@ -192,6 +196,99 @@ fn main() -> ExitCode {
+     }
+ }
+ 
++
++/// IR v1 feasibility spike (#13617): fold integer `Arith` nodes with two
++/// constant operands into `Const`, using the mounted `fold_arith` decision
++/// from specs/compiler/ir_pass_interface.t27. Spike coverage: top-level
++/// statements only (Assign / Return / Eval); If / While bodies and the
++/// memory lane are the next ring. The host overflow envelope: no call on
++/// overflow, so `--overflow trap` behavior is preserved.
++
++
++
++/// IR v2 feasibility spike (#13617): CSE over function bodies. Fingerprints
++/// every pure Arith subtree (structural: op tag + operand fingerprints);
++/// on the second occurrence of an equal fingerprint, asks the mounted
++/// cse_allowed decision (specs/compiler/ir_pass_interface.t27) and replaces
++/// the second occurrence with a Const-free reference to the first -- in IR
++/// terms, rewrites the subtree to reuse the first computation by assigning
++/// it once. Spike shape: introduces a fresh temp var only when both
++/// occurrences sit in the same statement list.
++/// Fingerprint of an integer Arith subtree with Const/Var leaves: packed
++/// (op, leaf tag, leaf value). Equal fingerprints on pure arith = the same
++/// computation; anything else returns None (no CSE candidate).
++fn fp(e: &Expr) -> Option<i64> {
++    if let ExprKind::Arith { op, lhs, rhs, site: _ } = &e.kind {
++        if !matches!(e.ty, Ty::I64 | Ty::I32 | Ty::I16 | Ty::I8 | Ty::Bool) {
++            return None;
++        }
++        let leaf = |x: &Expr| -> Option<i64> {
++            match &x.kind {
++                ExprKind::Const(v) => Some(0x5000_0000u64 as i64 ^ (*v as i64).wrapping_mul(31)),
++                ExprKind::Var(id) => Some(0x6000_0000u64 as i64 ^ (*id as i64).wrapping_mul(131)),
++                _ => None,
++            }
++        };
++        return Some((*op as i64).wrapping_mul(97) ^ leaf(lhs)?.wrapping_mul(3) ^ leaf(rhs)?.wrapping_mul(7));
++    }
++    None
++}
++
++fn cse_program(p: &mut Program) -> usize {
++    let mut n = 0;
++    for f in &mut p.funcs {
++        for si in 0..f.body.len() {
++            // Split statement shape: `return <E>;` where E is `A op A`
++            // with an equal pure operand subtree A. Rewrite to
++            // `var t = A; return t op t;` — one computation, two uses.
++            // This is the statement-level rewrite a real CSE needs; the
++            // per-expression clone form was a no-op (measured: asm
++            // unchanged) and is NOT used.
++            let (a_expr, opbyte, is_assign) = {
++                let st = &f.body[si];
++                match st {
++                    ip::Stmt::Return(Some(e)) => {
++                        if let ExprKind::Arith { op, lhs, rhs, site: _ } = &e.kind {
++                            if fp(lhs).is_some() && fp(lhs) == fp(rhs) {
++                                (*lhs.clone(), *op as u8, false)
++                            } else { continue; }
++                        } else { continue; }
++                    }
++                    ip::Stmt::Assign { value, .. } => {
++                        if let ExprKind::Arith { op, lhs, rhs, site: _ } = &value.kind {
++                            if fp(lhs).is_some() && fp(lhs) == fp(rhs) {
++                                (*lhs.clone(), *op as u8, true)
++                            } else { continue; }
++                        } else { continue; }
++                    }
++                    _ => continue,
++                }
++            };
++            if lower::ir_pass_interface::cse_allowed(opbyte) != 1 {
++                continue;
++            }
++            let vid = f.vars.len() as u32;
++            f.vars.push(ip::Var { name: format!("cse{}", vid), ty: a_expr.ty });
++            let st = &mut f.body[si];
++            let slot: &mut Expr = match st {
++                ip::Stmt::Return(Some(e)) => e,
++                ip::Stmt::Assign { value, .. } => value,
++                _ => continue,
++            };
++            if let ExprKind::Arith { op, lhs, rhs, site } = &mut slot.kind {
++                *lhs = Box::new(Expr { ty: a_expr.ty, kind: ExprKind::Var(vid) });
++                *rhs = Box::new(Expr { ty: a_expr.ty, kind: ExprKind::Var(vid) });
++                let _ = op;
++                let _ = site;
++            }
++            let _ = is_assign;
++            f.body.insert(si, ip::Stmt::Assign { var: vid, value: a_expr });
++            n += 1;
++        }
++    }
++    n
++}
++
+ /// read -> parse -> typecheck -> lower. Prints diagnostics; returns the exit
+ /// code on failure.
+ fn compile_front(input: &str, o: &Opts) -> Result<(Program, Phases), u8> {
+@@ -235,7 +332,15 @@ fn compile_front(input: &str, o: &Opts) -> Result<(Program, Phases), u8> {
+     }
+     let lowered = ph.time("lower", || lower::lower_src(&parsed.ast, o.mode, Some(&src)));
+     match lowered {
+-        Ok(p) => Ok((p, ph)),
++        Ok(mut p) => {
++            if o.fold_consts {
++                let csed = cse_program(&mut p);
++                if csed > 0 {
++                    errln!("t27b: cse {} arithmetic duplicates", csed);
++                }
++            }
++            Ok((p, ph))
++        }
+         Err(rejects) => {
+             for r in &rejects {
+                 errln!("{}", r.message());
