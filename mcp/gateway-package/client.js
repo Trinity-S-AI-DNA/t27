@@ -14,15 +14,16 @@ window.__ModuleLoader__.load({
       background: 'var(--dsw-alias-color-background-primary, transparent)',
       color: 'inherit', border: '1px solid var(--dsw-alias-color-border, transparent)',
       borderRadius: 4, cursor: 'pointer' };
-    const PANEL = { position: 'fixed', left: 12, bottom: 44, zIndex: 60, width: 460,
-      maxHeight: '55vh', overflowY: 'auto', boxSizing: 'border-box',
+    const PANEL = { position: 'fixed', left: '50%', transform: 'translateX(-50%)', bottom: 44, zIndex: 60, width: 460,
+      maxWidth: 'calc(100vw - 24px)', maxHeight: '55vh', overflowY: 'auto', boxSizing: 'border-box',
       border: '1px solid var(--dsw-alias-color-border, transparent)',
       borderRadius: 8, padding: '8px 10px',
-      background: 'var(--dsw-alias-color-background-secondary, transparent)',
+      background: 'var(--dsw-alias-color-background-secondary, #2a2a2e)',
       fontFamily: 'inherit', boxShadow: '0 8px 24px rgba(0,0,0,0.35)' };
 
     function GatewayDashboard() {
       const [collapsed, setCollapsed] = React.useState(false);
+      const panelRef = React.useRef(null);
       const [events, setEvents] = React.useState([]);
       const [meta, setMeta] = React.useState({ host: 'local', policy: 3 });
       const [live, setLive] = React.useState(true);
@@ -31,6 +32,23 @@ window.__ModuleLoader__.load({
       const [text, setText] = React.useState('');
       const [detail, setDetail] = React.useState(null);
       const [error, setError] = React.useState('');
+
+      React.useEffect(() => {
+        const frame = document.querySelector('.M-qPJq_frame');
+        if (!frame) return undefined;
+        if (collapsed) { frame.style.paddingBottom = ''; return undefined; }
+        const apply = () => {
+          const h = panelRef.current ? panelRef.current.offsetHeight : 0;
+          frame.style.paddingBottom = (h + 16) + 'px';
+        };
+        apply();
+        let ro = null;
+        if (typeof ResizeObserver !== 'undefined' && panelRef.current) {
+          ro = new ResizeObserver(apply);
+          ro.observe(panelRef.current);
+        }
+        return () => { if (ro) ro.disconnect(); frame.style.paddingBottom = ''; };
+      }, [collapsed]);
 
       React.useEffect(() => {
         if (collapsed || !live) return undefined;
@@ -57,14 +75,14 @@ window.__ModuleLoader__.load({
       if (collapsed) {
         return h('button', { onClick: () => setCollapsed(false),
           title: 'Open T27 gateway dashboard',
-          style: { position: 'fixed', left: 12, bottom: 12, zIndex: 60, ...CTRL } },
+          style: { position: 'fixed', left: '50%', transform: 'translateX(-50%)', bottom: 12, zIndex: 60, ...CTRL } },
           'T27 gateway');
       }
 
       const sel = { ...CTRL };
       const inp = { ...CTRL, flex: '1 1 120px', minWidth: 110 };
 
-      return h('div', { role: 'region', 'aria-label': 'T27 gateway dashboard', style: PANEL },
+      return h('div', { ref: panelRef, role: 'region', 'aria-label': 'T27 gateway dashboard', style: PANEL },
         h('div', { style: { display: 'flex', justifyContent: 'space-between',
           alignItems: 'baseline', marginBottom: 6 } },
           h('strong', { style: { fontSize: 12 } }, 'T27 gateway'),
@@ -114,7 +132,7 @@ window.__ModuleLoader__.load({
       inject: ['slots'],
       apply(ctx) {
         ctx.slots.inject('shell.overlay', () => ctx.slots.register({
-          id: 't27-gateway-dashboard', order: 6, label: 'T27 gateway',
+          name: 'shell.overlay', id: 't27-gateway-dashboard', order: 6, label: 'T27 gateway',
         }, GatewayDashboard));
       },
     };
