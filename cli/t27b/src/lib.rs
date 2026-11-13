@@ -135,25 +135,32 @@ pub mod wasm32_emitter {
     /// (floor 12's emit_with_image contract): every pub fn in a supported
     /// shape exported under its t27 name, the image as one memory
     /// (min = max = pages_for) and one active data segment at offset 0.
-    /// An empty image is the scalar cut, byte for byte.
+    /// An empty image is the scalar cut, byte for byte. The walk carries
+    /// floor 14's locals window: over all-zero locals rows (and an empty
+    /// image) compose_module_with_image_l is compose_module_with_image's
+    /// bytes exactly, so shapes 0-2 cannot move.
     pub fn emit_with_image(p: &Program, image: &[u8]) -> Result<Vec<u8>, EmitError> {
         let (facts, s, ns) = super::ir::wasm_facts(p);
         let verdict = w::walk_refusal(&facts, &s, &ns);
         if verdict != w::REF_OK {
             return Err(refusal_error(p, &facts, &s, &ns, verdict));
         }
-        let (k, bcap) = (w::fact_rows(&facts), w::bodies_cap(&facts, &s, &ns));
+        let (k, bcap) = (w::fact_rows(&facts), w::bodies_cap_l(&facts, &s, &ns));
         let cap = w::scratch_cap(s.len(), bcap, k) + 64 + image.len() + 24;
         let (mut names, mut descs, mut bodies) =
             (vec![0u8; s.len()], vec![0u8; k * w::DESC_ROW], vec![0u8; bcap]);
+        let mut locals = vec![0u8; k * 4];
         let (mut out, mut scratch) = (vec![0u8; cap], vec![0u8; cap]);
-        let dn = w::walk_prog(&mut names, &mut descs, &mut bodies, &facts, &s, &ns);
+        let dn = w::walk_prog_locals(
+            &mut names, &mut descs, &mut bodies, &mut locals, &facts, &s, &ns,
+        );
         let used = &descs[..dn];
-        let n = w::compose_module_with_image(
+        let n = w::compose_module_with_image_l(
             &mut out,
             &names[..w::walk_names_len(used)],
             used,
             &bodies[..w::walk_bodies_len(used)],
+            &locals,
             image,
             &mut scratch,
         );

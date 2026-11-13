@@ -4569,6 +4569,16 @@ pub const EK_STORE32 : u8 = 8;
 /// local.set 0x21 -- var_idx is the target local (floor 14's window).
 pub const EK_LOCAL_SET : u8 = 9;
 
+/// if 0x04 0x40 -- the branch's opening, void blocktype; the condition
+/// value lies on the stack under it and the fold pops it (floor 19).
+pub const EK_IF_OPEN : u8 = 11;
+
+/// else 0x05 -- the branch's arm marker, no stack effect.
+pub const EK_ELSE : u8 = 12;
+
+/// end 0x0B -- the branch's close, no stack effect.
+pub const EK_IF_END : u8 = 13;
+
 /// One payload node through the statement kinds: the six spell their opcode
 /// bytes directly (loop, br_if, end, i32.load, i32.store, local.set), the
 /// four expression kinds delegate to lower_expr_node byte for byte.
@@ -4580,6 +4590,9 @@ pub fn lower_stmt_node(out: []u8, at: usize, kind: u8, v: u64, var_idx: u32, op:
     if (kind == EK_STORE32) { return i32_store(out, at, @intCast(v & 0xFFFFFFFF), @intCast(v >> 32)); }
     if (kind == EK_LOCAL_SET) { return local_set(out, at, var_idx); }
     if (kind == EK_CALL) { return call(out, at, var_idx); }
+    if (kind == EK_IF_OPEN) { return if_(out, at); }
+    if (kind == EK_ELSE) { return else_(out, at); }
+    if (kind == EK_IF_END) { return end(out, at); }
     return lower_expr_node(out, at, kind, v, var_idx, op);
 }
 
@@ -4594,6 +4607,9 @@ pub fn stmt_refusal_w(kind: u8, var_idx: u32, op: u8, nparams: u32, locals_n: u3
     if (kind == EK_LOAD32) { return REF_OK; }
     if (kind == EK_STORE32) { return REF_OK; }
     if (kind == EK_LOCAL_SET) { return REF_OK; }
+    if (kind == EK_IF_OPEN) { return REF_OK; }
+    if (kind == EK_ELSE) { return REF_OK; }
+    if (kind == EK_IF_END) { return REF_OK; }
     if (kind == EK_CALL) { return REF_OK; }
     return expr_refusal_w(kind, var_idx, op, nparams, locals_n, lhs_r, rhs_r);
 }
@@ -5517,6 +5533,19 @@ pub fn stmts_refusal_w(nodes: []const u8, off: u32, len: u32, nparams: u32, loca
                 if (vs[top] == REF_ARITHMETIC_OP) { op_out[0] = os[top]; }
                 return vs[top];
             }
+        } else if (k == EK_IF_OPEN) {
+            // floor 19: the branch consumes the condition value off the
+            // stack, exactly like local.set consumes the value it stores --
+            // a refused condition refuses here (the lowering would emit a
+            // body missing those bytes).
+            if (top < 1) { return REF_EXPRESSION_KIND; }
+            top = top - 1;
+            if (vs[top] != REF_OK) {
+                if (vs[top] == REF_ARITHMETIC_OP) { op_out[0] = os[top]; }
+                return vs[top];
+            }
+        } else if (k == EK_ELSE or k == EK_IF_END) {
+            // pure markers: the arms carry no stack values (void blocktype)
         } else {
             return REF_EXPRESSION_KIND;
         }
@@ -5790,3 +5819,59 @@ test compose_module_with_image_l_pins_the_locals_leaf {
 }
 
 
+
+// -- Floor 19: IF/ELSE statement nodes. Floor 15's payload lowered a straight
+// -- line of stores and reads; the chat FSM's step needs real branching --
+// -- `if (cond) { ... } else { ... }` with locals, not branchless selects.
+// -- Three statement nodes join the fold: EK_IF_OPEN 11 spells if 0x04 0x40
+// -- (void blocktype) and CONSUMES the condition value its postfix left on
+// -- the stack (a refused condition refuses here, local.set's exact
+// -- contract), EK_ELSE 12 and EK_IF_END 13 are pure markers spelling
+// -- else 0x05 and end 0x0B with no stack effect. The lowering reuses
+// -- floor 6's if_/else_/end byte emitters; nested ifs flatten into the
+// -- node order, the fold stays a flat walk. Shapes 0-2 lower exactly as
+// -- before -- the 117-byte trio cannot move. --
+
+test if_nodes_pin_the_branch_bytes {
+    var b : [8]u8 = undefined;
+    // the branch frame: if 04 40, else 05, end 0B
+    assert lower_stmt_node(b[0..8], 0, EK_IF_OPEN, 0, 0, 0) == 2 and b[0] == 0x04 and b[1] == 0x40;
+    assert lower_stmt_node(b[0..8], 0, EK_ELSE, 0, 0, 0) == 1 and b[0] == 0x05;
+    assert lower_stmt_node(b[0..8], 0, EK_IF_END, 0, 0, 0) == 1 and b[0] == 0x0B;
+}
+
+test stmts_refusal_w_folds_an_if_over_locals {
+    var op : [1]u8 = undefined;
+    // `if (state == event) { next = 2; } else { next = 3; }` with the
+    // trailing `return next;`: cond postfix, IF_OPEN, const 2, LOCAL_SET 1,
+    // ELSE, const 3, LOCAL_SET 1, IF_END, var 1 -- top closes on one value.
+    var n : [176]u8 = undefined;
+    var m : usize = 0;
+    m = node_put(n[0..176], m, EK_VAR, 0, 0, 0);
+    m = node_put(n[0..176], m, EK_CONST, 0, 0, 1);
+    m = node_put(n[0..176], m, EK_CMP, 0, 0, 0);
+    m = node_put(n[0..176], m, EK_IF_OPEN, 0, 0, 0);
+    m = node_put(n[0..176], m, EK_CONST, 0, 0, 2);
+    m = node_put(n[0..176], m, EK_LOCAL_SET, 0, 1, 0);
+    m = node_put(n[0..176], m, EK_ELSE, 0, 0, 0);
+    m = node_put(n[0..176], m, EK_CONST, 0, 0, 3);
+    m = node_put(n[0..176], m, EK_LOCAL_SET, 0, 1, 0);
+    m = node_put(n[0..176], m, EK_IF_END, 0, 0, 0);
+    m = node_put(n[0..176], m, EK_VAR, 0, 1, 0);
+    assert m == 176;
+    assert stmts_refusal_w(n[0..176], 0, 11, 1, 1, op[0..1]) == REF_OK;
+    // an unbalanced branch (IF_OPEN with nothing under it) refuses
+    var u : [16]u8 = undefined;
+    m = node_put(u[0..16], 0, EK_IF_OPEN, 0, 0, 0);
+    assert stmts_refusal_w(u[0..16], 0, 1, 1, 1, op[0..1]) == REF_EXPRESSION_KIND;
+    // the branch body's bytes: cond (local.get 0, i32.const 1, i32.eq),
+    // if 04 40, const 2, local.set 1, else 05, const 3, local.set 1,
+    // end 0B, local.get 1, end 0B
+    var b : [24]u8 = undefined;
+    var bn : usize = fn_body_bytes(b[0..24], 0, BS_STMTS_RETURN, "i32", 0, 11, n[0..176]);
+    assert bn == 20;
+    assert b[0] == 0x20 and b[1] == 0x00 and b[2] == 0x41 and b[3] == 0x01 and b[4] == 0x46;
+    assert b[5] == 0x04 and b[6] == 0x40 and b[7] == 0x41 and b[8] == 0x02 and b[9] == 0x21 and b[10] == 0x01;
+    assert b[11] == 0x05 and b[12] == 0x41 and b[13] == 0x03 and b[14] == 0x21 and b[15] == 0x01 and b[16] == 0x0B;
+    assert b[17] == 0x20 and b[18] == 0x01 and b[19] == 0x0B;
+}

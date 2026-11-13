@@ -701,6 +701,39 @@ fn wasm_post(e: &Expr, ns: &mut Vec<u8>) {
     }
 }
 
+/// The statement payload of a floor-14/15/19 body: `Assign` as its value's
+/// postfix then EK_LOCAL_SET, `If` as the condition's postfix then
+/// EK_IF_OPEN / then-arm / [EK_ELSE / else-arm] / EK_IF_END, the arms
+/// recursing. Any other statement (While, Eval, Store, ...) reports false:
+/// the caller keeps the fn unsupported -- the verdict stays the law's
+/// floor-8 shape verdict, no row is written for a shape it cannot lower.
+fn wasm_arm(stmts: &[Stmt], ns: &mut Vec<u8>) -> bool {
+    for st in stmts {
+        match st {
+            Stmt::Assign { var, value } => {
+                wasm_post(value, ns);
+                wasm_node(ns, w::EK_LOCAL_SET, 0, *var, 0);
+            }
+            Stmt::If { cond, then, els } => {
+                wasm_post(cond, ns);
+                wasm_node(ns, w::EK_IF_OPEN, 0, 0, 0);
+                if !wasm_arm(then, ns) {
+                    return false;
+                }
+                if !els.is_empty() {
+                    wasm_node(ns, w::EK_ELSE, 0, 0, 0);
+                    if !wasm_arm(els, ns) {
+                        return false;
+                    }
+                }
+                wasm_node(ns, w::EK_IF_END, 0, 0, 0);
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// An IR constant as the law's u64 carrier: a float is its bit pattern, an
 /// integer its two's complement (the law's signed images read it back).
 fn wasm_v64(ty: Ty, v: i128) -> u64 {
@@ -736,6 +769,7 @@ pub fn wasm_facts(p: &Program) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
             flags |= w::FF_PARAMS_I32;
         }
         let (mut shape, mut body_r, mut plen) = (w::BS_OTHER, w::REF_OK, 0u32);
+        let mut locals = 0u32;
         // The payload span is in node ROWS (the law's node_v/expr readers
         // index rows, not bytes).
         let poff = (ns.len() / w::NODE_ROW) as u32;
@@ -790,16 +824,44 @@ pub fn wasm_facts(p: &Program) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
                     plen = 3;
                 }
             }
+            // Floor 14/15/19 statement bodies: assignments and if/else over
+            // i32 locals, ending in one return expression -- the chat FSM
+            // step shape. Locals window: only i32-carrier locals, indexed
+            // nparams.. as the law's local.get/set uleb expects.
+            _ if matches!(f.body.last(), Some(Stmt::Return(Some(_))))
+                && f.vars[f.nparams..]
+                    .iter()
+                    .all(|v| w::carrier(v.ty.name().as_bytes()) == w::VT_I32)
+                && f.body.len() > 1 =>
+            {
+                let (last, init) = f.body.split_last().expect("len > 1 checked");
+                if let Stmt::Return(Some(tail)) = last {
+                    let mark = ns.len();
+                    if wasm_arm(init, &mut ns) {
+                        locals = (f.vars.len() - f.nparams) as u32;
+                        shape = w::BS_STMTS_RETURN;
+                        wasm_post(tail, &mut ns);
+                        plen = (ns.len() / w::NODE_ROW) as u32 - poff;
+                    } else {
+                        // An unsupported statement: nothing written, the fn
+                        // stays BS_OTHER and floor 8 refuses it by name.
+                        ns.truncate(mark);
+                    }
+                }
+            }
             _ => {}
         }
         let mut op = [0u8; 1];
         if shape == w::BS_RETURN_EXPR {
             body_r = w::postfix_refusal(&ns, poff, plen, f.nparams as u32, &mut op);
         }
+        if shape == w::BS_STMTS_RETURN {
+            body_r = w::stmts_refusal_w(&ns, poff, plen, f.nparams as u32, locals, &mut op);
+        }
         let mut row = [0u8; w::FACT_ROW];
-        w::fact_put(
+        w::fact_put_locals(
             &mut row, 0, flags, noff, f.name.len() as u32, f.nparams as u32, roff,
-            (s.len() - roff as usize) as u32, shape, body_r, poff, plen, f.line,
+            (s.len() - roff as usize) as u32, shape, body_r, poff, plen, f.line, locals,
         );
         facts.extend_from_slice(&row);
     }
