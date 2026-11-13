@@ -168,10 +168,63 @@ mod agent_host_guard;
 /// BLOCK/QUARANTINE, 3 FAIL-CLOSED (audit sink unavailable). The audit
 /// line records the decision AND the supplied facts, so stale inputs
 /// are visible in postmortems.
+
+// ---- Slice B (#13632): durable quarantine store + session-key bypass fix.
+// The store is a plain ASCII file (.trinity/guard_quarantine.txt), one
+// `key until_epoch_secs` pair per line. The key is the durable identity
+// (e.g. the worktree path), so a fresh session id cannot resume a
+// quarantined session.
+
+fn qstore_lookup(key: &str) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    if let Ok(s) = std::fs::read_to_string(qstore_path()) {
+        for l in s.lines() {
+            let mut it = l.split_whitespace();
+            if it.next() == Some(key) && it.next().and_then(|x| x.parse::<u64>().ok()).map(|u| u > now).unwrap_or(false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn qstore_path() -> String { String::from(".trinity/guard_quarantine.txt") }
+
+fn qstore_set(key: &str, until: u64) -> bool {
+    let mut keep: Vec<String> = std::fs::read_to_string(qstore_path()).map(|s| s.lines().filter(|l| !l.starts_with(key)).map(String::from).collect()).unwrap_or_default();
+    keep.push(format!("{} {}", key, until));
+    std::fs::create_dir_all(".trinity").is_ok()
+        && std::fs::write(qstore_path(), keep.join("\n") + "\n").is_ok()
+}
+
+fn qstore_clear(key: &str) -> bool {
+    let keep: Vec<String> = std::fs::read_to_string(qstore_path()).map(|s| s.lines().filter(|l| !l.starts_with(key)).map(String::from).collect()).unwrap_or_default();
+    std::fs::write(qstore_path(), keep.join("\n") + "\n").is_ok()
+}
+
+fn cmd_guard_quarantine(args: &[String]) -> i32 {
+    let (mut op, mut key, mut until) = (String::new(), String::new(), 0u64);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "set" | "clear" => op = a.clone(),
+            "--key" => key = it.next().cloned().unwrap_or_default(),
+            "--until" => until = it.next().and_then(|x| x.parse().ok()).unwrap_or(0),
+            _ => {}
+        }
+    }
+    if key.is_empty() { return 3; }
+    let ok = if op == "set" && until > 0 { qstore_set(&key, until) } else if op == "clear" { qstore_clear(&key) } else { false };
+    if !ok { return 3; }
+    eprintln!("t27b guard-quarantine: {} {} ok", op, key);
+    0
+}
+
 fn cmd_guard(args: &[String]) -> i32 {
     let mut cmd = String::new();
     let (mut self_s, mut quar, mut busy) = (false, false, false);
     let mut log = String::from("/tmp/agent_host_guard.log");
+    let mut skey = String::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -180,16 +233,20 @@ fn cmd_guard(args: &[String]) -> i32 {
             "--quarantined" => quar = true,
             "--port-busy" => busy = true,
             "--audit-log" => log = it.next().cloned().unwrap_or_default(),
+            "--session-key" => skey = it.next().cloned().unwrap_or_default(),
             _ => {}
         }
+    }
+    let from_store = !skey.is_empty() && qstore_lookup(&skey);
+    if from_store {
+        quar = true;
     }
     let d = agent_host_guard::guard_decision(cmd.as_bytes(), self_s, quar, busy);
     let (word, code) = match d {
         agent_host_guard::DEC_BLOCK | agent_host_guard::DEC_QUARANTINE => ("BLOCK", 2),
         _ => ("ALLOW", 0),
     };
-    let line = format!("decision={} self={} quarantined={} port_busy={} cmd={}
-", word, self_s, quar, busy, cmd);
+    let line = format!("decision={} self={} quarantined={} port_busy={} store={} cmd={}\n", word, self_s, quar, busy, from_store, cmd);
     let written = std::fs::OpenOptions::new().create(true).append(true).open(&log)
         .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()))
         .is_ok();
@@ -207,6 +264,9 @@ fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().map(|a| a == "guard").unwrap_or(false) {
         return ExitCode::from(cmd_guard(&argv[1..]) as u8);
+    }
+    if argv.first().map(|a| a == "guard-quarantine").unwrap_or(false) {
+        return ExitCode::from(cmd_guard_quarantine(&argv[1..]) as u8);
     }
     let o = match parse_args() { Ok(o) => o, Err(e) => return usage(&e) };
     match o.cmd.as_str() {
