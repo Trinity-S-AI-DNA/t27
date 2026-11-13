@@ -67,6 +67,7 @@ struct Opts {
     json: Option<String>,
     runner: Vec<String>,
     blockers: bool,
+    fold_consts: bool,
     elf: bool,
     /// `--target wasm32` (`t27b build`): emit a WebAssembly module, not an object file.
     target: Option<String>,
@@ -101,6 +102,7 @@ fn parse_args() -> Result<Opts, String> {
         json: None,
         runner: Vec::new(),
         blockers: false,
+            fold_consts: false,
         elf: cfg!(target_os = "linux"),
         target: None,
         reference: None,
@@ -118,6 +120,7 @@ fn parse_args() -> Result<Opts, String> {
             "--list" => o.list = true,
             "--top" => o.top = args.next().ok_or("--top needs a fn name")?,
             "--blockers" => o.blockers = true,
+            "--fold-consts" => o.fold_consts = true,
             "--elf" => o.elf = true,
             "--macho" => o.elf = false,
             "--target" => {
@@ -156,10 +159,55 @@ fn parse_args() -> Result<Opts, String> {
     Ok(o)
 }
 
+#[path = "../../../gen/rust/safety/agent_host_guard.rs"]
+#[allow(dead_code)]
+mod agent_host_guard;
+
+/// Safety guard CLI (#13632, option A): decide a host/web process
+/// command via the mounted agent_host_guard spec. Exit 0 ALLOW, 2
+/// BLOCK/QUARANTINE, 3 FAIL-CLOSED (audit sink unavailable). The audit
+/// line records the decision AND the supplied facts, so stale inputs
+/// are visible in postmortems.
+fn cmd_guard(args: &[String]) -> i32 {
+    let mut cmd = String::new();
+    let (mut self_s, mut quar, mut busy) = (false, false, false);
+    let mut log = String::from("/tmp/agent_host_guard.log");
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--cmd" => cmd = it.next().cloned().unwrap_or_default(),
+            "--self-session" => self_s = true,
+            "--quarantined" => quar = true,
+            "--port-busy" => busy = true,
+            "--audit-log" => log = it.next().cloned().unwrap_or_default(),
+            _ => {}
+        }
+    }
+    let d = agent_host_guard::guard_decision(cmd.as_bytes(), self_s, quar, busy);
+    let (word, code) = match d {
+        agent_host_guard::DEC_BLOCK | agent_host_guard::DEC_QUARANTINE => ("BLOCK", 2),
+        _ => ("ALLOW", 0),
+    };
+    let line = format!("decision={} self={} quarantined={} port_busy={} cmd={}
+", word, self_s, quar, busy, cmd);
+    let written = std::fs::OpenOptions::new().create(true).append(true).open(&log)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()))
+        .is_ok();
+    if !written {
+        return 3; // fail closed: the audit sink is unavailable
+    }
+    eprintln!("t27b guard: {}", word);
+    code
+}
+
 fn main() -> ExitCode {
     // #7370: the reference runner (blockers.rs) reads `t27c test-report`'s words and takes any non-zero
     // exit for a broken tool, so every test-report it spawns keeps the exit of before #7370.
     std::env::set_var("T27C_TEST_REPORT_EXIT_ZERO", "1");
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(|a| a == "guard").unwrap_or(false) {
+        return ExitCode::from(cmd_guard(&argv[1..]) as u8);
+    }
     let o = match parse_args() { Ok(o) => o, Err(e) => return usage(&e) };
     match o.cmd.as_str() {
         "test" | "build" | "asm" | "verilog" | "ts" | "run" => {
@@ -192,6 +240,24 @@ fn main() -> ExitCode {
     }
 }
 
+
+/// IR v1 feasibility spike (#13617): fold integer `Arith` nodes with two
+/// constant operands into `Const`, using the mounted `fold_arith` decision
+/// from specs/compiler/ir_pass_interface.t27. Spike coverage: top-level
+/// statements only (Assign / Return / Eval); If / While bodies and the
+/// memory lane are the next ring. The host overflow envelope: no call on
+/// overflow, so `--overflow trap` behavior is preserved.
+
+
+
+/// IR v2 feasibility spike (#13617): CSE over function bodies. Fingerprints
+/// every pure Arith subtree (structural: op tag + operand fingerprints);
+/// on the second occurrence of an equal fingerprint, asks the mounted
+/// cse_allowed decision (specs/compiler/ir_pass_interface.t27) and replaces
+/// the second occurrence with a Const-free reference to the first -- in IR
+/// terms, rewrites the subtree to reuse the first computation by assigning
+/// it once. Spike shape: introduces a fresh temp var only when both
+/// occurrences sit in the same statement list.
 /// read -> parse -> typecheck -> lower. Prints diagnostics; returns the exit
 /// code on failure.
 fn compile_front(input: &str, o: &Opts) -> Result<(Program, Phases), u8> {
