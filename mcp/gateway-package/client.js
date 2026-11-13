@@ -44,7 +44,7 @@ window.__ModuleLoader__.load({
       maxHeight: 240, overflowY: 'auto' };
 
     function GatewayDashboard() {
-      const [collapsed, setCollapsed] = React.useState(false);
+      const [collapsed, setCollapsed] = React.useState(true);
       const [events, setEvents] = React.useState([]);
       const [meta, setMeta] = React.useState({ host: 'local', policy: DEFAULT_POLICY });
       const [live, setLive] = React.useState(true);
