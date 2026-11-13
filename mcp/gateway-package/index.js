@@ -59,20 +59,19 @@ function healthResponse() {
   }), { headers: { 'content-type': 'application/json' } });
 }
 
-export function apply() {
-  return {
-    inject: ['webServer', 'connection'],
-    apply(ctx) {
-      return [
-        ctx.connection.fetch.register({
-      path: '/api/t27-gateway/audit', methods: ['GET'],
-      fetch: (request) => auditResponse(),
-    }),
-        ctx.connection.fetch.register({
-          path: '/api/t27-gateway/health', methods: ['GET'],
-          fetch: (request) => healthResponse(),
-        }),
-      ];
-    },
-  };
+export const inject = ['connection'];
+
+export async function apply(ctx) {
+  ctx.connection.fetch.register({
+    path: '/api/t27-gateway/audit',
+    methods: ['GET'],
+    requestBody: 'buffered',
+    fetch: async (request) => auditResponse(),
+  });
+  ctx.connection.fetch.register({
+    path: '/api/t27-gateway/health',
+    methods: ['GET'],
+    requestBody: 'buffered',
+    fetch: async (request) => healthResponse(),
+  });
 }
