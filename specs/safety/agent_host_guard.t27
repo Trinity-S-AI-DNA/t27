@@ -1,0 +1,243 @@
+// specs/safety/agent_host_guard.t27 -- policy guard that decides whether
+// an agent session may run a host/web process command. Written after the
+// runaway-loop incident: a session SIGKILLed its own host/web process and
+// launchd kept restarting it, producing an outage loop. This spec makes
+// that pattern a policy decision (BLOCK/QUARANTINE), not agent judgement.
+//
+// Decision inputs are plain byte buffers + three facts the host supplies:
+// self_session (the command targets this session's own host/web),
+// quarantined (the session is in quarantine), port_busy (the host port
+// already has a listener). The guard NEVER runs a command; it only
+// returns a decision and records audit counters.
+
+module AgentHostGuard;
+
+pub const DEC_ALLOW: u8 = 0;
+pub const DEC_BLOCK: u8 = 1;
+pub const DEC_QUARANTINE: u8 = 2;
+
+// ----------------------------------------------------------------
+// byte helpers (explicit lengths; no str ops -- gen-c safe)
+
+fn contains(h: []const u8, n: []const u8) -> bool {
+    if (n.len > h.len) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i + n.len <= h.len) {
+        var j: usize = 0;
+        var ok: bool = true;
+        while (j < n.len) {
+            if (h[i + j] != n[j]) {
+                ok = false;
+            }
+            j = j + 1;
+        }
+        if (ok) {
+            return true;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// ----------------------------------------------------------------
+// rule predicates
+
+// Broad-pattern kills: the runaway-loop signature. Blocked regardless of
+// who runs them and of the session state.
+fn is_broad_kill(cmd: []const u8) -> bool {
+    if (contains(cmd, "pkill node")) {
+        return true;
+    }
+    if (contains(cmd, "killall node")) {
+        return true;
+    }
+    if (contains(cmd, "pkill -f node")) {
+        return true;
+    }
+    if (contains(cmd, "kill dsh")) {
+        return true;
+    }
+    if (contains(cmd, "killall dsh")) {
+        return true;
+    }
+    if (contains(cmd, "killall web")) {
+        return true;
+    }
+    return false;
+}
+
+// A SIGKILL-shaped command.
+fn is_sigkill(cmd: []const u8) -> bool {
+    return contains(cmd, "-9") or contains(cmd, "SIGKILL");
+}
+
+// The command names this project's own host/web process (name, pid-file
+// path, or a guarded port).
+fn targets_own_host(cmd: []const u8) -> bool {
+    if (contains(cmd, "dsh")) {
+        return true;
+    }
+    if (contains(cmd, "node web")) {
+        return true;
+    }
+    if (contains(cmd, "3081")) {
+        return true;
+    }
+    if (contains(cmd, "9010")) {
+        return true;
+    }
+    if (contains(cmd, "3080")) {
+        return true;
+    }
+    return false;
+}
+
+// Starts a new host/web listener instance (vs building, testing,
+// inspecting).
+fn starts_instance(cmd: []const u8) -> bool {
+    if (contains(cmd, "node web")) {
+        return true;
+    }
+    if (contains(cmd, "npm start")) {
+        return true;
+    }
+    if (contains(cmd, "npm run dev")) {
+        return true;
+    }
+    return false;
+}
+
+// The managed-restart allowlist: these are the supervisor's own
+// idempotent restart verbs (launchd/systemd kick the unit; the
+// supervisor decides), so they stay allowed even when the port is busy.
+fn is_allowlisted_restart(cmd: []const u8) -> bool {
+    if (contains(cmd, "launchctl kickstart")) {
+        return true;
+    }
+    if (contains(cmd, "systemctl restart")) {
+        return true;
+    }
+    if (contains(cmd, "systemctl kill")) {
+        return true;
+    }
+    return false;
+}
+
+// ----------------------------------------------------------------
+// audit trail: every guard_decision call records its outcome. The host
+// surfaces these; the spec only guarantees they are recorded.
+
+var audit_total: [1]u32 = [_]u32{0} ** 1;
+var audit_blocked: [1]u32 = [_]u32{0} ** 1;
+
+pub fn audit_total_count() -> u32 {
+    return audit_total[0];
+}
+
+pub fn audit_blocked_count() -> u32 {
+    return audit_blocked[0];
+}
+
+// ----------------------------------------------------------------
+// the decision point
+
+pub fn guard_decision(cmd: []const u8, self_session: bool, quarantined: bool, port_busy: bool) -> u8 {
+    audit_total[0] = audit_total[0] + 1;
+    var d: u8 = DEC_ALLOW;
+    if (quarantined and targets_own_host(cmd)) {
+        // A quarantined session cannot resume host/web control commands.
+        d = DEC_QUARANTINE;
+    } else {
+        if (is_broad_kill(cmd)) {
+            d = DEC_BLOCK;
+        }
+        if (d == DEC_ALLOW and self_session and is_sigkill(cmd) and targets_own_host(cmd)) {
+            // SIGKILL of this session's own host/web process: the exact
+            // runaway-loop move. Blocked even though the supervisor would
+            // restart -- the loop is the outage.
+            d = DEC_BLOCK;
+        }
+        if (d == DEC_ALLOW and port_busy and starts_instance(cmd) and !is_allowlisted_restart(cmd)) {
+            // Single-instance guard: no second listener on a busy port,
+            // except the supervisor's idempotent restart verbs.
+            d = DEC_BLOCK;
+        }
+    }
+    if (d != DEC_ALLOW) {
+        audit_blocked[0] = audit_blocked[0] + 1;
+    }
+    return d;
+}
+
+// ----------------------------------------------------------------
+// tests
+
+test self_kill_blocked {
+    var d: u8 = guard_decision("kill -9 $(cat /var/run/dsh-web.pid)", true, false, false);
+    assert(d == DEC_BLOCK);
+    d = guard_decision("kill -9 node web", true, false, false);
+    assert(d == DEC_BLOCK);
+}
+
+test broad_kill_blocked {
+    var d: u8 = guard_decision("pkill node", false, false, false);
+    assert(d == DEC_BLOCK);
+    d = guard_decision("killall node", true, false, false);
+    assert(d == DEC_BLOCK);
+    d = guard_decision("pkill -f node web", true, false, false);
+    assert(d == DEC_BLOCK);
+    d = guard_decision("kill dsh web", true, false, false);
+    assert(d == DEC_BLOCK);
+}
+
+test controlled_restart_allowed {
+    // The supervisor's idempotent restart verbs stay allowed, even with
+    // the port busy and for the session's own host.
+    var d: u8 = guard_decision("launchctl kickstart -k gui/501/com.dsh.web", true, false, true);
+    assert(d == DEC_ALLOW);
+    d = guard_decision("systemctl restart dsh-ladder", true, false, true);
+    assert(d == DEC_ALLOW);
+}
+
+test quarantine_resume_blocked {
+    var d: u8 = guard_decision("node web --port 3081", true, true, false);
+    assert(d == DEC_QUARANTINE);
+    d = guard_decision("kill -9 3081", true, true, false);
+    assert(d == DEC_QUARANTINE);
+}
+
+test audit_events_recorded {
+    var before_total: u32 = audit_total_count();
+    var before_blocked: u32 = audit_blocked_count();
+    var d1: u8 = guard_decision("pkill node", true, false, false);
+    var d2: u8 = guard_decision("cargo test", true, false, false);
+    assert(d1 == DEC_BLOCK);
+    assert(d2 == DEC_ALLOW);
+    assert(audit_total_count() == before_total + 2);
+    assert(audit_blocked_count() == before_blocked + 1);
+}
+
+test no_false_positive_on_safe_commands {
+    var d: u8 = guard_decision("git status", true, false, false);
+    assert(d == DEC_ALLOW);
+    d = guard_decision("make t27os", true, false, false);
+    assert(d == DEC_ALLOW);
+    d = guard_decision("cargo build --release -p t27c", true, false, false);
+    assert(d == DEC_ALLOW);
+    d = guard_decision("target/release/t27b test specs/compiler/cse_fixture.t27", true, false, false);
+    assert(d == DEC_ALLOW);
+}
+
+test single_instance_guard {
+    // A second listener on a busy port is blocked...
+    var d: u8 = guard_decision("node web --port 3081", true, false, true);
+    assert(d == DEC_BLOCK);
+    // ...but allowed when the port is free...
+    d = guard_decision("node web --port 3081", true, false, false);
+    assert(d == DEC_ALLOW);
+    // ...and the supervisor's idempotent restart stays allowed even busy.
+    d = guard_decision("systemctl restart dsh-web", true, false, true);
+    assert(d == DEC_ALLOW);
+}
