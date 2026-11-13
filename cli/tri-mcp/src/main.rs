@@ -207,12 +207,14 @@ fn vps_line_to_event(line: &[u8], out: &mut [u8], cap: usize) -> usize {
     let prio = v.get("PRIORITY").and_then(|x| x.as_str())
         .and_then(|p| p.parse::<u8>().ok()).unwrap_or(6);
     let level = if prio <= 2 { 3u8 } else if prio <= 4 { 2 } else { 1 };
-    let msg = v.get("MESSAGE").and_then(|x| x.as_str()).unwrap_or_default();
+    let msg = v.get("MESSAGE").and_then(|x| x.as_str()).unwrap_or_default()
+        .replace('\\', "'").replace('"', "'")
+        .replace('\n', " ").replace('\r', " ").replace('\t', " ");
     let ts_us = v.get("__REALTIME_TIMESTAMP").and_then(|x| x.as_str())
         .and_then(|t| t.parse::<u64>().ok()).unwrap_or(0) / 1_000_000;
-    let mut rbuf = [0u8; 1024];
+    let mut rbuf = [0u8; 4096];
     let msg_bytes = msg.as_bytes();
-    let rn = gateway_log_contract::redact_line(msg_bytes, msg.len(), &mut rbuf, 1024);
+    let rn = gateway_log_contract::redact_line(msg_bytes, msg.len(), &mut rbuf, 4096);
     let mut w = 0usize;
     w = gateway_log_contract::emit_tag(out, cap, w, "{\"timestamp\":", 13);
     w = gateway_log_contract::put_u64(out, cap, w, ts_us);
@@ -233,7 +235,7 @@ fn vps_events(raw: &[u8], max_lines: usize) -> Vec<Value> {
     for line in raw.split(|b: &u8| *b == b'\n') {
         if line.is_empty() { continue; }
         if events.len() >= max_lines { break; }
-        let mut ebuf = [0u8; 2048];
+        let mut ebuf = [0u8; 8192];
         let en = vps_line_to_event(line, &mut ebuf, 2048);
         if en > 0 {
             events.push(Value::String(String::from_utf8_lossy(&ebuf[..en]).to_string()));
