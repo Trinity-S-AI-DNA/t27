@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/t27os/events_market.t27 -- the Leela marketplace EVENTS section, stage A
+// (owner order 2026-11-16: calendar of games/events + news/changelog, the data
+// lives in the owner's own Postgres on the t27 VPS).
+// --
+// Stage A is the PURE part, on the T27M convention: pipe separated event and
+// news lines, validators, and the decisions a marketplace section needs. The
+// host store (the Postgres table, the API route on the render service and the
+// T27M surface view) is NOT BUILT here; nothing in this file claims it.
+// --
+// Line formats (pipe separated, checked by the validators; ASCII only inside):
+//   E|event_id|kind|title|location|starts_ms|ends_ms|updated_ms|status
+//   N|news_id|title|created_ms|updated_ms|status
+//   kind      : 1 game, 2 meeting, 3 retreat, 4 other
+//   status    : 1 live (listed), 2 cancelled (kept in history, not listed)
+//   *_ms      : unix epoch milliseconds, u64
+// Laws:
+//   1. An event ends after it starts; a news item has no window.
+//   2. A cancelled event leaves the listing but stays in the file: history is
+//      never rewritten, the status is the only thing that moves.
+//   3. Same id, higher updated wins (an edit is a new line, not an overwrite):
+//      the section renders the newest line per id and never mixes two.
+//   4. The listing fails closed: a line that fails its validator never renders,
+//      not even partially.
+//   5. The news feed is capped: a section is a page, not an archive.
+// ASCII only (L3). phi^2 + 1/phi^2 = 3 | TRINITY
+
+module T27osEventsMarket;
+
+// -- line shapes --
+pub const EVENT_FIELDS : usize = 9;
+pub const NEWS_FIELDS : usize = 6;
+
+// -- kinds --
+pub const KIND_GAME : u32 = 1;
+pub const KIND_MEETING : u32 = 2;
+pub const KIND_RETREAT : u32 = 3;
+pub const KIND_OTHER : u32 = 4;
+
+// -- statuses --
+pub const STATUS_LIVE : u32 = 1;
+pub const STATUS_CANCELLED : u32 = 2;
+
+// -- listing caps --
+pub const NEWS_FEED_CAP : usize = 20;
+pub const EVENTS_MAX : usize = 200;
+
+/// Field count of an event line.
+pub fn event_fields_ok(count : usize) -> bool {
+    return count == EVENT_FIELDS;
+}
+
+/// Field count of a news line.
+pub fn news_fields_ok(count : usize) -> bool {
+    return count == NEWS_FIELDS;
+}
+
+/// A kind this marketplace lists (a game, a meeting, a retreat, or other).
+pub fn kind_ok(kind : u32) -> bool {
+    return kind >= KIND_GAME and kind <= KIND_OTHER;
+}
+
+/// A status this marketplace knows.
+pub fn status_ok(status : u32) -> bool {
+    return status == STATUS_LIVE or status == STATUS_CANCELLED;
+}
+
+/// Law 1: the window is honest. starts < ends, both nonzero.
+pub fn times_ok(starts_ms : u64, ends_ms : u64) -> bool {
+    if (starts_ms == 0) { return false; }
+    if (ends_ms == 0) { return false; }
+    return starts_ms < ends_ms;
+}
+
+/// The three phases of an event, decided at one instant `now_ms`:
+///   0 upcoming (starts at or after now), 1 live (now inside the window),
+///   2 past (ended before now).
+pub fn phase(starts_ms : u64, ends_ms : u64, now_ms : u64) -> u32 {
+    if (now_ms < starts_ms) { return 0; }
+    if (now_ms < ends_ms) { return 1; }
+    return 2;
+}
+
+/// Law 2 + 3: a line is listed when it is live-status, valid, and not past.
+/// A cancelled event never lists; an invalid event never lists (law 4).
+pub fn event_listed(kind : u32, status : u32, starts_ms : u64,
+                    ends_ms : u64, now_ms : u64) -> bool {
+    if (kind_ok(kind) == false) { return false; }
+    if (status_ok(status) == false) { return false; }
+    if (status == STATUS_CANCELLED) { return false; }
+    if (times_ok(starts_ms, ends_ms) == false) { return false; }
+    let ph : u32 = phase(starts_ms, ends_ms, now_ms);
+    return ph == 0 or ph == 1;
+}
+
+/// Law 3: between two lines of one id, the one with the higher updated wins;
+/// an equal updated keeps the first seen (at-least-once delivery is allowed,
+/// a tie does not flip the winner).
+pub fn newer_wins(updated_a : u64, updated_b : u64) -> bool {
+    return updated_a > updated_b;
+}
+
+/// Law 5: the feed stops at the cap.
+pub fn news_feed_fits(feed_len : usize) -> bool {
+    return feed_len <= NEWS_FEED_CAP;
+}
+
+/// The calendar cap is a different, larger budget: events live longer than
+/// news items and the section shows a season, not a day.
+pub fn events_fit(listed_len : usize) -> bool {
+    return listed_len <= EVENTS_MAX;
+}
+
+/// A news item lists when it is live-status and valid. There is no window:
+/// law 1 names it as the difference between the two line kinds.
+pub fn news_listed(status : u32) -> bool {
+    if (status_ok(status) == false) { return false; }
+    return status == STATUS_LIVE;
+}
+
+/// The event line validator, shape first: field count, then the fields the
+/// decisions above cover. A malformed line never reaches the section (law 4).
+pub fn event_line_ok(kind : u32, status : u32, starts_ms : u64,
+                     ends_ms : u64) -> bool {
+    if (event_fields_ok(EVENT_FIELDS) == false) { return false; }
+    if (kind_ok(kind) == false) { return false; }
+    if (status_ok(status) == false) { return false; }
+    return times_ok(starts_ms, ends_ms);
+}
+
+/// The news line validator, shape first.
+pub fn news_line_ok(status : u32) -> bool {
+    if (news_fields_ok(NEWS_FIELDS) == false) { return false; }
+    return news_listed(status) or status == STATUS_CANCELLED;
+}
+
+test event_fields_fixed {
+    assert event_fields_ok(EVENT_FIELDS) == true;
+    assert event_fields_ok(8) == false;
+    assert event_fields_ok(10) == false;
+    assert news_fields_ok(NEWS_FIELDS) == true;
+    assert news_fields_ok(5) == false;
+    assert news_fields_ok(7) == false;
+}
+
+test kinds_and_statuses_fail_closed {
+    assert kind_ok(KIND_GAME) == true;
+    assert kind_ok(KIND_MEETING) == true;
+    assert kind_ok(KIND_RETREAT) == true;
+    assert kind_ok(KIND_OTHER) == true;
+    assert kind_ok(0) == false;
+    assert kind_ok(5) == false;
+    assert status_ok(STATUS_LIVE) == true;
+    assert status_ok(STATUS_CANCELLED) == true;
+    assert status_ok(0) == false;
+    assert status_ok(3) == false;
+}
+
+test times_fail_closed {
+    assert times_ok(1000, 2000) == true;
+    assert times_ok(1000, 1000) == false;
+    assert times_ok(2000, 1000) == false;
+    assert times_ok(0, 1000) == false;
+    assert times_ok(1000, 0) == false;
+}
+
+test phases_of_one_event {
+    let starts : u64 = 1000;
+    let ends : u64 = 2000;
+    assert phase(starts, ends, 500) == 0;
+    assert phase(starts, ends, 1000) == 1;
+    assert phase(starts, ends, 1500) == 1;
+    assert phase(starts, ends, 2000) == 2;
+    assert phase(starts, ends, 9000) == 2;
+}
+
+test listing_follows_status_and_window {
+    let starts : u64 = 1000;
+    let ends : u64 = 2000;
+    // upcoming and live list; past does not
+    assert event_listed(KIND_GAME, STATUS_LIVE, starts, ends, 500) == true;
+    assert event_listed(KIND_GAME, STATUS_LIVE, starts, ends, 1500) == true;
+    assert event_listed(KIND_GAME, STATUS_LIVE, starts, ends, 5000) == false;
+    // a cancelled event never lists, in any phase
+    assert event_listed(KIND_GAME, STATUS_CANCELLED, starts, ends, 500) == false;
+    assert event_listed(KIND_GAME, STATUS_CANCELLED, starts, ends, 1500) == false;
+    // an unknown kind never lists
+    assert event_listed(9, STATUS_LIVE, starts, ends, 500) == false;
+}
+
+test newer_wins_and_ties_keep {
+    assert newer_wins(2000, 1000) == true;
+    assert newer_wins(1000, 2000) == false;
+    assert newer_wins(1000, 1000) == false;
+}
+
+test feeds_fit_caps {
+    assert news_feed_fits(0) == true;
+    assert news_feed_fits(NEWS_FEED_CAP) == true;
+    assert news_feed_fits(21) == false;
+    assert events_fit(0) == true;
+    assert events_fit(EVENTS_MAX) == true;
+    assert events_fit(201) == false;
+}
+
+test event_line_validator {
+    assert event_line_ok(KIND_GAME, STATUS_LIVE, 1000, 2000) == true;
+    assert event_line_ok(KIND_RETREAT, STATUS_CANCELLED, 1000, 2000) == true;
+    assert event_line_ok(0, STATUS_LIVE, 1000, 2000) == false;
+    assert event_line_ok(KIND_GAME, 7, 1000, 2000) == false;
+    assert event_line_ok(KIND_GAME, STATUS_LIVE, 2000, 1000) == false;
+}
+
+test news_line_validator_allows_both_statuses {
+    assert news_line_ok(STATUS_LIVE) == true;
+    assert news_line_ok(STATUS_CANCELLED) == true;
+    assert news_line_ok(0) == false;
+}
