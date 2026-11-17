@@ -51,6 +51,7 @@ Local commands (no compiler needed):
   tri frontier                list the committed measurement records and reports
   tri cells TOP FILE.v ...    cell census of a Verilog top via local yosys (LUT/CARRY4/MUXF/FF)
   tri wave                    one-screen wave state: branch, dirt, disk, lesson/theorem counters
+  tri dev [--running]         agent-fleet dashboard: live dsh sessions, models, resume state
   tri which NAME              which binary serves a subcommand (2 = a binary that could answer is not built)
   tri disk [--min GIB]        free-space gate; exits 1 below the floor (default 2 GiB)
   tri ci [SLUG ...]           live (non-completed) CI runs; defaults to this repo's origin
@@ -247,6 +248,137 @@ case "$cmd" in
       printf 'theorem   last T%s -> next T%s\n' "$theorem" "$((theorem + 1))"
     fi
     printf 't27c      %s\n' "${t27c_path:-not built (compiler commands unavailable)}"
+    exit 0
+    ;;
+
+  dev)
+    # One screen of every live dsh agent session on this machine (owner brief
+    # 2026-11-17, the agent-fleet dashboard; V2 verdict
+    # TRI_DEV_ACCEPTED_AS_LOCAL_TOOL). Reads only what already exists: session
+    # locks (lsof), session journals (zstd), the auto-resume state files the
+    # plugin already writes, df. Never kills a process, never writes under
+    # the state root, never prints a message body beyond the first line or
+    # any env value. Decision law (statuses, the stale floor, the disk floor,
+    # the resume-state precedence): specs/tools/tri/dev.t27, reusing
+    # specs/t27os/dev_monitor.t27 and the piddir liveness rule. This is
+    # observation, not management: it never resumes, never sends followups,
+    # never touches worktrees.
+    dsh_root="${DSH_HOME:-$HOME/.dsh}"
+    [ -d "$dsh_root/sessions" ] || die "dev: no dsh state root at $dsh_root (set DSH_HOME)"
+    command -v zstd >/dev/null 2>&1 || die "dev: zstd not found"
+    fast=0
+    if [ "${2:-}" = "--running" ]; then fast=1
+    elif [ -n "${2:-}" ]; then die "dev: unknown flag '${2}' (only --running)"
+    fi
+    free="$(free_gib)"
+    now="$(date +%s)"
+    printf 'AGENT FLEET -- %s -- %s GiB free -- scan %s%s\n' \
+      "$(date '+%Y-%m-%d %H:%M %z')" "$free" \
+      "$( [ "$fast" = 1 ] && echo fast || echo full )" \
+      "$(awk -v f="$free" 'BEGIN { print (f + 0 < 8) ? "  LOW DISK (<8 GiB, no heavy work)" : "" }')"
+    printf '%-24s %-20s %-8s %-6s %-9s %-5s %-22s %-26s %s\n' \
+      WORKSPACE MODEL STATUS SID TOKENS LAST RESUME NEXT_SAFE_TASK TASK
+    rows=""
+    n_run=0; n_idle=0; n_unk=0; n_skip=0
+    # Liveness in ONE lsof call over every lock (350 separate calls spent a
+    # minute in syscalls). -Fpn prints, per held file, a p<pid> line and an
+    # n<path> line; the map is lock path -> holder pid, empty where unheld.
+    held_map="$( (command lsof -Fpn -- "$dsh_root"/sessions/*/*/session.lock 2>/dev/null) || true )"
+    holder_of() {
+      local p cur="" line
+      while IFS= read -r line; do
+        case "$line" in
+          p*) cur="${line#p}" ;;
+          n*) if [ "${line#n}" = "$1" ]; then printf '%s' "$cur"; return; fi ;;
+        esac
+      done <<EOF2
+$held_map
+EOF2
+    }
+    for lock in "$dsh_root"/sessions/*/*/session.lock; do
+      [ -f "$lock" ] || continue
+      sdir="${lock%/*}"
+      sname="${sdir##*/}"
+      slug="${sdir#"$dsh_root"/sessions/}"; slug="${slug%%/*}"
+      ws="$(printf '%s' "$slug" | sed 's/^--//; s/--$//; s/--/\//g')"
+      sid="$(printf '%s' "$sname" | sed 's/^session-//; s/-.*//')"
+      j="$sdir/session.v4.jsonl.zstd"
+      # The holder map came from one lsof; a lock absent from it is unheld,
+      # and an unparseable holder stays UNKNOWN -- never invented as running.
+      pid="$(holder_of "$lock")"
+      st="unknown"
+      if [ -n "$pid" ]; then
+        # The piddir rule: a ps that errors or prints nothing conclusive is
+        # UNKNOWN, never reported dead -- and never invented as running.
+        p_out="$(ps -p "$pid" -o pid= 2>/dev/null)"
+        if [ -n "$p_out" ]; then st="running"; fi
+      else
+        st="idle"
+      fi
+      jage_min=999999
+      if [ -f "$j" ]; then
+        jage_min=$(( (now - $(stat -f %m "$j" 2>/dev/null || echo "$now")) / 60 ))
+      fi
+      # Fast mode scans only what can honestly claim to be live: a held lock
+      # or a journal touched in the last 10 minutes. Absence of freshness is
+      # never a false-positive running; the skipped sessions are counted and
+      # named, and liveness itself is never cached between runs.
+      if [ "$fast" = 1 ] && [ "$st" != "running" ] && [ "$jage_min" -gt 10 ]; then
+        n_skip=$((n_skip + 1)); continue
+      fi
+      jtxt=""
+      if [ -f "$j" ]; then
+        jtxt="$( (zstd -dc "$j" 2>/dev/null | head -c 4000000) || true )"
+      fi
+      model="$( (printf '%s' "$jtxt" | grep -o '"model":"[^"]*"' | tail -1 | sed 's/.*:"//; s/"$//') || true )"
+      [ -n "$model" ] || model="UNKNOWN"
+      tok="$( (printf '%s' "$jtxt" | grep -o '"totalTokens":[0-9]*' | tail -1 | sed 's/.*://') || true )"
+      [ -n "$tok" ] || tok="-"
+      task="$( (printf '%s' "$jtxt" | grep -o '"text":"[^"]\{1,44\}' | head -1 | cut -c9-) || true )"
+      # The rows blob is rendered with printf %b, so no field may carry a
+      # backslash: a literal \n inside a task line would become a newline
+      # mid-record and swallow the next row. Pipes are the field separator.
+      model="${model//|/ }"; model="${model//\\/ }"
+      task="${task//|/ }"; task="${task//\\/ }"
+      [ -n "$task" ] || task="UNKNOWN"
+      # Resume state: the auto-resume plugin's own file, read read-only. The
+      # file carries last_owner_decision ("C - HOLD" and friends); a decision
+      # containing HOLD/WAIT reads as a recorded hold. Age decides STALE.
+      rstate="NO_RESUME_STATE"; nxt="-"
+      rj="$dsh_root/storages/session_autoresume/${sname}.json"
+      if [ -f "$rj" ]; then
+        rtxt="$( (cat "$rj") || true )"
+        rdec="$( (printf '%s' "$rtxt" | grep -o '"last_owner_decision":"[^"]*"' | head -1 | cut -d'"' -f4) || true )"
+        nxt="$( (printf '%s' "$rtxt" | grep -o '"next_safe_task":"[^"]*"' | head -1 | cut -d'"' -f4) || true )"
+        rage_h=$(( (now - $(stat -f %m "$rj" 2>/dev/null || echo "$now")) / 3600 ))
+        rstate="READY"
+        case "$rdec" in *HOLD*|*WAIT*|*hold*|*wait*) rstate="BLOCKED_OWNER_DECISION" ;; esac
+        if [ "$rage_h" -gt 24 ]; then rstate="STALE"; fi
+      fi
+      nxt="${nxt//|/ }"; nxt="${nxt//\\/ }"
+      [ -n "$nxt" ] || nxt="-"
+      last="-"; flag=""
+      if [ -f "$j" ]; then
+        last="$(stat -f '%Sm' -t '%H:%M' "$j" 2>/dev/null || echo '-')"
+        if [ "$st" = "running" ]; then
+          if [ "$jage_min" -gt 30 ]; then flag=" STALE(${jage_min}m)"; fi
+        fi
+      fi
+      case "$st" in
+        running) n_run=$((n_run + 1)); ord=1 ;;
+        idle)    n_idle=$((n_idle + 1)); ord=2 ;;
+        *)       n_unk=$((n_unk + 1)); ord=3 ;;
+      esac
+      # One tab-free pipe-delimited record per session; sort puts running
+      # first, then newest activity, then the workspace name.
+      rows="${rows}${ord}|${last}|${ws}|${sid}|${model}|${st}|${tok}|${rstate}|${nxt}|${task}${flag}\n"
+    done
+    printf '%b' "$rows" | sort -t'|' -k1,1n -k2,2r -k3,3 | while IFS='|' read -r ord last ws sid model st tok rstate nxt task; do
+      printf '%-24.24s %-20.20s %-8s %-6s %-9.9s %-5s %-22.22s %-26.26s %s\n' \
+        "$ws" "$model" "$st" "$sid" "$tok" "$last" "$rstate" "$nxt" "$task"
+    done
+    printf 'sessions: %s running, %s idle, %s unknown' "$n_run" "$n_idle" "$n_unk"
+    if [ "$fast" = 1 ]; then printf ' (%s old-idle skipped; full scan = tri dev)\n' "$n_skip"; else printf '\n'; fi
     exit 0
     ;;
 
