@@ -14,6 +14,7 @@ mod competitors;
 mod depin;
 mod discard;
 mod elab;
+mod dev;
 mod fleet;
 mod fmtmine;
 mod fpga;
@@ -133,6 +134,13 @@ pub enum ModsCmd {
 #[derive(Subcommand)]
 enum Commands {
     Status,
+    /// The agent-fleet dashboard: which dsh sessions live, their models,
+    /// tokens and resume state (specs/tools/tri/dev.t27; read-only).
+    Dev {
+        /// Scan only live or recently-active sessions (fast screen).
+        #[arg(long)]
+        running: bool,
+    },
     Skill {
         #[command(subcommand)]
         action: SkillAction,
@@ -1314,6 +1322,7 @@ fn main() -> Result<()> {
             let root = find_trinity_root()?;
             cmd_status(&root)?;
         }
+        Commands::Dev { running } => dev::run(*running)?,
         Commands::Kinds { action } => kinddrift::run(action)?,
         Commands::Lean { action } => leanvac::run(action)?,
         Commands::Skill { action } => {
