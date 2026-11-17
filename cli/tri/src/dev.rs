@@ -14,7 +14,7 @@
 use anyhow::Result;
 use std::process::Command;
 
-pub fn run(running: bool) -> Result<()> {
+pub fn run(running: bool, watch: Option<u32>) -> Result<()> {
     // Candidate collectors, first match wins: the repo the caller stands in,
     // the main clone, and the lane worktree that carries the collector until
     // it lands in master. `tri dev` must work from anywhere -- /tmp has no
@@ -51,6 +51,9 @@ pub fn run(running: bool) -> Result<()> {
     cmd.arg(&script).arg("dev");
     if running {
         cmd.arg("--running");
+    }
+    if let Some(sec) = watch {
+        cmd.arg("--watch").arg(sec.to_string());
     }
     let status = cmd.status().map_err(anyhow::Error::from)?;
     std::process::exit(status.code().unwrap_or(1));

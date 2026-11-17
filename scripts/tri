@@ -264,22 +264,41 @@ case "$cmd" in
     # observation, not management: it never resumes, never sends followups,
     # never touches worktrees.
     dsh_root="${DSH_HOME:-$HOME/.dsh}"
-    [ -d "$dsh_root/sessions" ] || die "dev: no dsh state root at $dsh_root (set DSH_HOME)"
     command -v zstd >/dev/null 2>&1 || die "dev: zstd not found"
-    fast=0
-    if [ "${2:-}" = "--running" ]; then fast=1
-    elif [ -n "${2:-}" ]; then die "dev: unknown flag '${2}' (only --running)"
+    fast=0; watch=0
+    shift_cmd="dev"
+    while [ "$#" -gt 1 ]; do
+      case "$2" in
+        --running) fast=1 ;;
+        --watch)
+          watch="${3:-5}"
+          case "$watch" in ''|*[!0-9]*) die "dev: --watch needs a number of seconds" ;; esac
+          [ "$watch" -ge 2 ] || die "dev: --watch below 2s is too aggressive (owner rule: 2-5s)"
+          [ "$watch" -le 60 ] || die "dev: --watch above 60s makes no sense here"
+          shift
+          ;;
+        *) die "dev: unknown flag '$2' (--running, --watch [SEC])" ;;
+      esac
+      shift
+    done
+    if [ ! -d "$dsh_root/sessions" ]; then
+      # DIAG_ROOT_MISSING: the diagnostic is the output, never a silent blank.
+      echo "AGENT FLEET -- no rows"
+      echo "  root missing: $dsh_root/sessions does not exist"
+      echo "  fix: set DSH_HOME to the dsh state root, or run once as the dsh user"
+      exit 1
     fi
+    screen() {
     free="$(free_gib)"
     now="$(date +%s)"
     printf 'AGENT FLEET -- %s -- %s GiB free -- scan %s%s\n' \
       "$(date '+%Y-%m-%d %H:%M %z')" "$free" \
       "$( [ "$fast" = 1 ] && echo fast || echo full )" \
       "$(awk -v f="$free" 'BEGIN { print (f + 0 < 8) ? "  LOW DISK (<8 GiB, no heavy work)" : "" }')"
-    printf '%-24s %-20s %-8s %-6s %-9s %-5s %-22s %-26s %s\n' \
-      WORKSPACE MODEL STATUS SID TOKENS LAST RESUME NEXT_SAFE_TASK TASK
+    printf '%-24s %-20s %-8s %-6s %-9s %-5s %-22s %-18s %-5s %-10s %-24s %-10s %s\n' \
+      WORKSPACE MODEL STATUS SID TOKENS LAST RESUME GOAL STEP DECISION NEXT_SAFE_TASK BLOCKERS T27L_LOG
     rows=""
-    n_run=0; n_idle=0; n_unk=0; n_skip=0
+    n_run=0; n_idle=0; n_unk=0; n_skip=0; seen=0
     # Liveness in ONE lsof call over every lock (350 separate calls spent a
     # minute in syscalls). -Fpn prints, per held file, a p<pid> line and an
     # n<path> line; the map is lock path -> holder pid, empty where unheld.
@@ -330,26 +349,30 @@ EOF2
       if [ -f "$j" ]; then
         jtxt="$( (zstd -dc "$j" 2>/dev/null | head -c 4000000) || true )"
       fi
+      seen=$((seen + 1))
       model="$( (printf '%s' "$jtxt" | grep -o '"model":"[^"]*"' | tail -1 | sed 's/.*:"//; s/"$//') || true )"
-      [ -n "$model" ] || model="UNKNOWN"
       tok="$( (printf '%s' "$jtxt" | grep -o '"totalTokens":[0-9]*' | tail -1 | sed 's/.*://') || true )"
       [ -n "$tok" ] || tok="-"
-      task="$( (printf '%s' "$jtxt" | grep -o '"text":"[^"]\{1,44\}' | head -1 | cut -c9-) || true )"
       # The rows blob is rendered with printf %b, so no field may carry a
-      # backslash: a literal \n inside a task line would become a newline
+      # backslash: a literal \n inside a field would become a newline
       # mid-record and swallow the next row. Pipes are the field separator.
       model="${model//|/ }"; model="${model//\\/ }"
-      task="${task//|/ }"; task="${task//\\/ }"
-      [ -n "$task" ] || task="UNKNOWN"
-      # Resume state: the auto-resume plugin's own file, read read-only. The
-      # file carries last_owner_decision ("C - HOLD" and friends); a decision
-      # containing HOLD/WAIT reads as a recorded hold. Age decides STALE.
-      rstate="NO_RESUME_STATE"; nxt="-"
+      [ -n "$model" ] || model="UNKNOWN"
+      # Resume state: the auto-resume plugin's own file, read read-only. It
+      # carries goal, milestone, last_owner_decision, next_safe_task and the
+      # forbidden list (the explicit blockers -- never guessed from context).
+      # A decision containing HOLD/WAIT reads as a recorded hold. Age is STALE.
+      rstate="NO_RESUME_STATE"; nxt="-"; goal="-"; step="-"; dec="-"; blk="-"
       rj="$dsh_root/storages/session_autoresume/${sname}.json"
       if [ -f "$rj" ]; then
         rtxt="$( (cat "$rj") || true )"
-        rdec="$( (printf '%s' "$rtxt" | grep -o '"last_owner_decision":"[^"]*"' | head -1 | cut -d'"' -f4) || true )"
-        nxt="$( (printf '%s' "$rtxt" | grep -o '"next_safe_task":"[^"]*"' | head -1 | cut -d'"' -f4) || true )"
+        # The plugin writes pretty-printed JSON: optional space after the
+        # colon, one field per line. The patterns tolerate both shapes.
+        rdec="$( (printf '%s' "$rtxt" | grep -o '"last_owner_decision": *"[^"]*"' | head -1 | sed 's/.*: *"//; s/"$//') || true )"
+        nxt="$( (printf '%s' "$rtxt" | grep -o '"next_safe_task": *"[^"]*"' | head -1 | sed 's/.*: *"//; s/"$//') || true )"
+        goal="$( (printf '%s' "$rtxt" | grep -o '"goal": *"[^"]*"' | head -1 | sed 's/.*: *"//; s/"$//') || true )"
+        step="$( (printf '%s' "$rtxt" | grep -o '"milestone": *"[^"]*"' | head -1 | sed 's/.*: *"//; s/"$//') || true )"
+        rforb="$( (printf '%s' "$rtxt" | grep -o '"forbidden": *\[[^]]*\]' | head -1 | sed 's/"//g; s/forbidden: *\[//; s/\]//') || true )"
         rage_h=$(( (now - $(stat -f %m "$rj" 2>/dev/null || echo "$now")) / 3600 ))
         rstate="READY"
         case "$rdec" in *HOLD*|*WAIT*|*hold*|*wait*) rstate="BLOCKED_OWNER_DECISION" ;; esac
@@ -357,6 +380,22 @@ EOF2
       fi
       nxt="${nxt//|/ }"; nxt="${nxt//\\/ }"
       [ -n "$nxt" ] || nxt="-"
+      goal="${goal//|/ }"; goal="${goal//\\/ }"
+      [ -n "$goal" ] || goal="-"
+      step="${step//|/ }"; step="${step//\\/ }"
+      [ -n "$step" ] || step="-"
+      dec="${rdec//|/ }"; dec="${dec//\\/ }"
+      [ -n "$dec" ] || dec="-"
+      blk="${rforb//|/ }"; blk="${blk//\\/ }"; blk="${blk//,/ }"
+      [ -n "$blk" ] || blk="-"
+      # T27L mapping (specs/tools/tri/dev.t27 V3): the per-session journal IS
+      # the T27L log until a canonical logs/t27l.jsonl store exists. The path
+      # is shown, never the contents.
+      if [ -f "$j" ]; then
+        t27l="${j#"$dsh_root"/}"; t27l="~/.dsh/$t27l"
+      else
+        t27l="NO_T27L_LOG"
+      fi
       last="-"; flag=""
       if [ -f "$j" ]; then
         last="$(stat -f '%Sm' -t '%H:%M' "$j" 2>/dev/null || echo '-')"
@@ -371,14 +410,38 @@ EOF2
       esac
       # One tab-free pipe-delimited record per session; sort puts running
       # first, then newest activity, then the workspace name.
-      rows="${rows}${ord}|${last}|${ws}|${sid}|${model}|${st}|${tok}|${rstate}|${nxt}|${task}${flag}\n"
+      rows="${rows}${ord}|${last}|${ws}|${sid}|${model}|${st}|${tok}|${rstate}|${goal}|${step}|${dec}|${nxt}|${blk}|${t27l}${flag}\n"
     done
-    printf '%b' "$rows" | sort -t'|' -k1,1n -k2,2r -k3,3 | while IFS='|' read -r ord last ws sid model st tok rstate nxt task; do
-      printf '%-24.24s %-20.20s %-8s %-6s %-9.9s %-5s %-22.22s %-26.26s %s\n' \
-        "$ws" "$model" "$st" "$sid" "$tok" "$last" "$rstate" "$nxt" "$task"
+    printf '%b' "$rows" | sort -t'|' -k1,1n -k2,2r -k3,3 | while IFS='|' read -r ord last ws sid model st tok rstate goal step dec nxt blk t27l; do
+      printf '%-24.24s %-20.20s %-8s %-6s %-9.9s %-5s %-22.22s %-18.18s %-5.5s %-10.10s %-24.24s %-10.10s %s\n' \
+        "$ws" "$model" "$st" "$sid" "$tok" "$last" "$rstate" "$goal" "$step" "$dec" "$nxt" "$blk" "$t27l"
     done
+    if [ -z "$rows" ]; then
+      # No silent blank screen (spec DIAG_*): the reason is measured.
+      echo "AGENT FLEET -- no rows"
+      echo "  root used:   $dsh_root"
+      echo "  sessions:    $seen seen"
+      if [ "$fast" = 1 ]; then
+        echo "  filter:      --running skipped $n_skip old-idle sessions; none were live or fresh"
+        echo "  try:         tri dev (full scan)"
+      else
+        echo "  reason:      every session dir lacks a readable session.lock/journal"
+      fi
+    fi
     printf 'sessions: %s running, %s idle, %s unknown' "$n_run" "$n_idle" "$n_unk"
     if [ "$fast" = 1 ]; then printf ' (%s old-idle skipped; full scan = tri dev)\n' "$n_skip"; else printf '\n'; fi
+    }
+    # --watch re-runs the screen in this foreground process: no daemon, no
+    # background job, Ctrl-C stops it. The interval is clamped to the owner's
+    # 2-60s band at parse time.
+    if [ "$watch" -gt 0 ]; then
+      while true; do
+        printf '\033[2J\033[H'
+        screen
+        sleep "$watch"
+      done
+    fi
+    screen
     exit 0
     ;;
 

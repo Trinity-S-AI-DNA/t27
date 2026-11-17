@@ -140,6 +140,9 @@ enum Commands {
         /// Scan only live or recently-active sessions (fast screen).
         #[arg(long)]
         running: bool,
+        /// Refresh every N seconds (2..=60) in the foreground; no daemon.
+        #[arg(long)]
+        watch: Option<u32>,
     },
     Skill {
         #[command(subcommand)]
@@ -1322,7 +1325,7 @@ fn main() -> Result<()> {
             let root = find_trinity_root()?;
             cmd_status(&root)?;
         }
-        Commands::Dev { running } => dev::run(*running)?,
+        Commands::Dev { running, watch } => dev::run(*running, *watch)?,
         Commands::Kinds { action } => kinddrift::run(action)?,
         Commands::Lean { action } => leanvac::run(action)?,
         Commands::Skill { action } => {
