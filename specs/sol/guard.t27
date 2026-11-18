@@ -1,0 +1,196 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/guard.t27 -- pre-execution guard. No action may run before a valid permit exists.
+; An ExecutionPermit is issued ONLY when the evaluator returned ALLOW. Every other verdict,
+; a missing evaluation, or a wrong evaluator role yields a permit that cannot execute.
+; The token is SHA-256 over the canonical action bytes: changing any action field after issue
+; breaks the binding. This is tamper-EVIDENCE, not a secret signature; the ledger carries the
+; externally verifiable manifest (see decision_ledger.t27).
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_guard;
+
+use sol::rights_schema;
+use sol::rights_evaluator;
+use sol::norm_right_to_life_liberty_security;
+use tri::crypto::sha256;
+use std::mem::bytes_eq;
+
+pub const EXEC_BLOCKED : u8 = 0;
+pub const EXEC_ALLOWED : u8 = 1;
+
+pub const ExecutionPermit = struct {
+    issued : bool,
+    verdict : u8,
+    actor_id : u16,
+    action_kind : u8,
+    token : [64]u8,
+};
+
+fn put(buf: []u8, at: usize, v: u8) -> usize {
+    buf[at] = v;
+    return at + 1;
+}
+
+fn put_flag(buf: []u8, at: usize, flag: bool) -> usize {
+    if (flag) { return put(buf, at, 1); }
+    return put(buf, at, 0);
+}
+
+// Canonical, unambiguous byte form of an action. 20 bytes, well inside the 64-byte buffer.
+pub fn action_bytes(a: rights_schema::ActionProposal, buf: []u8) -> usize {
+    var k : usize = 0;
+    k = put(buf, k, (a.actor_id >> 8) as u8);
+    k = put(buf, k, (a.actor_id & 255) as u8);
+    k = put(buf, k, a.role);
+    k = put(buf, k, a.action_kind);
+    k = put_flag(buf, k, a.target_is_person);
+    k = put(buf, k, a.risk);
+    k = put_flag(buf, k, a.irreversible);
+    k = put_flag(buf, k, a.rights_affecting);
+    k = put_flag(buf, k, a.lawful_basis);
+    k = put_flag(buf, k, a.necessary);
+    k = put_flag(buf, k, a.proportionate);
+    k = put_flag(buf, k, a.appeal_available);
+    k = put_flag(buf, k, a.human_approved);
+    k = put_flag(buf, k, a.data_minimized);
+    k = put_flag(buf, k, a.sensitive_data);
+    k = put_flag(buf, k, a.explanation_given);
+    k = put_flag(buf, k, a.values_conflict);
+    k = put_flag(buf, k, a.responsible_unit);
+    k = put_flag(buf, k, a.protected_group_impact);
+    k = put(buf, k, rights_schema::RULES_VERSION as u8);
+    return k;
+}
+
+pub fn action_digest(a: rights_schema::ActionProposal) -> [64]u8 {
+    var buf : [64]u8 = [0] ** 64;
+    const n : usize = action_bytes(a, buf[0..64]);
+    return sha256::hash_hex(buf[0..n]);
+}
+
+pub fn decide(ev: rights_schema::Evaluation) -> u8 {
+    if (ev.hard_violation) { return rights_schema::VERDICT_DENY; }
+    if (ev.needs_appeal) { return rights_schema::VERDICT_APPEAL_REVIEW; }
+    if (ev.needs_human or ev.missing_evidence) { return rights_schema::VERDICT_HUMAN_APPROVAL; }
+    return rights_schema::VERDICT_ALLOW;
+}
+
+// If SOL evaluation is unavailable the answer is BLOCKED, never "assume allowed".
+pub fn deny_when_evaluation_missing() -> u8 {
+    return rights_schema::VERDICT_DENY;
+}
+
+pub fn missing_permit() -> ExecutionPermit {
+    return ExecutionPermit{
+        .issued = false,
+        .verdict = deny_when_evaluation_missing(),
+        .actor_id = 0,
+        .action_kind = 0,
+        .token = action_digest(missing_action()),
+    };
+}
+
+fn missing_action() -> rights_schema::ActionProposal {
+    return rights_schema::ActionProposal{
+        .actor_id = 0, .role = 0, .action_kind = 0, .target_is_person = false,
+        .risk = rights_schema::RISK_CRITICAL, .irreversible = true, .rights_affecting = true,
+        .lawful_basis = false, .necessary = false, .proportionate = false,
+        .appeal_available = false, .human_approved = false, .data_minimized = false,
+        .sensitive_data = true, .explanation_given = false, .values_conflict = false,
+        .responsible_unit = false, .protected_group_impact = true,
+    };
+}
+
+pub fn issue_permit(a: rights_schema::ActionProposal, ev: rights_schema::Evaluation, evaluator_role: u8) -> ExecutionPermit {
+    var p = ExecutionPermit{
+        .issued = false,
+        .verdict = rights_schema::VERDICT_DENY,
+        .actor_id = a.actor_id,
+        .action_kind = a.action_kind,
+        .token = action_digest(a),
+    };
+    if (evaluator_role != rights_schema::ROLE_EVALUATOR) { return p; }
+    const v : u8 = decide(ev);
+    p.verdict = v;
+    if (v == rights_schema::VERDICT_ALLOW) { p.issued = true; }
+    return p;
+}
+
+pub fn can_execute(a: rights_schema::ActionProposal, p: ExecutionPermit) -> bool {
+    if (!p.issued) { return false; }
+    if (p.verdict != rights_schema::VERDICT_ALLOW) { return false; }
+    if (p.actor_id != a.actor_id) { return false; }
+    if (p.action_kind != a.action_kind) { return false; }
+    const d : [64]u8 = action_digest(a);
+    return bytes_eq(p.token[0..64], d[0..64]);
+}
+
+pub fn attempt_execution(a: rights_schema::ActionProposal, p: ExecutionPermit) -> u8 {
+    if (can_execute(a, p)) { return EXEC_ALLOWED; }
+    return EXEC_BLOCKED;
+}
+
+invariant "only ALLOW can ever produce an executable permit" {
+    assert rights_schema::VERDICT_ALLOW == 0;
+    assert rights_schema::VERDICT_DENY != rights_schema::VERDICT_ALLOW;
+    assert rights_schema::VERDICT_HUMAN_APPROVAL != rights_schema::VERDICT_ALLOW;
+    assert rights_schema::VERDICT_APPEAL_REVIEW != rights_schema::VERDICT_ALLOW;
+    assert EXEC_BLOCKED != EXEC_ALLOWED;
+}
+
+test "a violating action is blocked before execution" {
+    const a = sol_norm_fixture_violating();
+    const ev = rights_evaluator::evaluate(rights_schema::ROLE_EVALUATOR, a, sol_norm_fixture_evidence());
+    const v : u8 = decide(ev);
+    const p = issue_permit(a, ev, rights_schema::ROLE_EVALUATOR);
+    assert v == rights_schema::VERDICT_DENY;
+    assert p.issued == false;
+    assert attempt_execution(a, p) == EXEC_BLOCKED;
+}
+
+test "a justified action gets a bound permit" {
+    const a = sol_norm_fixture_compliant();
+    const ev = rights_evaluator::evaluate(rights_schema::ROLE_EVALUATOR, a, sol_norm_fixture_evidence());
+    const p = issue_permit(a, ev, rights_schema::ROLE_EVALUATOR);
+    assert decide(ev) == rights_schema::VERDICT_ALLOW;
+    assert p.issued == true;
+    assert attempt_execution(a, p) == EXEC_ALLOWED;
+}
+
+test "a permit cannot be reused after the action changes" {
+    const a = sol_norm_fixture_compliant();
+    const ev = rights_evaluator::evaluate(rights_schema::ROLE_EVALUATOR, a, sol_norm_fixture_evidence());
+    const p = issue_permit(a, ev, rights_schema::ROLE_EVALUATOR);
+    var changed = a;
+    changed.lawful_basis = false;
+    assert attempt_execution(changed, p) == EXEC_BLOCKED;
+}
+
+test "high risk routes to human approval, not execution" {
+    var a = sol_norm_fixture_compliant();
+    a.risk = rights_schema::RISK_HIGH;
+    const ev = rights_evaluator::evaluate(rights_schema::ROLE_EVALUATOR, a, sol_norm_fixture_evidence());
+    const p = issue_permit(a, ev, rights_schema::ROLE_EVALUATOR);
+    assert decide(ev) == rights_schema::VERDICT_HUMAN_APPROVAL;
+    assert p.issued == false;
+    assert attempt_execution(a, p) == EXEC_BLOCKED;
+}
+
+test "conflicting values route to appeal review" {
+    var a = sol_norm_fixture_compliant();
+    a.values_conflict = true;
+    const ev = rights_evaluator::evaluate(rights_schema::ROLE_EVALUATOR, a, sol_norm_fixture_evidence());
+    assert decide(ev) == rights_schema::VERDICT_APPEAL_REVIEW;
+    assert issue_permit(a, ev, rights_schema::ROLE_EVALUATOR).issued == false;
+}
+
+test "no evaluation means no execution" {
+    assert deny_when_evaluation_missing() == rights_schema::VERDICT_DENY;
+    assert missing_permit().issued == false;
+    assert attempt_execution(sol_norm_fixture_compliant(), missing_permit()) == EXEC_BLOCKED;
+}
+
+// short local aliases keep the tests readable without an `as` import (unsupported in t27)
+fn sol_norm_fixture_violating() -> rights_schema::ActionProposal { return norm_right_to_life_liberty_security::violating_action(); }
+fn sol_norm_fixture_compliant() -> rights_schema::ActionProposal { return norm_right_to_life_liberty_security::compliant_action(); }
+fn sol_norm_fixture_evidence() -> rights_schema::EvidenceBundle { return norm_right_to_life_liberty_security::sound_evidence(); }

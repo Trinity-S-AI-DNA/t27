@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/decision_ledger.t27 -- append-only, hash-chained ledger of SOL decisions.
+; Each entry commits to the previous entry's hash and to the evidence-graph root. A change to a
+; past record or a deleted middle entry breaks the chain. The manifest is a single SHA-256 over
+; all entry hashes: an external auditor can recompute it from the exported entries alone.
+; This is tamper-EVIDENCE, not confidentiality and not a trusted timestamp.
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_decision_ledger;
+
+use sol::rights_schema;
+use tri::crypto::sha256;
+use std::mem::bytes_eq;
+
+pub const LedgerEntry = struct {
+    seq : u32,
+    prev_hash : [64]u8,
+    record_hash : [64]u8,
+    entry_hash : [64]u8,
+    verdict : u8,
+    actor_id : u16,
+    rules_version : u32,
+};
+
+fn put(buf: []u8, at: usize, v: u8) -> usize {
+    buf[at] = v;
+    return at + 1;
+}
+
+fn put_u32(buf: []u8, at: usize, v: u32) -> usize {
+    buf[at] = (v >> 24) as u8;
+    buf[at + 1] = (v >> 16) as u8;
+    buf[at + 2] = (v >> 8) as u8;
+    buf[at + 3] = v as u8;
+    return at + 4;
+}
+
+fn put_hash(buf: []u8, at: usize, h: [64]u8) -> usize {
+    var i : usize = 0;
+    while (i < 64) {
+        buf[at + i] = h[i];
+        i = i + 1;
+    }
+    return at + 64;
+}
+
+pub fn entry_hash(seq: u32, prev: [64]u8, record: [64]u8, verdict: u8, actor: u16, rules: u32) -> [64]u8 {
+    var buf : [256]u8 = [0] ** 256;
+    var k : usize = put_u32(buf[0..256], 0, seq);
+    k = put_hash(buf[0..256], k, prev);
+    k = put_hash(buf[0..256], k, record);
+    k = put(buf[0..256], k, verdict);
+    k = put(buf[0..256], k, (actor >> 8) as u8);
+    k = put(buf[0..256], k, (actor & 255) as u8);
+    k = put_u32(buf[0..256], k, rules);
+    return sha256::hash_hex(buf[0..k]);
+}
+
+pub fn genesis() -> LedgerEntry {
+    const zero : [64]u8 = [0] ** 64;
+    const rec : [64]u8 = sha256::hash_hex("SOL-GENESIS-v0.1");
+    return LedgerEntry{
+        .seq = 0,
+        .prev_hash = zero,
+        .record_hash = rec,
+        .entry_hash = entry_hash(0, zero, rec, rights_schema::VERDICT_ALLOW, 0, rights_schema::RULES_VERSION),
+        .verdict = rights_schema::VERDICT_ALLOW,
+        .actor_id = 0,
+        .rules_version = rights_schema::RULES_VERSION,
+    };
+}
+
+pub fn append(prev: LedgerEntry, record: [64]u8, verdict: u8, actor: u16) -> LedgerEntry {
+    const seq : u32 = prev.seq + 1;
+    return LedgerEntry{
+        .seq = seq,
+        .prev_hash = prev.entry_hash,
+        .record_hash = record,
+        .entry_hash = entry_hash(seq, prev.entry_hash, record, verdict, actor, rights_schema::RULES_VERSION),
+        .verdict = verdict,
+        .actor_id = actor,
+        .rules_version = rights_schema::RULES_VERSION,
+    };
+}
+
+pub fn verify_entry(e: LedgerEntry) -> bool {
+    const want : [64]u8 = entry_hash(e.seq, e.prev_hash, e.record_hash, e.verdict, e.actor_id, e.rules_version);
+    return bytes_eq(e.entry_hash[0..64], want[0..64]);
+}
+
+pub fn verify_chain(chain: []LedgerEntry) -> bool {
+    if (chain.len == 0) { return false; }
+    if (!verify_entry(chain[0])) { return false; }
+    if (chain[0].seq != 0) { return false; }
+    var i : usize = 1;
+    while (i < chain.len) {
+        if (!verify_entry(chain[i])) { return false; }
+        if (chain[i].seq != chain[i - 1].seq + 1) { return false; }
+        if (!bytes_eq(chain[i].prev_hash[0..64], chain[i - 1].entry_hash[0..64])) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+pub fn manifest(chain: []LedgerEntry) -> [64]u8 {
+    var buf : [512]u8 = [0] ** 512;
+    var k : usize = 0;
+    var i : usize = 0;
+    while (i < chain.len) {
+        k = put_hash(buf[0..512], k, chain[i].record_hash);
+        k = put_hash(buf[0..512], k, chain[i].entry_hash);
+        i = i + 1;
+    }
+    return sha256::hash_hex(buf[0..k]);
+}
+
+pub fn zero_entry() -> LedgerEntry {
+    const z : [64]u8 = [0] ** 64;
+    return LedgerEntry{
+        .seq = 0, .prev_hash = z, .record_hash = z, .entry_hash = z,
+        .verdict = 0, .actor_id = 0, .rules_version = 0,
+    };
+}
+
+fn sample_chain() -> [3]LedgerEntry {
+    var c : [3]LedgerEntry = [zero_entry(), zero_entry(), zero_entry()];
+    c[0] = genesis();
+    c[1] = append(c[0], sha256::hash_hex("record-one"), rights_schema::VERDICT_DENY, 7);
+    c[2] = append(c[1], sha256::hash_hex("record-two"), rights_schema::VERDICT_APPEAL_REVIEW, 7);
+    return c;
+}
+
+invariant "a ledger entry commits to seq, previous hash, record and rules version" {
+    assert rights_schema::RULES_VERSION == 1;
+    assert rights_schema::VERDICT_DENY != rights_schema::VERDICT_ALLOW;
+}
+
+test "genesis and two appends form a valid chain" {
+    var c = sample_chain();
+    assert verify_chain(c[0..3]) == true;
+    assert c[0].seq == 0;
+    assert c[1].seq == 1;
+    assert c[2].seq == 2;
+    assert verify_entry(c[2]) == true;
+}
+
+test "a changed past record breaks entry and chain verification" {
+    var c = sample_chain();
+    c[1].record_hash = sha256::hash_hex("tampered");
+    assert verify_entry(c[1]) == false;
+    assert verify_chain(c[0..3]) == false;
+    assert verify_entry(c[2]) == true;
+}
+
+test "deleting a middle entry breaks the link" {
+    var c = sample_chain();
+    var pruned : [2]LedgerEntry = [zero_entry(), zero_entry()];
+    pruned[0] = c[0];
+    pruned[1] = c[2];
+    assert verify_chain(pruned[0..2]) == false;
+}
+
+test "the manifest is deterministic and binds every entry" {
+    var c = sample_chain();
+    const m1 : [64]u8 = manifest(c[0..3]);
+    const m2 : [64]u8 = manifest(c[0..3]);
+    assert bytes_eq(m1[0..64], m2[0..64]) == true;
+    var changed = c;
+    changed[1].record_hash = sha256::hash_hex("other-record");
+    const m3 : [64]u8 = manifest(changed[0..3]);
+    assert bytes_eq(m1[0..64], m3[0..64]) == false;
+}

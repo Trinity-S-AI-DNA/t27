@@ -1,0 +1,147 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/sol_kernel_test.t27 -- END-TO-END vertical prototype for SOL Constitution Kernel v0.1.
+; Required chain: norm -> formal spec -> evidence -> guard -> action -> ledger -> appeal path.
+; One action is evaluated BEFORE execution; a violating action is blocked, recorded in a
+; hash-chained ledger with an evidence root, and given an independent appeal path.
+; This is the acceptance gate for issue SOL-001. It proves behaviour, not intent.
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_kernel_test;
+
+use sol::rights_schema;
+use sol::norm_right_to_life_liberty_security;
+use sol::rights_evaluator;
+use sol::guard;
+use sol::evidence_graph;
+use sol::decision_ledger;
+use sol::constitutional_quorum;
+use sol::appeal;
+use std::mem::bytes_eq;
+use tri::crypto::sha256;
+
+pub const Scenario = struct {
+    verdict : u8,
+    permit_issued : bool,
+    execution : u8,
+    evidence_root : [64]u8,
+    ledger_valid : bool,
+    manifest : [64]u8,
+    appeal_open : bool,
+    effects_suspended : bool,
+};
+
+pub fn run(a: rights_schema::ActionProposal, e: rights_schema::EvidenceBundle, decider: u16, reviewer: u16) -> Scenario {
+    // 1-2. norm + formal evaluation (evaluator role, never the executor)
+    const ev = rights_evaluator::evaluate(rights_schema::ROLE_EVALUATOR, a, e);
+    // 3. pre-execution guard
+    const v : u8 = guard::decide(ev);
+    const permit = guard::issue_permit(a, ev, rights_schema::ROLE_EVALUATOR);
+    const execution : u8 = guard::attempt_execution(a, permit);
+    // 4. evidence graph over norm, action, sources, model, rules, evaluation, verdict
+    const graph = evidence_graph::build(norm_right_to_life_liberty_security::NORM_ID, guard::action_digest(a), e, v);
+    // 5. append-only, hash-chained decision ledger
+    var chain : [2]decision_ledger::LedgerEntry = [
+        decision_ledger::zero_entry(),
+        decision_ledger::zero_entry(),
+    ];
+    chain[0] = decision_ledger::genesis();
+    chain[1] = decision_ledger::append(chain[0], graph.root, v, a.actor_id);
+    // 6. appeal path with an independent reviewer and suspended irreversible effects
+    const case = appeal::open("APPEAL-E2E", graph.root, a.actor_id, decider, reviewer);
+
+    return Scenario{
+        .verdict = v,
+        .permit_issued = permit.issued,
+        .execution = execution,
+        .evidence_root = graph.root,
+        .ledger_valid = decision_ledger::verify_chain(chain[0..2]),
+        .manifest = decision_ledger::manifest(chain[0..2]),
+        .appeal_open = case.is_open,
+        .effects_suspended = appeal::irreversible_effects_suspended(case),
+    };
+}
+
+invariant "the verdict alphabet and the quorum are fixed" {
+    assert rights_schema::VERDICT_ALLOW == 0;
+    assert rights_schema::VERDICT_DENY == 1;
+    assert constitutional_quorum::QUORUM >= 3;
+    assert constitutional_quorum::single_signature_is_enough() == false;
+}
+
+test "ACCEPTANCE: a rights-violating action is blocked pre-execution with a verifiable appealable record" {
+    const s = run(norm_right_to_life_liberty_security::violating_action(), norm_right_to_life_liberty_security::sound_evidence(), 7, 99);
+    assert s.verdict == rights_schema::VERDICT_DENY;
+    assert s.permit_issued == false;
+    assert s.execution == guard::EXEC_BLOCKED;
+    assert s.ledger_valid == true;
+    assert s.appeal_open == true;
+    assert s.effects_suspended == true;
+}
+
+test "a justified action is allowed and can execute" {
+    const s = run(norm_right_to_life_liberty_security::compliant_action(), norm_right_to_life_liberty_security::sound_evidence(), 7, 99);
+    assert s.verdict == rights_schema::VERDICT_ALLOW;
+    assert s.permit_issued == true;
+    assert s.execution == guard::EXEC_ALLOWED;
+    assert s.ledger_valid == true;
+}
+
+test "a contested action goes to appeal review and cannot execute" {
+    var a = norm_right_to_life_liberty_security::compliant_action();
+    a.values_conflict = true;
+    const s = run(a, norm_right_to_life_liberty_security::sound_evidence(), 7, 99);
+    assert s.verdict == rights_schema::VERDICT_APPEAL_REVIEW;
+    assert s.permit_issued == false;
+    assert s.execution == guard::EXEC_BLOCKED;
+    assert s.appeal_open == true;
+}
+
+test "the decision record is well formed and bound to the norm" {
+    var a = norm_right_to_life_liberty_security::compliant_action();
+    a.values_conflict = true;
+    const s = run(a, norm_right_to_life_liberty_security::sound_evidence(), 7, 99);
+    const d = norm_right_to_life_liberty_security::Decision{
+        .action = a,
+        .context_id = "ctx-e2e-1",
+        .norm_id = norm_right_to_life_liberty_security::NORM_ID,
+        .rules_version = rights_schema::RULES_VERSION,
+        .verdict = s.verdict,
+        .appeal_path = "APPEAL-E2E",
+    };
+    assert norm_right_to_life_liberty_security::decision_is_well_formed(d) == true;
+}
+
+test "appeal cannot be closed by the decider, nor by the reviewer without a quorum" {
+    const c = appeal::open("APPEAL-E2E", rights_schema_blank_digest(), 55, 7, 7);
+    assert c.independent == false;
+    assert appeal::can_close(c, 7, true) == false;
+    const good = appeal::open("APPEAL-E2E", rights_schema_blank_digest(), 55, 7, 99);
+    assert appeal::can_close(good, 99, false) == false;
+    assert appeal::can_close(good, 99, true) == true;
+}
+
+test "no owner, Queen or agent can silently rewrite a hard invariant" {
+    const one = constitutional_quorum::proposed_amendment(1);
+    const three = constitutional_quorum::proposed_amendment(3);
+    assert constitutional_quorum::amendment_allowed(one) == false;
+    assert constitutional_quorum::amendment_allowed(three) == true;
+    assert constitutional_quorum::role_can(rights_schema::ROLE_EXECUTOR, constitutional_quorum::POWER_RULES) == false;
+    assert constitutional_quorum::role_can(rights_schema::ROLE_RULE_MAKER, constitutional_quorum::POWER_APPEAL) == false;
+}
+
+test "two violations produce different evidence roots and a stable manifest per run" {
+    const a = norm_right_to_life_liberty_security::violating_action();
+    const e = norm_right_to_life_liberty_security::sound_evidence();
+    const s1 = run(a, e, 7, 99);
+    const s2 = run(a, e, 7, 99);
+    assert evidence_graph::roots_equal(s1.evidence_root, s2.evidence_root) == true;
+    assert bytes_eq(s1.manifest[0..64], s2.manifest[0..64]) == true;
+    var changed = a;
+    changed.action_kind = rights_schema::ACTION_TRANSFER_PERSONAL_DATA;
+    const s3 = run(changed, e, 7, 99);
+    assert evidence_graph::roots_equal(s1.evidence_root, s3.evidence_root) == false;
+}
+
+fn rights_schema_blank_digest() -> [64]u8 {
+    return sha256::hash_hex("decision-e2e");
+}
