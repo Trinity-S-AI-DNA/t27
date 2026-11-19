@@ -1,6 +1,6 @@
 # SOL roadmap M6 -- evidence hardening status
 
-Date 2026-11-19. Status: **READY FOR OWNER CLOSURE**. M6 stays open until the owner closes it
+Date 2026-11-19. Status: **CLOSED by owner 2026-11-19**. Decision recorded in `docs/sol/OWNER_DECISIONS.md` (M6)
 (see `docs/sol/OWNER_DECISIONS.md`). Issue: `Trinity-S-AI-DNA/t27#14125`.
 
 ## 1. What was added
@@ -64,7 +64,7 @@ attacker who re-roots the manifest is accepted. 88 = 79 from M5 plus 9 M6 tests.
 
 ## 5. Left for closure
 
-- owner decision: close M6.
+- none: M6 closed by owner 2026-11-19.
 
 No push, PR, merge, deploy or publication was done for M6.
 

@@ -1,6 +1,6 @@
 # SOL roadmap M5 -- rights impact assessment status
 
-Date 2026-11-19. Status: **READY FOR OWNER CLOSURE**. M5 stays open until the owner closes it
+Date 2026-11-19. Status: **CLOSED by owner 2026-11-19**. Decision recorded in `docs/sol/OWNER_DECISIONS.md` (M5)
 (see `docs/sol/OWNER_DECISIONS.md`). Issue: `Trinity-S-AI-DNA/t27#14124`.
 
 ## 1. What was added
@@ -59,7 +59,7 @@ Command: `t27c test-report --all --specs-dir specs/sol`. The FAIL line is the ve
 
 ## 5. Left for closure
 
-- owner decision: close M5.
+- none: M5 closed by owner 2026-11-19.
 
 No push, PR, merge, deploy or publication was done for M5.
 

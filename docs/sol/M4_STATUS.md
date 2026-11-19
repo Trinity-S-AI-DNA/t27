@@ -1,6 +1,6 @@
 # SOL roadmap M4 -- pluralistic governance status
 
-Date 2026-11-19. Status: **READY FOR OWNER CLOSURE**. M4 stays open until the owner closes it
+Date 2026-11-19. Status: **CLOSED by owner 2026-11-19**. Decision recorded in `docs/sol/OWNER_DECISIONS.md` (M4)
 (see `docs/sol/OWNER_DECISIONS.md`). Issue: `Trinity-S-AI-DNA/t27#14123`.
 
 ## 1. What was added
@@ -58,7 +58,7 @@ Command: `t27c test-report --all --specs-dir specs/sol`
 
 ## 5. Left for closure
 
-- owner decision: close M4.
+- none: M4 closed by owner 2026-11-19.
 
 No push, PR, merge, deploy or publication was done for M4.
 

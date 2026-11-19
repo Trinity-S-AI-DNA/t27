@@ -1,6 +1,6 @@
 # SOL roadmap M3 -- capture resistance status
 
-Date 2026-11-19. Status: **READY FOR OWNER CLOSURE**. M3 stays open until the owner closes it
+Date 2026-11-19. Status: **CLOSED by owner 2026-11-19**. Decision recorded in `docs/sol/OWNER_DECISIONS.md` (M3)
 (see `docs/sol/OWNER_DECISIONS.md`). Issue: `Trinity-S-AI-DNA/t27#14121`.
 
 ## 1. What changed
@@ -59,7 +59,7 @@ replay, outsider and other-case tests, so those tests detect a missing verificat
 
 ## 5. Left for closure
 
-- owner decision: close M3.
+- none: M3 closed by owner 2026-11-19.
 
 No push, PR, merge, deploy or publication was done for M3.
 
