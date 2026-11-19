@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/evidence_seal.t27 -- M6 evidence hardening: signed ledger manifest, signed impact assessment, retention. Refs #14125.
+; A hash chain alone is rewritable: whoever can rewrite the chain can recompute every hash and the unsigned manifest.
+; The manifest is therefore signed (Ed25519, tri::crypto) by a registered auditor; the signed record carries root,
+; length, rules version and signer, so a rewritten chain, a shortened chain or a swapped signer no longer verifies.
+; An impact assessment is signed by a registered evaluator over EVERY field; sealed_permit needs that signature.
+; Keys are the TEST keys of sol::constitutional_quorum. Tamper-evidence, not confidentiality, not a trusted timestamp.
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_evidence_seal;
+
+use sol::rights_schema;
+use sol::guard;
+use sol::decision_ledger;
+use sol::impact_assessment;
+use sol::constitutional_quorum;
+use tri::crypto::sha256;
+use tri::crypto::ed25519;
+use std::mem::bytes_eq;
+
+// Retention: the newest RETENTION_MIN_ENTRIES entries can never be pruned.
+pub const RETENTION_MIN_ENTRIES : u32 = 2;
+
+pub const SignedManifest = struct {
+    root : [64]u8,
+    length : u32,
+    rules_version : u32,
+    signer : u16,
+    signature : [64]u8,
+};
+
+pub const SignedAssessment = struct {
+    assessment : impact_assessment::ImpactAssessment,
+    assessor : u16,
+    signature : [64]u8,
+};
+
+fn put(buf: []u8, at: usize, v: u8) -> usize {
+    buf[at] = v;
+    return at + 1;
+}
+
+fn put_u16(buf: []u8, at: usize, v: u16) -> usize {
+    buf[at] = (v >> 8) as u8;
+    buf[at + 1] = (v & 255) as u8;
+    return at + 2;
+}
+
+fn put_u32(buf: []u8, at: usize, v: u32) -> usize {
+    buf[at] = (v >> 24) as u8;
+    buf[at + 1] = (v >> 16) as u8;
+    buf[at + 2] = (v >> 8) as u8;
+    buf[at + 3] = v as u8;
+    return at + 4;
+}
+
+fn put_hash(buf: []u8, at: usize, h: [64]u8) -> usize {
+    var i : usize = 0;
+    while (i < 64) {
+        buf[at + i] = h[i];
+        i = i + 1;
+    }
+    return at + 64;
+}
+
+fn b2u(b: bool) -> u8 {
+    if (b) { return 1; }
+    return 0;
+}
+
+// digest the ledger signer signs: full 64-byte root, length, rules version, signer id (no truncation)
+pub fn manifest_digest(root: [64]u8, length: u32, rules_version: u32, signer: u16) -> [64]u8 {
+    var buf : [128]u8 = [0] ** 128;
+    var k : usize = put_hash(buf[0..128], 0, root);
+    k = put_u32(buf[0..128], k, length);
+    k = put_u32(buf[0..128], k, rules_version);
+    k = put_u16(buf[0..128], k, signer);
+    return sha256::hash_hex(buf[0..k]);
+}
+
+// the registered key of a signer holding the audit role; all zero for anybody else
+pub fn auditor_key(id: u16) -> [32]u8 {
+    if (constitutional_quorum::role_of(id) != rights_schema::ROLE_AUDITOR) { return [0] ** 32; }
+    return constitutional_quorum::key_of(id);
+}
+
+// test helper: the registered auditor seals a chain
+pub fn seal_manifest(chain: []decision_ledger::LedgerEntry, signer: u16) -> SignedManifest {
+    const root : [64]u8 = decision_ledger::manifest(chain);
+    const len : u32 = chain.len as u32;
+    const d : [64]u8 = manifest_digest(root, len, rights_schema::RULES_VERSION, signer);
+    return SignedManifest{
+        .root = root,
+        .length = len,
+        .rules_version = rights_schema::RULES_VERSION,
+        .signer = signer,
+        .signature = ed25519::sign(constitutional_quorum::test_seed(signer), d[0..64]),
+    };
+}
+
+// signature of the manifest record alone, against an explicit key
+pub fn manifest_sig_ok(m: SignedManifest, key: [32]u8) -> bool {
+    const d : [64]u8 = manifest_digest(m.root, m.length, m.rules_version, m.signer);
+    return ed25519::verify(key, d[0..64], m.signature);
+}
+
+// FR-002: chain verifies, manifest and length equal the signed record, signature verifies for the signer's registered key
+pub fn verify_manifest(chain: []decision_ledger::LedgerEntry, m: SignedManifest, key: [32]u8) -> bool {
+    if (!decision_ledger::verify_chain(chain)) { return false; }
+    const root : [64]u8 = decision_ledger::manifest(chain);
+    if (!bytes_eq(root[0..64], m.root[0..64])) { return false; }
+    if (chain.len as u32 != m.length) { return false; }
+    if (m.rules_version != rights_schema::RULES_VERSION) { return false; }
+    if (!bytes_eq(key[0..32], auditor_key(m.signer)[0..32])) { return false; }
+    if (m.signer == 0) { return false; }
+    if (!manifest_sig_ok(m, key)) { return false; }
+    return true;
+}
+
+// digest an assessor signs: every ImpactAssessment field, full 64-byte token
+pub fn assessment_digest(ia: impact_assessment::ImpactAssessment, assessor: u16) -> [64]u8 {
+    var buf : [128]u8 = [0] ** 128;
+    var k : usize = put_hash(buf[0..128], 0, ia.action_token);
+    k = put(buf[0..128], k, ia.assessed_risk);
+    k = put_u32(buf[0..128], k, ia.affected_count);
+    k = put(buf[0..128], k, b2u(ia.protected_group));
+    k = put(buf[0..128], k, ia.benefit_level);
+    k = put(buf[0..128], k, ia.harm_level);
+    k = put(buf[0..128], k, ia.alternatives_considered);
+    k = put(buf[0..128], k, b2u(ia.least_restrictive_chosen));
+    k = put(buf[0..128], k, b2u(ia.oversight_required));
+    k = put_u16(buf[0..128], k, assessor);
+    return sha256::hash_hex(buf[0..k]);
+}
+
+// the registered key of an assessor holding the evaluator role; all zero for anybody else
+pub fn assessor_key(id: u16) -> [32]u8 {
+    if (constitutional_quorum::role_of(id) != rights_schema::ROLE_EVALUATOR) { return [0] ** 32; }
+    return constitutional_quorum::key_of(id);
+}
+
+// test helper: the registered evaluator signs an assessment
+pub fn sign_assessment(ia: impact_assessment::ImpactAssessment, assessor: u16) -> SignedAssessment {
+    const d : [64]u8 = assessment_digest(ia, assessor);
+    return SignedAssessment{
+        .assessment = ia,
+        .assessor = assessor,
+        .signature = ed25519::sign(constitutional_quorum::test_seed(assessor), d[0..64]),
+    };
+}
+
+pub fn assessment_sig_ok(sa: SignedAssessment) -> bool {
+    if (sa.assessor == 0) { return false; }
+    const d : [64]u8 = assessment_digest(sa.assessment, sa.assessor);
+    return ed25519::verify(assessor_key(sa.assessor), d[0..64], sa.signature);
+}
+
+// FR-003: a permit only when the assessor signature verifies AND impact_assessment::gated_permit issues one
+pub fn sealed_permit(a: rights_schema::ActionProposal, sa: SignedAssessment, ev: rights_schema::Evaluation, evaluator_role: u8) -> guard::ExecutionPermit {
+    var p = impact_assessment::gated_permit(a, sa.assessment, ev, evaluator_role);
+    if (!assessment_sig_ok(sa)) {
+        p.issued = false;
+        p.verdict = rights_schema::VERDICT_DENY;
+    }
+    return p;
+}
+
+// FR-004: pruning removes entries [0, keep_from); the newest RETENTION_MIN_ENTRIES entries are never prunable
+pub fn prune_allowed(chain_len: u32, keep_from: u32) -> bool {
+    if (keep_from == 0) { return true; }
+    if (chain_len < RETENTION_MIN_ENTRIES) { return false; }
+    return keep_from + RETENTION_MIN_ENTRIES <= chain_len;
+}
+
+invariant "retention keeps at least one entry and the auditor role is registered" {
+    assert RETENTION_MIN_ENTRIES >= 1;
+    assert constitutional_quorum::role_of(404) == rights_schema::ROLE_AUDITOR;
+    assert constitutional_quorum::role_of(202) == rights_schema::ROLE_EVALUATOR;
+}

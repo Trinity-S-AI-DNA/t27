@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/m6_evidence.t27 -- M6 evidence hardening: one test per scenario. Refs #14125.
+; Signed ledger manifest, signed impact assessment, retention. Keys are the TEST keys of constitutional_quorum.
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_m6_evidence;
+
+use sol::rights_schema;
+use sol::norm_right_to_life_liberty_security;
+use sol::rights_evaluator;
+use sol::guard;
+use sol::decision_ledger;
+use sol::impact_assessment;
+use sol::evidence_seal;
+use sol::constitutional_quorum;
+use tri::crypto::sha256;
+use std::mem::bytes_eq;
+
+const AUDITOR : u16 = 404;
+const EVALUATOR : u16 = 202;
+
+// four entries is the most the ledger manifest buffer holds
+fn chain4(second_record: []const u8) -> [4]decision_ledger::LedgerEntry {
+    var c : [4]decision_ledger::LedgerEntry = [decision_ledger::zero_entry(), decision_ledger::zero_entry(), decision_ledger::zero_entry(), decision_ledger::zero_entry()];
+    c[0] = decision_ledger::genesis();
+    c[1] = decision_ledger::append(c[0], sha256::hash_hex(second_record), rights_schema::VERDICT_DENY, 7);
+    c[2] = decision_ledger::append(c[1], sha256::hash_hex("record-two"), rights_schema::VERDICT_APPEAL_REVIEW, 7);
+    c[3] = decision_ledger::append(c[2], sha256::hash_hex("record-three"), rights_schema::VERDICT_ALLOW, 7);
+    return c;
+}
+
+fn base() -> rights_schema::ActionProposal { return norm_right_to_life_liberty_security::compliant_action(); }
+
+fn eval_of(a: rights_schema::ActionProposal) -> rights_schema::Evaluation {
+    return rights_evaluator::evaluate(rights_schema::ROLE_EVALUATOR, a, norm_right_to_life_liberty_security::sound_evidence());
+}
+
+fn assess(a: rights_schema::ActionProposal) -> impact_assessment::ImpactAssessment {
+    return impact_assessment::ImpactAssessment{
+        .action_token = guard::action_digest(a),
+        .assessed_risk = a.risk,
+        .affected_count = 1,
+        .protected_group = false,
+        .benefit_level = 2,
+        .harm_level = 1,
+        .alternatives_considered = 2,
+        .least_restrictive_chosen = true,
+        .oversight_required = false,
+    };
+}
+
+test "an honest signed manifest verifies against the registered auditor key" {
+    var c = chain4("record-one");
+    const m = evidence_seal::seal_manifest(c[0..4], AUDITOR);
+    assert m.length == 4;
+    assert evidence_seal::verify_manifest(c[0..4], m, evidence_seal::auditor_key(AUDITOR)) == true;
+}
+
+test "a rewritten chain with recomputed hashes and manifest does not verify" {
+    var c = chain4("record-one");
+    const m = evidence_seal::seal_manifest(c[0..4], AUDITOR);
+    var forged = chain4("record-one-FORGED");
+    assert decision_ledger::verify_chain(forged[0..4]) == true;
+    assert evidence_seal::verify_manifest(forged[0..4], m, evidence_seal::auditor_key(AUDITOR)) == false;
+    var m2 = m;
+    m2.root = decision_ledger::manifest(forged[0..4]);
+    assert evidence_seal::verify_manifest(forged[0..4], m2, evidence_seal::auditor_key(AUDITOR)) == false;
+    const own = evidence_seal::seal_manifest(forged[0..4], 303);
+    assert evidence_seal::verify_manifest(forged[0..4], own, evidence_seal::auditor_key(303)) == false;
+    assert evidence_seal::verify_manifest(forged[0..4], own, evidence_seal::auditor_key(AUDITOR)) == false;
+}
+
+test "a chain with dropped tail entries is refused" {
+    var c = chain4("record-one");
+    const m = evidence_seal::seal_manifest(c[0..4], AUDITOR);
+    assert decision_ledger::verify_chain(c[0..3]) == true;
+    assert evidence_seal::verify_manifest(c[0..3], m, evidence_seal::auditor_key(AUDITOR)) == false;
+    var m2 = m;
+    m2.length = 3;
+    m2.root = decision_ledger::manifest(c[0..3]);
+    assert evidence_seal::verify_manifest(c[0..3], m2, evidence_seal::auditor_key(AUDITOR)) == false;
+}
+
+test "every digested manifest field is bound by the signature" {
+    var c = chain4("record-one");
+    const m = evidence_seal::seal_manifest(c[0..4], AUDITOR);
+    const key = evidence_seal::auditor_key(AUDITOR);
+    assert evidence_seal::manifest_sig_ok(m, key) == true;
+    var r = m;
+    r.root[63] = r.root[63] ^ 1;
+    assert evidence_seal::manifest_sig_ok(r, key) == false;
+    var r0 = m;
+    r0.root[0] = r0.root[0] ^ 1;
+    assert evidence_seal::manifest_sig_ok(r0, key) == false;
+    var l = m;
+    l.length = m.length + 1;
+    assert evidence_seal::manifest_sig_ok(l, key) == false;
+    var v = m;
+    v.rules_version = m.rules_version + 1;
+    assert evidence_seal::manifest_sig_ok(v, key) == false;
+    var s = m;
+    s.signer = 303;
+    assert evidence_seal::manifest_sig_ok(s, key) == false;
+    var g = m;
+    g.signature[0] = g.signature[0] ^ 1;
+    assert evidence_seal::manifest_sig_ok(g, key) == false;
+}
+
+test "a signed impact assessment issues a permit; any edit after signing does not" {
+    const a = base();
+    const ev = eval_of(a);
+    const sa = evidence_seal::sign_assessment(assess(a), EVALUATOR);
+    assert evidence_seal::assessment_sig_ok(sa) == true;
+    const p = evidence_seal::sealed_permit(a, sa, ev, rights_schema::ROLE_EVALUATOR);
+    assert p.issued == true;
+    assert guard::attempt_execution(a, p) == guard::EXEC_ALLOWED;
+    var t = sa;
+    t.assessment.affected_count = 1000;
+    assert impact_assessment::gated_permit(a, t.assessment, ev, rights_schema::ROLE_EVALUATOR).issued == true;
+    assert evidence_seal::assessment_sig_ok(t) == false;
+    const q = evidence_seal::sealed_permit(a, t, ev, rights_schema::ROLE_EVALUATOR);
+    assert q.issued == false;
+    assert guard::attempt_execution(a, q) == guard::EXEC_BLOCKED;
+}
+
+test "every digested assessment field is bound by the signature" {
+    const a = base();
+    const sa = evidence_seal::sign_assessment(assess(a), EVALUATOR);
+    var t0 = sa;
+    t0.assessment.action_token[63] = t0.assessment.action_token[63] ^ 1;
+    assert evidence_seal::assessment_sig_ok(t0) == false;
+    var t0b = sa;
+    t0b.assessment.action_token[0] = t0b.assessment.action_token[0] ^ 1;
+    assert evidence_seal::assessment_sig_ok(t0b) == false;
+    var t1 = sa;
+    t1.assessment.assessed_risk = sa.assessment.assessed_risk + 1;
+    assert evidence_seal::assessment_sig_ok(t1) == false;
+    var t2 = sa;
+    t2.assessment.affected_count = sa.assessment.affected_count + 1;
+    assert evidence_seal::assessment_sig_ok(t2) == false;
+    var t3 = sa;
+    t3.assessment.protected_group = !sa.assessment.protected_group;
+    assert evidence_seal::assessment_sig_ok(t3) == false;
+    var t4 = sa;
+    t4.assessment.benefit_level = sa.assessment.benefit_level + 1;
+    assert evidence_seal::assessment_sig_ok(t4) == false;
+    var t5 = sa;
+    t5.assessment.harm_level = sa.assessment.harm_level + 1;
+    assert evidence_seal::assessment_sig_ok(t5) == false;
+    var t6 = sa;
+    t6.assessment.alternatives_considered = sa.assessment.alternatives_considered + 1;
+    assert evidence_seal::assessment_sig_ok(t6) == false;
+    var t7 = sa;
+    t7.assessment.least_restrictive_chosen = !sa.assessment.least_restrictive_chosen;
+    assert evidence_seal::assessment_sig_ok(t7) == false;
+    var t8 = sa;
+    t8.assessment.oversight_required = !sa.assessment.oversight_required;
+    assert evidence_seal::assessment_sig_ok(t8) == false;
+    var t9 = sa;
+    t9.assessor = 303;
+    assert evidence_seal::assessment_sig_ok(t9) == false;
+}
+
+test "an assessment signed by a non-evaluator or unsigned gives no permit" {
+    const a = base();
+    const ev = eval_of(a);
+    const wrong = evidence_seal::sign_assessment(assess(a), 303);
+    assert evidence_seal::assessment_sig_ok(wrong) == false;
+    assert evidence_seal::sealed_permit(a, wrong, ev, rights_schema::ROLE_EVALUATOR).issued == false;
+    var unsigned = evidence_seal::sign_assessment(assess(a), EVALUATOR);
+    unsigned.signature = [0] ** 64;
+    assert evidence_seal::sealed_permit(a, unsigned, ev, rights_schema::ROLE_EVALUATOR).issued == false;
+}
+
+test "a valid signature cannot rescue an assessment the gate denies" {
+    const a = base();
+    var bad = assess(a);
+    bad.alternatives_considered = 0;
+    const sa = evidence_seal::sign_assessment(bad, EVALUATOR);
+    assert evidence_seal::assessment_sig_ok(sa) == true;
+    assert evidence_seal::sealed_permit(a, sa, eval_of(a), rights_schema::ROLE_EVALUATOR).issued == false;
+}
+
+test "pruning inside the retention window is refused" {
+    assert evidence_seal::RETENTION_MIN_ENTRIES == 2;
+    assert evidence_seal::prune_allowed(4, 0) == true;
+    assert evidence_seal::prune_allowed(4, 2) == true;
+    assert evidence_seal::prune_allowed(4, 3) == false;
+    assert evidence_seal::prune_allowed(4, 4) == false;
+    assert evidence_seal::prune_allowed(1, 1) == false;
+    assert evidence_seal::prune_allowed(0, 1) == false;
+}

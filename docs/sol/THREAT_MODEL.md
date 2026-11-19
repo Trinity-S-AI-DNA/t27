@@ -82,6 +82,17 @@ current control and its test evidence.
 | Disproportionate or unnecessary restriction | DENY when harm > benefit, no alternatives, not least restrictive, or a level is above 3 | `m5_impact`: harm > benefit, out-of-range levels | levels are self-reported integers; the assessment is unsigned | M5 fixed; M6 (signed assessment) |
 | Irreversible or protected-group action without a human | oversight required; HUMAN_APPROVAL until `human_approved` | `m5_impact`: irreversible + protected group without approval | `human_approved` is a caller flag, not a verified signature | M5 fixed; M7 |
 
+### 2.8 Evidence hardening (M6)
+
+| Attack | Current control | Executable evidence | Residual risk | Class |
+|---|---|---|---|---|
+| Rewrite the whole chain and recompute the manifest (rows "Edit a past record", "Delete a middle entry", "Forge the manifest") | `verify_manifest` needs an auditor Ed25519 signature over root, length, rules version, signer | `m6_evidence`: rewritten chain refused; negative control (signature skipped) fails 2 tests | an attacker holding the auditor key can re-sign; keys are TEST seeds | M6 fixed; M11/M12 (custody) |
+| Drop tail entries (roll back) | the signed length must equal the chain length | `m6_evidence`: dropped tail refused even with root and length recomputed | a whole older signed manifest can be replayed if nobody keeps the newest one | M6 fixed; M9/M12 (off-host copy) |
+| Swap a field of the signed record | every manifest field is in the digest | `m6_evidence`: root, length, rules version, signer, signature each bound | -- | M6 fixed |
+| Edit an impact assessment after review | evaluator signature over every field; `sealed_permit` | `m6_evidence`: edited `affected_count` blocks the permit; non-evaluator or zero signature gives no permit | the evaluator can still sign a bad assessment | M6 fixed; M7/M10 |
+| Prune recent evidence | `prune_allowed` keeps the newest `RETENTION_MIN_ENTRIES` | `m6_evidence`: pruning inside the window refused | counts entries, not days; no durable store | M6 fixed; M12 |
+| Ledger longer than 4 entries | none | none | `decision_ledger::manifest` 512-byte buffer overruns | open; separate issue |
+
 ## 3. Required M1 coverage check
 
 | Required threat | Covered here | Evidence |
@@ -105,7 +116,7 @@ current control and its test evidence.
 | M3 fix (done, see `M3_STATUS.md`) | holder identities bound to roles and Ed25519 keys, signature verification on amendments and appeal closure, capture tests; left: key custody (M6), coalition diversity (M4), registry upgrade (M11) |
 | M4 fix (done, see `M4_STATUS.md`) | conflict profiles with a weight cap, human approval for contested high-risk decisions, mandatory disclosed alternatives, two-role verified review; left: stakeholder identity (M5), low-risk contested decisions run without a human |
 | M5 fix (done, see `M5_STATUS.md`) | rights impact assessment bound to the action digest gates the permit: risk and protected-group understatement refused, proportionality, alternatives, oversight; left: unsigned assessment (M6), caller-set `human_approved` (M7), bypass by calling the guard directly (M9) |
-| M6 fix | keyed signatures, external manifest anchoring, durable retention, reproducible verification commands beyond tests |
+| M6 fix (done, see `M6_STATUS.md`) | auditor-signed manifest (root, length, rules version, signer), evaluator-signed impact assessment, entry-count retention, documented reproducible command; left: 4-entry manifest buffer in `decision_ledger`, unkeyed action token and 1-byte evidence length prefix (rows above), TEST keys (M11/M12), publishing the manifest off-host (M9/M12), trusted time |
 | M7 fix | appeal deadlines, notification, published decisions, conflict-of-interest handling, restoration after reversal |
 | M9 fix | enforce the guard as a mandatory pre-execution hook in T27OS, not a library the host may skip |
 | accepted limitation (M0) | no legal force, no external authentication, no production hardening, no independent audit, no measured false-positive rate |
