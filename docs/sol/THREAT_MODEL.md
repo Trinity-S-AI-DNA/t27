@@ -123,6 +123,8 @@ current control and its test evidence.
 | Execute while the decision is under appeal | DEC_HOLD_APPEAL unless `irreversible_effects_allowed` (UPHELD) | `m9_hook`: open, UPHELD, OVERTURNED | appeal state is supplied by the caller | M9 fixed; M9 part 2 |
 | Forge an impact assessment to get a permit | Ed25519 check inside `sealed_permit` | `m9_hook`: tampered assessment gives DENY_SOL | `evaluation` and `evaluator_role` are trusted as supplied | M9 fixed; M10 |
 | Recorded human approval ignored | hook holds (HOLD_HUMAN) while `evaluation.needs_human` is set | `m9_hook`: approval test | may over-hold; how approval is carried is decided in part 2 | M9 part 2 |
+| Skip the hook by calling native decide (part 2, #14131) | `agent_request_tool` and `swarm_assign` decide only with `hook_decide`; no `decide(` call left | `m9_wire` 9/9; negative control (hook given a clean call) fails 2-3 | -- | M9 part 2 fixed |
+| Pass a clean SOL call unrelated to the tool run | none: the caller builds the `SolCall`; the request is not bound to the tool | -- | with TEST seeds anyone can sign one (F5) | M10 wave 2; M12 |
 
 ### 2.12 Constitutional upgrade path (M11)
 
@@ -170,7 +172,7 @@ current control and its test evidence.
 | M6 fix (done, see `M6_STATUS.md`) | auditor-signed manifest (root, length, rules version, signer), evaluator-signed impact assessment, entry-count retention, documented reproducible command; left: 4-entry manifest buffer in `decision_ledger`, unkeyed action token and 1-byte evidence length prefix (rows above), TEST keys (M11/M12), publishing the manifest off-host (M9/M12), trusted time |
 | M7 fix (done, see `M7_STATUS.md`) | deadlines with escalation, independent reviewer by role, party set fixed at open and excluded from quorum, outcome digest published to the ledger, restoration after overturn; left: notification, declared (not verified) party set, second escalation, off-host publication |
 | M8 fix (done, see `M8_STATUS.md`) | cooperative choice among candidates: reversible first, data minimization, person over agent on protected rights, digest-bound trade-off record, NO_CHOICE escalates to a human; left: not wired to the guard (M9), self-reported levels |
-| M9 fix (part 1 done, see `M9_STATUS.md`) | `hook_decide` composes `native_policy::decide` with the SOL permit and appeal state and only tightens; left (part 2, owner approval): rewire `native_agent` and `native_swarm` to call the hook, carry human approval, source evaluation and appeal state from the Kernel instead of the caller |
+| M9 fix (parts 1 and 2 done, see `M9_STATUS.md`) | `hook_decide` composes `native_policy::decide` with the SOL permit and appeal state and only tightens; `native_agent` and `native_swarm` call only the hook (#14131); left: the `SolCall` is caller-built and not bound to the tool, appeal state from the caller, human approval carriage |
 | M11 fix (done, see `M11_STATUS.md`) | staged amendment: rationale digest, review period from recorded days, independent signed audit, versioned rules chain, entrenched human primacy; left: trusted time, publication of the rationale (M10), production keys and a second auditor (M12) |
 | accepted limitation (M0) | no legal force, no external authentication, no production hardening, no independent audit, no measured false-positive rate |
 

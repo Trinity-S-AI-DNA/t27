@@ -1,7 +1,8 @@
-# SOL roadmap M9 -- T27OS integration status (part 1: the hook)
+# SOL roadmap M9 -- T27OS integration status (part 1: the hook; part 2: the wiring)
 
-Date 2026-11-19. Status: **PART 1 READY FOR OWNER REVIEW**. M9 stays open until part 2 lands and
-the owner closes it (see `docs/sol/OWNER_DECISIONS.md`). Issue: `Trinity-S-AI-DNA/t27#14128`.
+Date 2026-11-19. Status: **PART 2 DONE, READY FOR OWNER DECISION**. M9 closes only by the owner
+(see `docs/sol/OWNER_DECISIONS.md`). Issues: `Trinity-S-AI-DNA/t27#14128` (part 1),
+`Trinity-S-AI-DNA/t27#14131` (part 2, owner-approved 2026-11-19).
 
 ## 1. What was added
 
@@ -61,10 +62,54 @@ Expected lines: `specs BLOCKED 0`, `tests run 114`, `FAIL 0`. The FAIL line is t
   (`UNRESOLVED decide ... ambiguous`); the hook does not import `sol::guard`. Needs its own t27c issue.
 - `checked passes 0` caveat from M0 still holds.
 
-## 5. Left for closure
+Part 1 note: the "caller-supplied evaluation" item above was fixed by M10 wave 1 (#14130); the
+Kernel now evaluates the request itself.
 
-- owner approval and issue for part 2 (rewire the sealed T27OS call sites);
-- owner decision: close M9 after part 2.
+## 5. Part 2: the wiring (#14131)
+
+| Call site | Before | After |
+|---|---|---|
+| `native_agent::agent_request_tool` | `native_policy::decide(agent_policy(a), tool)` | takes `call: t27os_hook::SolCall`, decides with `hook_decide`; SOL refusals (6-8) audited with `hook_label`, decision code and tool only |
+| `native_swarm::swarm_assign` | `native_policy::decide(p, TOOL_SPAWN_AGENT)` | takes `call`, refuses with SE_SPAWN_DENIED unless `hook_decide` gives ALLOW |
+| `native_host::host_run_agent` | -- | passes `native_agent::sol_unsigned_call()`: unsigned, non-rights-affecting; enough for its read-only clock tool, refused for any trust-critical tool |
+
+`grep -n "decide(" specs/t27os/native_agent.t27 specs/t27os/native_swarm.t27` shows only
+`hook_decide`. The pre-signed test call lives in `specs/sol/m9_fixtures.t27` (TEST ONLY,
+public TEST seed) and no production function calls it. `native_policy.t27` is unchanged. These
+specs have no seal files, so nothing was resealed.
+
+Tests: `m9_wire.t27` 9/9 (SOL deny of a granted tool with audit and no slot; read-only tool
+unchanged; spawn held for a human refused; clean rights-affecting request allowed; native codes
+monotone; swarm native refusals unchanged; host clock tool with the unsigned call ALLOW; spawn with
+the unsigned call refused while the signed fixture passes).
+
+| Run (VPS, independent rerun by the orchestrator) | BLOCKED | tests | FAIL |
+|---|---|---|---|
+| `test-report --all --specs-dir specs/sol` | 0 | 142 | 0 |
+| `native_agent.t27`, `native_swarm.t27`, `native_host.t27` | 0 | 18, 21, 3 | 0 |
+| `native_accept.t27` | 0 | 17 | 13 |
+| `native_accept.t27` on an unmodified HEAD copy | 0 | 17 | 13 |
+| negative control: hook given the clean fixture call (implementer run) | 0 | m9_wire 7 | 2 (agent), 3 (agent + swarm) |
+
+The 13 native_accept FAILs are the same tests on HEAD (LM Studio, files, ports: externs are not run
+in test mode, `Trinity-S-AI-DNA/t27#13228`). Inherited, not caused by part 2.
+
+## 6. Residual risk after part 2
+
+- **The SOL call is still supplied by the caller.** The hook now runs on every tool request, but the
+  `SolCall` (request, assessment, appeal state) is built by whoever calls `agent_request_tool`, and
+  nothing binds the request to the tool being run. With the public TEST seeds (M10 F5) anyone can
+  build a signed clean call. The check is mandatory, not yet trustworthy. M10 wave 2 and M12.
+- **Fixture in the compile closure.** `native_agent.t27` imports `m9_fixtures::test_clean_call` for
+  its in-file tests; never called by production code. Moving those tests out removes it.
+- **Hosts must build a real call** before they request a trust-critical tool; today the host
+  requests only its read-only clock tool.
+- Over-hold and name collision as in section 4.
+
+## 7. Left for closure
+
+- owner decision: close M9 now (wiring done, residuals recorded) or after M10 wave 2 binds the
+  call to the tool. Recommended: after wave 2.
 
 No push, PR, merge, deploy or publication was done for M9.
 

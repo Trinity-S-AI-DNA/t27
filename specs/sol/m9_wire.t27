@@ -1,0 +1,194 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/m9_wire.t27 -- M9 part 2 tests: native_agent and native_swarm decide through t27os_hook::hook_decide. Refs #14131.
+; Uses the TEST keys of sol::constitutional_quorum only. phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_m9_wire;
+
+use sol::rights_schema;
+use sol::norm_right_to_life_liberty_security;
+use sol::permit_seal;
+use sol::guard;
+use sol::impact_assessment;
+use sol::evidence_seal;
+use sol::appeal_ops;
+use sol::t27os_hook;
+use sol::m9_fixtures;
+use t27os::native_policy;
+use t27os::native_log;
+use t27os::native_agent;
+use t27os::native_swarm;
+use std::mem::bytes_eq;
+use tri::crypto::sha256;
+
+const EVALUATOR : u16 = 202;
+const DECIDER : u16 = 303;
+const REVIEWER : u16 = 505;
+
+fn base() -> rights_schema::ActionProposal { return norm_right_to_life_liberty_security::compliant_action(); }
+
+fn assess(a: rights_schema::ActionProposal, oversight: bool) -> impact_assessment::ImpactAssessment {
+    return impact_assessment::ImpactAssessment{
+        .action_token = guard::action_digest(a),
+        .assessed_risk = a.risk,
+        .affected_count = 1,
+        .protected_group = false,
+        .benefit_level = 2,
+        .harm_level = 1,
+        .alternatives_considered = 2,
+        .least_restrictive_chosen = true,
+        .oversight_required = oversight,
+    };
+}
+
+fn unsigned_assessment() -> evidence_seal::SignedAssessment {
+    return evidence_seal::SignedAssessment{ .assessment = impact_assessment::empty_assessment(), .assessor = 0, .signature = [0] ** 64 };
+}
+
+fn open_appeal() -> appeal_ops::AppealOps {
+    return appeal_ops::open_ops("APPEAL-M9", sha256::hash_hex("decision-m9"), 55, DECIDER, REVIEWER, [0, 0, 0, 0, 0], 100);
+}
+
+fn call_of(a: rights_schema::ActionProposal, sa: evidence_seal::SignedAssessment, under: bool, ops: appeal_ops::AppealOps) -> t27os_hook::SolCall {
+    const rq = permit_seal::Request{ .action = a, .evidence = norm_right_to_life_liberty_security::sound_evidence(), .target_id = 7, .payload_digest = sha256::hash_hex("payload-m9"), .nonce = 1, .expiry_day = 100 };
+    return t27os_hook::SolCall{ .request = rq, .assessment = sa, .appeal = ops, .under_appeal = under };
+}
+
+// a perfect SOL record: signed assessment, no appeal
+fn good_call() -> t27os_hook::SolCall {
+    return m9_fixtures::test_clean_call();
+}
+
+// not rights-affecting, reversible, no assessment at all
+fn plain_call() -> t27os_hook::SolCall {
+    var a = base();
+    a.rights_affecting = false;
+    return call_of(a, unsigned_assessment(), false, open_appeal());
+}
+
+// rights-affecting with no signed assessment
+fn unsigned_call() -> t27os_hook::SolCall {
+    return call_of(base(), unsigned_assessment(), false, open_appeal());
+}
+
+// irreversible, valid signed assessment requiring oversight, no human approval
+fn irreversible_call() -> t27os_hook::SolCall {
+    var a = base();
+    a.irreversible = true;
+    return call_of(a, evidence_seal::sign_assessment(assess(a, true), EVALUATOR), false, open_appeal());
+}
+
+fn spawn_policy() -> native_policy::NativePolicy {
+    return native_policy::grant_spawn(native_policy::allow_tool(native_policy::default_policy(), native_policy::TOOL_SPAWN_AGENT));
+}
+
+fn clock_agent() -> native_agent::NativeAgent {
+    return native_agent::agent_new(1, 1, native_policy::bit_of(native_policy::TOOL_CLOCK), 256, "t", "i");
+}
+
+test "a SOL refusal of a granted tool is recorded as DEC_DENY_SOL, audited with the tool and the label only, and takes no slot" {
+    var img : [2048]u8 = undefined;
+    var a : native_agent::NativeAgent = clock_agent();
+    var c : native_log::Cur = native_agent::agent_start(&a, img[0..2048], native_log::cur_new());
+    const before : usize = c.len;
+    c = native_agent::agent_request_tool(&a, native_policy::TOOL_CLOCK, img[0..2048], c, unsigned_call());
+    assert a.last_decision == t27os_hook::DEC_DENY_SOL;
+    assert a.tool_calls == 0;
+    assert a.slot_tool == 0;
+    assert a.status == native_agent::AG_RUNNING;
+    assert c.len > before;
+    var scratch : [1100]u8 = undefined;
+    var line : [128]u8 = undefined;
+    const ev : native_log::EventView = native_log::nth_event(img[0..c.len], scratch[0..1100], 2, line[0..128]);
+    assert ev.ok;
+    assert ev.kind == native_log::EV_ERROR;
+    assert bytes_eq(line[0..ev.len], "tool=clock decision=deny_sol\n");
+    // the refusal did not spend the slot: a clean request still gets it
+    c = native_agent::agent_request_tool(&a, native_policy::TOOL_CLOCK, img[0..2048], c, good_call());
+    assert a.last_decision == native_policy::DEC_ALLOW;
+    assert a.tool_calls == 1;
+}
+
+test "a read-only tool for a non-rights-affecting action is unchanged by the hook" {
+    var img : [2048]u8 = undefined;
+    var a : native_agent::NativeAgent = clock_agent();
+    var c : native_log::Cur = native_agent::agent_start(&a, img[0..2048], native_log::cur_new());
+    const before : usize = c.len;
+    c = native_agent::agent_request_tool(&a, native_policy::TOOL_CLOCK, img[0..2048], c, plain_call());
+    assert a.last_decision == native_policy::DEC_ALLOW;
+    assert a.tool_calls == 1;
+    assert a.slot_tool == native_policy::TOOL_CLOCK;
+    assert c.len == before;
+}
+
+test "a rights-affecting request with a clean Kernel verdict is allowed exactly as before" {
+    var img : [2048]u8 = undefined;
+    var a : native_agent::NativeAgent = clock_agent();
+    var c : native_log::Cur = native_agent::agent_start(&a, img[0..2048], native_log::cur_new());
+    const before : usize = c.len;
+    c = native_agent::agent_request_tool(&a, native_policy::TOOL_CLOCK, img[0..2048], c, good_call());
+    assert a.last_decision == native_policy::DEC_ALLOW;
+    assert a.tool_calls == 1;
+    assert c.len == before;
+}
+
+test "a human-approval hold is audited with its own label and takes no slot" {
+    var img : [2048]u8 = undefined;
+    var a : native_agent::NativeAgent = clock_agent();
+    var c : native_log::Cur = native_agent::agent_start(&a, img[0..2048], native_log::cur_new());
+    c = native_agent::agent_request_tool(&a, native_policy::TOOL_CLOCK, img[0..2048], c, irreversible_call());
+    assert a.last_decision == t27os_hook::DEC_HOLD_HUMAN;
+    assert a.tool_calls == 0;
+    var scratch : [1100]u8 = undefined;
+    var line : [128]u8 = undefined;
+    const ev : native_log::EventView = native_log::nth_event(img[0..c.len], scratch[0..1100], 2, line[0..128]);
+    assert ev.ok;
+    assert bytes_eq(line[0..ev.len], "tool=clock decision=hold_human\n");
+}
+
+test "native refusals keep their codes through the agent call site" {
+    var img : [2048]u8 = undefined;
+    // run_command is in the mask but the runner never approves: held for approval whatever the SOL record says
+    var a : native_agent::NativeAgent = native_agent::agent_new(1, 1, native_policy::bit_of(native_policy::TOOL_RUN_COMMAND), 256, "t", "i");
+    var c : native_log::Cur = native_agent::agent_start(&a, img[0..2048], native_log::cur_new());
+    c = native_agent::agent_request_tool(&a, native_policy::TOOL_RUN_COMMAND, img[0..2048], c, good_call());
+    assert a.last_decision == native_policy::DEC_HOLD_APPROVAL;
+    c = native_agent::agent_request_tool(&a, native_policy::TOOL_CLOCK, img[0..2048], c, good_call());
+    assert a.last_decision == native_policy::DEC_DENY_NOT_LISTED;
+    assert a.tool_calls == 0;
+}
+
+test "a swarm spawn held for a human or denied by the Kernel is refused and the member is not added" {
+    var s : native_swarm::Swarm = native_swarm::swarm_new(1, 1, "o");
+    const p = spawn_policy();
+    assert native_swarm::swarm_assign(&s, p, 11, 0, irreversible_call()) == native_swarm::SE_SPAWN_DENIED;
+    assert s.count == 0;
+    assert native_swarm::swarm_assign(&s, p, 11, 0, unsigned_call()) == native_swarm::SE_SPAWN_DENIED;
+    assert s.count == 0;
+    // a clean verdict adds the member
+    assert native_swarm::swarm_assign(&s, p, 11, 0, good_call()) == native_swarm::SE_NONE;
+    assert s.count == 1;
+}
+
+test "a swarm spawn keeps the native refusals: no spawn policy is still SE_SPAWN_DENIED with a clean record" {
+    var s : native_swarm::Swarm = native_swarm::swarm_new(1, 1, "o");
+    assert native_swarm::swarm_assign(&s, native_policy::default_policy(), 11, 0, good_call()) == native_swarm::SE_SPAWN_DENIED;
+    assert native_swarm::swarm_assign(&s, native_policy::grant_spawn(native_policy::default_policy()), 11, 0, good_call()) == native_swarm::SE_SPAWN_DENIED;
+    assert s.count == 0;
+}
+
+test "the host call (sol_unsigned_call) still lets the clock tool through with the native decision" {
+    var img : [2048]u8 = undefined;
+    var a : native_agent::NativeAgent = clock_agent();
+    var c : native_log::Cur = native_agent::agent_start(&a, img[0..2048], native_log::cur_new());
+    c = native_agent::agent_request_tool(&a, native_policy::TOOL_CLOCK, img[0..2048], c, native_agent::sol_unsigned_call());
+    assert a.last_decision == native_policy::DEC_ALLOW;
+    assert a.tool_calls == 1;
+}
+
+test "the host call (sol_unsigned_call) never grants a spawn: swarm_assign refuses it under a spawn policy" {
+    var s : native_swarm::Swarm = native_swarm::swarm_new(1, 1, "o");
+    assert native_swarm::swarm_assign(&s, spawn_policy(), 11, 0, native_agent::sol_unsigned_call()) == native_swarm::SE_SPAWN_DENIED;
+    assert s.count == 0;
+    // the same policy with the fixture record is allowed, so the refusal comes from the missing signature
+    assert native_swarm::swarm_assign(&s, spawn_policy(), 11, 0, good_call()) == native_swarm::SE_NONE;
+}

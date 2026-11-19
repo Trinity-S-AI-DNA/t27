@@ -38,8 +38,16 @@ use t27os::native_log::ST_CLOSED;
 use t27os::native_log::ST_NONE;
 use t27os::native_log::state_from_payload;
 use t27os::native_policy::NativePolicy;
-use t27os::native_policy::decide;
 use t27os::native_policy::audit_line;
+use t27os::native_policy::tool_name;
+use sol::m9_fixtures::test_clean_call;
+use sol::norm_right_to_life_liberty_security;
+use sol::permit_seal;
+use sol::impact_assessment;
+use sol::evidence_seal;
+use sol::appeal_ops;
+use sol::t27os_hook;
+use tri::crypto::sha256;
 use t27os::native_policy::bit_of;
 use t27os::native_policy::mask_has;
 use t27os::native_policy::tool_class;
@@ -312,18 +320,31 @@ pub fn agent_start(a: *NativeAgent, img: []u8, c: Cur) -> Cur {
     return d;
 }
 
+/// The call a host passes when it has no SOL record: a reversible, non-rights-affecting action and an assessment
+/// with no signature. A non-trust-critical tool gets the native decision; a command, network or spawn tool is
+/// refused by the Kernel (hold or deny). It carries nothing signed, so it can never grant a trust-critical tool.
+pub fn sol_unsigned_call() -> t27os_hook::SolCall {
+    var a = norm_right_to_life_liberty_security::compliant_action();
+    a.rights_affecting = false;
+    const rq = permit_seal::Request{ .action = a, .evidence = norm_right_to_life_liberty_security::sound_evidence(), .target_id = 0, .payload_digest = sha256::hash_hex("no-sol-record"), .nonce = 0, .expiry_day = 0 };
+    const sa = evidence_seal::SignedAssessment{ .assessment = impact_assessment::empty_assessment(), .assessor = 0, .signature = [0] ** 64 };
+    const ops = appeal_ops::open_ops("NONE", sha256::hash_hex("none"), 0, 0, 0, [0, 0, 0, 0, 0], 0);
+    return t27os_hook::SolCall{ .request = rq, .assessment = sa, .appeal = ops, .under_appeal = false };
+}
+
+
 /// Judges one tool request. The verdict is left in a.last_decision. DEC_ALLOW takes the single tool slot
 /// (a.slot_tool names the tool) and writes nothing: the host runs the tool, then calls agent_tool_result.
 /// Every refusal, including a second request, is audited as an error event that names the tool and the
 /// verdict and nothing else; the agent stays running. A request while the agent is not running changes
 /// nothing but the verdict.
-pub fn agent_request_tool(a: *NativeAgent, tool: u32, img: []u8, c: Cur) -> Cur {
+pub fn agent_request_tool(a: *NativeAgent, tool: u32, img: []u8, c: Cur, call: t27os_hook::SolCall) -> Cur {
     if (a.status != AG_RUNNING) {
         a.last_decision = DEC_UNSET;
         return c;
     }
     var dec : u32 = DEC_DENY_LIMIT;
-    if (a.tool_calls < TOOL_CALLS_MAX) { dec = decide(agent_policy(a), tool); }
+    if (a.tool_calls < TOOL_CALLS_MAX) { dec = t27os_hook::hook_decide(agent_policy(a), tool, call); }
     a.last_decision = dec;
     if (dec == DEC_ALLOW) {
         a.tool_calls = a.tool_calls + 1;
@@ -331,7 +352,16 @@ pub fn agent_request_tool(a: *NativeAgent, tool: u32, img: []u8, c: Cur) -> Cur 
         return c;
     }
     var p : [96]u8 = undefined;
-    const n : usize = audit_line(tool, dec, p[0..96]);
+    var n : usize = audit_line(tool, dec, p[0..96]);
+    if (dec >= t27os_hook::DEC_HOLD_HUMAN and dec <= t27os_hook::DEC_HOLD_APPEAL) {
+        // SOL refusals: same shape as the native audit line, labelled by the hook (native_policy prints 6..8 as unknown)
+        n = put_bytes(p[0..96], 0, "tool=");
+        n = put_bytes(p[0..96], n, tool_name(tool));
+        n = put_bytes(p[0..96], n, " decision=");
+        n = put_bytes(p[0..96], n, t27os_hook::hook_label(dec));
+        p[n] = 10;
+        n = n + 1;
+    }
     return emit(img, c, EV_ERROR, p[0..n]);
 }
 
@@ -596,7 +626,7 @@ test "the_one_read_only_tool_is_allowed_once_and_the_second_request_is_refused" 
     var scratch : [1100]u8 = undefined;
     var a : NativeAgent = agent_new(1, 1, read_only_mask(), 256, "t", "i");
     var c : Cur = agent_start(&a, img[0..2048], cur_new());
-    c = agent_request_tool(&a, 2, img[0..2048], c);
+    c = agent_request_tool(&a, 2, img[0..2048], c, test_clean_call());
     assert a.last_decision == DEC_ALLOW;
     assert a.tool_calls == 1;
     const before : usize = c.len;
@@ -604,7 +634,7 @@ test "the_one_read_only_tool_is_allowed_once_and_the_second_request_is_refused" 
     assert c.len > before;
     assert a.tool_recorded;
     // the slot is spent: the same tool again is refused, audited, and the agent keeps running
-    c = agent_request_tool(&a, 2, img[0..2048], c);
+    c = agent_request_tool(&a, 2, img[0..2048], c, test_clean_call());
     assert a.last_decision == DEC_DENY_LIMIT;
     assert a.tool_calls == 1;
     assert a.status == AG_RUNNING;
@@ -619,12 +649,12 @@ test "a_tool_outside_the_agent_mask_is_rejected_and_logged" {
     var a : NativeAgent = agent_new(1, 1, bit_of(2), 256, "t", "i");
     var c : Cur = agent_start(&a, img[0..2048], cur_new());
     const before : usize = c.len;
-    c = agent_request_tool(&a, 1, img[0..2048], c);
+    c = agent_request_tool(&a, 1, img[0..2048], c, test_clean_call());
     assert a.last_decision != DEC_ALLOW;
     assert a.tool_calls == 0;
     assert c.len > before;
     // the refusal did not spend the slot: the listed tool still runs
-    c = agent_request_tool(&a, 2, img[0..2048], c);
+    c = agent_request_tool(&a, 2, img[0..2048], c, test_clean_call());
     assert a.last_decision == DEC_ALLOW;
 }
 
@@ -633,17 +663,17 @@ test "a_command_or_network_tool_in_the_mask_is_held_and_never_runs" {
     // run_command = 3, http_fetch = 4
     var a : NativeAgent = agent_new(1, 1, bit_of(3) + bit_of(4), 256, "t", "i");
     var c : Cur = agent_start(&a, img[0..2048], cur_new());
-    c = agent_request_tool(&a, 3, img[0..2048], c);
+    c = agent_request_tool(&a, 3, img[0..2048], c, test_clean_call());
     assert a.last_decision != DEC_ALLOW;
     assert a.tool_calls == 0;
-    c = agent_request_tool(&a, 4, img[0..2048], c);
+    c = agent_request_tool(&a, 4, img[0..2048], c, test_clean_call());
     assert a.last_decision != DEC_ALLOW;
     assert a.tool_calls == 0;
     // and a tool result for a tool that was never allowed is not recorded
     const d : Cur = agent_tool_result(&a, 3, "x", img[0..2048], c);
     assert d.len == c.len;
     // spawn is never reachable, listed or not
-    c = agent_request_tool(&a, TOOL_SPAWN_AGENT, img[0..2048], c);
+    c = agent_request_tool(&a, TOOL_SPAWN_AGENT, img[0..2048], c, test_clean_call());
     assert a.last_decision != DEC_ALLOW;
 }
 
@@ -654,7 +684,7 @@ test "a_tool_result_needs_the_slot_tool_and_fits_once" {
     // no request yet
     const r0 : Cur = agent_tool_result(&a, 2, "x", img[0..2048], c);
     assert r0.len == c.len;
-    c = agent_request_tool(&a, 2, img[0..2048], c);
+    c = agent_request_tool(&a, 2, img[0..2048], c, test_clean_call());
     assert a.slot_tool == 2;
     var big : [257]u8 = [97] ** 257;
     const r1 : Cur = agent_tool_result(&a, 2, big[0..257], img[0..2048], c);
@@ -663,7 +693,7 @@ test "a_tool_result_needs_the_slot_tool_and_fits_once" {
     const r2 : Cur = agent_tool_result(&a, 1, "x", img[0..2048], c);
     assert r2.len == c.len;
     // a refused second request does not unseat the slot
-    c = agent_request_tool(&a, 1, img[0..2048], c);
+    c = agent_request_tool(&a, 1, img[0..2048], c, test_clean_call());
     assert a.last_decision != DEC_ALLOW;
     assert a.slot_tool == 2;
     c = agent_tool_result(&a, 2, "ok", img[0..2048], c);
@@ -747,7 +777,7 @@ test "cancel_ends_a_running_agent_and_a_late_finish_cannot_revive_it" {
     assert v.status == AG_CANCELLED;
     assert v.error == AE_CANCELLED;
     // a tool request after the cancel changes nothing
-    c = agent_request_tool(&a, 2, img[0..4096], c);
+    c = agent_request_tool(&a, 2, img[0..4096], c, test_clean_call());
     assert c.len == len_after_cancel;
     assert a.tool_calls == 0;
 }
@@ -830,7 +860,7 @@ test "the_contract_payload_names_every_field_and_the_audit_event_names_no_argume
     var img : [2048]u8 = undefined;
     var scratch : [1100]u8 = undefined;
     var s : Cur = agent_start(&a, img[0..2048], cur_new());
-    s = agent_request_tool(&a, 3, img[0..2048], s);
+    s = agent_request_tool(&a, 3, img[0..2048], s, test_clean_call());
     var line : [128]u8 = undefined;
     const got : EventView = nth_event(img[0..s.len], scratch[0..1100], 2, line[0..128]);
     assert got.ok;
