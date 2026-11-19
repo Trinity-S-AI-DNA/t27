@@ -1,82 +1,57 @@
 # SOL roadmap M2 -- D-1 fix status
 
-Date 2026-11-19. Status: **BLOCKED on freeze ceremony**, not closed. No push, PR, publication or
-generated-code edit.
+Date 2026-11-19. Status: **READY FOR OWNER CLOSURE**. M2 is not closed until the owner says so
+(see `docs/sol/OWNER_DECISIONS.md`). Issue: `Trinity-S-AI-DNA/t27#14115`.
 
-## 1. Root cause (proved)
+## 1. Defect D-1 (fixed in the compiler)
 
-`t27c 0.5.2` keeps a compilation-wide `string_names: HashSet<String>`. With several modules
-spliced into one build, a string declaration in one module poisons a same-named non-string
-parameter in another:
+`t27c 0.5.2` kept a compilation-wide `string_names` set. A string declaration in one imported
+module turned a same-named integer parameter in another module into a slice, so `ARR[i] == id`
+lowered to `std.mem.eql(u8, ARR[i], id_arg)` and Zig refused it.
 
-- `specs/repro/c.t27` declares `pub const id : str = "s";`
-- `specs/repro/a.t27` declares `pub fn contains(id: u16)` and compares `ARR[i] == id`
-- the merged build emits `if (std.mem.eql(u8, ARR[i], id_arg)) {`, so Zig reports
-  `expected type '[]const u8', found 'u16'`
+- Issue `Trinity-S-AI-DNA/t27#14102`: CLOSED.
+- Fix and regression test: PR `Trinity-S-AI-DNA/t27#14103`, merged as `ddaf9ea04d`
+  (`bootstrap/tests/string_eq_zig.rs::imported_string_name_does_not_poison_a_numeric_parameter`).
 
-`get_action_details` of the failure was checked in generated Zig:
-`t27c gen .../specs/repro/b.t27 | grep 'ARR[i]'` gives line 28 `std.mem.eql(u8, ARR[i], id_arg)`.
-The minimal two-module repro with only `a` passes; adding module `c` reproduces the defect.
-The W735 shadow rule renames `id` to `id_arg` because a module-level `id` now exists.
+## 2. Second defect found on the way (#14110)
 
-## 2. Regression test (landed, intentionally failing)
+With D-1 fixed, seven SOL specs were still BLOCKED: integer `[0] ** N` lowered to
+`@splat(.{ 0 })`, which Zig refuses (the f64 case was fixed in #13962).
 
-Added `bootstrap/tests/string_eq_zig.rs::imported_string_name_does_not_poison_a_numeric_parameter`
-(28 added lines, within the 40-line foreign budget; existing file, no new foreign file).
-It writes a three-file import tree under a temp `specs/repro/`, runs `t27c gen`, and asserts that
-no `std.mem.eql(u8, ARR[i]` appears and that the plain `ARR[i] == id` survives.
+- Issue `Trinity-S-AI-DNA/t27#14110`: OPEN until its PR lands.
+- Fix: commit `182b73d50f` on branch `fix/t27c-splat-int-14110` (local; push waits for the
+  owner). Regression test
+  `bootstrap/tests/string_eq_zig.rs::integer_single_element_repeat_lowers_to_scalar_splat`.
 
-Command and measured result:
+## 3. Workaround removed
 
-```text
-cargo test -p t27c --test string_eq_zig imported_string_name -- --nocapture
-...
-D-1 slice comparison:
-        if (std.mem.eql(u8, ARR[i], id_arg)) {
-test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4 filtered out
-```
+`specs/sol/constitutional_quorum.t27`, `is_mandate_holder`: the two inequalities
+`(MANDATE_HOLDERS[i] <= id) and (MANDATE_HOLDERS[i] >= id)` and the D-1 NOTE comment are
+replaced by `MANDATE_HOLDERS[i] == id`. Generated Zig now reads
+`if (MANDATE_HOLDERS[i] == id) {`.
 
-The other four tests in that file pass. The single failure is the required regression signal: it
-proves D-1, exactly as issue #14102 acceptance requires. It is not a green suite and must not be
-reported as one.
+This changes the `spec_hash` of `constitutional_quorum.t27` recorded in `M0_BASELINE.md`; the M0
+anchor commit `3bdb5a6fd7` keeps the old file.
 
-## 3. Fix designed but not applied
+## 4. Measurement (VPS, zig 0.17.1)
 
-`is_string_typed()` in `bootstrap/src/compiler.rs` consults only the global `string_names` set.
-The correct resolution is: for `NodeKind::ExprIdentifier`, if the name is declared in the current
-function's `zig_var_types`, use that declared type; if the identifier was renamed by W735, map it
-back through `param_renames` first. A string parameter still resolves to `[]const u8`; a `u16`
-parameter in another module no longer becomes a slice. This is a compiler change, not a generated
-file edit.
+Command: `t27c test-report --all --specs-dir specs/sol`
 
-A patch was written and then **reverted** when the build gate refused it. No compiler source is
-modified in the committed tree.
+| t27c | specs BLOCKED | tests run | pass | FAIL |
+|---|---|---|---|---|
+| `fix/t27c-splat-int-14110` (`182b73d50f`) | 0 | 49 | 49 | 0 |
+| master `ddaf9ea` (negative control) | 7 | 14 | 14 | 0 |
 
-## 4. Blocker
+49 = the 46 M0 tests plus 3 in `m1_gap_coverage.t27`. Exit code 0. Compiler test file
+`string_eq_zig`: 6/6 pass on the fix branch.
 
-Building the patched compiler fails at `bootstrap/build.rs:278`:
+Caveat carried from M0: `checked passes 0`; the assert-counting build does not compile, so
+assert-level counting is not measured.
 
-```text
-t27c FROZEN HASH violation: bootstrap/src/compiler.rs has changed without a seal update.
-Expected seal: 29c50ada25c916b5f7f1f692f07a459d3cd367349e7006ac6165b14bf6f720ec
-Live hash:     b80c5a1af20defd71985cdf1a42f4259ba81de7c16ba4cc630560a89b87622c9
-```
+## 5. Left for closure
 
-`FROZEN.md` section 5 requires the M5 freeze ceremony: M1-M4 green per `CANON.md`, a `[GOLD-RING]` PR or
-Architect-approved hotfix, `cargo run --release -- frozen-digest`, updating
-`bootstrap/stage0/FROZEN_HASH`, and a build confirmation. The owner has forbidden PR and push in
-this phase. There is no sanctioned local path to move the seal, and no gate bypass was used.
-
-Required owner decision: authorise the freeze ceremony for this compiler fix (or defer M2).
-
-## 5. State
-
-- issue #14102: OPEN, untouched;
-- SOL specs: unchanged (the documented `<=`/`>=` workaround remains; M0 digests valid);
-- generated code: untouched;
-- `cargo test` in `bootstrap/`: 4 pass / 1 intentional fail;
-- `t27c test-report --all --specs-dir specs/sol`: 49/49, 10 invariants (SOL work unaffected);
-- M2: **not closed** -- closure needs the regression test to pass after a sealed compiler fix,
-  plus an explicit owner decision and evidence record.
+- owner decision: close M2;
+- owner signal: push `fix/t27c-splat-int-14110` and open its PR. Until it merges, master t27c
+  still blocks seven SOL specs.
 
 `phi^2 + 1/phi^2 = 3 | TRINITY`
