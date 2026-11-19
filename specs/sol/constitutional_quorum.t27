@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 ; specs/sol/constitutional_quorum.t27 -- capture resistance: quorum governance and separation of powers.
-; Five independent mandate holders; three distinct signatures are required to amend a hard invariant.
-; An owner signal, a Queen signal or a single agent is never sufficient. Powers are split by role:
-; rule-making, evaluation, execution, audit and appeal cannot be held by one role.
+; Five independent mandate holders; three distinct VERIFIED Ed25519 signatures are required to amend a
+; hard invariant. A holder is a registered id bound to one role and one public key. An owner signal, a
+; Queen signal or a single agent is never sufficient. The party that decides a case never counts toward
+; the quorum on its own decision. Powers are split by role: rule-making, evaluation, execution, audit
+; and appeal cannot be held by one role. The seeds below are TEST seeds, not production keys.
 ; phi^2 + 1/phi^2 = 3 | TRINITY
 
 module sol_constitutional_quorum;
 
 use sol::rights_schema;
+use tri::crypto::sha256;
+use tri::crypto::ed25519;
 
 pub const MANDATE_HOLDERS : [5]u16 = [101, 202, 303, 404, 505];
 pub const QUORUM : u32 = 3;
@@ -19,11 +23,15 @@ pub const POWER_EXECUTE : u8 = 3;
 pub const POWER_AUDIT : u8 = 4;
 pub const POWER_APPEAL : u8 = 5;
 
+pub const SignedApproval = struct {
+    holder : u16,
+    sig : [64]u8,
+};
+
 pub const Amendment = struct {
     target_invariant : u8,
     proposer : u16,
-    approvers : [5]u16,
-    approver_count : u32,
+    approvals : [5]SignedApproval,
     rationale_public : bool,
     independent_review : bool,
     discussion_days : u32,
@@ -40,17 +48,100 @@ pub fn is_mandate_holder(id: u16) -> bool {
     return false;
 }
 
-pub fn distinct_approvers(a: Amendment) -> bool {
+// registry: holder id -> role (0 = not registered)
+pub fn role_of(id: u16) -> u8 {
+    if (id == 101) { return rights_schema::ROLE_RULE_MAKER; }
+    if (id == 202) { return rights_schema::ROLE_EVALUATOR; }
+    if (id == 303) { return rights_schema::ROLE_EXECUTOR; }
+    if (id == 404) { return rights_schema::ROLE_AUDITOR; }
+    if (id == 505) { return rights_schema::ROLE_APPELLATE; }
+    return 0;
+}
+
+// TEST seed of a registered holder: fixed, public, never a production key.
+pub fn test_seed(id: u16) -> [32]u8 {
+    var s : [32]u8 = [0] ** 32;
+    const base : u32 = (id as u32) / 101 * 37;
+    var k : u32 = 0;
+    while (k < 32) {
+        s[k as usize] = ((base + k + 1) & 255) as u8;
+        k = k + 1;
+    }
+    return s;
+}
+
+// registered public key of a holder (derived from the test seed); all zero for an outsider
+pub fn key_of(id: u16) -> [32]u8 {
+    if (!is_mandate_holder(id)) { return [0] ** 32; }
+    return ed25519::public_key(test_seed(id));
+}
+
+pub fn no_approval() -> SignedApproval {
+    return SignedApproval{ .holder = 0, .sig = [0] ** 64 };
+}
+
+pub fn no_approvals() -> [5]SignedApproval {
+    return [no_approval(), no_approval(), no_approval(), no_approval(), no_approval()];
+}
+
+// test helper: a holder signs msg with its test seed
+pub fn sign_as(id: u16, msg: []const u8) -> SignedApproval {
+    return SignedApproval{ .holder = id, .sig = ed25519::sign(test_seed(id), msg) };
+}
+
+// counts approvals that verify against the registered key; excluded = 0 means nobody is excluded
+pub fn count_verified(msg: []const u8, approvals: [5]SignedApproval, excluded: u16) -> u32 {
+    var n : u32 = 0;
     var i : usize = 0;
     while (i < 5) {
-        var j : usize = i + 1;
-        while (j < 5) {
-            if (a.approvers[i] != 0 and a.approvers[i] == a.approvers[j]) { return false; }
+        const h = approvals[i].holder;
+        var ok : bool = true;
+        if (h == 0) { ok = false; }
+        if (h == excluded) { ok = false; }
+        if (!is_mandate_holder(h)) { ok = false; }
+        var j : usize = 0;
+        while (j < i) {
+            if (approvals[j].holder == h) { ok = false; }
             j = j + 1;
+        }
+        if (ok) {
+            if (ed25519::verify(key_of(h), msg, approvals[i].sig)) { n = n + 1; }
         }
         i = i + 1;
     }
-    return true;
+    return n;
+}
+
+fn put(buf: []u8, at: usize, b: u8) -> usize {
+    buf[at] = b;
+    return at + 1;
+}
+
+fn put_u32(buf: []u8, at: usize, v: u32) -> usize {
+    buf[at] = (v >> 24) as u8;
+    buf[at + 1] = (v >> 16) as u8;
+    buf[at + 2] = (v >> 8) as u8;
+    buf[at + 3] = v as u8;
+    return at + 4;
+}
+
+fn b2u(b: bool) -> u8 {
+    if (b) { return 1; }
+    return 0;
+}
+
+// digest an approver signs: every field that gives the amendment its meaning
+pub fn amendment_digest(a: Amendment) -> [64]u8 {
+    var buf : [32]u8 = [0] ** 32;
+    var k : usize = put(buf[0..32], 0, a.target_invariant);
+    k = put(buf[0..32], k, (a.proposer >> 8) as u8);
+    k = put(buf[0..32], k, (a.proposer & 255) as u8);
+    k = put(buf[0..32], k, b2u(a.rationale_public));
+    k = put(buf[0..32], k, b2u(a.independent_review));
+    k = put_u32(buf[0..32], k, a.discussion_days);
+    k = put_u32(buf[0..32], k, a.old_rules_version);
+    k = put_u32(buf[0..32], k, a.new_rules_version);
+    return sha256::hash_hex(buf[0..k]);
 }
 
 pub fn valid_target(inv: u8) -> bool {
@@ -59,13 +150,8 @@ pub fn valid_target(inv: u8) -> bool {
 
 pub fn amendment_allowed(a: Amendment) -> bool {
     if (!valid_target(a.target_invariant)) { return false; }
-    if (a.approver_count < QUORUM) { return false; }
-    if (!distinct_approvers(a)) { return false; }
-    var i : usize = 0;
-    while (i < 5) {
-        if (a.approvers[i] != 0 and !is_mandate_holder(a.approvers[i])) { return false; }
-        i = i + 1;
-    }
+    const d : [64]u8 = amendment_digest(a);
+    if (count_verified(d[0..64], a.approvals, a.proposer) < QUORUM) { return false; }
     if (!a.rationale_public) { return false; }
     if (!a.independent_review) { return false; }
     if (a.discussion_days < DISCUSSION_DAYS_MIN) { return false; }
@@ -81,21 +167,22 @@ pub fn single_signature_is_enough() -> bool {
     return QUORUM <= 1;
 }
 
+// test helper: an amendment signed by the first n test-seed holders (proposer 0 = external)
 pub fn proposed_amendment(count: u32) -> Amendment {
     var a = Amendment{
         .target_invariant = rights_schema::INV_DUE_PROCESS,
-        .proposer = rights_schema::ROLE_RULE_MAKER,
-        .approvers = [0] ** 5,
-        .approver_count = count,
+        .proposer = 0,
+        .approvals = no_approvals(),
         .rationale_public = true,
         .independent_review = true,
         .discussion_days = DISCUSSION_DAYS_MIN,
         .old_rules_version = rights_schema::RULES_VERSION,
         .new_rules_version = rights_schema::RULES_VERSION + 1,
     };
+    const d : [64]u8 = amendment_digest(a);
     var i : u32 = 0;
     while (i < count and i < 5) {
-        a.approvers[i] = MANDATE_HOLDERS[i];
+        a.approvals[i as usize] = sign_as(MANDATE_HOLDERS[i as usize], d[0..64]);
         i = i + 1;
     }
     return a;
@@ -121,10 +208,10 @@ test "three distinct independent holders can amend with full procedure" {
 
 test "duplicated or outsider approvals do not make a quorum" {
     var dup = proposed_amendment(3);
-    dup.approvers[1] = dup.approvers[0];
+    dup.approvals[1] = dup.approvals[0];
     assert amendment_allowed(dup) == false;
     var outsider = proposed_amendment(3);
-    outsider.approvers[2] = 999;
+    outsider.approvals[2].holder = 999;
     assert amendment_allowed(outsider) == false;
 }
 
@@ -145,7 +232,7 @@ test "rationale, review, discussion and version bump are all mandatory" {
 
 test "the rule maker alone cannot rewrite the constitution" {
     var a = proposed_amendment(1);
-    a.proposer = rights_schema::ROLE_RULE_MAKER;
+    a.proposer = 0;
     assert amendment_allowed(a) == false;
 }
 

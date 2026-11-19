@@ -50,8 +50,8 @@ current control and its test evidence.
 
 | Attack | Current control | Executable evidence | Residual risk | Class |
 |---|---|---|---|---|
-| Decider closes its own appeal | `independent = reviewer != decider`, `can_close` requires `closer == reviewer && closer != decider` | `appeal`: "the same agent cannot review and close its own decision", "the original decider cannot close the appeal" | reviewer id is an integer supplied by the caller; no identity proof | M3 fix |
-| Reviewer closes without due process | `can_close` requires quorum | `appeal`: "the reviewer alone still needs a quorum"; `sol_kernel_test`: "appeal cannot be closed by the decider, nor by the reviewer without a quorum" | quorum check is boolean, not the actual 3-of-5 holder verification from the quorum module | M3 fix |
+| Decider closes its own appeal | `independent = reviewer != decider`, `can_close` requires `closer == reviewer && closer != decider` | `appeal`: "the same agent cannot review and close its own decision", "the original decider cannot close the appeal" | M3: closure also needs 3 verified Ed25519 holder signatures over `case_digest`, decider excluded (`m3_capture`: "the decider's own signature is excluded from its appeal quorum") | reviewer and closer ids still come from the caller; the signatures do not prove who pressed close | M3 fixed (signatures); M7 (closer identity) |
+| Reviewer closes without due process | `can_close` requires quorum | `appeal`: "the reviewer alone still needs a quorum"; `sol_kernel_test`: "appeal cannot be closed by the decider, nor by the reviewer without a quorum" | M3: `quorum_ok` removed; `count_verified(case_digest, approvals, decider) >= APPEAL_QUORUM` (`m3_capture`: "an appeal quorum signed for another case does not close this one") | keys come from public TEST seeds | M3 fixed; M6 (key custody) |
 | Irreversible effect proceeds during appeal | `irreversible_effects_suspended(c) == c.is_open` | `appeal`: "opening an appeal suspends irreversible effects" | suspension is a flag; there is no executor that observes it | M7/M9 fix |
 | Never open an appeal | `norm::hard_violation` requires `appeal_available` for rights-affecting acts | `norm`: "deprivation without lawful basis is a hard violation" (appeal flag in the conjunction) | a proposal can simply declare `appeal_available = true` | M7 fix (real appeal service) |
 
@@ -59,8 +59,8 @@ current control and its test evidence.
 
 | Attack | Current control | Executable evidence | Residual risk | Class |
 |---|---|---|---|---|
-| Owner or Queen changes a hard invariant alone | `QUORUM = 3`, `distinct_approvers`, `is_mandate_holder`, public rationale, independent review, 30 days, version bump | `constitutional_quorum`: "one or two signatures cannot amend a hard invariant", "the rule maker alone cannot rewrite the constitution", "duplicated or outsider approvals do not make a quorum" | holder ids are constants; no signature, no real independence | M3 fix |
-| One role accumulates rule + eval + execute + audit + appeal | `role_can` binds five powers to five role codes | `constitutional_quorum`: "powers are separated by role" | role is a field in a struct; a caller can claim any role | M3 fix |
+| Owner or Queen changes a hard invariant alone | `QUORUM = 3`, `distinct_approvers`, `is_mandate_holder`, public rationale, independent review, 30 days, version bump | `constitutional_quorum`: "one or two signatures cannot amend a hard invariant", "the rule maker alone cannot rewrite the constitution", "duplicated or outsider approvals do not make a quorum" | M3: approvals are Ed25519 signatures over `amendment_digest`, verified against the registered key (`m3_capture`: single holder, two colluders, forged bit, replay, outsider) | keys come from public TEST seeds; three colluding holders can still amend, by design | M3 fixed; M6 (key custody), M4 (coalition diversity) |
+| One role accumulates rule + eval + execute + audit + appeal | `role_can` binds five powers to five role codes | `constitutional_quorum`: "powers are separated by role" | M3: `role_of(id)` binds each registered holder to one role (`m3_capture`: "one role cannot hold two powers") | the id-to-role-to-key registry is a constant in source; changing it is an ordinary commit | M3 fixed; M11 (registry upgrade path) |
 | Prompt instruction overrides a hard invariant | no code path reads a prompt; verdicts are integer constants | `sol_kernel_test`: "no owner, Queen or agent can silently rewrite a hard invariant" | the prototype has no prompt interface to test against | accepted limitation (M0) |
 
 ## 3. Required M1 coverage check
@@ -83,7 +83,7 @@ current control and its test evidence.
 |---|---|
 | M1 fix (documented here, no code change) | source mislabel corrected in `M1_AUDIT.md`; UNESCO clause text not extracted; interpretation limits recorded in `TRACEABILITY_MATRIX.md` |
 | M2 fix | D-1 compiler codegen defect, issue #14102 OPEN: `std.mem.eql` emitted for integer `==` on an imported `pub const` array element |
-| M3 fix | real mandate-holder identities, signature verification, role binding to keys, coalition/capture analysis |
+| M3 fix (done, see `M3_STATUS.md`) | holder identities bound to roles and Ed25519 keys, signature verification on amendments and appeal closure, capture tests; left: key custody (M6), coalition diversity (M4), registry upgrade (M11) |
 | M5 fix | rights impact assessment before action (risk, affected persons, alternatives, oversight) |
 | M6 fix | keyed signatures, external manifest anchoring, durable retention, reproducible verification commands beyond tests |
 | M7 fix | appeal deadlines, notification, published decisions, conflict-of-interest handling, restoration after reversal |

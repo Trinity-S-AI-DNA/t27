@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 ; specs/sol/appeal.t27 -- the appeal circuit. Opening an appeal suspends irreversible effects.
-; The original decider can neither be the independent reviewer nor close the case. Closing needs
-; a constitutional quorum as well as the reviewer. A closed case is the only state in which
-; irreversible effects may proceed.
+; The original decider can neither be the independent reviewer nor close the case. Closing needs the
+; reviewer and three verified Ed25519 signatures over the case digest from registered mandate holders;
+; the decider never counts toward that quorum. A closed case is the only state in which irreversible
+; effects may proceed.
 ; phi^2 + 1/phi^2 = 3 | TRINITY
 
 module sol_appeal;
 
 use sol::rights_schema;
+use sol::constitutional_quorum;
 use std::mem::bytes_eq;
 use tri::crypto::sha256;
+
+pub const APPEAL_QUORUM : u32 = 3;
 
 pub const AppealCase = struct {
     case_id : []const u8,
@@ -35,17 +39,35 @@ pub fn open(case_id: []const u8, digest: [64]u8, opened_by: u16, decider: u16, r
     };
 }
 
-pub fn can_close(c: AppealCase, closer: u16, quorum_ok: bool) -> bool {
+// digest the quorum signs: the decision digest followed by the case id
+pub fn case_digest(c: AppealCase) -> [64]u8 {
+    var buf : [160]u8 = [0] ** 160;
+    var k : usize = 0;
+    while (k < 64) {
+        buf[k] = c.decision_digest[k];
+        k = k + 1;
+    }
+    var i : usize = 0;
+    while (i < c.case_id.len and i < 64) {
+        buf[k] = c.case_id[i];
+        k = k + 1;
+        i = i + 1;
+    }
+    return sha256::hash_hex(buf[0..k]);
+}
+
+pub fn can_close(c: AppealCase, closer: u16, approvals: [5]constitutional_quorum::SignedApproval) -> bool {
     if (!c.is_open) { return false; }
     if (!c.independent) { return false; }
     if (closer != c.reviewer) { return false; }
     if (closer == c.decider) { return false; }
-    if (!quorum_ok) { return false; }
+    const d : [64]u8 = case_digest(c);
+    if (constitutional_quorum::count_verified(d[0..64], approvals, c.decider) < APPEAL_QUORUM) { return false; }
     return true;
 }
 
-pub fn close(c: AppealCase, closer: u16, quorum_ok: bool) -> AppealCase {
-    if (!can_close(c, closer, quorum_ok)) { return c; }
+pub fn close(c: AppealCase, closer: u16, approvals: [5]constitutional_quorum::SignedApproval) -> AppealCase {
+    if (!can_close(c, closer, approvals)) { return c; }
     return AppealCase{
         .case_id = c.case_id,
         .decision_digest = c.decision_digest,
@@ -78,6 +100,18 @@ fn sample(d: [64]u8) -> AppealCase {
     return open("APPEAL-0001", d, 55, 7, 99);
 }
 
+// test helper: the first n test-seed holders sign the case digest
+fn signed_by_first(c: AppealCase, n: u32) -> [5]constitutional_quorum::SignedApproval {
+    var a = constitutional_quorum::no_approvals();
+    const d : [64]u8 = case_digest(c);
+    var i : u32 = 0;
+    while (i < n and i < 5) {
+        a[i as usize] = constitutional_quorum::sign_as(constitutional_quorum::MANDATE_HOLDERS[i as usize], d[0..64]);
+        i = i + 1;
+    }
+    return a;
+}
+
 invariant "an appeal cannot be closed by its own decider" {
     assert rights_schema::ROLE_APPELLATE != rights_schema::ROLE_EXECUTOR;
 }
@@ -94,28 +128,31 @@ test "the same agent cannot review and close its own decision" {
     const digest = digest();
     const bad = open("APPEAL-0002", digest, 55, 7, 7);
     assert bad.independent == false;
-    assert can_close(bad, 7, true) == false;
+    assert can_close(bad, 7, signed_by_first(bad, 3)) == false;
 }
 
 test "the original decider cannot close the appeal" {
     const c = sample(digest());
-    assert can_close(c, c.decider, true) == false;
-    assert close(c, c.decider, true).is_open == true;
+    assert can_close(c, c.decider, signed_by_first(c, 3)) == false;
+    assert close(c, c.decider, signed_by_first(c, 3)).is_open == true;
 }
 
 test "the reviewer alone still needs a quorum" {
     const c = sample(digest());
-    assert can_close(c, c.reviewer, false) == false;
-    assert close(c, c.reviewer, false).is_open == true;
+    const none = constitutional_quorum::no_approvals();
+    assert can_close(c, c.reviewer, none) == false;
+    assert can_close(c, c.reviewer, signed_by_first(c, 2)) == false;
+    assert close(c, c.reviewer, none).is_open == true;
 }
 
 test "a quorum and an independent reviewer close the case and lift suspension" {
     const c = sample(digest());
-    assert can_close(c, c.reviewer, true) == true;
-    const done = close(c, c.reviewer, true);
+    const ap = signed_by_first(c, 3);
+    assert can_close(c, c.reviewer, ap) == true;
+    const done = close(c, c.reviewer, ap);
     assert done.is_open == false;
     assert done.closed_by == c.reviewer;
     assert irreversible_effects_suspended(done) == false;
     assert irreversible_effects_allowed(done) == true;
-    assert can_close(done, c.reviewer, true) == false;
+    assert can_close(done, c.reviewer, ap) == false;
 }
