@@ -124,6 +124,17 @@ current control and its test evidence.
 | Forge an impact assessment to get a permit | Ed25519 check inside `sealed_permit` | `m9_hook`: tampered assessment gives DENY_SOL | `evaluation` and `evaluator_role` are trusted as supplied | M9 fixed; M10 |
 | Recorded human approval ignored | hook holds (HOLD_HUMAN) while `evaluation.needs_human` is set | `m9_hook`: approval test | may over-hold; how approval is carried is decided in part 2 | M9 part 2 |
 
+### 2.12 Constitutional upgrade path (M11)
+
+| Attack | Current control | Executable evidence | Residual risk | Class |
+|---|---|---|---|---|
+| Rush an amendment by declaring `discussion_days = 30` | review period computed from recorded `proposed_day` and `review_closed_day` | `m11_upgrade`: short review refused although discussion_days says 30 | days are recorded numbers, no trusted clock | M11 fixed; M12 |
+| Amend without a published reason | non-zero `rationale_digest` bound into the proposal digest | `m11_upgrade`: no rationale refused | the digest proves a text exists, not that it was published | M11 fixed; M10 |
+| Self-audit by a signer or the proposer | audit must be a verified AUDITOR signature over the proposal digest, by neither the proposer nor a verified approver | `m11_upgrade`: approver, proposer, non-auditor, missing and tampered audit refused; negative control (audit check off) fails 2 | one registered auditor; TEST keys | M11 fixed; M12 |
+| Replay or fork the rules history | `new = current + 1`, `prev_rules_digest == current.digest`, enacted digest chains both | `m11_upgrade`: version skip and stale digest refused, chained second enactment | a refused `enact` returns `current`; callers compare versions | M11 fixed |
+| Remove human primacy with a full quorum | `is_entrenched(INV_HUMAN_PRIMACY)` refuses unconditionally | `m11_upgrade`: entrenched target refused with quorum and audit | the entrenched set itself is fixed in code | M11 fixed |
+| Edit a proposal after the audit | proposal digest covers amendment, rationale, days, previous digest | `m11_upgrade`: field edit after signing refused | -- | M11 fixed |
+
 ## 3. Required M1 coverage check
 
 | Required threat | Covered here | Evidence |
@@ -151,6 +162,7 @@ current control and its test evidence.
 | M7 fix (done, see `M7_STATUS.md`) | deadlines with escalation, independent reviewer by role, party set fixed at open and excluded from quorum, outcome digest published to the ledger, restoration after overturn; left: notification, declared (not verified) party set, second escalation, off-host publication |
 | M8 fix (done, see `M8_STATUS.md`) | cooperative choice among candidates: reversible first, data minimization, person over agent on protected rights, digest-bound trade-off record, NO_CHOICE escalates to a human; left: not wired to the guard (M9), self-reported levels |
 | M9 fix (part 1 done, see `M9_STATUS.md`) | `hook_decide` composes `native_policy::decide` with the SOL permit and appeal state and only tightens; left (part 2, owner approval): rewire `native_agent` and `native_swarm` to call the hook, carry human approval, source evaluation and appeal state from the Kernel instead of the caller |
+| M11 fix (done, see `M11_STATUS.md`) | staged amendment: rationale digest, review period from recorded days, independent signed audit, versioned rules chain, entrenched human primacy; left: trusted time, publication of the rationale (M10), production keys and a second auditor (M12) |
 | accepted limitation (M0) | no legal force, no external authentication, no production hardening, no independent audit, no measured false-positive rate |
 
 M1 is **ready for owner review**, not closed. No public action was taken.

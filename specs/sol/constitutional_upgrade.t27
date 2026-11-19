@@ -1,0 +1,150 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/constitutional_upgrade.t27 -- M11 constitutional upgrade path: staged amendment procedure. Refs #14129.
+; An amendment is not enacted by a quorum alone. A proposal records a rationale digest, the day it was proposed and
+; the day review closed; the review period is measured between those two recorded days, never from the number the
+; proposer writes in Amendment.discussion_days. An independent audit (Ed25519, registered AUDITOR who is neither the
+; proposer nor a verified approver) signs the proposal digest. Rules versions form a chain: +1 exactly, and the
+; previous digest must be the current one. Entrenched invariants (human primacy) are never amendable.
+; Keys are the TEST keys of sol::constitutional_quorum. Tamper-evidence, not a trusted clock.
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_constitutional_upgrade;
+
+use sol::rights_schema;
+use sol::constitutional_quorum;
+use tri::crypto::sha256;
+use tri::crypto::ed25519;
+use std::mem::bytes_eq;
+
+pub const UpgradeProposal = struct {
+    amendment : constitutional_quorum::Amendment,
+    rationale_digest : [64]u8,
+    proposed_day : u32,
+    review_closed_day : u32,
+    prev_rules_digest : [64]u8,
+    audit : constitutional_quorum::SignedApproval,
+};
+
+pub const RulesVersion = struct {
+    version : u32,
+    digest : [64]u8,
+};
+
+fn put_u32(buf: []u8, at: usize, v: u32) -> usize {
+    buf[at] = (v >> 24) as u8;
+    buf[at + 1] = (v >> 16) as u8;
+    buf[at + 2] = (v >> 8) as u8;
+    buf[at + 3] = v as u8;
+    return at + 4;
+}
+
+fn put_hash(buf: []u8, at: usize, h: [64]u8) -> usize {
+    var i : usize = 0;
+    while (i < 64) {
+        buf[at + i] = h[i];
+        i = i + 1;
+    }
+    return at + 64;
+}
+
+// FR-001: every field except the signatures, full-width big-endian
+pub fn proposal_digest(p: UpgradeProposal) -> [64]u8 {
+    var buf : [256]u8 = [0] ** 256;
+    var k : usize = put_hash(buf[0..256], 0, constitutional_quorum::amendment_digest(p.amendment));
+    k = put_hash(buf[0..256], k, p.rationale_digest);
+    k = put_u32(buf[0..256], k, p.proposed_day);
+    k = put_u32(buf[0..256], k, p.review_closed_day);
+    k = put_hash(buf[0..256], k, p.prev_rules_digest);
+    return sha256::hash_hex(buf[0..k]);
+}
+
+// the first rules version: the schema's RULES_VERSION with a fixed genesis digest
+pub fn genesis_rules() -> RulesVersion {
+    return RulesVersion{
+        .version = rights_schema::RULES_VERSION,
+        .digest = sha256::hash_hex("sol-rules-genesis"),
+    };
+}
+
+// FR-005: invariants no amendment may touch, whatever the signatures
+pub fn is_entrenched(inv: u8) -> bool {
+    return inv == rights_schema::INV_HUMAN_PRIMACY;
+}
+
+pub fn digest_nonzero(h: [64]u8) -> bool {
+    var i : usize = 0;
+    while (i < 64) {
+        if (h[i] != 0) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// FR-002: review period from the recorded days only
+pub fn review_elapsed(p: UpgradeProposal) -> bool {
+    if (p.review_closed_day < p.proposed_day) { return false; }
+    return p.review_closed_day - p.proposed_day >= constitutional_quorum::DISCUSSION_DAYS_MIN;
+}
+
+// FR-003: verified audit signature over the proposal digest by a registered AUDITOR,
+// not the proposer, not among the approvals that verified
+pub fn audit_ok(p: UpgradeProposal) -> bool {
+    const h : u16 = p.audit.holder;
+    if (constitutional_quorum::role_of(h) != rights_schema::ROLE_AUDITOR) { return false; }
+    if (h == p.amendment.proposer) { return false; }
+    const ad : [64]u8 = constitutional_quorum::amendment_digest(p.amendment);
+    var i : usize = 0;
+    while (i < 5) {
+        if (p.amendment.approvals[i].holder == h) {
+            if (ed25519::verify(constitutional_quorum::key_of(h), ad[0..64], p.amendment.approvals[i].sig)) { return false; }
+        }
+        i = i + 1;
+    }
+    const d : [64]u8 = proposal_digest(p);
+    const verified : bool = ed25519::verify(constitutional_quorum::key_of(h), d[0..64], p.audit.sig);
+    if (!verified) { return false; }
+    return true;
+}
+
+// FR-004: next version exactly, chained to the current digest
+pub fn version_ok(current: RulesVersion, p: UpgradeProposal) -> bool {
+    if (p.amendment.old_rules_version != current.version) { return false; }
+    if (p.amendment.new_rules_version != current.version + 1) { return false; }
+    if (!bytes_eq(p.prev_rules_digest[0..64], current.digest[0..64])) { return false; }
+    return true;
+}
+
+pub fn upgrade_allowed(current: RulesVersion, p: UpgradeProposal) -> bool {
+    if (is_entrenched(p.amendment.target_invariant)) { return false; }
+    if (!digest_nonzero(p.rationale_digest)) { return false; }
+    if (!review_elapsed(p)) { return false; }
+    if (!version_ok(current, p)) { return false; }
+    if (!constitutional_quorum::amendment_allowed(p.amendment)) { return false; }
+    if (!audit_ok(p)) { return false; }
+    return true;
+}
+
+// the next rules version commits to the previous digest, the proposal digest and the new version number;
+// a refused proposal leaves the current version unchanged
+pub fn enact(current: RulesVersion, p: UpgradeProposal) -> RulesVersion {
+    if (!upgrade_allowed(current, p)) { return current; }
+    var buf : [192]u8 = [0] ** 192;
+    var k : usize = put_hash(buf[0..192], 0, current.digest);
+    k = put_hash(buf[0..192], k, proposal_digest(p));
+    k = put_u32(buf[0..192], k, current.version + 1);
+    return RulesVersion{ .version = current.version + 1, .digest = sha256::hash_hex(buf[0..k]) };
+}
+
+// test helper: the given holder signs the proposal digest as the independent audit
+pub fn audit_as(p: UpgradeProposal, holder: u16) -> UpgradeProposal {
+    var q = p;
+    const d : [64]u8 = proposal_digest(p);
+    q.audit = constitutional_quorum::sign_as(holder, d[0..64]);
+    return q;
+}
+
+invariant "entrenched invariants and the review floor are fixed" {
+    assert is_entrenched(rights_schema::INV_HUMAN_PRIMACY) == true;
+    assert is_entrenched(rights_schema::INV_DUE_PROCESS) == false;
+    assert constitutional_quorum::DISCUSSION_DAYS_MIN == 30;
+}

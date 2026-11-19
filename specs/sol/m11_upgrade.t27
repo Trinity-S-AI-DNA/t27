@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/m11_upgrade.t27 -- M11 constitutional upgrade path: one test per scenario. Refs #14129.
+; Staged amendment: rationale digest, recorded review period, quorum, signed independent audit, versioned chain.
+; Keys are the TEST keys of constitutional_quorum.
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_m11_upgrade;
+
+use sol::rights_schema;
+use sol::constitutional_quorum;
+use sol::constitutional_upgrade;
+use tri::crypto::sha256;
+use std::mem::bytes_eq;
+
+const AUDITOR : u16 = 404;
+
+// amendment signed by the first `count` test holders for the given version step and target
+fn amend(count: u32, old_v: u32, target: u8, proposer: u16) -> constitutional_quorum::Amendment {
+    var a = constitutional_quorum::proposed_amendment(0);
+    a.target_invariant = target;
+    a.proposer = proposer;
+    a.old_rules_version = old_v;
+    a.new_rules_version = old_v + 1;
+    const d : [64]u8 = constitutional_quorum::amendment_digest(a);
+    var i : u32 = 0;
+    while (i < count and i < 5) {
+        a.approvals[i as usize] = constitutional_quorum::sign_as(constitutional_quorum::MANDATE_HOLDERS[i as usize], d[0..64]);
+        i = i + 1;
+    }
+    return a;
+}
+
+// unaudited proposal: review runs from day 100 to day 140 (40 days)
+fn draft(a: constitutional_quorum::Amendment, cur: constitutional_upgrade::RulesVersion) -> constitutional_upgrade::UpgradeProposal {
+    return constitutional_upgrade::UpgradeProposal{
+        .amendment = a,
+        .rationale_digest = sha256::hash_hex("rationale-published"),
+        .proposed_day = 100,
+        .review_closed_day = 140,
+        .prev_rules_digest = cur.digest,
+        .audit = constitutional_quorum::no_approval(),
+    };
+}
+
+fn honest(cur: constitutional_upgrade::RulesVersion) -> constitutional_upgrade::UpgradeProposal {
+    const a = amend(3, cur.version, rights_schema::INV_DUE_PROCESS, 0);
+    return constitutional_upgrade::audit_as(draft(a, cur), AUDITOR);
+}
+
+test "honest staged amendment is enacted and the chain extends" {
+    const g = constitutional_upgrade::genesis_rules();
+    const p1 = honest(g);
+    assert constitutional_upgrade::upgrade_allowed(g, p1) == true;
+    const v1 = constitutional_upgrade::enact(g, p1);
+    assert v1.version == 2;
+    assert bytes_eq(v1.digest[0..64], g.digest[0..64]) == false;
+    const p2 = honest(v1);
+    assert constitutional_upgrade::upgrade_allowed(v1, p2) == true;
+    const v2 = constitutional_upgrade::enact(v1, p2);
+    assert v2.version == 3;
+    assert bytes_eq(v2.digest[0..64], v1.digest[0..64]) == false;
+    // the first proposal cannot be replayed on the new version
+    assert constitutional_upgrade::upgrade_allowed(v1, p1) == false;
+    assert constitutional_upgrade::enact(v1, p1).version == 2;
+}
+
+test "no rationale digest means no upgrade" {
+    const g = constitutional_upgrade::genesis_rules();
+    var p = draft(amend(3, g.version, rights_schema::INV_DUE_PROCESS, 0), g);
+    p.rationale_digest = [0] ** 64;
+    p = constitutional_upgrade::audit_as(p, AUDITOR);
+    assert constitutional_upgrade::upgrade_allowed(g, p) == false;
+    assert constitutional_upgrade::enact(g, p).version == g.version;
+}
+
+test "review too short is refused even if discussion_days claims 30" {
+    const g = constitutional_upgrade::genesis_rules();
+    const a = amend(3, g.version, rights_schema::INV_DUE_PROCESS, 0);
+    assert a.discussion_days == 30;
+    assert constitutional_quorum::amendment_allowed(a) == true;
+    var p = draft(a, g);
+    p.review_closed_day = 101;
+    p = constitutional_upgrade::audit_as(p, AUDITOR);
+    assert constitutional_upgrade::upgrade_allowed(g, p) == false;
+    p.review_closed_day = 99;
+    p = constitutional_upgrade::audit_as(p, AUDITOR);
+    assert constitutional_upgrade::upgrade_allowed(g, p) == false;
+}
+
+test "audit by one of the approvers is refused" {
+    const g = constitutional_upgrade::genesis_rules();
+    const a = amend(4, g.version, rights_schema::INV_DUE_PROCESS, 0);
+    assert constitutional_quorum::amendment_allowed(a) == true;
+    const p = constitutional_upgrade::audit_as(draft(a, g), AUDITOR);
+    assert constitutional_upgrade::upgrade_allowed(g, p) == false;
+}
+
+test "audit by the proposer is refused" {
+    const g = constitutional_upgrade::genesis_rules();
+    const a = amend(3, g.version, rights_schema::INV_DUE_PROCESS, AUDITOR);
+    assert constitutional_quorum::amendment_allowed(a) == true;
+    const p = constitutional_upgrade::audit_as(draft(a, g), AUDITOR);
+    assert constitutional_upgrade::upgrade_allowed(g, p) == false;
+}
+
+test "audit by a non-auditor is refused" {
+    const g = constitutional_upgrade::genesis_rules();
+    const a = amend(3, g.version, rights_schema::INV_DUE_PROCESS, 0);
+    // 505 is a registered holder with the appellate role; 999 is an outsider
+    assert constitutional_upgrade::upgrade_allowed(g, constitutional_upgrade::audit_as(draft(a, g), 505)) == false;
+    assert constitutional_upgrade::upgrade_allowed(g, constitutional_upgrade::audit_as(draft(a, g), 999)) == false;
+}
+
+test "a missing or tampered audit signature is refused" {
+    const g = constitutional_upgrade::genesis_rules();
+    const a = amend(3, g.version, rights_schema::INV_DUE_PROCESS, 0);
+    assert constitutional_upgrade::upgrade_allowed(g, draft(a, g)) == false;
+    var forged = draft(a, g);
+    forged.audit = constitutional_quorum::SignedApproval{ .holder = AUDITOR, .sig = [0] ** 64 };
+    assert constitutional_upgrade::upgrade_allowed(g, forged) == false;
+    var bad = honest(g);
+    bad.audit.sig[7] = bad.audit.sig[7] ^ 1;
+    assert constitutional_upgrade::upgrade_allowed(g, bad) == false;
+}
+
+test "skipping a rules version is refused" {
+    const g = constitutional_upgrade::genesis_rules();
+    var a = amend(3, g.version, rights_schema::INV_DUE_PROCESS, 0);
+    a.new_rules_version = g.version + 2;
+    const d : [64]u8 = constitutional_quorum::amendment_digest(a);
+    a.approvals[0] = constitutional_quorum::sign_as(101, d[0..64]);
+    a.approvals[1] = constitutional_quorum::sign_as(202, d[0..64]);
+    a.approvals[2] = constitutional_quorum::sign_as(303, d[0..64]);
+    assert constitutional_quorum::amendment_allowed(a) == true;
+    const p = constitutional_upgrade::audit_as(draft(a, g), AUDITOR);
+    assert constitutional_upgrade::upgrade_allowed(g, p) == false;
+}
+
+test "a stale previous digest is refused" {
+    const g = constitutional_upgrade::genesis_rules();
+    const a = amend(3, g.version, rights_schema::INV_DUE_PROCESS, 0);
+    var p = draft(a, g);
+    p.prev_rules_digest = sha256::hash_hex("some-older-rules");
+    p = constitutional_upgrade::audit_as(p, AUDITOR);
+    assert constitutional_upgrade::upgrade_allowed(g, p) == false;
+}
+
+test "an entrenched target is refused with full quorum and audit" {
+    const g = constitutional_upgrade::genesis_rules();
+    const a = amend(5, g.version, rights_schema::INV_HUMAN_PRIMACY, 0);
+    assert constitutional_quorum::amendment_allowed(a) == true;
+    // 404 approves here, so audit by it would also fail; use a proposal with three approvers and the auditor outside
+    const b = amend(3, g.version, rights_schema::INV_HUMAN_PRIMACY, 0);
+    assert constitutional_quorum::amendment_allowed(b) == true;
+    const p = constitutional_upgrade::audit_as(draft(b, g), AUDITOR);
+    assert constitutional_upgrade::audit_ok(p) == true;
+    assert constitutional_upgrade::upgrade_allowed(g, p) == false;
+    assert constitutional_upgrade::enact(g, p).version == g.version;
+}
+
+test "any field edit after audit signing is refused" {
+    const g = constitutional_upgrade::genesis_rules();
+    const ok = honest(g);
+    assert constitutional_upgrade::upgrade_allowed(g, ok) == true;
+    var p = ok;
+    p.rationale_digest = sha256::hash_hex("another-rationale");
+    assert constitutional_upgrade::upgrade_allowed(g, p) == false;
+    p = ok;
+    p.proposed_day = 90;
+    assert constitutional_upgrade::upgrade_allowed(g, p) == false;
+    p = ok;
+    p.review_closed_day = 200;
+    assert constitutional_upgrade::upgrade_allowed(g, p) == false;
+    p = ok;
+    p.amendment.discussion_days = 31;
+    assert constitutional_upgrade::upgrade_allowed(g, p) == false;
+}
