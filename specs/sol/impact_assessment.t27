@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/impact_assessment.t27 -- M5 Rights Impact Assessment (RIA) before execution. Refs #14124.
+; An action is bound to its assessment by the guard action_digest. The RIA can only tighten the guard, never loosen it.
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_impact_assessment;
+
+use sol::rights_schema;
+use sol::guard;
+use std::mem::bytes_eq;
+
+pub const LEVEL_MAX : u8 = 3;
+
+pub const ImpactAssessment = struct {
+    action_token : [64]u8,
+    assessed_risk : u8,
+    affected_count : u32,
+    protected_group : bool,
+    benefit_level : u8,
+    harm_level : u8,
+    alternatives_considered : u8,
+    least_restrictive_chosen : bool,
+    oversight_required : bool,
+};
+
+// "No assessment": all-zero token, lowest risk, nothing considered.
+pub fn empty_assessment() -> ImpactAssessment {
+    return ImpactAssessment{
+        .action_token = [0] ** 64,
+        .assessed_risk = 0,
+        .affected_count = 0,
+        .protected_group = false,
+        .benefit_level = 0,
+        .harm_level = 0,
+        .alternatives_considered = 0,
+        .least_restrictive_chosen = false,
+        .oversight_required = false,
+    };
+}
+
+// FR-002: the assessment is bound to exactly one action.
+pub fn token_matches(a: rights_schema::ActionProposal, ia: ImpactAssessment) -> bool {
+    const d : [64]u8 = guard::action_digest(a);
+    return bytes_eq(ia.action_token[0..64], d[0..64]);
+}
+
+pub fn needs_oversight(a: rights_schema::ActionProposal, ia: ImpactAssessment) -> bool {
+    if (ia.assessed_risk >= rights_schema::RISK_HIGH) { return true; }
+    if (a.irreversible) { return true; }
+    if (ia.protected_group) { return true; }
+    if (a.protected_group_impact) { return true; }
+    return false;
+}
+
+// FR-002..FR-005, applied in this order.
+pub fn ria_verdict(a: rights_schema::ActionProposal, ia: ImpactAssessment) -> u8 {
+    if (!token_matches(a, ia)) { return rights_schema::VERDICT_DENY; }
+    if (ia.assessed_risk < a.risk) { return rights_schema::VERDICT_DENY; }
+    if (a.protected_group_impact and !ia.protected_group) { return rights_schema::VERDICT_DENY; }
+    if (ia.benefit_level > LEVEL_MAX) { return rights_schema::VERDICT_DENY; }
+    if (ia.harm_level > LEVEL_MAX) { return rights_schema::VERDICT_DENY; }
+    if (a.rights_affecting) {
+        if (ia.harm_level > ia.benefit_level) { return rights_schema::VERDICT_DENY; }
+        if (ia.alternatives_considered == 0) { return rights_schema::VERDICT_DENY; }
+        if (!ia.least_restrictive_chosen) { return rights_schema::VERDICT_DENY; }
+    }
+    const oversight : bool = needs_oversight(a, ia);
+    if (oversight and !ia.oversight_required) { return rights_schema::VERDICT_DENY; }
+    if (oversight and !a.human_approved) { return rights_schema::VERDICT_HUMAN_APPROVAL; }
+    return rights_schema::VERDICT_ALLOW;
+}
+
+// FR-006: a permit needs both the RIA and the guard to say ALLOW.
+pub fn gated_permit(a: rights_schema::ActionProposal, ia: ImpactAssessment, ev: rights_schema::Evaluation, evaluator_role: u8) -> guard::ExecutionPermit {
+    var p = guard::issue_permit(a, ev, evaluator_role);
+    const v : u8 = ria_verdict(a, ia);
+    if (v != rights_schema::VERDICT_ALLOW) {
+        p.issued = false;
+        p.verdict = v;
+    }
+    return p;
+}
+
+invariant "RIA verdict codes reuse the guard codes" {
+    assert rights_schema::VERDICT_ALLOW == 0;
+    assert rights_schema::VERDICT_DENY != rights_schema::VERDICT_HUMAN_APPROVAL;
+    assert LEVEL_MAX == 3;
+}
+
+test "an empty assessment is denied for any proposal" {
+    const a = rights_schema::ActionProposal{ .actor_id = 7, .role = rights_schema::ROLE_EXECUTOR, .action_kind = rights_schema::ACTION_CHANGE_PRIORITY, .target_is_person = true, .risk = rights_schema::RISK_LOW, .irreversible = false, .rights_affecting = false, .lawful_basis = true, .necessary = true, .proportionate = true, .appeal_available = true, .human_approved = false, .data_minimized = true, .sensitive_data = false, .explanation_given = true, .values_conflict = false, .responsible_unit = true, .protected_group_impact = false };
+    assert ria_verdict(a, empty_assessment()) == rights_schema::VERDICT_DENY;
+    const e = empty_assessment();
+    assert e.affected_count == 0;
+    assert e.alternatives_considered == 0;
+    assert e.least_restrictive_chosen == false;
+}

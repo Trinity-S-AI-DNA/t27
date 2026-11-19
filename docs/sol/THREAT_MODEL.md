@@ -72,6 +72,16 @@ current control and its test evidence.
 | Decision hides its alternatives | `record_complete` refuses a rights-affecting record with zero alternatives | `m4_pluralism`: zero-alternatives test | an alternative is an id; its quality is not checked | M4 fixed; M8 (trade-offs) |
 | One final judge settles a dispute | `settle_allowed`: 2 verified Ed25519 reviewers over `decision_digest`, 2 distinct roles, decider excluded | `m4_pluralism`: single reviewer, same holder twice, forged signature, decider, other decision, digest-field replay (+256 stakeholder, weight, alternative; `rights_affecting`) | each holder has its own role today, so "same role" is tested only as one holder signing twice; keys are TEST seeds | M4 fixed; M6 (keys), M11 (registry) |
 
+### 2.7 Rights impact assessment (M5)
+
+| Attack | Current control | Executable evidence | Residual risk | Class |
+|---|---|---|---|---|
+| Rights-affecting action runs with no assessment | `gated_permit` issues a permit only when `ria_verdict` and `guard::issue_permit` both give ALLOW | `m5_impact`: no assessment -> no permit, EXEC_BLOCKED | a host that calls `guard::issue_permit` directly skips the RIA | M5 fixed; M9 (mandatory hook) |
+| Assessment reused for another action | `action_token` must equal `guard::action_digest` of the proposal | `m5_impact`: another-action test, token-isolation test; negative control (token check off) fails 3 tests | -- | M5 fixed |
+| Assessment understates risk or protected-group impact | DENY when `assessed_risk < a.risk` or `a.protected_group_impact` and not `ia.protected_group` | `m5_impact`: understated risk, understated protected group | the proposal's own flags can still understate; nobody independent fills them | M5 fixed; M7/M10 (independent assessor) |
+| Disproportionate or unnecessary restriction | DENY when harm > benefit, no alternatives, not least restrictive, or a level is above 3 | `m5_impact`: harm > benefit, out-of-range levels | levels are self-reported integers; the assessment is unsigned | M5 fixed; M6 (signed assessment) |
+| Irreversible or protected-group action without a human | oversight required; HUMAN_APPROVAL until `human_approved` | `m5_impact`: irreversible + protected group without approval | `human_approved` is a caller flag, not a verified signature | M5 fixed; M7 |
+
 ## 3. Required M1 coverage check
 
 | Required threat | Covered here | Evidence |
@@ -94,7 +104,7 @@ current control and its test evidence.
 | M2 fix | D-1 compiler codegen defect, issue #14102 OPEN: `std.mem.eql` emitted for integer `==` on an imported `pub const` array element |
 | M3 fix (done, see `M3_STATUS.md`) | holder identities bound to roles and Ed25519 keys, signature verification on amendments and appeal closure, capture tests; left: key custody (M6), coalition diversity (M4), registry upgrade (M11) |
 | M4 fix (done, see `M4_STATUS.md`) | conflict profiles with a weight cap, human approval for contested high-risk decisions, mandatory disclosed alternatives, two-role verified review; left: stakeholder identity (M5), low-risk contested decisions run without a human |
-| M5 fix | rights impact assessment before action (risk, affected persons, alternatives, oversight) |
+| M5 fix (done, see `M5_STATUS.md`) | rights impact assessment bound to the action digest gates the permit: risk and protected-group understatement refused, proportionality, alternatives, oversight; left: unsigned assessment (M6), caller-set `human_approved` (M7), bypass by calling the guard directly (M9) |
 | M6 fix | keyed signatures, external manifest anchoring, durable retention, reproducible verification commands beyond tests |
 | M7 fix | appeal deadlines, notification, published decisions, conflict-of-interest handling, restoration after reversal |
 | M9 fix | enforce the guard as a mandatory pre-execution hook in T27OS, not a library the host may skip |
