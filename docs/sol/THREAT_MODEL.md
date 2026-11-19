@@ -124,7 +124,7 @@ current control and its test evidence.
 | Forge an impact assessment to get a permit | Ed25519 check inside `sealed_permit` | `m9_hook`: tampered assessment gives DENY_SOL | `evaluation` and `evaluator_role` are trusted as supplied | M9 fixed; M10 |
 | Recorded human approval ignored | hook holds (HOLD_HUMAN) while `evaluation.needs_human` is set | `m9_hook`: approval test | may over-hold; how approval is carried is decided in part 2 | M9 part 2 |
 | Skip the hook by calling native decide (part 2, #14131) | `agent_request_tool` and `swarm_assign` decide only with `hook_decide`; no `decide(` call left | `m9_wire` 9/9; negative control (hook given a clean call) fails 2-3 | -- | M9 part 2 fixed |
-| Pass a clean SOL call unrelated to the tool run | none: the caller builds the `SolCall`; the request is not bound to the tool | -- | with TEST seeds anyone can sign one (F5) | M10 wave 2; M12 |
+| Pass a clean SOL call unrelated to the tool run | `Request.tool` bound and checked (wave 2a, #14132) | `m10_wave2a` | the caller still builds the call; with TEST seeds anyone can sign one (F5) | M10 wave 2a fixed; M12 |
 
 ### 2.12 Constitutional upgrade path (M11)
 
@@ -144,7 +144,9 @@ current control and its test evidence.
 | Build a permit record by hand (F1) | `permit_seal::SignedPermit`: Ed25519 signature by the Kernel signer (holder 303) over request digest, verdict, signer | `m10_permit`: zero signature, evaluator-key signature, legacy guard token refused; negative control (signature check off) fails 2 | TEST seed key (F5); `guard::ExecutionPermit` remains a legacy, non-authoritative path | M10 fixed; M12 |
 | Pass a clean evaluation of another action (F2, F3 evaluation part) | the Kernel computes the evaluation from the request (`rights_evaluator::evaluate`); no caller Evaluation or role | `m10_permit`: relabelled permit refused; `m9_hook` updated | evidence bundle still comes from the requester | M10 fixed; M12 |
 | Reuse one permit on many targets or many times (F4) | request digest binds action, evidence, target, payload digest, nonce, expiry; `execute` consumes the nonce, 16-entry set fails closed | `m10_permit`: target swap, payload swap, replay, expiry refused | `today` is caller-supplied; the hook decides but does not consume nonces | M10 fixed; M9 part 2 |
-| Skip the appeal hold by `under_appeal = false` (F3 appeal part) | none yet | review probe P5 | open | M10 wave 2 |
+| Skip the appeal hold by `under_appeal = false` (F3 appeal part) | flag removed; the hook holds when the call's appeal record names this request digest | `m10_wave2a`: open appeal held, other request's appeal ignored | the caller can omit the appeal record | M10 wave 2a fixed; registry later |
+| Use a clean call made for another tool (F3) | `Request.tool` in the signed digest; trust-critical tool must match | `m10_wave2a`: tool mismatch DENY_SOL; negative control fails 1 | non-trust-critical tools not bound | M10 wave 2a fixed |
+| Replay quorum signatures across appeal cases (F8) | `case_digest` over every field, length-prefixed, full-width id hash | `m10_wave2a`: parties and late id bytes change the digest; negative control fails 1 | -- | M10 wave 2a fixed |
 
 ## 3. Required M1 coverage check
 

@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/m10_wave2a.t27 -- M10 remediation wave 2a tests: the SOL call is bound to the tool and to its appeal record,
+; and the appeal case digest covers every case field. Refs #14132 (review findings F3 remainder, F8; probes P5, P6).
+; Uses the TEST keys of sol::constitutional_quorum and the TEST-ONLY fixtures of sol::m9_fixtures. phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_m10_wave2a;
+
+use sol::permit_seal;
+use sol::appeal;
+use sol::appeal_ops;
+use sol::constitutional_quorum;
+use sol::t27os_hook;
+use sol::m9_fixtures;
+use t27os::native_policy;
+use tri::crypto::sha256;
+use std::mem::bytes_eq;
+
+// run_command approved and allowed: native decide gives ALLOW, so only the SOL checks decide
+fn cmd_policy() -> native_policy::NativePolicy {
+    var p = native_policy::default_policy();
+    p = native_policy::allow_tool(p, native_policy::TOOL_RUN_COMMAND);
+    p = native_policy::approve_tool(p, native_policy::TOOL_RUN_COMMAND);
+    return p;
+}
+
+// a call whose open appeal case carries the given decision digest
+fn with_appeal_digest(c: t27os_hook::SolCall, d: [64]u8) -> t27os_hook::SolCall {
+    // built through open_ops: assigning a whole [64]u8 into a nested field of a copy does not copy it in t27c-splat
+    var r = c;
+    r.appeal = appeal_ops::open_ops("APPEAL-W2A", d, 55, 303, 505, [0, 0, 0, 0, 0], 100);
+    return r;
+}
+
+fn case_with(id: []const u8, opened_by: u16, decider: u16, reviewer: u16) -> appeal::AppealCase {
+    return appeal::open(id, sha256::hash_hex("decision-wave2a"), opened_by, decider, reviewer);
+}
+
+fn same_digest(a: appeal::AppealCase, b: appeal::AppealCase) -> bool {
+    const da : [64]u8 = appeal::case_digest(a);
+    const db : [64]u8 = appeal::case_digest(b);
+    return bytes_eq(da[0..64], db[0..64]);
+}
+
+fn signed_for(c: appeal::AppealCase) -> [5]constitutional_quorum::SignedApproval {
+    var a = constitutional_quorum::no_approvals();
+    const d : [64]u8 = appeal::case_digest(c);
+    var i : u32 = 0;
+    while (i < 3) {
+        a[i as usize] = constitutional_quorum::sign_as(constitutional_quorum::MANDATE_HOLDERS[i as usize], d[0..64]);
+        i = i + 1;
+    }
+    return a;
+}
+
+test "a clean call bound to a read-only tool is refused when presented for a command tool" {
+    const p = cmd_policy();
+    assert native_policy::decide(p, native_policy::TOOL_RUN_COMMAND) == native_policy::DEC_ALLOW;
+    const bound = m9_fixtures::test_clean_call_for(native_policy::TOOL_RUN_COMMAND);
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, bound) == native_policy::DEC_ALLOW;
+    const wrong = m9_fixtures::test_clean_call_for(native_policy::TOOL_READ_TEXT);
+    assert wrong.request.tool == native_policy::TOOL_READ_TEXT;
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, wrong) == t27os_hook::DEC_DENY_SOL;
+    // the tool is part of the request digest, so a permit for one tool cannot cover another
+    const d1 : [64]u8 = permit_seal::request_digest(bound.request);
+    const d2 : [64]u8 = permit_seal::request_digest(wrong.request);
+    assert bytes_eq(d1[0..64], d2[0..64]) == false;
+}
+
+test "an open appeal bound to this request digest holds the call and the caller cannot skip it" {
+    const p = cmd_policy();
+    const clean = m9_fixtures::test_clean_call_for(native_policy::TOOL_RUN_COMMAND);
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, clean) == native_policy::DEC_ALLOW;
+    const rd : [64]u8 = permit_seal::request_digest(clean.request);
+    const held = with_appeal_digest(clean, rd);
+    assert t27os_hook::appeal_refers_to_request(held) == true;
+    assert appeal_ops::irreversible_effects_allowed(held.appeal) == false;
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, held) == t27os_hook::DEC_HOLD_APPEAL;
+    // the SolCall has no under_appeal flag: the only way to release is a closed UPHELD record
+    var up = held;
+    up.appeal.case.is_open = false;
+    up.appeal.outcome = appeal_ops::OUTCOME_UPHELD;
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, up) == native_policy::DEC_ALLOW;
+    var ov = held;
+    ov.appeal.case.is_open = false;
+    ov.appeal.outcome = appeal_ops::OUTCOME_OVERTURNED;
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, ov) == t27os_hook::DEC_HOLD_APPEAL;
+}
+
+test "an appeal record for a different request neither holds nor releases this request" {
+    const p = cmd_policy();
+    const clean = m9_fixtures::test_clean_call_for(native_policy::TOOL_RUN_COMMAND);
+    // an open appeal on another decision digest and an all-zero (no appeal) record: this request is not held
+    assert t27os_hook::appeal_refers_to_request(clean) == false;
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, clean) == native_policy::DEC_ALLOW;
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, with_appeal_digest(clean, [0] ** 64)) == native_policy::DEC_ALLOW;
+    // an open appeal on the digest of a different request (other nonce) does not hold this one
+    var other = clean;
+    other.request.nonce = 2;
+    const od : [64]u8 = permit_seal::request_digest(other.request);
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, with_appeal_digest(clean, od)) == native_policy::DEC_ALLOW;
+    // a closed OVERTURNED record for another request does not hold this one either; and it does not release an appeal on this one
+    var closed_other = with_appeal_digest(clean, od);
+    closed_other.appeal.case.is_open = false;
+    closed_other.appeal.outcome = appeal_ops::OUTCOME_OVERTURNED;
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, closed_other) == native_policy::DEC_ALLOW;
+    const rd : [64]u8 = permit_seal::request_digest(clean.request);
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, with_appeal_digest(clean, rd)) == t27os_hook::DEC_HOLD_APPEAL;
+}
+
+test "appeal cases that differ in decider, reviewer, opener or in the case id beyond byte 64 have different digests" {
+    const base = case_with("APPEAL-W2A-1", 55, 7, 99);
+    assert same_digest(base, case_with("APPEAL-W2A-1", 55, 7, 99)) == true;
+    assert same_digest(base, case_with("APPEAL-W2A-1", 55, 8, 99)) == false;
+    assert same_digest(base, case_with("APPEAL-W2A-1", 55, 7, 98)) == false;
+    assert same_digest(base, case_with("APPEAL-W2A-1", 56, 7, 99)) == false;
+    assert same_digest(base, case_with("APPEAL-W2A-2", 55, 7, 99)) == false;
+    // two ids with the same first 74 bytes (the old digest read only 64) differ in the last byte
+    const long_a = case_with("APPEAL-WAVE2A-000000000000000000000000000000000000000000000000000000000000-X", 55, 7, 99);
+    const long_b = case_with("APPEAL-WAVE2A-000000000000000000000000000000000000000000000000000000000000-Y", 55, 7, 99);
+    assert long_a.case_id.len > 64;
+    assert same_digest(long_a, long_b) == false;
+    // a length-prefixed id: a prefix of an id is not the id
+    assert same_digest(long_a, case_with("APPEAL-WAVE2A-000000000000000000000000000000000000000000000000000000000000-", 55, 7, 99)) == false;
+    // state fields are covered too
+    var closed = base;
+    closed.is_open = false;
+    assert same_digest(base, closed) == false;
+    var by = base;
+    by.closed_by = 99;
+    assert same_digest(base, by) == false;
+    var ind = base;
+    ind.independent = false;
+    assert same_digest(base, ind) == false;
+    // a quorum signature for one case does not verify for the other
+    const c1 = case_with("APPEAL-W2A-1", 55, 7, 99);
+    const c2 = case_with("APPEAL-W2A-1", 56, 7, 99);
+    assert appeal::can_close(c1, c1.reviewer, signed_for(c1)) == true;
+    assert appeal::can_close(c2, c2.reviewer, signed_for(c1)) == false;
+    const l1 = long_a;
+    const l2 = long_b;
+    assert appeal::can_close(l1, l1.reviewer, signed_for(l1)) == true;
+    assert appeal::can_close(l2, l2.reviewer, signed_for(l1)) == false;
+}

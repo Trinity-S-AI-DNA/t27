@@ -4,7 +4,8 @@
 ; (permit_seal::kernel_verdict, appeal_ops) as well, and can only tighten: whatever native decide does not ALLOW, the hook
 ; returns unchanged; for a native ALLOW it returns ALLOW only if every SOL check also passes. native_policy and every SOL spec are imported, not changed.
 ; M10 (#14130): the evaluation is computed by the Kernel from the request inside the call; no caller Evaluation or evaluator role exists. trust_critical reads the action inside the request.
-; Residual: appeal state (under_appeal) is still caller-supplied; the hook decides, it does not consume nonces (permit_seal::execute does).
+; M10 wave 2a (#14132): request.tool must equal the tool for a trust-critical tool (else DENY_SOL); under_appeal is gone, appeal state is derived from the record's decision digest.
+; Residual: the appeal record itself is still caller-held (an attacker may omit a real record; a registry lookup is later work); the hook decides, it does not consume nonces (permit_seal::execute does).
 ; Part 2 (rewiring native_agent and native_swarm to call the hook) is a separate owner-approved issue.
 ; phi^2 + 1/phi^2 = 3 | TRINITY
 
@@ -15,6 +16,7 @@ use sol::evidence_seal;
 use sol::permit_seal;
 use sol::appeal_ops;
 use t27os::native_policy;
+use std::mem::bytes_eq;
 
 // new decisions, disjoint from native_policy's 0..5 and 255
 pub const DEC_HOLD_HUMAN : u32 = 6;
@@ -25,8 +27,16 @@ pub const SolCall = struct {
     request : permit_seal::Request,
     assessment : evidence_seal::SignedAssessment,
     appeal : appeal_ops::AppealOps,
-    under_appeal : bool,
 };
+
+// M10 wave 2a (#14132) FR-002: the appeal state is derived, never supplied. An appeal record refers to this
+// request when its case decision digest equals the request digest. A record for another digest, or a call with
+// no appeal (any digest that is not this request's, for example an all-zero one), does not hold or release it.
+pub fn appeal_refers_to_request(call: SolCall) -> bool {
+    const rd : [64]u8 = permit_seal::request_digest(call.request);
+    const ad : [64]u8 = call.appeal.case.decision_digest;
+    return bytes_eq(rd[0..64], ad[0..64]);
+}
 
 // FR-002: command, network and spawn tools are always trust-critical; any tool is when the action is rights-affecting or irreversible
 pub fn trust_critical(tool: u32, call: SolCall) -> bool {
@@ -43,10 +53,12 @@ pub fn trust_critical(tool: u32, call: SolCall) -> bool {
 pub fn hook_decide(p: native_policy::NativePolicy, tool: u32, call: SolCall) -> u32 {
     const n : u32 = native_policy::decide(p, tool);
     if (n != native_policy::DEC_ALLOW) { return n; }
-    if (call.under_appeal) {
+    if (appeal_refers_to_request(call)) {
         if (!appeal_ops::irreversible_effects_allowed(call.appeal)) { return DEC_HOLD_APPEAL; }
     }
     if (!trust_critical(tool, call)) { return native_policy::DEC_ALLOW; }
+    // FR-001: the signed request names the tool it was issued for
+    if (call.request.tool != tool) { return DEC_DENY_SOL; }
     const v : u8 = permit_seal::kernel_verdict(call.request, call.assessment);
     if (v == rights_schema::VERDICT_ALLOW) { return native_policy::DEC_ALLOW; }
     if (v == rights_schema::VERDICT_HUMAN_APPROVAL) { return DEC_HOLD_HUMAN; }
