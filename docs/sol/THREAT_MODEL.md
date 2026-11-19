@@ -104,6 +104,16 @@ current control and its test evidence.
 | Reuse a quorum for the opposite outcome | outcome and closing day in the signed digest | `m7_appeal_ops`: UPHELD signature cannot close OVERTURNED | -- | M7 fixed |
 | Overturned decision keeps its effect | `restoration_due`, `restore`; irreversible effects forbidden after overturn | `m7_appeal_ops`: overturn test | restoration is a flag; the real undo is in the host (M9) | M7 fixed; M9 |
 
+### 2.10 Cooperative policy (M8)
+
+| Attack | Current control | Executable evidence | Residual risk | Class |
+|---|---|---|---|---|
+| Prefer an irreversible action for a higher score | `better` ranks reversible strictly first | `m8_cooperative`: reversible wins; negative control fails 2 | reversibility is a caller flag | M8 fixed; M9 |
+| Collect more personal data than the purpose needs | requested mask must be a subset of the needed mask | `m8_cooperative`: over-collection refused | the needed mask is self-declared | M8 fixed; M10 |
+| Hide who pays for a choice | trade-off record with cost-bearer mask and digest over all candidates | `m8_cooperative`: hidden or wrong mask refused, stale record refused | levels are self-reported | M8 fixed; M6 (signing) |
+| Agent interest overrides a person's protected right | `agent_over_person` refuses the candidate | `m8_cooperative`: agent-over-person test | communities not weighed against persons | M8 fixed |
+| Pick the least bad when all options are unacceptable | NO_CHOICE gives VERDICT_HUMAN_APPROVAL | `m8_cooperative`: nothing acceptable | -- | M8 fixed |
+
 ## 3. Required M1 coverage check
 
 | Required threat | Covered here | Evidence |
@@ -129,6 +139,7 @@ current control and its test evidence.
 | M5 fix (done, see `M5_STATUS.md`) | rights impact assessment bound to the action digest gates the permit: risk and protected-group understatement refused, proportionality, alternatives, oversight; left: unsigned assessment (M6), caller-set `human_approved` (M7), bypass by calling the guard directly (M9) |
 | M6 fix (done, see `M6_STATUS.md`) | auditor-signed manifest (root, length, rules version, signer), evaluator-signed impact assessment, entry-count retention, documented reproducible command; left: 4-entry manifest buffer in `decision_ledger`, unkeyed action token and 1-byte evidence length prefix (rows above), TEST keys (M11/M12), publishing the manifest off-host (M9/M12), trusted time |
 | M7 fix (done, see `M7_STATUS.md`) | deadlines with escalation, independent reviewer by role, party set fixed at open and excluded from quorum, outcome digest published to the ledger, restoration after overturn; left: notification, declared (not verified) party set, second escalation, off-host publication |
+| M8 fix (done, see `M8_STATUS.md`) | cooperative choice among candidates: reversible first, data minimization, person over agent on protected rights, digest-bound trade-off record, NO_CHOICE escalates to a human; left: not wired to the guard (M9), self-reported levels |
 | M9 fix | enforce the guard as a mandatory pre-execution hook in T27OS, not a library the host may skip |
 | accepted limitation (M0) | no legal force, no external authentication, no production hardening, no independent audit, no measured false-positive rate |
 

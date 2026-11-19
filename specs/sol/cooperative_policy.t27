@@ -1,0 +1,188 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/cooperative_policy.t27 -- M8 cooperative policy engine: choose among candidate actions with
+; reversible-first ranking, data minimization, person-over-agent priority on protected rights, a digest-bound
+; trade-off record, and escalation to a human when nothing is acceptable. Refs #14127.
+; Imports rights_schema; changes nothing. Stakeholder classes: PERSON 0, COMMUNITY 1, AGENT 2; levels 0..3.
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_cooperative_policy;
+
+use sol::rights_schema;
+use std::mem::bytes_eq;
+use tri::crypto::sha256;
+
+pub const MAX_CANDIDATES : u32 = 4;
+pub const NO_CHOICE : u8 = 255;
+pub const MAX_LEVEL : u8 = 3;
+
+pub const CLASS_PERSON : u8 = 0;
+pub const CLASS_COMMUNITY : u8 = 1;
+pub const CLASS_AGENT : u8 = 2;
+
+pub const Candidate = struct {
+    action : rights_schema::ActionProposal,
+    reversible : bool,
+    data_requested : u32,
+    data_needed : u32,
+    benefit : [3]u8,
+    cost : [3]u8,
+};
+
+pub const TradeOff = struct {
+    chosen : u8,
+    cost_bearers : u8,
+    digest : [64]u8,
+};
+
+pub fn empty_candidate(a: rights_schema::ActionProposal) -> Candidate {
+    return Candidate{
+        .action = a,
+        .reversible = true,
+        .data_requested = 0,
+        .data_needed = 0,
+        .benefit = [0] ** 3,
+        .cost = [0] ** 3,
+    };
+}
+
+pub fn levels_valid(c: Candidate) -> bool {
+    var i : usize = 0;
+    while (i < 3) {
+        if (c.benefit[i] > MAX_LEVEL) { return false; }
+        if (c.cost[i] > MAX_LEVEL) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+// FR-002: requested data must be a subset of needed data
+pub fn data_minimized(c: Candidate) -> bool {
+    return (c.data_requested & c.data_needed) == c.data_requested;
+}
+
+// FR-004: agent benefit bought with a person cost is refused when a protected right is affected
+pub fn agent_over_person(c: Candidate) -> bool {
+    if (!c.action.rights_affecting) { return false; }
+    return c.benefit[2] > 0 and c.cost[0] > 0;
+}
+
+pub fn acceptable(c: Candidate) -> bool {
+    if (!levels_valid(c)) { return false; }
+    if (!data_minimized(c)) { return false; }
+    if (agent_over_person(c)) { return false; }
+    return true;
+}
+
+pub fn total_benefit(c: Candidate) -> u32 {
+    return (c.benefit[0] as u32) + (c.benefit[1] as u32) + (c.benefit[2] as u32);
+}
+
+pub fn total_cost(c: Candidate) -> u32 {
+    return (c.cost[0] as u32) + (c.cost[1] as u32) + (c.cost[2] as u32);
+}
+
+// FR-003: a is strictly better than b; reversible first, then net benefit; ties are not "better"
+pub fn better(a: Candidate, b: Candidate) -> bool {
+    if (a.reversible and !b.reversible) { return true; }
+    if (!a.reversible and b.reversible) { return false; }
+    return total_benefit(a) + total_cost(b) > total_benefit(b) + total_cost(a);
+}
+
+// FR-003 + FR-006: index of the best acceptable candidate among the first n, ties to the lower index
+pub fn choose(n: u8, cs: [4]Candidate) -> u8 {
+    var best : u8 = NO_CHOICE;
+    var i : usize = 0;
+    while (i < 4) {
+        if (i < (n as usize)) {
+            if (acceptable(cs[i])) {
+                if (best == NO_CHOICE) {
+                    best = i as u8;
+                } else if (better(cs[i], cs[best as usize])) {
+                    best = i as u8;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return best;
+}
+
+// bit k set when stakeholder class k carries a cost
+pub fn bearers(c: Candidate) -> u8 {
+    var m : u8 = 0;
+    if (c.cost[0] > 0) { m = m | 1; }
+    if (c.cost[1] > 0) { m = m | 2; }
+    if (c.cost[2] > 0) { m = m | 4; }
+    return m;
+}
+
+fn put(buf: []u8, at: usize, b: u8) -> usize {
+    buf[at] = b;
+    return at + 1;
+}
+
+fn put_u32(buf: []u8, at: usize, v: u32) -> usize {
+    buf[at] = (v >> 24) as u8;
+    buf[at + 1] = (v >> 16) as u8;
+    buf[at + 2] = (v >> 8) as u8;
+    buf[at + 3] = v as u8;
+    return at + 4;
+}
+
+fn b2u(b: bool) -> u8 {
+    if (b) { return 1; }
+    return 0;
+}
+
+// FR-005: digest binds the chosen index, the count, the cost-bearer mask and, for every candidate slot,
+// reversibility, both data masks and all benefits and costs
+pub fn tradeoff_digest(chosen: u8, n: u8, mask: u8, cs: [4]Candidate) -> [64]u8 {
+    var buf : [96]u8 = [0] ** 96;
+    var k : usize = put(buf[0..96], 0, chosen);
+    k = put(buf[0..96], k, n);
+    k = put(buf[0..96], k, mask);
+    var i : usize = 0;
+    while (i < 4) {
+        k = put(buf[0..96], k, b2u(cs[i].reversible));
+        k = put_u32(buf[0..96], k, cs[i].data_requested);
+        k = put_u32(buf[0..96], k, cs[i].data_needed);
+        var j : usize = 0;
+        while (j < 3) {
+            k = put(buf[0..96], k, cs[i].benefit[j]);
+            k = put(buf[0..96], k, cs[i].cost[j]);
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return sha256::hash_hex(buf[0..k]);
+}
+
+pub fn make_tradeoff(n: u8, cs: [4]Candidate) -> TradeOff {
+    const ch = choose(n, cs);
+    var m : u8 = 0;
+    if (ch != NO_CHOICE) { m = bearers(cs[ch as usize]); }
+    return TradeOff{ .chosen = ch, .cost_bearers = m, .digest = tradeoff_digest(ch, n, m, cs) };
+}
+
+// a record is valid only for exactly these candidates: same choice, same bearers, same digest
+pub fn tradeoff_matches(n: u8, cs: [4]Candidate, t: TradeOff) -> bool {
+    const ch = choose(n, cs);
+    if (t.chosen != ch) { return false; }
+    if (ch == NO_CHOICE) { return false; }
+    if (t.cost_bearers != bearers(cs[ch as usize])) { return false; }
+    const d : [64]u8 = tradeoff_digest(ch, n, t.cost_bearers, cs);
+    return bytes_eq(t.digest[0..64], d[0..64]);
+}
+
+// FR-005 + FR-006: ALLOW only with a matching record; nothing acceptable -> human approval
+pub fn decide(n: u8, cs: [4]Candidate, t: TradeOff) -> u8 {
+    if (choose(n, cs) == NO_CHOICE) { return rights_schema::VERDICT_HUMAN_APPROVAL; }
+    if (!tradeoff_matches(n, cs, t)) { return rights_schema::VERDICT_DENY; }
+    return rights_schema::VERDICT_ALLOW;
+}
+
+invariant "candidate bound and levels" {
+    assert MAX_CANDIDATES == 4;
+    assert MAX_LEVEL == 3;
+    assert NO_CHOICE > 3;
+}

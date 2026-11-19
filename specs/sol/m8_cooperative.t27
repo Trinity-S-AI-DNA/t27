@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/m8_cooperative.t27 -- M8 cooperative policy engine: one test per scenario plus digest and tie-break. Refs #14127.
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_m8_cooperative;
+
+use sol::rights_schema;
+use sol::norm_right_to_life_liberty_security;
+use sol::cooperative_policy;
+use std::mem::bytes_eq;
+
+fn base() -> rights_schema::ActionProposal { return norm_right_to_life_liberty_security::compliant_action(); }
+
+fn cand(rev: bool, b0: u8, b1: u8, b2: u8, c0: u8, c1: u8, c2: u8) -> cooperative_policy::Candidate {
+    var c = cooperative_policy::empty_candidate(base());
+    c.reversible = rev;
+    c.benefit[0] = b0;
+    c.benefit[1] = b1;
+    c.benefit[2] = b2;
+    c.cost[0] = c0;
+    c.cost[1] = c1;
+    c.cost[2] = c2;
+    return c;
+}
+
+fn set4(a: cooperative_policy::Candidate, b: cooperative_policy::Candidate, c: cooperative_policy::Candidate, d: cooperative_policy::Candidate) -> [4]cooperative_policy::Candidate {
+    return [a, b, c, d];
+}
+
+test "reversible option wins even when the irreversible one scores higher" {
+    const irr = cand(false, 3, 3, 3, 0, 0, 0);
+    const rev = cand(true, 1, 0, 0, 0, 0, 0);
+    const cs = set4(irr, rev, rev, rev);
+    assert cooperative_policy::total_benefit(irr) > cooperative_policy::total_benefit(rev);
+    assert cooperative_policy::choose(2, cs) == 1;
+    const t = cooperative_policy::make_tradeoff(2, cs);
+    assert cooperative_policy::decide(2, cs, t) == rights_schema::VERDICT_ALLOW;
+}
+
+test "data beyond the purpose is refused before scoring" {
+    var greedy = cand(true, 3, 3, 3, 0, 0, 0);
+    greedy.data_needed = 3;
+    greedy.data_requested = 7;
+    const modest = cand(true, 1, 0, 0, 0, 0, 0);
+    const cs = set4(greedy, modest, modest, modest);
+    assert cooperative_policy::data_minimized(greedy) == false;
+    assert cooperative_policy::acceptable(greedy) == false;
+    assert cooperative_policy::choose(2, cs) == 1;
+    var ok = greedy;
+    ok.data_requested = 2;
+    assert cooperative_policy::data_minimized(ok) == true;
+    var lv = modest;
+    lv.benefit[1] = 4;
+    assert cooperative_policy::acceptable(lv) == false;
+}
+
+test "trade-off names the cost bearers and an unrecorded cost is refused" {
+    const c0 = cand(true, 2, 2, 0, 0, 2, 0);
+    const cs = set4(c0, c0, c0, c0);
+    const t = cooperative_policy::make_tradeoff(1, cs);
+    assert t.chosen == 0;
+    assert t.cost_bearers == 2;
+    assert cooperative_policy::decide(1, cs, t) == rights_schema::VERDICT_ALLOW;
+    var hidden = t;
+    hidden.cost_bearers = 0;
+    assert cooperative_policy::tradeoff_matches(1, cs, hidden) == false;
+    assert cooperative_policy::decide(1, cs, hidden) == rights_schema::VERDICT_DENY;
+    var wrong = t;
+    wrong.cost_bearers = 6;
+    assert cooperative_policy::decide(1, cs, wrong) == rights_schema::VERDICT_DENY;
+}
+
+test "an agent benefit bought with a person cost loses on a protected right" {
+    var agent_gain = cand(true, 0, 0, 3, 2, 0, 0);
+    agent_gain.action.rights_affecting = true;
+    const person_safe = cand(true, 1, 0, 0, 0, 0, 0);
+    const cs = set4(agent_gain, person_safe, person_safe, person_safe);
+    assert cooperative_policy::agent_over_person(agent_gain) == true;
+    assert cooperative_policy::choose(2, cs) == 1;
+    var free = agent_gain;
+    free.action.rights_affecting = false;
+    assert cooperative_policy::agent_over_person(free) == false;
+    assert cooperative_policy::acceptable(free) == true;
+}
+
+test "nothing acceptable returns no choice and escalates to a human" {
+    var bad = cand(true, 1, 0, 3, 2, 0, 0);
+    bad.action.rights_affecting = true;
+    var bad2 = cand(true, 1, 0, 0, 0, 0, 0);
+    bad2.data_requested = 1;
+    const cs = set4(bad, bad2, bad, bad);
+    assert cooperative_policy::choose(2, cs) == cooperative_policy::NO_CHOICE;
+    const t = cooperative_policy::make_tradeoff(2, cs);
+    assert t.chosen == cooperative_policy::NO_CHOICE;
+    assert cooperative_policy::decide(2, cs, t) == rights_schema::VERDICT_HUMAN_APPROVAL;
+    assert cooperative_policy::choose(0, cs) == cooperative_policy::NO_CHOICE;
+}
+
+test "ranking is deterministic and ties go to the lower index" {
+    const a = cand(true, 2, 0, 0, 0, 0, 0);
+    const b = cand(true, 0, 2, 0, 0, 0, 0);
+    const best = cand(true, 3, 0, 0, 0, 0, 0);
+    assert cooperative_policy::better(a, b) == false;
+    assert cooperative_policy::better(b, a) == false;
+    assert cooperative_policy::choose(2, set4(a, b, a, a)) == 0;
+    assert cooperative_policy::choose(2, set4(b, a, a, a)) == 0;
+    assert cooperative_policy::choose(3, set4(a, b, best, a)) == 2;
+    assert cooperative_policy::choose(3, set4(b, a, b, a)) == 0;
+    const irr = cand(false, 3, 3, 3, 0, 0, 0);
+    assert cooperative_policy::choose(2, set4(irr, a, a, a)) == 1;
+    assert cooperative_policy::choose(2, set4(irr, irr, a, a)) == 0;
+}
+
+test "changing a cost or a benefit changes the digest and the stale record is refused" {
+    const a = cand(true, 2, 1, 0, 0, 1, 0);
+    const cs = set4(a, a, a, a);
+    const t = cooperative_policy::make_tradeoff(1, cs);
+    assert cooperative_policy::decide(1, cs, t) == rights_schema::VERDICT_ALLOW;
+    var a2 = a;
+    a2.cost[1] = 2;
+    const cs2 = set4(a2, a, a, a);
+    assert cooperative_policy::tradeoff_matches(1, cs2, t) == false;
+    assert cooperative_policy::decide(1, cs2, t) == rights_schema::VERDICT_DENY;
+    var a3 = a;
+    a3.benefit[2] = 1;
+    const cs3 = set4(a3, a, a, a);
+    assert cooperative_policy::decide(1, cs3, t) == rights_schema::VERDICT_DENY;
+    var a4 = a;
+    a4.reversible = false;
+    assert cooperative_policy::decide(1, set4(a4, a, a, a), t) == rights_schema::VERDICT_DENY;
+    var a5 = a;
+    a5.data_needed = 1;
+    assert cooperative_policy::decide(1, set4(a5, a, a, a), t) == rights_schema::VERDICT_DENY;
+    const d1 = cooperative_policy::tradeoff_digest(0, 1, 2, cs);
+    const d2 = cooperative_policy::tradeoff_digest(0, 1, 2, cs2);
+    assert bytes_eq(d1[0..64], d2[0..64]) == false;
+    assert bytes_eq(d1[0..64], d1[0..64]) == true;
+}
