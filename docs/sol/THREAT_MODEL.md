@@ -93,6 +93,17 @@ current control and its test evidence.
 | Prune recent evidence | `prune_allowed` keeps the newest `RETENTION_MIN_ENTRIES` | `m6_evidence`: pruning inside the window refused | counts entries, not days; no durable store | M6 fixed; M12 |
 | Ledger longer than 4 entries | none | none | `decision_ledger::manifest` 512-byte buffer overruns | open; separate issue |
 
+### 2.9 Appeal operations (M7)
+
+| Attack | Current control | Executable evidence | Residual risk | Class |
+|---|---|---|---|---|
+| Stall an appeal forever | review deadline, `tick` escalates; effects suspended until closure | `m7_appeal_ops`: escalation test | one escalation only | M7 fixed |
+| Decider picks a friendly reviewer | `can_assign`: not decider, registered, different role, not a party | `m7_appeal_ops`: reviewer assignment test | same-role check is coarse; colluding roles possible | M7 fixed; M10 |
+| A party votes on its own case | party set fixed at open, bound into the outcome digest, excluded in `count_quorum` | `m7_appeal_ops`: party signature, fixed-at-open tests; negative control fails 2 | the opener can omit a party | M7 fixed; M10/M11 |
+| Close quietly without a record | closure requires the outcome digest appended to the ledger by the reviewer | `m7_appeal_ops`: unpublished outcome refused | ledger is local | M7 fixed; M9/M12 |
+| Reuse a quorum for the opposite outcome | outcome and closing day in the signed digest | `m7_appeal_ops`: UPHELD signature cannot close OVERTURNED | -- | M7 fixed |
+| Overturned decision keeps its effect | `restoration_due`, `restore`; irreversible effects forbidden after overturn | `m7_appeal_ops`: overturn test | restoration is a flag; the real undo is in the host (M9) | M7 fixed; M9 |
+
 ## 3. Required M1 coverage check
 
 | Required threat | Covered here | Evidence |
@@ -117,7 +128,7 @@ current control and its test evidence.
 | M4 fix (done, see `M4_STATUS.md`) | conflict profiles with a weight cap, human approval for contested high-risk decisions, mandatory disclosed alternatives, two-role verified review; left: stakeholder identity (M5), low-risk contested decisions run without a human |
 | M5 fix (done, see `M5_STATUS.md`) | rights impact assessment bound to the action digest gates the permit: risk and protected-group understatement refused, proportionality, alternatives, oversight; left: unsigned assessment (M6), caller-set `human_approved` (M7), bypass by calling the guard directly (M9) |
 | M6 fix (done, see `M6_STATUS.md`) | auditor-signed manifest (root, length, rules version, signer), evaluator-signed impact assessment, entry-count retention, documented reproducible command; left: 4-entry manifest buffer in `decision_ledger`, unkeyed action token and 1-byte evidence length prefix (rows above), TEST keys (M11/M12), publishing the manifest off-host (M9/M12), trusted time |
-| M7 fix | appeal deadlines, notification, published decisions, conflict-of-interest handling, restoration after reversal |
+| M7 fix (done, see `M7_STATUS.md`) | deadlines with escalation, independent reviewer by role, party set fixed at open and excluded from quorum, outcome digest published to the ledger, restoration after overturn; left: notification, declared (not verified) party set, second escalation, off-host publication |
 | M9 fix | enforce the guard as a mandatory pre-execution hook in T27OS, not a library the host may skip |
 | accepted limitation (M0) | no legal force, no external authentication, no production hardening, no independent audit, no measured false-positive rate |
 

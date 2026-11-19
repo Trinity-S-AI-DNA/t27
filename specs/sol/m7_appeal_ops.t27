@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/m7_appeal_ops.t27 -- M7 appeal operations: one test per scenario plus an honest UPHELD path. Refs #14126.
+; Keys are the TEST keys of constitutional_quorum.
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_m7_appeal_ops;
+
+use sol::rights_schema;
+use sol::constitutional_quorum;
+use sol::decision_ledger;
+use sol::appeal;
+use sol::appeal_ops;
+use tri::crypto::sha256;
+use std::mem::bytes_eq;
+
+const DECIDER : u16 = 303;
+const REVIEWER : u16 = 505;
+
+fn nobody() -> [5]u16 { return [0, 0, 0, 0, 0]; }
+
+fn party101() -> [5]u16 { return [101, 0, 0, 0, 0]; }
+
+fn ops_with(parties: [5]u16) -> appeal_ops::AppealOps {
+    return appeal_ops::open_ops("APPEAL-M7", sha256::hash_hex("decision-m7"), 55, DECIDER, REVIEWER, parties, 100);
+}
+
+fn sign_by(ops: appeal_ops::AppealOps, outcome: u8, day: u32, a: u16, b: u16, c: u16) -> [5]constitutional_quorum::SignedApproval {
+    var s = constitutional_quorum::no_approvals();
+    const d : [64]u8 = appeal_ops::outcome_digest_of(ops, outcome, day);
+    s[0] = constitutional_quorum::sign_as(a, d[0..64]);
+    s[1] = constitutional_quorum::sign_as(b, d[0..64]);
+    s[2] = constitutional_quorum::sign_as(c, d[0..64]);
+    return s;
+}
+
+fn ledger_tip() -> decision_ledger::LedgerEntry {
+    const g = decision_ledger::genesis();
+    return decision_ledger::append(g, sha256::hash_hex("decision-m7"), rights_schema::VERDICT_DENY, DECIDER);
+}
+
+test "an unanswered case escalates and the contested decision stays suspended" {
+    const o = ops_with(nobody());
+    assert o.deadline_day == 100 + appeal_ops::REVIEW_DEADLINE_DAYS;
+    assert appeal_ops::overdue(o, 130) == false;
+    assert appeal_ops::overdue(o, 131) == true;
+    assert appeal_ops::tick(o, 130).outcome == appeal_ops::OUTCOME_NONE;
+    const e = appeal_ops::tick(o, 131);
+    assert e.outcome == appeal_ops::OUTCOME_ESCALATED;
+    assert e.deadline_day == 131 + appeal_ops::ESCALATION_DEADLINE_DAYS;
+    assert e.case.is_open == true;
+    assert appeal_ops::irreversible_effects_suspended(e) == true;
+    assert appeal_ops::irreversible_effects_allowed(e) == false;
+    assert appeal_ops::tick(e, 140).deadline_day == e.deadline_day;
+}
+
+test "a reviewer who is the decider, shares its role or is conflicted is refused" {
+    assert appeal_ops::can_assign(DECIDER, REVIEWER, nobody()) == true;
+    assert appeal_ops::can_assign(DECIDER, DECIDER, nobody()) == false;
+    assert appeal_ops::can_assign(DECIDER, 99, nobody()) == false;
+    assert appeal_ops::can_assign(303, 303, nobody()) == false;
+    assert appeal_ops::can_assign(101, 202, nobody()) == true;
+    assert appeal_ops::can_assign(DECIDER, REVIEWER, [0, 505, 0, 0, 0]) == false;
+    const bad = appeal_ops::open_ops("APPEAL-M7B", sha256::hash_hex("decision-m7"), 55, DECIDER, DECIDER, nobody(), 100);
+    assert bad.case.independent == false;
+    const tip = ledger_tip();
+    const d : [64]u8 = appeal_ops::outcome_digest_of(bad, appeal_ops::OUTCOME_UPHELD, 110);
+    const e = decision_ledger::append(tip, d, rights_schema::VERDICT_APPEAL_REVIEW, DECIDER);
+    assert appeal_ops::can_close(bad, DECIDER, appeal_ops::OUTCOME_UPHELD, 110, sign_by(bad, appeal_ops::OUTCOME_UPHELD, 110, 101, 202, 404), tip, e) == false;
+    const ok = ops_with(nobody());
+    assert ok.reviewer_role == rights_schema::ROLE_APPELLATE;
+    assert ok.case.independent == true;
+}
+
+test "a party's signature does not count toward the closing quorum" {
+    const o = ops_with(party101());
+    const dg : [64]u8 = appeal_ops::outcome_digest_of(o, appeal_ops::OUTCOME_UPHELD, 110);
+    const ap = sign_by(o, appeal_ops::OUTCOME_UPHELD, 110, 101, 202, 404);
+    assert appeal_ops::count_quorum(dg[0..64], ap, DECIDER, nobody()) == 3;
+    assert appeal_ops::count_quorum(dg[0..64], ap, DECIDER, party101()) == 2;
+    const tip = ledger_tip();
+    const e = appeal_ops::publish(tip, o, appeal_ops::OUTCOME_UPHELD, 110, REVIEWER);
+    assert appeal_ops::can_close(o, REVIEWER, appeal_ops::OUTCOME_UPHELD, 110, ap, tip, e) == false;
+    assert appeal_ops::close(o, REVIEWER, appeal_ops::OUTCOME_UPHELD, 110, ap, tip, e).case.is_open == true;
+    const ap4 = sign_by(o, appeal_ops::OUTCOME_UPHELD, 110, 202, 404, 505);
+    assert appeal_ops::can_close(o, REVIEWER, appeal_ops::OUTCOME_UPHELD, 110, ap4, tip, e) == true;
+}
+
+test "parties are fixed at open: a refused party signature cannot be rescued at close" {
+    const o = ops_with(party101());
+    assert o.parties[0] == 101;
+    const ap = sign_by(o, appeal_ops::OUTCOME_UPHELD, 110, 101, 202, 404);
+    const tip = ledger_tip();
+    const e = appeal_ops::publish(tip, o, appeal_ops::OUTCOME_UPHELD, 110, REVIEWER);
+    const dg : [64]u8 = appeal_ops::outcome_digest_of(o, appeal_ops::OUTCOME_UPHELD, 110);
+    assert appeal_ops::count_quorum(dg[0..64], ap, DECIDER, o.parties) == 2;
+    assert appeal_ops::can_close(o, REVIEWER, appeal_ops::OUTCOME_UPHELD, 110, ap, tip, e) == false;
+    const np = ops_with(nobody());
+    const d2 : [64]u8 = appeal_ops::outcome_digest_of(np, appeal_ops::OUTCOME_UPHELD, 110);
+    assert bytes_eq(dg[0..64], d2[0..64]) == false;
+    const e2 = appeal_ops::publish(tip, np, appeal_ops::OUTCOME_UPHELD, 110, REVIEWER);
+    assert appeal_ops::can_close(np, REVIEWER, appeal_ops::OUTCOME_UPHELD, 110, ap, tip, e2) == false;
+    assert appeal_ops::tick(o, 200).parties[0] == 101;
+}
+
+test "the decider's own signature never counts" {
+    const o = ops_with(nobody());
+    const dg : [64]u8 = appeal_ops::outcome_digest_of(o, appeal_ops::OUTCOME_UPHELD, 110);
+    const ap = sign_by(o, appeal_ops::OUTCOME_UPHELD, 110, 303, 202, 404);
+    assert appeal_ops::count_quorum(dg[0..64], ap, DECIDER, nobody()) == 2;
+}
+
+test "a duplicated approval from one holder counts once" {
+    const o = ops_with(nobody());
+    const dg : [64]u8 = appeal_ops::outcome_digest_of(o, appeal_ops::OUTCOME_UPHELD, 110);
+    const ap = sign_by(o, appeal_ops::OUTCOME_UPHELD, 110, 202, 202, 202);
+    assert appeal_ops::count_quorum(dg[0..64], ap, DECIDER, nobody()) == 1;
+    const tip = ledger_tip();
+    const e = appeal_ops::publish(tip, o, appeal_ops::OUTCOME_UPHELD, 110, REVIEWER);
+    assert appeal_ops::can_close(o, REVIEWER, appeal_ops::OUTCOME_UPHELD, 110, ap, tip, e) == false;
+}
+
+test "an overturned case is published, restored only through restore, and effects stay suspended" {
+    const o = ops_with(nobody());
+    const ap = sign_by(o, appeal_ops::OUTCOME_OVERTURNED, 112, 101, 202, 404);
+    const tip = ledger_tip();
+    const e = appeal_ops::publish(tip, o, appeal_ops::OUTCOME_OVERTURNED, 112, REVIEWER);
+    assert appeal_ops::can_close(o, REVIEWER, appeal_ops::OUTCOME_OVERTURNED, 112, ap, tip, e) == true;
+    const done = appeal_ops::close(o, REVIEWER, appeal_ops::OUTCOME_OVERTURNED, 112, ap, tip, e);
+    assert done.case.is_open == false;
+    assert done.outcome == appeal_ops::OUTCOME_OVERTURNED;
+    assert done.restored == false;
+    assert appeal_ops::restoration_due(done) == true;
+    assert appeal_ops::irreversible_effects_allowed(done) == false;
+    assert appeal_ops::restore(o).restored == false;
+    const back = appeal_ops::restore(done);
+    assert back.restored == true;
+    assert appeal_ops::restoration_due(back) == false;
+    assert appeal_ops::irreversible_effects_allowed(back) == false;
+    assert appeal_ops::irreversible_effects_suspended(back) == true;
+    var chain : [3]decision_ledger::LedgerEntry = [decision_ledger::zero_entry(), decision_ledger::zero_entry(), decision_ledger::zero_entry()];
+    chain[0] = decision_ledger::genesis();
+    chain[1] = tip;
+    chain[2] = e;
+    assert decision_ledger::verify_chain(chain[0..3]) == true;
+    assert bytes_eq(e.record_hash[0..64], done.outcome_digest[0..64]) == true;
+}
+
+test "a closure with no published outcome record is refused" {
+    const o = ops_with(nobody());
+    const ap = sign_by(o, appeal_ops::OUTCOME_UPHELD, 110, 101, 202, 404);
+    const tip = ledger_tip();
+    assert appeal_ops::can_close(o, REVIEWER, appeal_ops::OUTCOME_UPHELD, 110, ap, tip, decision_ledger::zero_entry()) == false;
+    const other = decision_ledger::append(tip, sha256::hash_hex("something-else"), rights_schema::VERDICT_APPEAL_REVIEW, REVIEWER);
+    assert appeal_ops::can_close(o, REVIEWER, appeal_ops::OUTCOME_UPHELD, 110, ap, tip, other) == false;
+    const wrong_day = appeal_ops::publish(tip, o, appeal_ops::OUTCOME_UPHELD, 111, REVIEWER);
+    assert appeal_ops::can_close(o, REVIEWER, appeal_ops::OUTCOME_UPHELD, 110, ap, tip, wrong_day) == false;
+    assert appeal_ops::close(o, REVIEWER, appeal_ops::OUTCOME_UPHELD, 110, ap, tip, other).case.is_open == true;
+}
+
+test "an honest UPHELD closure publishes the outcome and lets effects proceed" {
+    const o = ops_with(nobody());
+    const ap = sign_by(o, appeal_ops::OUTCOME_UPHELD, 110, 101, 202, 404);
+    const tip = ledger_tip();
+    const e = appeal_ops::publish(tip, o, appeal_ops::OUTCOME_UPHELD, 110, REVIEWER);
+    const done = appeal_ops::close(o, REVIEWER, appeal_ops::OUTCOME_UPHELD, 110, ap, tip, e);
+    assert done.case.is_open == false;
+    assert done.case.closed_by == REVIEWER;
+    assert done.outcome == appeal_ops::OUTCOME_UPHELD;
+    assert appeal_ops::irreversible_effects_allowed(done) == true;
+    assert appeal_ops::restoration_due(done) == false;
+    assert appeal_ops::restore(done).restored == false;
+    assert appeal_ops::can_close(done, REVIEWER, appeal_ops::OUTCOME_UPHELD, 110, ap, tip, e) == false;
+    assert appeal_ops::can_close(o, DECIDER, appeal_ops::OUTCOME_UPHELD, 110, ap, tip, e) == false;
+    assert appeal_ops::can_close(o, REVIEWER, appeal_ops::OUTCOME_ESCALATED, 110, ap, tip, e) == false;
+}
+
+test "the outcome digest binds the outcome and the closing day" {
+    const o = ops_with(nobody());
+    const a : [64]u8 = appeal_ops::outcome_digest_of(o, appeal_ops::OUTCOME_UPHELD, 110);
+    const b : [64]u8 = appeal_ops::outcome_digest_of(o, appeal_ops::OUTCOME_OVERTURNED, 110);
+    const c : [64]u8 = appeal_ops::outcome_digest_of(o, appeal_ops::OUTCOME_UPHELD, 111);
+    const d : [64]u8 = appeal_ops::outcome_digest_of(o, appeal_ops::OUTCOME_OVERTURNED, 111);
+    const a2 : [64]u8 = appeal_ops::outcome_digest_of(o, appeal_ops::OUTCOME_UPHELD, 110);
+    assert bytes_eq(a[0..64], a2[0..64]) == true;
+    assert bytes_eq(a[0..64], b[0..64]) == false;
+    assert bytes_eq(a[0..64], c[0..64]) == false;
+    assert bytes_eq(a[0..64], d[0..64]) == false;
+    assert bytes_eq(b[0..64], d[0..64]) == false;
+    const hi : [64]u8 = appeal_ops::outcome_digest_of(o, appeal_ops::OUTCOME_UPHELD, 110 + 256);
+    assert bytes_eq(a[0..64], hi[0..64]) == false;
+}
+
+test "a signature for UPHELD cannot close the case as OVERTURNED" {
+    const o = ops_with(nobody());
+    const ap = sign_by(o, appeal_ops::OUTCOME_UPHELD, 110, 101, 202, 404);
+    const tip = ledger_tip();
+    const e = appeal_ops::publish(tip, o, appeal_ops::OUTCOME_OVERTURNED, 110, REVIEWER);
+    assert appeal_ops::can_close(o, REVIEWER, appeal_ops::OUTCOME_OVERTURNED, 110, ap, tip, e) == false;
+}

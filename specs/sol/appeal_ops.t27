@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/appeal_ops.t27 -- M7 appeal operations: deadlines and escalation, reviewer independence,
+; conflict-of-interest exclusion, a published outcome on the decision ledger, restoration after an
+; overturn. Imports appeal, constitutional_quorum and decision_ledger; changes none of them. Refs #14126.
+; The closing quorum signs the OUTCOME digest (case digest, outcome, closing day), so a signature for
+; UPHELD cannot be replayed for OVERTURNED. Parties in the conflict set never count, nor does the decider.
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_appeal_ops;
+
+use sol::rights_schema;
+use sol::constitutional_quorum;
+use sol::decision_ledger;
+use sol::appeal;
+use tri::crypto::sha256;
+use tri::crypto::ed25519;
+use std::mem::bytes_eq;
+
+pub const REVIEW_DEADLINE_DAYS : u32 = 30;
+pub const ESCALATION_DEADLINE_DAYS : u32 = 14;
+
+pub const OUTCOME_NONE : u8 = 0;
+pub const OUTCOME_UPHELD : u8 = 1;
+pub const OUTCOME_OVERTURNED : u8 = 2;
+pub const OUTCOME_ESCALATED : u8 = 3;
+
+pub const AppealOps = struct {
+    case : appeal::AppealCase,
+    opened_day : u32,
+    deadline_day : u32,
+    reviewer_role : u8,
+    outcome : u8,
+    outcome_digest : [64]u8,
+    restored : bool,
+    parties : [5]u16,
+};
+
+// conflict set: up to five party ids, 0 = empty slot
+pub fn conflicted(reviewer: u16, parties: [5]u16) -> bool {
+    var i : usize = 0;
+    while (i < 5) {
+        if (parties[i] != 0 and parties[i] == reviewer) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// a reviewer must be registered, differ from the decider, hold another role and be outside the conflict set
+pub fn can_assign(decider: u16, reviewer: u16, parties: [5]u16) -> bool {
+    if (reviewer == decider) { return false; }
+    if (constitutional_quorum::role_of(reviewer) == 0) { return false; }
+    if (constitutional_quorum::role_of(reviewer) == constitutional_quorum::role_of(decider)) { return false; }
+    if (conflicted(reviewer, parties)) { return false; }
+    return true;
+}
+
+pub fn open_ops(case_id: []const u8, digest: [64]u8, opened_by: u16, decider: u16, reviewer: u16, parties: [5]u16, today: u32) -> AppealOps {
+    var c = appeal::open(case_id, digest, opened_by, decider, reviewer);
+    c.independent = can_assign(decider, reviewer, parties);
+    return AppealOps{
+        .case = c,
+        .opened_day = today,
+        .deadline_day = today + REVIEW_DEADLINE_DAYS,
+        .reviewer_role = constitutional_quorum::role_of(reviewer),
+        .outcome = OUTCOME_NONE,
+        .outcome_digest = [0] ** 64,
+        .restored = false,
+        .parties = parties,
+    };
+}
+
+pub fn overdue(ops: AppealOps, today: u32) -> bool {
+    return ops.case.is_open and today > ops.deadline_day;
+}
+
+// an overdue open case escalates once; the contested decision stays suspended (the case stays open)
+pub fn tick(ops: AppealOps, today: u32) -> AppealOps {
+    if (!overdue(ops, today)) { return ops; }
+    if (ops.outcome != OUTCOME_NONE) { return ops; }
+    return AppealOps{
+        .case = ops.case,
+        .opened_day = ops.opened_day,
+        .deadline_day = today + ESCALATION_DEADLINE_DAYS,
+        .reviewer_role = ops.reviewer_role,
+        .outcome = OUTCOME_ESCALATED,
+        .outcome_digest = ops.outcome_digest,
+        .restored = ops.restored,
+        .parties = ops.parties,
+    };
+}
+
+fn put(buf: []u8, at: usize, b: u8) -> usize {
+    buf[at] = b;
+    return at + 1;
+}
+
+fn put_u32(buf: []u8, at: usize, v: u32) -> usize {
+    buf[at] = (v >> 24) as u8;
+    buf[at + 1] = (v >> 16) as u8;
+    buf[at + 2] = (v >> 8) as u8;
+    buf[at + 3] = v as u8;
+    return at + 4;
+}
+
+// outcome digest: the full 64-byte case digest, the outcome byte and the closing day (4 bytes)
+pub fn outcome_digest_of(ops: AppealOps, outcome: u8, day: u32) -> [64]u8 {
+    const cd : [64]u8 = appeal::case_digest(ops.case);
+    var buf : [80]u8 = [0] ** 80;
+    var k : usize = 0;
+    var i : usize = 0;
+    while (i < 64) {
+        k = put(buf[0..80], k, cd[i]);
+        i = i + 1;
+    }
+    k = put(buf[0..80], k, outcome);
+    k = put_u32(buf[0..80], k, day);
+    i = 0;
+    while (i < 5) {
+        k = put(buf[0..80], k, (ops.parties[i] >> 8) as u8);
+        k = put(buf[0..80], k, (ops.parties[i] & 255) as u8);
+        i = i + 1;
+    }
+    return sha256::hash_hex(buf[0..k]);
+}
+
+// ledger entry that publishes the outcome record
+pub fn publish(prev: decision_ledger::LedgerEntry, ops: AppealOps, outcome: u8, day: u32, closer: u16) -> decision_ledger::LedgerEntry {
+    return decision_ledger::append(prev, outcome_digest_of(ops, outcome, day), rights_schema::VERDICT_APPEAL_REVIEW, closer);
+}
+
+// the outcome record is on the ledger: well formed, linked to prev, carrying exactly this outcome digest
+pub fn published(prev: decision_ledger::LedgerEntry, e: decision_ledger::LedgerEntry, want: [64]u8, closer: u16) -> bool {
+    if (!decision_ledger::verify_entry(e)) { return false; }
+    if (e.seq != prev.seq + 1) { return false; }
+    if (!bytes_eq(e.prev_hash[0..64], prev.entry_hash[0..64])) { return false; }
+    if (!bytes_eq(e.record_hash[0..64], want[0..64])) { return false; }
+    if (e.actor_id != closer) { return false; }
+    return true;
+}
+
+// distinct verified signers over msg; the decider and every party in the conflict set never count
+pub fn count_quorum(msg: []const u8, approvals: [5]constitutional_quorum::SignedApproval, decider: u16, parties: [5]u16) -> u32 {
+    var n : u32 = 0;
+    var i : usize = 0;
+    while (i < 5) {
+        const h = approvals[i].holder;
+        var ok : bool = true;
+        if (h == 0) { ok = false; }
+        if (h == decider) { ok = false; }
+        if (conflicted(h, parties)) { ok = false; }
+        if (!constitutional_quorum::is_mandate_holder(h)) { ok = false; }
+        var j : usize = 0;
+        while (j < i) {
+            if (approvals[j].holder == h) { ok = false; }
+            j = j + 1;
+        }
+        if (ok) {
+            if (ed25519::verify(constitutional_quorum::key_of(h), msg, approvals[i].sig)) { n = n + 1; }
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+pub fn can_close(ops: AppealOps, closer: u16, outcome: u8, day: u32, approvals: [5]constitutional_quorum::SignedApproval, prev: decision_ledger::LedgerEntry, entry: decision_ledger::LedgerEntry) -> bool {
+    if (!ops.case.is_open) { return false; }
+    if (!ops.case.independent) { return false; }
+    if (closer != ops.case.reviewer) { return false; }
+    if (closer == ops.case.decider) { return false; }
+    if (outcome != OUTCOME_UPHELD and outcome != OUTCOME_OVERTURNED) { return false; }
+    if (day < ops.opened_day) { return false; }
+    const d : [64]u8 = outcome_digest_of(ops, outcome, day);
+    if (count_quorum(d[0..64], approvals, ops.case.decider, ops.parties) < appeal::APPEAL_QUORUM) { return false; }
+    if (!published(prev, entry, d, closer)) { return false; }
+    return true;
+}
+
+pub fn close(ops: AppealOps, closer: u16, outcome: u8, day: u32, approvals: [5]constitutional_quorum::SignedApproval, prev: decision_ledger::LedgerEntry, entry: decision_ledger::LedgerEntry) -> AppealOps {
+    if (!can_close(ops, closer, outcome, day, approvals, prev, entry)) { return ops; }
+    var c = ops.case;
+    c.is_open = false;
+    c.closed_by = closer;
+    return AppealOps{
+        .case = c,
+        .opened_day = ops.opened_day,
+        .deadline_day = ops.deadline_day,
+        .reviewer_role = ops.reviewer_role,
+        .outcome = outcome,
+        .outcome_digest = outcome_digest_of(ops, outcome, day),
+        .restored = ops.restored,
+        .parties = ops.parties,
+    };
+}
+
+pub fn restoration_due(ops: AppealOps) -> bool {
+    return !ops.case.is_open and ops.outcome == OUTCOME_OVERTURNED and !ops.restored;
+}
+
+// the only way to set restored: a closed, overturned case
+pub fn restore(ops: AppealOps) -> AppealOps {
+    if (ops.case.is_open) { return ops; }
+    if (ops.outcome != OUTCOME_OVERTURNED) { return ops; }
+    return AppealOps{
+        .case = ops.case,
+        .opened_day = ops.opened_day,
+        .deadline_day = ops.deadline_day,
+        .reviewer_role = ops.reviewer_role,
+        .outcome = ops.outcome,
+        .outcome_digest = ops.outcome_digest,
+        .restored = true,
+        .parties = ops.parties,
+    };
+}
+
+// effects of the contested decision proceed only after an UPHELD closure; never after an overturn
+pub fn irreversible_effects_allowed(ops: AppealOps) -> bool {
+    return !ops.case.is_open and ops.outcome == OUTCOME_UPHELD;
+}
+
+pub fn irreversible_effects_suspended(ops: AppealOps) -> bool {
+    return !irreversible_effects_allowed(ops);
+}
+
+invariant "the review deadline is positive and escalation is shorter than review" {
+    assert REVIEW_DEADLINE_DAYS > 0;
+    assert ESCALATION_DEADLINE_DAYS < REVIEW_DEADLINE_DAYS;
+    assert OUTCOME_UPHELD != OUTCOME_OVERTURNED;
+}
