@@ -37,7 +37,10 @@ Command: `t27c test-report --all --specs-dir specs/sol`
 | Run | specs BLOCKED | tests run | FAIL | exit |
 |---|---|---|---|---|
 | M3 tree (independent rerun by the orchestrator) | 0 | 58 | 0 | 0 |
-| negative control: signature verification skipped (implementer run) | 0 | 58 | 4 | non-zero |
+| negative control: signature verification skipped (implementer run) | 0 | 58 | 4 | not recorded |
+
+Note: `test-report` exits 0 even when tests fail (seen in the M5 negative control), so the FAIL
+line, not the exit code, is the verdict.
 
 58 = 49 from M2 plus 9 in `m3_capture.t27`. The negative control failed exactly the forged,
 replay, outsider and other-case tests, so those tests detect a missing verification.
