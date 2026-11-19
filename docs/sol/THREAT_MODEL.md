@@ -114,6 +114,16 @@ current control and its test evidence.
 | Agent interest overrides a person's protected right | `agent_over_person` refuses the candidate | `m8_cooperative`: agent-over-person test | communities not weighed against persons | M8 fixed |
 | Pick the least bad when all options are unacceptable | NO_CHOICE gives VERDICT_HUMAN_APPROVAL | `m8_cooperative`: nothing acceptable | -- | M8 fixed |
 
+### 2.11 T27OS pre-execution hook (M9 part 1)
+
+| Attack | Current control | Executable evidence | Residual risk | Class |
+|---|---|---|---|---|
+| Run an approved command, network or spawn tool with no rights check | `hook_decide` asks `evidence_seal::sealed_permit` for every trust-critical call | `m9_hook`: no signed assessment gives DENY_SOL; negative control (permit skipped) fails 4 | the host still calls `native_policy::decide` directly until part 2 rewires `native_agent` and `native_swarm` | M9 part 1 fixed; M9 part 2 |
+| Use a SOL record to loosen a native denial | the hook returns any non-ALLOW native decision unchanged | `m9_hook`: monotone sweep over 6 policies, 5 calls, every tool id | -- | M9 fixed |
+| Execute while the decision is under appeal | DEC_HOLD_APPEAL unless `irreversible_effects_allowed` (UPHELD) | `m9_hook`: open, UPHELD, OVERTURNED | appeal state is supplied by the caller | M9 fixed; M9 part 2 |
+| Forge an impact assessment to get a permit | Ed25519 check inside `sealed_permit` | `m9_hook`: tampered assessment gives DENY_SOL | `evaluation` and `evaluator_role` are trusted as supplied | M9 fixed; M10 |
+| Recorded human approval ignored | hook holds (HOLD_HUMAN) while `evaluation.needs_human` is set | `m9_hook`: approval test | may over-hold; how approval is carried is decided in part 2 | M9 part 2 |
+
 ## 3. Required M1 coverage check
 
 | Required threat | Covered here | Evidence |
@@ -140,7 +150,7 @@ current control and its test evidence.
 | M6 fix (done, see `M6_STATUS.md`) | auditor-signed manifest (root, length, rules version, signer), evaluator-signed impact assessment, entry-count retention, documented reproducible command; left: 4-entry manifest buffer in `decision_ledger`, unkeyed action token and 1-byte evidence length prefix (rows above), TEST keys (M11/M12), publishing the manifest off-host (M9/M12), trusted time |
 | M7 fix (done, see `M7_STATUS.md`) | deadlines with escalation, independent reviewer by role, party set fixed at open and excluded from quorum, outcome digest published to the ledger, restoration after overturn; left: notification, declared (not verified) party set, second escalation, off-host publication |
 | M8 fix (done, see `M8_STATUS.md`) | cooperative choice among candidates: reversible first, data minimization, person over agent on protected rights, digest-bound trade-off record, NO_CHOICE escalates to a human; left: not wired to the guard (M9), self-reported levels |
-| M9 fix | enforce the guard as a mandatory pre-execution hook in T27OS, not a library the host may skip |
+| M9 fix (part 1 done, see `M9_STATUS.md`) | `hook_decide` composes `native_policy::decide` with the SOL permit and appeal state and only tightens; left (part 2, owner approval): rewire `native_agent` and `native_swarm` to call the hook, carry human approval, source evaluation and appeal state from the Kernel instead of the caller |
 | accepted limitation (M0) | no legal force, no external authentication, no production hardening, no independent audit, no measured false-positive rate |
 
 M1 is **ready for owner review**, not closed. No public action was taken.

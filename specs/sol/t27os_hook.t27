@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/t27os_hook.t27 -- M9 part 1: pre-execution hook composing t27os::native_policy::decide with the SOL Kernel. Refs #14128.
+; Native decide gives ALLOW to an approved command, network or spawn tool with no rights check. The hook asks the SOL Kernel
+; (evidence_seal::sealed_permit, appeal_ops) as well, and can only tighten: whatever native decide does not ALLOW, the hook
+; returns unchanged; for a native ALLOW it returns ALLOW only if every SOL check also passes. native_policy and every SOL spec are imported, not changed.
+; Part 2 (rewiring native_agent and native_swarm to call the hook) is a separate owner-approved issue.
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_t27os_hook;
+
+use sol::rights_schema;
+use sol::impact_assessment;
+use sol::evidence_seal;
+use sol::appeal_ops;
+use t27os::native_policy;
+
+// new decisions, disjoint from native_policy's 0..5 and 255
+pub const DEC_HOLD_HUMAN : u32 = 6;
+pub const DEC_DENY_SOL : u32 = 7;
+pub const DEC_HOLD_APPEAL : u32 = 8;
+
+pub const SolCall = struct {
+    action : rights_schema::ActionProposal,
+    assessment : evidence_seal::SignedAssessment,
+    evaluation : rights_schema::Evaluation,
+    evaluator_role : u8,
+    appeal : appeal_ops::AppealOps,
+    under_appeal : bool,
+};
+
+// FR-002: command, network and spawn tools are always trust-critical; any tool is when the action is rights-affecting or irreversible
+pub fn trust_critical(tool: u32, call: SolCall) -> bool {
+    const c : u32 = native_policy::tool_class(tool);
+    if (c == native_policy::CLASS_COMMAND) { return true; }
+    if (c == native_policy::CLASS_NETWORK) { return true; }
+    if (c == native_policy::CLASS_SPAWN) { return true; }
+    if (call.action.rights_affecting) { return true; }
+    if (call.action.irreversible) { return true; }
+    return false;
+}
+
+// FR-003, FR-004
+pub fn hook_decide(p: native_policy::NativePolicy, tool: u32, call: SolCall) -> u32 {
+    const n : u32 = native_policy::decide(p, tool);
+    if (n != native_policy::DEC_ALLOW) { return n; }
+    if (call.under_appeal) {
+        if (!appeal_ops::irreversible_effects_allowed(call.appeal)) { return DEC_HOLD_APPEAL; }
+    }
+    if (!trust_critical(tool, call)) { return native_policy::DEC_ALLOW; }
+    const permit = evidence_seal::sealed_permit(call.action, call.assessment, call.evaluation, call.evaluator_role);
+    if (permit.issued) { return native_policy::DEC_ALLOW; }
+    if (permit.verdict == rights_schema::VERDICT_HUMAN_APPROVAL) { return DEC_HOLD_HUMAN; }
+    return DEC_DENY_SOL;
+}
+
+pub fn hook_label(d: u32) -> []const u8 {
+    if (d == DEC_HOLD_HUMAN) { return "hold_human"; }
+    if (d == DEC_DENY_SOL) { return "deny_sol"; }
+    if (d == DEC_HOLD_APPEAL) { return "hold_appeal"; }
+    return native_policy::decision_label(d);
+}
+
+invariant "the hook decisions do not collide with the native ones" {
+    assert DEC_HOLD_HUMAN != native_policy::DEC_ALLOW;
+    assert DEC_HOLD_HUMAN > native_policy::DEC_DENY_LIMIT;
+    assert DEC_DENY_SOL > native_policy::DEC_DENY_LIMIT;
+    assert DEC_HOLD_APPEAL > native_policy::DEC_DENY_LIMIT;
+    assert DEC_HOLD_HUMAN != DEC_DENY_SOL;
+    assert DEC_DENY_SOL != DEC_HOLD_APPEAL;
+    assert DEC_HOLD_HUMAN != DEC_HOLD_APPEAL;
+    assert DEC_HOLD_APPEAL != native_policy::DEC_UNSET;
+}

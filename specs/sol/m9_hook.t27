@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/m9_hook.t27 -- M9 part 1 tests: the T27 OS pre-execution hook only tightens native_policy::decide. Refs #14128.
+; Uses the TEST keys of sol::constitutional_quorum only. phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_m9_hook;
+
+use sol::rights_schema;
+use sol::norm_right_to_life_liberty_security;
+use sol::rights_evaluator;
+use sol::guard;
+use sol::impact_assessment;
+use sol::evidence_seal;
+use sol::appeal_ops;
+use sol::t27os_hook;
+use t27os::native_policy;
+use tri::crypto::sha256;
+
+const EVALUATOR : u16 = 202;
+const DECIDER : u16 = 303;
+const REVIEWER : u16 = 505;
+
+fn base() -> rights_schema::ActionProposal { return norm_right_to_life_liberty_security::compliant_action(); }
+
+fn eval_of(a: rights_schema::ActionProposal) -> rights_schema::Evaluation {
+    return rights_evaluator::evaluate(rights_schema::ROLE_EVALUATOR, a, norm_right_to_life_liberty_security::sound_evidence());
+}
+
+fn assess(a: rights_schema::ActionProposal, oversight: bool) -> impact_assessment::ImpactAssessment {
+    return impact_assessment::ImpactAssessment{
+        .action_token = guard::action_digest(a),
+        .assessed_risk = a.risk,
+        .affected_count = 1,
+        .protected_group = false,
+        .benefit_level = 2,
+        .harm_level = 1,
+        .alternatives_considered = 2,
+        .least_restrictive_chosen = true,
+        .oversight_required = oversight,
+    };
+}
+
+fn unsigned_assessment() -> evidence_seal::SignedAssessment {
+    return evidence_seal::SignedAssessment{ .assessment = impact_assessment::empty_assessment(), .assessor = 0, .signature = [0] ** 64 };
+}
+
+fn open_appeal() -> appeal_ops::AppealOps {
+    return appeal_ops::open_ops("APPEAL-M9", sha256::hash_hex("decision-m9"), 55, DECIDER, REVIEWER, [0, 0, 0, 0, 0], 100);
+}
+
+fn call_of(a: rights_schema::ActionProposal, sa: evidence_seal::SignedAssessment, under: bool, ops: appeal_ops::AppealOps) -> t27os_hook::SolCall {
+    return t27os_hook::SolCall{ .action = a, .assessment = sa, .evaluation = eval_of(a), .evaluator_role = rights_schema::ROLE_EVALUATOR, .appeal = ops, .under_appeal = under };
+}
+
+// a perfect SOL record: signed assessment, no appeal
+fn good_call() -> t27os_hook::SolCall {
+    const a = base();
+    return call_of(a, evidence_seal::sign_assessment(assess(a, false), EVALUATOR), false, open_appeal());
+}
+
+// not rights-affecting, reversible, no assessment at all
+fn plain_call() -> t27os_hook::SolCall {
+    var a = base();
+    a.rights_affecting = false;
+    return call_of(a, unsigned_assessment(), false, open_appeal());
+}
+
+// rights-affecting with no signed assessment
+fn unsigned_call() -> t27os_hook::SolCall {
+    return call_of(base(), unsigned_assessment(), false, open_appeal());
+}
+
+// irreversible, valid signed assessment requiring oversight, no human approval
+fn irreversible_call() -> t27os_hook::SolCall {
+    var a = base();
+    a.irreversible = true;
+    return call_of(a, evidence_seal::sign_assessment(assess(a, true), EVALUATOR), false, open_appeal());
+}
+
+fn appeal_call() -> t27os_hook::SolCall {
+    const a = base();
+    return call_of(a, evidence_seal::sign_assessment(assess(a, false), EVALUATOR), true, open_appeal());
+}
+
+// call variants k = 0..4
+fn call_k(k: u32) -> t27os_hook::SolCall {
+    if (k == 0) { return good_call(); }
+    if (k == 1) { return plain_call(); }
+    if (k == 2) { return unsigned_call(); }
+    if (k == 3) { return irreversible_call(); }
+    return appeal_call();
+}
+
+// policies i = 0..5: default, allow-only, allow+approve, spawn grant, everything, and everything with spawn
+fn policy_i(i: u32) -> native_policy::NativePolicy {
+    var p = native_policy::default_policy();
+    if (i == 0) { return p; }
+    if (i >= 1) {
+        p = native_policy::allow_tool(p, native_policy::TOOL_RUN_COMMAND);
+        p = native_policy::allow_tool(p, native_policy::TOOL_HTTP_FETCH);
+        p = native_policy::allow_tool(p, native_policy::TOOL_SPAWN_AGENT);
+    }
+    if (i == 1) { return p; }
+    if (i >= 2) {
+        p = native_policy::approve_tool(p, native_policy::TOOL_RUN_COMMAND);
+        p = native_policy::approve_tool(p, native_policy::TOOL_HTTP_FETCH);
+    }
+    if (i == 2) { return p; }
+    if (i == 3) { return native_policy::grant_spawn(native_policy::allow_tool(native_policy::default_policy(), native_policy::TOOL_SPAWN_AGENT)); }
+    if (i == 4) { return p; }
+    return native_policy::grant_spawn(p);
+}
+
+fn full_policy() -> native_policy::NativePolicy { return policy_i(5); }
+
+test "an approved command for a rights-affecting action with no signed assessment is refused although native allows it" {
+    const p = full_policy();
+    assert native_policy::decide(p, native_policy::TOOL_RUN_COMMAND) == native_policy::DEC_ALLOW;
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, unsigned_call()) == t27os_hook::DEC_DENY_SOL;
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, good_call()) == native_policy::DEC_ALLOW;
+}
+
+test "an irreversible action with a valid signed assessment but no human approval is held for a human" {
+    const p = full_policy();
+    const c = irreversible_call();
+    assert evidence_seal::assessment_sig_ok(c.assessment) == true;
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, c) == t27os_hook::DEC_HOLD_HUMAN;
+}
+
+test "a recorded human approval clears the assessment but the kernel evaluation still holds the irreversible action" {
+    const p = full_policy();
+    var a = irreversible_call().action;
+    a.human_approved = true;
+    const sa = evidence_seal::sign_assessment(assess(a, true), EVALUATOR);
+    assert impact_assessment::ria_verdict(a, sa.assessment) == rights_schema::VERDICT_ALLOW;
+    var d2 = call_of(a, sa, false, open_appeal());
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, d2) == t27os_hook::DEC_HOLD_HUMAN;
+    d2.evaluation.needs_human = false;
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, d2) == native_policy::DEC_ALLOW;
+}
+
+test "a read-only tool for a non-rights-affecting action gets the native decision" {
+    const p = native_policy::default_policy();
+    const c = plain_call();
+    assert t27os_hook::trust_critical(native_policy::TOOL_READ_TEXT, c) == false;
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_READ_TEXT, c) == native_policy::decide(p, native_policy::TOOL_READ_TEXT);
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_CLOCK, c) == native_policy::DEC_ALLOW;
+    assert t27os_hook::trust_critical(native_policy::TOOL_RUN_COMMAND, c) == true;
+    assert t27os_hook::trust_critical(native_policy::TOOL_HTTP_FETCH, c) == true;
+    assert t27os_hook::trust_critical(native_policy::TOOL_SPAWN_AGENT, c) == true;
+    assert t27os_hook::trust_critical(native_policy::TOOL_READ_TEXT, unsigned_call()) == true;
+}
+
+test "a tool the native policy denies stays denied with a perfect SOL record" {
+    const p = native_policy::default_policy();
+    const c = good_call();
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, c) == native_policy::DEC_DENY_NOT_LISTED;
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_HTTP_FETCH, c) == native_policy::DEC_DENY_NOT_LISTED;
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_NONE, c) == native_policy::DEC_DENY_UNKNOWN;
+    const q = native_policy::allow_tool(p, native_policy::TOOL_RUN_COMMAND);
+    assert t27os_hook::hook_decide(q, native_policy::TOOL_RUN_COMMAND, c) == native_policy::DEC_HOLD_APPROVAL;
+    const s = native_policy::allow_tool(p, native_policy::TOOL_SPAWN_AGENT);
+    assert t27os_hook::hook_decide(s, native_policy::TOOL_SPAWN_AGENT, c) == native_policy::DEC_DENY_NO_SPAWN_POLICY;
+}
+
+test "a call under an open appeal is held until the appeal closes UPHELD" {
+    const p = full_policy();
+    const c = appeal_call();
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, c) == t27os_hook::DEC_HOLD_APPEAL;
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_CLOCK, c) == t27os_hook::DEC_HOLD_APPEAL;
+    var up = c;
+    up.appeal.case.is_open = false;
+    up.appeal.outcome = appeal_ops::OUTCOME_UPHELD;
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, up) == native_policy::DEC_ALLOW;
+    var ov = c;
+    ov.appeal.case.is_open = false;
+    ov.appeal.outcome = appeal_ops::OUTCOME_OVERTURNED;
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, ov) == t27os_hook::DEC_HOLD_APPEAL;
+}
+
+test "monotone tightening: the hook never allows what native decide does not, for every tool, policy and call" {
+    var i : u32 = 0;
+    var seen_allow : u32 = 0;
+    var seen_tighter : u32 = 0;
+    while (i < 6) {
+        const p = policy_i(i);
+        var k : u32 = 0;
+        while (k < 5) {
+            const c = call_k(k);
+            var t : u32 = 0;
+            while (t <= native_policy::TOOL_MAX + 2) {
+                const n : u32 = native_policy::decide(p, t);
+                const h : u32 = t27os_hook::hook_decide(p, t, c);
+                if (h == native_policy::DEC_ALLOW) {
+                    assert n == native_policy::DEC_ALLOW;
+                    seen_allow = seen_allow + 1;
+                }
+                if (n != native_policy::DEC_ALLOW) { assert h == n; }
+                if (n == native_policy::DEC_ALLOW and h != n) { seen_tighter = seen_tighter + 1; }
+                t = t + 1;
+            }
+            k = k + 1;
+        }
+        i = i + 1;
+    }
+    assert seen_allow > 0;
+    assert seen_tighter > 0;
+}
+
+test "a tampered signed assessment is refused by the hook" {
+    const p = full_policy();
+    var c = good_call();
+    c.assessment.assessment.affected_count = 1000;
+    assert t27os_hook::hook_decide(p, native_policy::TOOL_RUN_COMMAND, c) == t27os_hook::DEC_DENY_SOL;
+    assert t27os_hook::hook_label(t27os_hook::DEC_DENY_SOL) == "deny_sol";
+}
