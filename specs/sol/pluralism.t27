@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/pluralism.t27 -- M4 pluralistic governance: conflict profiles, disclosed alternatives, human approval
+; for contested decisions, and independent review with no single final judge. Refs #14123.
+; Imports rights_schema and constitutional_quorum; changes neither.
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_pluralism;
+
+use sol::rights_schema;
+use sol::constitutional_quorum;
+use tri::crypto::sha256;
+
+pub const MAX_PROFILES : u32 = 5;
+pub const MAX_ALTERNATIVES : u32 = 3;
+pub const MIN_REVIEWERS : u32 = 2;
+pub const MIN_REVIEW_ROLES : u32 = 2;
+
+pub const POS_FOR : u8 = 1;
+pub const POS_AGAINST : u8 = 2;
+
+pub const ConflictProfile = struct {
+    stakeholder : u16,
+    position : u8,
+    right_id : u8,
+    weight : u32,
+};
+
+pub const ContestedDecision = struct {
+    decision_id : u32,
+    profile_count : u8,
+    profiles : [5]ConflictProfile,
+    alt_count : u8,
+    alternatives : [3]u16,
+    risk : u8,
+    rights_affecting : bool,
+    decider : u16,
+};
+
+pub fn no_profile() -> ConflictProfile {
+    return ConflictProfile{ .stakeholder = 0, .position = 0, .right_id = 0, .weight = 0 };
+}
+
+pub fn empty_decision(id: u32, risk: u8, decider: u16) -> ContestedDecision {
+    return ContestedDecision{
+        .decision_id = id,
+        .profile_count = 0,
+        .profiles = [no_profile(), no_profile(), no_profile(), no_profile(), no_profile()],
+        .alt_count = 0,
+        .alternatives = [0] ** 3,
+        .risk = risk,
+        .rights_affecting = true,
+        .decider = decider,
+    };
+}
+
+// FR-001: no profile may weigh more than half of the total weight
+pub fn weights_valid(d: ContestedDecision) -> bool {
+    if (d.profile_count > 5) { return false; }
+    var total : u32 = 0;
+    var i : usize = 0;
+    while (i < 5) {
+        if (i < (d.profile_count as usize)) { total = total + d.profiles[i].weight; }
+        i = i + 1;
+    }
+    var k : usize = 0;
+    while (k < 5) {
+        if (k < (d.profile_count as usize)) {
+            if (d.profiles[k].weight * 2 > total) { return false; }
+        }
+        k = k + 1;
+    }
+    return true;
+}
+
+// FR-002: contested = two profiles take opposite positions on the same right
+pub fn is_contested(d: ContestedDecision) -> bool {
+    var i : usize = 0;
+    while (i < 5) {
+        var j : usize = 0;
+        while (j < 5) {
+            if (i < (d.profile_count as usize) and j < (d.profile_count as usize) and i < j) {
+                const a = d.profiles[i];
+                const b = d.profiles[j];
+                if (a.right_id == b.right_id) {
+                    if (a.position == POS_FOR and b.position == POS_AGAINST) { return true; }
+                    if (a.position == POS_AGAINST and b.position == POS_FOR) { return true; }
+                }
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+// FR-004: a rights-affecting record must disclose at least one alternative
+pub fn record_complete(d: ContestedDecision) -> bool {
+    if (d.alt_count as u32 > MAX_ALTERNATIVES) { return false; }
+    if (d.rights_affecting and d.alt_count == 0) { return false; }
+    return true;
+}
+
+// FR-003 + FR-004: the kernel verdict for a decision record
+pub fn pluralism_verdict(d: ContestedDecision) -> u8 {
+    if (!weights_valid(d)) { return rights_schema::VERDICT_DENY; }
+    if (!record_complete(d)) { return rights_schema::VERDICT_DENY; }
+    if (is_contested(d) and rights_schema::risk_at_least(d.risk, rights_schema::RISK_HIGH)) {
+        return rights_schema::VERDICT_HUMAN_APPROVAL;
+    }
+    return rights_schema::VERDICT_ALLOW;
+}
+
+fn put(buf: []u8, at: usize, b: u8) -> usize {
+    buf[at] = b;
+    return at + 1;
+}
+
+fn put_u32(buf: []u8, at: usize, v: u32) -> usize {
+    buf[at] = (v >> 24) as u8;
+    buf[at + 1] = (v >> 16) as u8;
+    buf[at + 2] = (v >> 8) as u8;
+    buf[at + 3] = v as u8;
+    return at + 4;
+}
+
+fn b2u(b: bool) -> u8 {
+    if (b) { return 1; }
+    return 0;
+}
+
+// digest reviewers sign: decision id, risk, decider, counts, every profile and alternative
+pub fn decision_digest(d: ContestedDecision) -> [64]u8 {
+    var buf : [96]u8 = [0] ** 96;
+    var k : usize = put_u32(buf[0..96], 0, d.decision_id);
+    k = put(buf[0..96], k, d.risk);
+    k = put(buf[0..96], k, (d.decider >> 8) as u8);
+    k = put(buf[0..96], k, (d.decider & 255) as u8);
+    k = put(buf[0..96], k, d.profile_count);
+    k = put(buf[0..96], k, d.alt_count);
+    var i : usize = 0;
+    while (i < 5) {
+        k = put(buf[0..96], k, (d.profiles[i].stakeholder >> 8) as u8);
+        k = put(buf[0..96], k, (d.profiles[i].stakeholder & 255) as u8);
+        k = put(buf[0..96], k, d.profiles[i].position);
+        k = put(buf[0..96], k, d.profiles[i].right_id);
+        k = put_u32(buf[0..96], k, d.profiles[i].weight);
+        i = i + 1;
+    }
+    var a : usize = 0;
+    while (a < 3) {
+        k = put(buf[0..96], k, (d.alternatives[a] >> 8) as u8);
+        k = put(buf[0..96], k, (d.alternatives[a] & 255) as u8);
+        a = a + 1;
+    }
+    k = put(buf[0..96], k, b2u(d.rights_affecting));
+    return sha256::hash_hex(buf[0..k]);
+}
+
+// number of distinct roles among holders whose signature verifies (decider excluded)
+pub fn distinct_verified_roles(msg: []const u8, approvals: [5]constitutional_quorum::SignedApproval, excluded: u16) -> u32 {
+    var seen : [6]u8 = [0] ** 6;
+    var n : u32 = 0;
+    var i : usize = 0;
+    while (i < 5) {
+        var one = constitutional_quorum::no_approvals();
+        one[0] = approvals[i];
+        if (constitutional_quorum::count_verified(msg, one, excluded) == 1) {
+            const r = constitutional_quorum::role_of(approvals[i].holder);
+            if (r >= 1 and r <= 5) {
+                if (seen[r as usize] == 0) {
+                    seen[r as usize] = 1;
+                    n = n + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+// FR-005: settle only with >= 2 verified reviewers of >= 2 different roles, none the decider
+pub fn settle_allowed(d: ContestedDecision, approvals: [5]constitutional_quorum::SignedApproval) -> bool {
+    if (pluralism_verdict(d) == rights_schema::VERDICT_DENY) { return false; }
+    const dg : [64]u8 = decision_digest(d);
+    if (constitutional_quorum::count_verified(dg[0..64], approvals, d.decider) < MIN_REVIEWERS) { return false; }
+    if (distinct_verified_roles(dg[0..64], approvals, d.decider) < MIN_REVIEW_ROLES) { return false; }
+    return true;
+}
+
+invariant "no single reviewer and no single role settles" {
+    assert MIN_REVIEWERS >= 2;
+    assert MIN_REVIEW_ROLES >= 2;
+}
