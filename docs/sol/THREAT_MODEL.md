@@ -135,6 +135,15 @@ current control and its test evidence.
 | Remove human primacy with a full quorum | `is_entrenched(INV_HUMAN_PRIMACY)` refuses unconditionally | `m11_upgrade`: entrenched target refused with quorum and audit | the entrenched set itself is fixed in code | M11 fixed |
 | Edit a proposal after the audit | proposal digest covers amendment, rationale, days, previous digest | `m11_upgrade`: field edit after signing refused | -- | M11 fixed |
 
+### 2.13 Execution permit (M10 remediation wave 1, review F1-F4)
+
+| Attack | Current control | Executable evidence | Residual risk | Class |
+|---|---|---|---|---|
+| Build a permit record by hand (F1) | `permit_seal::SignedPermit`: Ed25519 signature by the Kernel signer (holder 303) over request digest, verdict, signer | `m10_permit`: zero signature, evaluator-key signature, legacy guard token refused; negative control (signature check off) fails 2 | TEST seed key (F5); `guard::ExecutionPermit` remains a legacy, non-authoritative path | M10 fixed; M12 |
+| Pass a clean evaluation of another action (F2, F3 evaluation part) | the Kernel computes the evaluation from the request (`rights_evaluator::evaluate`); no caller Evaluation or role | `m10_permit`: relabelled permit refused; `m9_hook` updated | evidence bundle still comes from the requester | M10 fixed; M12 |
+| Reuse one permit on many targets or many times (F4) | request digest binds action, evidence, target, payload digest, nonce, expiry; `execute` consumes the nonce, 16-entry set fails closed | `m10_permit`: target swap, payload swap, replay, expiry refused | `today` is caller-supplied; the hook decides but does not consume nonces | M10 fixed; M9 part 2 |
+| Skip the appeal hold by `under_appeal = false` (F3 appeal part) | none yet | review probe P5 | open | M10 wave 2 |
+
 ## 3. Required M1 coverage check
 
 | Required threat | Covered here | Evidence |

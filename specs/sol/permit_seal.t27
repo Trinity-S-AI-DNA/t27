@@ -1,0 +1,208 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/permit_seal.t27 -- M10 signed, request-bound, single-use, expiring execution permit. Refs #14130.
+; guard::ExecutionPermit is forgeable: unkeyed token, caller-supplied evaluation, one permit for any number of runs.
+; Here the Kernel evaluates the request itself (rights_evaluator::evaluate under ROLE_EVALUATOR, no caller Evaluation
+; or role is accepted) and signs the verdict with Ed25519 over the digest of EVERY request field at full width.
+; Signer: holder 303 (ROLE_EXECUTOR). A permit is a licence to execute, so it is signed by the executing power; the
+; evaluator holder 202 signs impact assessments (evidence_seal) and must not also mint permits.
+; Keys are the TEST seeds of sol::constitutional_quorum, public and fixed: tamper-evidence, not confidentiality.
+; execute() checks signature, request digest, expiry and a fixed NonceSet; a full set refuses (fail closed).
+; Residual: the appeal state is not bound here; the clock (today) is supplied by the caller.
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_permit_seal;
+
+use sol::rights_schema;
+use sol::rights_evaluator;
+use sol::guard;
+use sol::impact_assessment;
+use sol::evidence_seal;
+use sol::constitutional_quorum;
+use tri::crypto::sha256;
+use tri::crypto::ed25519;
+use std::mem::bytes_eq;
+
+pub const KERNEL_SIGNER : u16 = 303;
+pub const NONCE_CAP : u32 = 16;
+
+pub const EXEC_OK : u8 = 0;
+pub const EXEC_BAD_SIG : u8 = 1;
+pub const EXEC_BAD_REQUEST : u8 = 2;
+pub const EXEC_EXPIRED : u8 = 3;
+pub const EXEC_REPLAY : u8 = 4;
+pub const EXEC_SET_FULL : u8 = 5;
+pub const EXEC_NOT_ALLOWED : u8 = 6;
+
+pub const Request = struct {
+    action : rights_schema::ActionProposal,
+    evidence : rights_schema::EvidenceBundle,
+    target_id : u32,
+    payload_digest : [64]u8,
+    nonce : u64,
+    expiry_day : u32,
+};
+
+pub const SignedPermit = struct {
+    request_digest : [64]u8,
+    verdict : u8,
+    signer : u16,
+    sig : [64]u8,
+};
+
+pub const NonceSet = struct {
+    items : [16]u64,
+    count : u32,
+};
+
+pub const ExecResult = struct {
+    ok : bool,
+    reason : u8,
+    used : NonceSet,
+};
+
+fn put(buf: []u8, at: usize, v: u8) -> usize {
+    buf[at] = v;
+    return at + 1;
+}
+
+fn put_u16(buf: []u8, at: usize, v: u16) -> usize {
+    buf[at] = (v >> 8) as u8;
+    buf[at + 1] = (v & 255) as u8;
+    return at + 2;
+}
+
+fn put_u32(buf: []u8, at: usize, v: u32) -> usize {
+    buf[at] = (v >> 24) as u8;
+    buf[at + 1] = (v >> 16) as u8;
+    buf[at + 2] = (v >> 8) as u8;
+    buf[at + 3] = v as u8;
+    return at + 4;
+}
+
+fn put_u64(buf: []u8, at: usize, v: u64) -> usize {
+    var i : usize = 0;
+    while (i < 8) {
+        buf[at + i] = ((v >> ((7 - i) as u64 * 8)) & 255) as u8;
+        i = i + 1;
+    }
+    return at + 8;
+}
+
+fn put_hash(buf: []u8, at: usize, h: [64]u8) -> usize {
+    var i : usize = 0;
+    while (i < 64) {
+        buf[at + i] = h[i];
+        i = i + 1;
+    }
+    return at + 64;
+}
+
+fn b2u(b: bool) -> u8 {
+    if (b) { return 1; }
+    return 0;
+}
+
+// FR-001: digest over every request field, full width, evidence tag hashed
+pub fn request_digest(r: Request) -> [64]u8 {
+    var buf : [256]u8 = [0] ** 256;
+    var k : usize = guard::action_bytes(r.action, buf[0..256]);
+    k = put_u32(buf[0..256], k, r.evidence.source_count);
+    k = put_u32(buf[0..256], k, r.evidence.verified_source_count);
+    k = put_u32(buf[0..256], k, r.evidence.rules_version);
+    k = put(buf[0..256], k, b2u(r.evidence.tradeoff_recorded));
+    k = put(buf[0..256], k, b2u(r.evidence.alternatives_recorded));
+    k = put_hash(buf[0..256], k, sha256::hash_hex(r.evidence.model_tag));
+    k = put_u32(buf[0..256], k, r.target_id);
+    k = put_hash(buf[0..256], k, r.payload_digest);
+    k = put_u64(buf[0..256], k, r.nonce);
+    k = put_u32(buf[0..256], k, r.expiry_day);
+    return sha256::hash_hex(buf[0..k]);
+}
+
+// what the signer signs: request digest, verdict, signer id
+pub fn permit_digest(rd: [64]u8, verdict: u8, signer: u16) -> [64]u8 {
+    var buf : [80]u8 = [0] ** 80;
+    var k : usize = put_hash(buf[0..80], 0, rd);
+    k = put(buf[0..80], k, verdict);
+    k = put_u16(buf[0..80], k, signer);
+    return sha256::hash_hex(buf[0..k]);
+}
+
+// the registered key of the Kernel signer; all zero for anybody else
+pub fn signer_key(id: u16) -> [32]u8 {
+    if (constitutional_quorum::role_of(id) != rights_schema::ROLE_EXECUTOR) { return [0] ** 32; }
+    return constitutional_quorum::key_of(id);
+}
+
+// FR-002, FR-003: the verdict is computed here from the request; the signed assessment is mandatory and must verify
+pub fn kernel_verdict(r: Request, sa: evidence_seal::SignedAssessment) -> u8 {
+    const ev = rights_evaluator::evaluate(rights_schema::ROLE_EVALUATOR, r.action, r.evidence);
+    const g : u8 = guard::decide(ev);
+    if (g != rights_schema::VERDICT_ALLOW) { return g; }
+    if (!evidence_seal::assessment_sig_ok(sa)) { return rights_schema::VERDICT_DENY; }
+    return impact_assessment::ria_verdict(r.action, sa.assessment);
+}
+
+fn refused(r: Request, v: u8) -> SignedPermit {
+    return SignedPermit{ .request_digest = request_digest(r), .verdict = v, .signer = 0, .sig = [0] ** 64 };
+}
+
+// FR-003: only an ALLOW verdict is signed; every other verdict yields an unsigned record
+pub fn issue(r: Request, sa: evidence_seal::SignedAssessment) -> SignedPermit {
+    const v : u8 = kernel_verdict(r, sa);
+    if (v != rights_schema::VERDICT_ALLOW) { return refused(r, v); }
+    const rd : [64]u8 = request_digest(r);
+    const d : [64]u8 = permit_digest(rd, v, KERNEL_SIGNER);
+    return SignedPermit{
+        .request_digest = rd,
+        .verdict = v,
+        .signer = KERNEL_SIGNER,
+        .sig = ed25519::sign(constitutional_quorum::test_seed(KERNEL_SIGNER), d[0..64]),
+    };
+}
+
+// signature of the permit record alone, against the registered Kernel key
+pub fn permit_sig_ok(p: SignedPermit) -> bool {
+    if (p.signer != KERNEL_SIGNER) { return false; }
+    const d : [64]u8 = permit_digest(p.request_digest, p.verdict, p.signer);
+    return ed25519::verify(signer_key(p.signer), d[0..64], p.sig);
+}
+
+pub fn empty_nonces() -> NonceSet {
+    return NonceSet{ .items = [0] ** 16, .count = 0 };
+}
+
+pub fn nonce_used(s: NonceSet, n: u64) -> bool {
+    var i : u32 = 0;
+    while (i < s.count) {
+        if (s.items[i as usize] == n) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+fn fail(used: NonceSet, reason: u8) -> ExecResult {
+    return ExecResult{ .ok = false, .reason = reason, .used = used };
+}
+
+// FR-004: signature, request digest, verdict, expiry, unused nonce; consumes the nonce only on success
+pub fn execute(used: NonceSet, r: Request, p: SignedPermit, today: u32) -> ExecResult {
+    if (!permit_sig_ok(p)) { return fail(used, EXEC_BAD_SIG); }
+    const rd : [64]u8 = request_digest(r);
+    if (!bytes_eq(rd[0..64], p.request_digest[0..64])) { return fail(used, EXEC_BAD_REQUEST); }
+    if (p.verdict != rights_schema::VERDICT_ALLOW) { return fail(used, EXEC_NOT_ALLOWED); }
+    if (today > r.expiry_day) { return fail(used, EXEC_EXPIRED); }
+    if (nonce_used(used, r.nonce)) { return fail(used, EXEC_REPLAY); }
+    if (used.count >= NONCE_CAP) { return fail(used, EXEC_SET_FULL); }
+    var next = used;
+    next.items[used.count as usize] = r.nonce;
+    next.count = used.count + 1;
+    return ExecResult{ .ok = true, .reason = EXEC_OK, .used = next };
+}
+
+invariant "the kernel signer is the registered executor and the nonce set is bounded" {
+    assert constitutional_quorum::role_of(KERNEL_SIGNER) == rights_schema::ROLE_EXECUTOR;
+    assert constitutional_quorum::role_of(KERNEL_SIGNER) != constitutional_quorum::role_of(202);
+    assert NONCE_CAP == 16;
+    assert EXEC_OK != EXEC_BAD_SIG;
+}

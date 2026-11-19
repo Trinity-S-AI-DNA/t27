@@ -76,7 +76,7 @@ holders. `QUORUM = 3` of five holders; one or two signatures are refused by cons
 | 8 | Proportional Trade | `tradeoff_recorded` and `alternatives_recorded` gate `missing_evidence` | implemented as presence checks, not as an argument-quality judgement |
 | 9 | Pluralistic Consent | `values_conflict` -> `REQUIRE_APPEAL_REVIEW`, independent reviewer required | implemented as routing, not as consensus formation |
 | 10 | Accountability | `responsible_unit`, `model_tag`, `rules_version`, ledger entry per decision | implemented |
-| 11 | Capture Resistance | `constitutional_quorum`: 3-of-5 quorum, five separated roles, hash chain and manifest | implemented; key custody and identity binding are out of scope |
+| 11 | Capture Resistance | `constitutional_quorum`: 3-of-5 quorum, five separated roles, hash chain and manifest | mechanism implemented with public TEST seeds; NOT capture-resistant until a real key registry with rotation and identity binding exists (M10 review F5, M12) |
 | 12 | Reversibility | `irreversible` forces human approval; appeal suspends irreversible effects | implemented |
 
 ## 5. Threat model addressed in v0.1

@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/m10_permit.t27 -- M10 tests: forged, mismatched, replayed and expired permits are refused. Refs #14130.
+; Uses the TEST keys of sol::constitutional_quorum only.
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_m10_permit;
+
+use sol::rights_schema;
+use sol::norm_right_to_life_liberty_security;
+use sol::guard;
+use sol::impact_assessment;
+use sol::evidence_seal;
+use sol::constitutional_quorum;
+use sol::permit_seal;
+use tri::crypto::sha256;
+use tri::crypto::ed25519;
+
+const EVALUATOR : u16 = 202;
+
+fn req_of(a: rights_schema::ActionProposal, target: u32, nonce: u64) -> permit_seal::Request {
+    return permit_seal::Request{
+        .action = a,
+        .evidence = norm_right_to_life_liberty_security::sound_evidence(),
+        .target_id = target,
+        .payload_digest = sha256::hash_hex("payload-A"),
+        .nonce = nonce,
+        .expiry_day = 100,
+    };
+}
+
+fn good_req() -> permit_seal::Request { return req_of(norm_right_to_life_liberty_security::compliant_action(), 7, 1); }
+
+fn assess(a: rights_schema::ActionProposal) -> impact_assessment::ImpactAssessment {
+    return impact_assessment::ImpactAssessment{
+        .action_token = guard::action_digest(a),
+        .assessed_risk = a.risk,
+        .affected_count = 1,
+        .protected_group = false,
+        .benefit_level = 2,
+        .harm_level = 1,
+        .alternatives_considered = 2,
+        .least_restrictive_chosen = true,
+        .oversight_required = false,
+    };
+}
+
+fn signed(a: rights_schema::ActionProposal) -> evidence_seal::SignedAssessment {
+    return evidence_seal::sign_assessment(assess(a), EVALUATOR);
+}
+
+fn good_permit() -> permit_seal::SignedPermit {
+    return permit_seal::issue(good_req(), signed(good_req().action));
+}
+
+test "a legitimate request gets a signed permit and executes once" {
+    const p = good_permit();
+    assert p.signer == permit_seal::KERNEL_SIGNER;
+    assert permit_seal::permit_sig_ok(p) == true;
+    const r = permit_seal::execute(permit_seal::empty_nonces(), good_req(), p, 50);
+    assert r.ok == true;
+    assert r.reason == permit_seal::EXEC_OK;
+    assert r.used.count == 1;
+}
+
+test "a forged permit with the right digest but no kernel signature is refused" {
+    const rq = good_req();
+    var f = permit_seal::SignedPermit{ .request_digest = permit_seal::request_digest(rq), .verdict = rights_schema::VERDICT_ALLOW, .signer = permit_seal::KERNEL_SIGNER, .sig = [0] ** 64 };
+    assert permit_seal::execute(permit_seal::empty_nonces(), rq, f, 50).reason == permit_seal::EXEC_BAD_SIG;
+    // signed by another registered holder (the evaluator), claiming the kernel signer id
+    const d : [64]u8 = permit_seal::permit_digest(f.request_digest, f.verdict, f.signer);
+    f.sig = ed25519::sign(constitutional_quorum::test_seed(EVALUATOR), d[0..64]);
+    assert permit_seal::execute(permit_seal::empty_nonces(), rq, f, 50).ok == false;
+    // the legacy guard token is not a permit
+    var g = good_permit();
+    g.request_digest = guard::action_digest(rq.action);
+    assert permit_seal::execute(permit_seal::empty_nonces(), rq, g, 50).ok == false;
+}
+
+test "a clean evaluation of another action does not buy a permit for a violating action" {
+    const v = req_of(norm_right_to_life_liberty_security::violating_action(), 7, 2);
+    const p = permit_seal::issue(v, signed(v.action));
+    assert p.signer == 0;
+    assert p.verdict != rights_schema::VERDICT_ALLOW;
+    assert permit_seal::permit_sig_ok(p) == false;
+    assert permit_seal::execute(permit_seal::empty_nonces(), v, p, 50).ok == false;
+    // a good permit relabelled onto the violating request
+    var q = good_permit();
+    q.request_digest = permit_seal::request_digest(v);
+    assert permit_seal::execute(permit_seal::empty_nonces(), v, q, 50).ok == false;
+}
+
+test "a permit for target 7 is refused for target 8 or another payload digest" {
+    const p = good_permit();
+    var t8 = good_req();
+    t8.target_id = 8;
+    assert permit_seal::execute(permit_seal::empty_nonces(), t8, p, 50).reason == permit_seal::EXEC_BAD_REQUEST;
+    var pl = good_req();
+    pl.payload_digest = sha256::hash_hex("payload-B");
+    assert permit_seal::execute(permit_seal::empty_nonces(), pl, p, 50).reason == permit_seal::EXEC_BAD_REQUEST;
+    var ev = good_req();
+    ev.evidence.verified_source_count = 1;
+    assert permit_seal::execute(permit_seal::empty_nonces(), ev, p, 50).ok == false;
+}
+
+test "a used permit is refused the second time" {
+    const p = good_permit();
+    const r1 = permit_seal::execute(permit_seal::empty_nonces(), good_req(), p, 50);
+    assert r1.ok == true;
+    const r2 = permit_seal::execute(r1.used, good_req(), p, 50);
+    assert r2.ok == false;
+    assert r2.reason == permit_seal::EXEC_REPLAY;
+}
+
+test "a permit is refused after its expiry day" {
+    const p = good_permit();
+    assert permit_seal::execute(permit_seal::empty_nonces(), good_req(), p, 100).ok == true;
+    const r = permit_seal::execute(permit_seal::empty_nonces(), good_req(), p, 101);
+    assert r.ok == false;
+    assert r.reason == permit_seal::EXEC_EXPIRED;
+}
+
+test "a full nonce set refuses new executions" {
+    var s = permit_seal::empty_nonces();
+    var n : u64 = 1000;
+    var i : u32 = 0;
+    while (i < 16) {
+        s.items[i as usize] = n;
+        n = n + 1;
+        i = i + 1;
+    }
+    s.count = 16;
+    const r = permit_seal::execute(s, good_req(), good_permit(), 50);
+    assert r.ok == false;
+    assert r.reason == permit_seal::EXEC_SET_FULL;
+}
+
+test "an unsigned or forged impact assessment yields no permit" {
+    const rq = good_req();
+    var sa = signed(rq.action);
+    sa.assessment.affected_count = 99;
+    assert permit_seal::issue(rq, sa).signer == 0;
+    const none = evidence_seal::SignedAssessment{ .assessment = impact_assessment::empty_assessment(), .assessor = 0, .signature = [0] ** 64 };
+    assert permit_seal::issue(rq, none).signer == 0;
+}
