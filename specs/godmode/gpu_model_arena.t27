@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/godmode/gpu_model_arena.t27 -- the protocol of the coder-model arena on the GPU node
+; win11-3070 (WSL2 Ubuntu 26.04 + llama.cpp server; not "T27 OS", it is an inference node only).
+; Owner order 2026-11-20 (T27_GPU_CODER_ARENA_V1, translated): deploy Qwen3-Coder-30B-A3B-Instruct
+; Q4_K_M now; IGLA CODER joins later, only when a GGUF of it exists; compare both on the same tasks.
+; --
+; WHAT THIS SPEC DECIDES.
+; - which participant may run (a GGUF that passed its SHA256 check), and that a participant without
+;   a GGUF is reported as blocked_by_missing_gguf, never as deployed;
+; - when the DSH provider may be enabled (SHA256, /health, a completion and load on both GPUs);
+; - the fallback order when the 32768 context does not fit (context first, then the quant);
+; - the fixed sampling of every run (temperature 0.2, max_tokens 1024, one request at a time);
+; - that results stay on the node until the owner approves publishing them.
+; The runner that sends the requests is not written yet; until it is, a run is one curl call whose
+; raw request and response are saved under ~/t27os/arena/raw/<model>/<task>.json.
+; Hardware, fixed for all runs: 2x RTX 3070 Laptop GPU, 16384 MiB each (measured with nvidia-smi
+; --query-gpu on 2026-11-20), driver 591.59, CUDA 13.1.
+; ASCII only (L3). phi^2 + 1/phi^2 = 3 | TRINITY
+
+module GodmodeGpuModelArena;
+
+; --- participants --------------------------------------------------------------------------------
+pub const P_QWEN3_CODER_Q4KM : u32 = 0;
+pub const P_IGLA_CODER : u32 = 1;
+pub const PARTICIPANT_COUNT : u32 = 2;
+
+pub const QWEN_MODEL_ID : str = "qwen3-coder-30b-a3b-instruct-q4_k_m";
+pub const QWEN_SOURCE : str = "huggingface.co/ggml-org/Qwen3-Coder-30B-A3B-Instruct-GGUF";
+pub const QWEN_SHA256 : str = "f6050b4da22869aa3fb9d94bb3314e9fc5a027d4741c1f97761c387d6b2b2335";
+pub const IGLA_MODEL_ID : str = "igla-coder";
+
+; --- participant status --------------------------------------------------------------------------
+pub const S_DEPLOYED : u32 = 0;
+pub const S_BLOCKED_SHA_MISMATCH : u32 = 1;
+pub const S_BLOCKED_MISSING_GGUF : u32 = 2;
+
+/// A participant runs only from a GGUF whose SHA256 matched its source; no GGUF is its own status.
+pub fn participant_status(has_gguf : bool, sha_ok : bool) -> u32 {
+    if (has_gguf == false) { return S_BLOCKED_MISSING_GGUF; }
+    if (sha_ok == false) { return S_BLOCKED_SHA_MISMATCH; }
+    return S_DEPLOYED;
+}
+
+pub fn may_run(has_gguf : bool, sha_ok : bool) -> bool {
+    return participant_status(has_gguf, sha_ok) == S_DEPLOYED;
+}
+
+; --- DSH provider gate ---------------------------------------------------------------------------
+pub const DSH_PROVIDER_ID : str = "T27_GPU_LLAMA";
+pub const SERVER_HOST : str = "127.0.0.1";
+pub const SERVER_PORT : u32 = 8080;
+
+/// The provider stays disabled until all four checks pass.
+pub fn provider_enabled(sha_ok : bool, health_ok : bool, completion_ok : bool, gpus_loaded : u32) -> bool {
+    if (sha_ok == false) { return false; }
+    if (health_ok == false) { return false; }
+    if (completion_ok == false) { return false; }
+    return gpus_loaded >= 2;
+}
+
+; --- context and quant fallback ------------------------------------------------------------------
+pub const TARGET_CONTEXT : u32 = 32768;
+pub const Q_Q4_K_M : u32 = 0;
+pub const Q_Q4_K_S : u32 = 1;
+pub const Q_Q3_K_M : u32 = 2;
+
+/// Step n of the fallback order after an out-of-memory start: the quant is kept and the context
+/// halves twice (32768, 16384, 8192); then the context returns to 32768 with a smaller quant.
+pub fn fallback_context(step : u32) -> u32 {
+    if (step == 0) { return 32768; }
+    if (step == 1) { return 16384; }
+    if (step == 2) { return 8192; }
+    return 32768;
+}
+
+pub fn fallback_quant(step : u32) -> u32 {
+    if (step <= 2) { return Q_Q4_K_M; }
+    if (step == 3) { return Q_Q4_K_S; }
+    return Q_Q3_K_M;
+}
+
+; --- run rules -----------------------------------------------------------------------------------
+pub const TASK_COUNT : u32 = 7;
+/// Temperature in thousandths: 200 is 0.2.
+pub const TEMPERATURE_MILLI : u32 = 200;
+pub const MAX_TOKENS : u32 = 1024;
+pub const PARALLEL_REQUESTS : u32 = 1;
+
+/// Two runs are comparable only with the same tasks, sampling, hardware and llama.cpp commit.
+pub fn comparable(same_tasks : bool, same_sampling : bool, same_hardware : bool, same_commit : bool) -> bool {
+    return same_tasks && same_sampling && same_hardware && same_commit;
+}
+
+/// Results leave the node only on the owner's approval.
+pub fn may_publish(owner_approved : bool) -> bool {
+    return owner_approved;
+}
+
+test igla_without_gguf_is_blocked_not_deployed {
+    assert participant_status(false, false) == S_BLOCKED_MISSING_GGUF;
+    assert participant_status(false, true) == S_BLOCKED_MISSING_GGUF;
+    assert may_run(false, true) == false;
+}
+
+test a_checksum_mismatch_never_runs {
+    assert participant_status(true, false) == S_BLOCKED_SHA_MISMATCH;
+    assert may_run(true, false) == false;
+    assert may_run(true, true);
+}
+
+test the_provider_needs_all_four_checks {
+    assert provider_enabled(true, true, true, 2);
+    assert provider_enabled(true, true, true, 1) == false;
+    assert provider_enabled(false, true, true, 2) == false;
+    assert provider_enabled(true, false, true, 2) == false;
+    assert provider_enabled(true, true, false, 2) == false;
+}
+
+test fallback_shrinks_context_before_quant {
+    assert fallback_context(0) == TARGET_CONTEXT;
+    assert fallback_context(1) == 16384;
+    assert fallback_context(2) == 8192;
+    assert fallback_quant(2) == Q_Q4_K_M;
+    assert fallback_quant(3) == Q_Q4_K_S;
+    assert fallback_context(3) == TARGET_CONTEXT;
+    assert fallback_quant(4) == Q_Q3_K_M;
+}
+
+test runs_compare_only_under_equal_conditions {
+    assert comparable(true, true, true, true);
+    assert comparable(true, true, true, false) == false;
+    assert comparable(true, false, true, true) == false;
+}
+
+test results_stay_until_the_owner_approves {
+    assert may_publish(false) == false;
+    assert may_publish(true);
+}
+
+invariant sampling_is_fixed {
+    assert TEMPERATURE_MILLI == 200;
+    assert MAX_TOKENS == 1024;
+    assert PARALLEL_REQUESTS == 1;
+    assert TASK_COUNT == 7;
+}
