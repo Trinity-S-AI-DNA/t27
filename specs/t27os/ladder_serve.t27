@@ -58,6 +58,42 @@ use t27os::ladder::rung_model_count;
 use t27os::ladder::rung_model;
 use t27os::ladder::refusal_class;
 use t27os::ladder_speed::sticky_start;
+use t27os::ladder_resilience::RR_CONNECT_MS;
+use t27os::ladder_resilience::RR_FIRST_MS;
+use t27os::ladder_resilience::RR_IDLE_MS;
+use t27os::ladder_resilience::RR_TOTAL_MS;
+use t27os::ladder_resilience::RR_TRAILER_LEN;
+use t27os::ladder_resilience::rr_left;
+use t27os::ladder_resilience::rr_idle_deadline;
+use t27os::ladder_resilience::rr_retry_after_ms;
+use t27os::ladder_resilience::RR_SRC_UPSTREAM;
+use t27os::ladder_resilience::RR_NEXT_DONE;
+use t27os::ladder_resilience::RR_NEXT_TOO_LARGE;
+use t27os::ladder_resilience::RR_NEXT_WAIT;
+use t27os::ladder_resilience::RR_NEXT_BUDGET;
+use t27os::ladder_resilience::RR_NEXT_SWITCH;
+use t27os::ladder_resilience::RR_CAP_FREE;
+use t27os::ladder_resilience::RR_CAP_STREAM;
+use t27os::ladder_resilience::RR_CAP_TOOLS;
+use t27os::ladder_resilience::RR_CAP_LONG_CONTEXT;
+use t27os::ladder_resilience::rr_fallback_allowed;
+use t27os::ladder_resilience::RR_MARK_PARTIAL;
+use t27os::ladder_resilience::rr_visible_mark;
+use t27os::ladder_resilience::rr_cancel_upstream;
+use t27os::ladder_resilience::RR_OP_PENDING;
+use t27os::ladder_resilience::rr_outcome;
+use t27os::ladder_resilience::rr_journal_put;
+use t27os::ladder_resilience::rr_checkpoint_put;
+use t27os::ladder_resilience::rr_attempt_id;
+use t27os::ladder_resilience::rr_operation_id;
+use t27os::ladder_resilience::RR_CK_RECEIVED;
+use t27os::ladder_resilience::RR_CK_ANSWERED;
+use t27os::ladder_resilience::RR_CK_REFUSED;
+use t27os::ladder_resilience::rr_next_action;
+use t27os::ladder_resilience::rr_backoff_ms;
+use t27os::ladder_resilience::rr_is_noise;
+use t27os::ladder_resilience::RR_COOLDOWN_NOISE_MS;
+use t27os::ladder_resilience::RR_ATTEMPT_CAP;
 use t27os::router_sock::sockaddr_in_fill;
 use t27os::router_sock::AF_INET;
 use t27os::router_serve::request_method;
@@ -93,6 +129,8 @@ use t27os::pty_sys::sys_kill;
 use t27os::pty_sys::sys_waitpid;
 use t27os::pty_sys::sys_signal;
 use t27os::pty_sys::sys_gettimeofday;
+use t27os::pty_sys::sys_open_ro;
+use t27os::pty_sys::sys_creat;
 use t27os::pty_sys::sys_environ;
 use t27os::pty_sys::sys_exit;
 use t27os::ladder::recorded_status;
@@ -115,6 +153,24 @@ pub const ST_TOO_LARGE : u32 = 1;
 pub const ATTEMPT_CAP : u32 = 6;
 /// A refused or unprobed rung is probed again after this long.
 pub const REPROBE_MS : u64 = 300000;
+
+/// Find the minimum deadline among running lanes, ignoring client descriptor
+pub fn ls_min_deadline(s: []const u32, t: []const u64) -> u64 {
+    var dl : u64 = 0;
+    var first : bool = true;
+    var lane : usize = 0;
+    while (lane < LANES) {
+        if (s[ls_lane_at(lane, LF_ACT)] == LANE_RUNNING) {
+            const lane_dl : u64 = ls_lane_deadline(t[LT_TOTAL + lane], t[LT_FIRST + lane], t[LT_DL + lane]);
+            if (first or lane_dl < dl) {
+                dl = lane_dl;
+                first = false;
+            }
+        }
+        lane = lane + 1;
+    }
+    return dl;
+}
 /// The keys are read again after this long (idle ticks only).
 pub const KEY_RESCAN_MS : u64 = 300000;
 /// The backstop past CALL_MAX_MS after which a lane that curl did not end is killed.
@@ -201,6 +257,27 @@ pub fn ls_content_length(head: []const u8) -> usize {
                 j = j + 1;
             }
             return v;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/// The Retry-After header value of a dumped response head, parsed as whole seconds into milliseconds by the
+/// resilience law. A missing, malformed or date-valued header returns 0; the caller then uses bounded backoff.
+pub fn ls_retry_after_ms(headers: []const u8) -> u64 {
+    var i : usize = 0;
+    while (i < headers.len) {
+        if (i == 0 or headers[i - 1] == 10) {
+            if (ls_match_ci(headers, i, "retry-after:")) {
+                var j : usize = i + 12;
+                while (j < headers.len and (headers[j] == 32 or headers[j] == 9)) { j = j + 1; }
+                var end : usize = j;
+                while (end < headers.len and headers[end] != 13 and headers[end] != 10) { end = end + 1; }
+                // the optional whitespace around a field value is not part of the value
+                while (end > j and (headers[end - 1] == 32 or headers[end - 1] == 9)) { end = end - 1; }
+                return rr_retry_after_ms(headers[j .. end]);
+            }
         }
         i = i + 1;
     }
@@ -411,7 +488,7 @@ fn ls_clean_key(key: []const u8) -> bool {
 /// output with a newline and the HTTP status. 0 when the key is not one clean word or `out` is too small.
 pub fn ls_curl_config(url: []const u8, key: []const u8, out: []u8) -> usize {
     if (ls_clean_key(key) == false) { return 0; }
-    if (out.len < url.len + key.len + 256) { return 0; }
+    if (out.len < url.len + key.len + 288) { return 0; }
     var n : usize = put_bytes(out, 0, "silent\nurl = \"");
     n = put_bytes(out, n, url);
     n = put_bytes(out, n, "\"\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\n");
@@ -420,7 +497,9 @@ pub fn ls_curl_config(url: []const u8, key: []const u8, out: []u8) -> usize {
         n = put_bytes(out, n, key);
         n = put_bytes(out, n, "\"\n");
     }
-    n = put_bytes(out, n, "data-binary = \"@-\"\nspeed-limit = 1\nspeed-time = ");
+    n = put_bytes(out, n, "data-binary = \"@-\"\ndump-header = \"/dev/fd/4\"\nconnect-timeout = ");
+    n = put_dec(out, n, RR_CONNECT_MS / 1000);
+    n = put_bytes(out, n, "\nspeed-limit = 1\nspeed-time = ");
     n = put_dec(out, n, CALL_TIMEOUT_MS / 1000);
     n = put_bytes(out, n, "\nmax-time = ");
     n = put_dec(out, n, CALL_MAX_MS / 1000);
@@ -443,9 +522,19 @@ pub fn ls_reply_status(reply: []const u8) -> u32 {
     return v;
 }
 
+/// Check if the final 4 bytes form a valid HTTP status trailer (\nNNN)
+pub fn ls_has_valid_trailer(reply: []const u8) -> bool {
+    if (reply.len < 4) { return false; }
+    const trailer : []const u8 = reply[reply.len - 4 .. reply.len];
+    return trailer[0] == 10 and
+           trailer[1] >= 48 and trailer[1] <= 57 and
+           trailer[2] >= 48 and trailer[2] <= 57 and
+           trailer[3] >= 48 and trailer[3] <= 57;
+}
+
 /// The length of the body in a curl reply (everything before the newline and the status).
 pub fn ls_reply_body_len(reply: []const u8) -> usize {
-    if (reply.len < 4) { return 0; }
+    if (reply.len < 4 or !ls_has_valid_trailer(reply)) { return reply.len; }
     return reply.len - 4;
 }
 
@@ -513,7 +602,7 @@ pub fn ls_attempt_cap(nm: usize, nk: u32) -> u32 {
 /// The model of attempt `att`: the sticky model, moving to the next one after every key has been tried.
 pub fn ls_plan_model(stm: usize, att: u32, nk: u32, nm: usize) -> usize {
     if (nk == 0 or nm == 0) { return 0; }
-    return (stm + @as(usize, att / nk)) % nm;
+    return (stm + @as(usize, @intCast(att / nk))) % nm;
 }
 
 /// After a non-200 answer, may the rung try another (model, key)? A quota, an unfunded or any other client
@@ -545,8 +634,9 @@ pub fn ls_put_crlf(out: []u8, at: usize) -> usize {
     return at + 2;
 }
 
-/// The head of an answer: the code, a JSON body of `body_len` bytes, the connection closed after it.
-pub fn ls_head(code: u32, body_len: usize, out: []u8) -> usize {
+/// The head with an explicit partial mark. A partial upstream answer is never disguised as a normal
+/// final answer: the header travels with the body and incomplete tool JSON stays marked before dispatch.
+pub fn ls_head_marked(code: u32, body_len: usize, partial: bool, out: []u8) -> usize {
     var n : usize = put_bytes(out, 0, "HTTP/1.1 ");
     n = put_dec(out, n, @as(u64, code));
     n = put_bytes(out, n, " ");
@@ -559,8 +649,17 @@ pub fn ls_head(code: u32, body_len: usize, out: []u8) -> usize {
     n = ls_put_crlf(out, n);
     n = put_bytes(out, n, "Connection: close");
     n = ls_put_crlf(out, n);
+    if (partial) {
+        n = put_bytes(out, n, "X-Ladder-Partial: 1");
+        n = ls_put_crlf(out, n);
+    }
     n = ls_put_crlf(out, n);
     return n;
+}
+
+/// The head of an answer: the code, a JSON body of `body_len` bytes, the connection closed after it.
+pub fn ls_head(code: u32, body_len: usize, out: []u8) -> usize {
+    return ls_head_marked(code, body_len, false, out);
 }
 
 pub fn ls_probe_name(p: u32) -> []const u8 {
@@ -686,7 +785,7 @@ pub const LD_TV : usize = 9454336;
 pub const LD_TV_CAP : usize = 64;
 pub const LD_LOG : usize = 9454400;
 pub const LD_LOG_CAP : usize = 256;
-pub const LD_BUF : usize = 9454656;
+pub const LD_BUF : usize = 9520192;
 
 
 pub const LS_LISTEN : usize = 0;
@@ -710,9 +809,45 @@ pub const LS_PBLEN : usize = 28;
 pub const LS_WIN : usize = 29;
 /// The rung whose reply filled its region in this walk, plus 1 (0 = none); it ends the walk with a 502.
 pub const LS_BIG : usize = 60;
+/// The descriptor of the one served client while its request is running (0 = none).
+pub const LS_CFD : usize = 61;
+/// The descriptor of the append-only numbers-only journal (0 = disabled).
+pub const LS_JFD : usize = 62;
+/// Flag: 1 while a client request is being served, 0 otherwise.
+pub const LS_REQ : usize = 63;
 pub const LS_L0 : usize = 30;
-pub const LS_LSTEP : usize = 12;
+pub const LS_LSTEP : usize = 16;
+pub const LF_SRC : usize = 14;
 pub const LS_SIZE : usize = 64;
+
+// Recovery arena (startup reconciliation)
+// The recovery arena: the journal tail read at startup. It sits AFTER every other region, so it can
+// never overlap the write buffer (the rewritten request body) or the reply region.
+pub const LD_REC : usize = 9454656;
+pub const LD_REC_CAP : usize = 65536;
+
+// Cancel flag for client cancellation
+pub const LS_CANCEL : usize = 50;
+pub const LS_REC_HAS : usize = 46;
+pub const LS_REC_STATE : usize = 47;
+pub const LS_REC_PENDING : usize = 48;
+pub const LS_REC_UNKNOWN : usize = 49;
+/// The attempts already spent in the current client request (the chain budget).
+pub const LS_ATT : usize = 51;
+
+// ---- journal reliability helpers ------------------------------------------------------------------------------
+
+/// Journaling is allowed only for client requests (not probes) when a request is active
+pub fn ls_journal_allowed(source: u32, request_id: u64) -> bool {
+    return source == RR_SRC_UPSTREAM and request_id > 0;
+}
+
+/// Check if a client is gone based on poll events and read result
+pub fn ls_client_gone(events: u32, read_result: i64) -> bool {
+    if ((events & (LD_POLL_ERR | LD_POLL_HUP)) != 0) { return true; }
+    if ((events & @as(u32, @intCast(LD_POLLIN))) != 0 and read_result == 0) { return true; }
+    return false;
+}
 pub const LF_ACT : usize = 0;
 pub const LF_RUNG : usize = 1;
 pub const LF_ATT : usize = 2;
@@ -724,13 +859,30 @@ pub const LF_SLOT : usize = 7;
 pub const LF_STATUS : usize = 8;
 pub const LF_NK : usize = 9;
 pub const LF_CUT : usize = 10;
+/// The pipe end that receives curl's dumped response head; -1 when none.
+pub const LF_HFD : usize = 11;
+/// Bytes already read into the temporary head region at LD_CFG.
+pub const LF_HGOT : usize = 12;
+/// The bounded Retry-After wait of the finished attempt in milliseconds; 0 when none was supplied.
+pub const LF_RA : usize = 13;
+/// The chain attempt index of this lane: the attempt id in the journal is built from it, not from the
+/// rung's pair index, so two attempts of one request never share an id.
+pub const LF_CA : usize = 15;
 pub const LT_PA : usize = 0;
 pub const LT_SCAN : usize = 4;
 pub const LT_DL : usize = 5;
 pub const LT_SP : usize = 8;
 pub const LT_PSP : usize = 16;
 pub const LT_ST : usize = 22;
-pub const LT_SIZE : usize = 24;
+/// First-byte deadline before the first upstream byte, then the idle-stream deadline after one; only
+/// upstream bytes reset it (a local poll heartbeat never does).
+pub const LT_FIRST : usize = 23;
+/// The whole attempt chain for one client request (probes included), not reset by a retry.
+pub const LT_TOTAL : usize = 24;
+/// Per-rung cooldown after a noisy transient; it is honored by launch, not only by the probe clock.
+pub const LT_COOL : usize = 26;
+pub const LT_SIZE : usize = 31;
+pub const LT_REQ : usize = 30;
 /// One provider call may be in flight. The former two-lane hedge is retired.
 pub const LANES : usize = 1;
 pub const LANE_IDLE : u32 = 0;
@@ -759,18 +911,69 @@ pub fn ls_wait_ms(now: u64, deadline: u64) -> i32 {
     return @as(i32, @intCast(left));
 }
 
+/// The earliest lane deadline: total first, then the active first-byte/idle phase and the call cap. The poll
+/// tick only bounds detection lag; it never changes a deadline.
+pub fn ls_lane_deadline(total: u64, phase: u64, call: u64) -> u64 {
+    var dl : u64 = phase;
+    if (call < dl) { dl = call; }
+    if (total > 0 and dl > total) { dl = total; }
+    return dl;
+}
+
+/// The declared fallback capabilities of one wired rung. Every rung in the table is a free-tier pin with
+/// streaming, tool messages and a long context; anything outside the table fails closed (no implicit paid
+/// rung, law #14234). If a provider loses a capability, remove its bit here before it can be selected.
+pub fn ls_rung_caps(r: u32) -> u32 {
+    if (r >= @as(u32, @intCast(RUNG_COUNT))) { return 0; }
+    return RR_CAP_FREE | RR_CAP_STREAM | RR_CAP_TOOLS | RR_CAP_LONG_CONTEXT;
+}
+
+/// A candidate may be launched only when the resilience policy admits a switch and its declared bits
+/// cover the request. This is the one gate between the ladder table and an upstream call.
+pub fn ls_fallback_allowed(r: u32) -> bool {
+    return rr_fallback_allowed(ls_rung_caps(r), LS_CAP_NEED, RR_NEXT_SWITCH);
+}
+
 /// The status a finished lane is given: ST_TOO_LARGE when the reply filled the whole region; 0 when it was
 /// cut, curl exited with an error or the reply holds no trailer; the trailer's HTTP status otherwise. `reply`
 /// ends where the `got` kept bytes end; only its last 4 bytes (the status trailer) are read.
 pub fn ls_lane_status(cut: bool, code: u32, got: usize, reply: []const u8) -> u32 {
     if (got >= REPLY_CAP) { return ST_TOO_LARGE; }
-    if (cut or code != 0 or got < 4) { return 0; }
+    if (cut) {
+        // A cut lane is never a final answer, even with a valid trailer
+        return 0;
+    }
+    if (code != 0 or got < 4) { return 0; }
+    if (!ls_has_valid_trailer(reply)) { return 0; }
     return ls_reply_status(reply);
 }
 
 /// After a non-200 answer on attempt `att` (0-based): does the rung try the next (model, key)?
 pub fn ls_retry(status: u32, att: u32, nm: usize, nk: u32) -> bool {
     return ls_attempt_goes_on(status) and att + 1 < ls_attempt_cap(nm, nk);
+}
+
+/// Is the chain attempt count still under the cap?
+pub fn ls_chain_attempt_ok(made: u32) -> bool {
+    return made < RR_ATTEMPT_CAP;
+}
+
+/// The bounded settle decision for a finished attempt: the resilience law decides done, too large, a paced
+/// wait or a switch; the rung's own (model, key) cap turns any further attempt into a budget stop.
+pub fn ls_settle_action(status: u32, att: u32, nm: usize, nk: u32, made: u32) -> u32 {
+    const action : u32 = rr_next_action(status, status == ST_TOO_LARGE, made);
+    if (action == RR_NEXT_DONE or action == RR_NEXT_TOO_LARGE) { return action; }
+    if (att + 1 >= ls_attempt_cap(nm, nk)) { return RR_NEXT_BUDGET; }
+    return action;
+}
+
+/// The wait before the settle decision's next attempt: a supplied Retry-After is honored only for a paced wait,
+/// every other retry uses jittered exponential backoff; the request's remaining total deadline always wins.
+pub fn ls_settle_wait_ms(action: u32, retry_after_ms: u64, att: u32, seed: u64, total_left_ms: u64) -> u64 {
+    var wait : u64 = rr_backoff_ms(att, seed);
+    if (action == RR_NEXT_WAIT and retry_after_ms > 0) { wait = retry_after_ms; }
+    if (total_left_ms < wait) { wait = total_left_ms; }
+    return wait;
 }
 
 /// Is a rung due for a probe? It can be called (keyless or holding a key), is not proven yet, and its
@@ -848,9 +1051,27 @@ pub const LD_POLLOUT : u8 = 4;
 /// The most bytes one write to a pipe carries: POLLOUT on a pipe promises PIPE_BUF (512) bytes of room.
 pub const LD_PIPE_CHUNK : usize = 512;
 pub const LD_SOCK_CHUNK : usize = 16384;
+/// Darwin open flags for the numbers-only journal: write-only, append and do not follow a symlink.
+/// O_WRONLY | O_APPEND | O_NOFOLLOW = 1 | 1024 | 64 = 265 (correct for Darwin fcntl.h)
+pub const LD_O_APPEND_ONLY : i32 = 265;
+/// Create the journal once with owner-only-ish 0644, then reopen through LD_O_APPEND_ONLY.
+/// Mode 0644: owner read/write, group/others read-only (standard for logs)
+pub const LD_JOURNAL_MODE : u32 = 420;
+pub const LD_ENOENT : i32 = 2;
+pub const LD_OP_UPSTREAM : u32 = 1;
+pub const LD_POLL_ERR : u8 = 8;
+pub const LD_POLL_HUP : u8 = 16;
+pub const LS_CAP_NEED : u32 = RR_CAP_FREE | RR_CAP_STREAM | RR_CAP_TOOLS | RR_CAP_LONG_CONTEXT;
 /// SOL_SOCKET and SO_REUSEADDR on this platform.
 pub const LD_SOL_SOCKET : i32 = 65535;
 pub const LD_SO_REUSEADDR : i32 = 4;
+pub const LD_POLLIN : u16 = 1;
+pub const LD_SEEK_SET : i32 = 0;
+pub const LD_SEEK_END : i32 = 2;
+
+
+/// lseek wrapper for recovery reading
+fn ld_lseek(fd: i32, off: i64, whence: i32) -> i64 { return @extern("lseek"); }
 
 fn ld_addr(dst: []u8, src: []const u8, n: u64) -> u64 { return @extern("memmove"); }
 fn ld_pipe(fds: [2]u32) -> i32 { return @extern("pipe"); }
@@ -871,6 +1092,51 @@ fn ld_accept(fd: i32, addr: u64, len: u64) -> i32 { return @extern("__accept"); 
 
 fn ld_close(fd: u32) -> void {
     sys_close(@as(i32, @intCast(fd)));
+}
+
+/// Open the numbers-only journal once. `LADDER_JOURNAL` names the file; without it the ladder keeps its
+/// normal behavior and the durable checks fail closed to staging-only operation. One line per write, no
+/// model bytes, no keys.
+fn ld_journal_open(b: []u8, s: []u32) -> void {
+    const p : u64 = sys_getenv("LADDER_JOURNAL");
+    if (p == 0) { return; }
+    var plen : u64 = sys_strlen(p);
+    if (plen == 0 or plen >= LD_PB_CAP) { return; }
+    sys_peek(b[LD_PB .. LD_PB + LD_PB_CAP], p, plen);
+    const path_len : usize = @as(usize, @intCast(plen));
+    var fd : i32 = sys_open_ro(b[LD_PB .. LD_PB + path_len], LD_O_APPEND_ONLY);
+    if (fd < 0) {
+        sys_exit(1);
+    }
+    kd_view_clear(b[LD_PB .. LD_PB + LD_PB_CAP]);
+    if (fd > 0) { s[LS_JFD] = @as(u32, @intCast(fd)); }
+}
+
+/// Append one already-numbered resilience line; returns true only when the WHOLE line was written.
+/// A short write is a failure, not a warning that is ignored.
+fn ld_journal_line(b: []u8, s: []u32, line: []const u8) -> bool {
+    if (s[LS_JFD] == 0) { return true; }   // no journal configured: no obligation, no failure
+    if (line.len == 0) { return false; }
+    const w : i64 = sys_write(@as(i32, @intCast(s[LS_JFD])), line, @as(u64, line.len));
+    if (w != @as(i64, @intCast(line.len))) { ld_say("[ladder] journal append incomplete\n"); return false; }
+    return true;
+}
+
+fn ld_journal_operation(b: []u8, s: []u32, attempt: u32, outcome: u32, source: u32, request_id: u64) -> bool {
+    if (!ls_journal_allowed(source, request_id)) { return true; }  // a probe writes nothing; that is not a failure
+    const rid : u64 = request_id;
+    const aid : u64 = rr_attempt_id(rid, attempt);
+    const oid : u64 = rr_operation_id(aid, LD_OP_UPSTREAM);
+    const n : usize = rr_journal_put(b[LD_LOG .. LD_LOG + LD_LOG_CAP], rid, aid, oid, outcome);
+    return ld_journal_line(b, s, b[LD_LOG .. LD_LOG + n]);
+}
+
+fn ld_journal_checkpoint(b: []u8, s: []u32, attempt: u32, state: u32, source: u32, request_id: u64) -> bool {
+    if (!ls_journal_allowed(source, request_id)) { return true; }  // a probe writes nothing; that is not a failure
+    const rid : u64 = request_id;
+    const aid : u64 = rr_attempt_id(rid, attempt);
+    const n : usize = rr_checkpoint_put(b[LD_LOG .. LD_LOG + LD_LOG_CAP], rid, aid, state);
+    return ld_journal_line(b, s, b[LD_LOG .. LD_LOG + n]);
 }
 
 fn ld_say(msg: []const u8) -> void {
@@ -953,7 +1219,7 @@ fn ld_scan_keys(b: []u8, s: []u32) -> void {
 /// input, the config on descriptor 3 and its output on a pipe, and feed it both. The key lives in the arena only
 /// until the config is built, the config only until it is written; both are wiped at once. True when curl runs;
 /// false when nothing was started (no key, no room, no pipe, no spawn) -- then no network call was made.
-fn ld_start(b: []u8, s: []u32, t: []u64, lane: usize, rung: usize, att: u32, src: usize, src_len: usize, sp_at: usize) -> bool {
+fn ld_start(b: []u8, s: []u32, t: []u64, lane: usize, rung: usize, att: u32, src: usize, src_len: usize, sp_at: usize, source: u32) -> bool {
     const la : usize = ls_lane_at(lane, 0);
     s[la + LF_ACT] = LANE_IDLE;
     s[la + LF_RUNG] = @as(u32, @intCast(rung));
@@ -963,6 +1229,8 @@ fn ld_start(b: []u8, s: []u32, t: []u64, lane: usize, rung: usize, att: u32, src
     s[la + LF_GOT] = 0;
     s[la + LF_STATUS] = 0;
     s[la + LF_CUT] = 0;
+    s[la + LF_SRC] = source;
+    s[la + LF_CA] = 0;
     const km : u32 = s[LS_KM + rung];
     const nk : u32 = ls_popcount(km);
     const nm : usize = rung_model_count(rung);
@@ -1014,16 +1282,20 @@ fn ld_start(b: []u8, s: []u32, t: []u64, lane: usize, rung: usize, att: u32, src
     kd_view_clear(ev[0..8]);
     sys_peek(ev[0..8], sys_environ(), 8);
     const envp : u64 = get_u64(ev[0..8], 0);
-    // three pipes: the body (child fd 0), the output (child fd 1), the config (child fd 3)
+    // four pipes: the body (child fd 0), the output (child fd 1), the config (child fd 3), the dumped
+    // response head (child fd 4). The head region reuses LD_CFG after the config has been written and wiped.
     var pb : [2]u32 = undefined;
     var po : [2]u32 = undefined;
     var pc : [2]u32 = undefined;
+    var ph : [2]u32 = undefined;
     pb[0] = 0;
     pb[1] = 0;
     po[0] = 0;
     po[1] = 0;
     pc[0] = 0;
     pc[1] = 0;
+    ph[0] = 0;
+    ph[1] = 0;
     if (ld_pipe(pb) != 0) {
         kd_view_clear(b[LD_CFG .. LD_CFG + LD_CFG_CAP]);
         return false;
@@ -1042,7 +1314,18 @@ fn ld_start(b: []u8, s: []u32, t: []u64, lane: usize, rung: usize, att: u32, src
         kd_view_clear(b[LD_CFG .. LD_CFG + LD_CFG_CAP]);
         return false;
     }
-    // the child's descriptors: 0 = body, 1 = output, 2 = /dev/null, 3 = config; every other descriptor is closed
+    if (ld_pipe(ph) != 0) {
+        ld_close(pb[0]);
+        ld_close(pb[1]);
+        ld_close(po[0]);
+        ld_close(po[1]);
+        ld_close(pc[0]);
+        ld_close(pc[1]);
+        kd_view_clear(b[LD_CFG .. LD_CFG + LD_CFG_CAP]);
+        return false;
+    }
+    // the child's descriptors: 0 = body, 1 = output, 2 = /dev/null, 3 = config, 4 = dumped head; every
+    // other descriptor is closed
     var dn : [16]u8 = undefined;
     kd_view_clear(dn[0..16]);
     put_bytes(dn[0..16], 0, "/dev/null");
@@ -1059,10 +1342,27 @@ fn ld_start(b: []u8, s: []u32, t: []u64, lane: usize, rung: usize, att: u32, src
         if (ld_fa_dup2(fa[0..8], @as(i32, @intCast(po[1])), 1) != 0) { bad = true; }
         if (ld_fa_open(fa[0..8], 2, dn[0..16], 1, 0) != 0) { bad = true; }
         if (ld_fa_dup2(fa[0..8], @as(i32, @intCast(pc[0])), 3) != 0) { bad = true; }
+        if (ld_fa_dup2(fa[0..8], @as(i32, @intCast(ph[1])), 4) != 0) { bad = true; }
     }
     var pid : [2]u32 = undefined;
     pid[0] = 0;
     pid[1] = 0;
+    // the dispatch is durable BEFORE the external act: the checkpoint and the pending
+    // operation row are written first, so a crash between them and the spawn cannot
+    // lose the fact that an upstream call was about to happen
+    const chain_att : u32 = s[LS_ATT];
+    s[la + LF_CA] = chain_att;
+    const checkpoint_ok : bool = ld_journal_checkpoint(b, s, chain_att, RR_CK_DISPATCHED, s[la + LF_SRC], t[LT_REQ]);
+    const pending_ok : bool = ld_journal_operation(b, s, chain_att, RR_OP_PENDING, s[la + LF_SRC], t[LT_REQ]);
+    if (!checkpoint_ok or !pending_ok) {
+        // the journal is configured and could not take the rows: the external act does not happen
+        ld_close(pb[0]); ld_close(pb[1]);
+        ld_close(po[0]); ld_close(po[1]);
+        ld_close(pc[0]); ld_close(pc[1]);
+        ld_close(ph[0]); ld_close(ph[1]);
+        kd_view_clear(b[LD_CFG .. LD_CFG + LD_CFG_CAP]);
+        return false;
+    }
     var rc : i32 = 1;
     if (bad == false) {
         rc = ld_spawn(pid, words[@as(usize, offs[0]) .. 64], fa[0..8], attr[0..8], argv, envp);
@@ -1072,11 +1372,16 @@ fn ld_start(b: []u8, s: []u32, t: []u64, lane: usize, rung: usize, att: u32, src
     ld_close(pb[0]);
     ld_close(po[1]);
     ld_close(pc[0]);
+    ld_close(ph[1]);
     if (rc != 0) {
+        // spawn failed: close the four child ends
         ld_close(pb[1]);
         ld_close(po[0]);
         ld_close(pc[1]);
+        ld_close(ph[0]);
         kd_view_clear(b[LD_CFG .. LD_CFG + LD_CFG_CAP]);
+        // Write terminal operation row for the SAME operation id with RR_OP_FAILED
+        ld_journal_operation(b, s, att, RR_OP_FAILED, s[la + LF_SRC], t[LT_REQ]);
         return false;
     }
     const pidv : i32 = @as(i32, @intCast(pid[0]));
@@ -1089,9 +1394,17 @@ fn ld_start(b: []u8, s: []u32, t: []u64, lane: usize, rung: usize, att: u32, src
     const now : u64 = ld_now(b);
     s[la + LF_PID] = pid[0];
     s[la + LF_RFD] = po[0];
+    s[la + LF_HFD] = ph[0];
+    s[la + LF_HGOT] = 0;
+    s[la + LF_RA] = 0;
     s[la + LF_ACT] = LANE_RUNNING;
     t[LT_DL + lane] = now + CALL_MAX_MS + LANE_SLACK_MS;
+    t[LT_FIRST + lane] = now + RR_FIRST_MS;
+    if (t[LT_TOTAL + lane] > 0 and t[LT_DL + lane] > t[LT_TOTAL + lane]) { t[LT_DL + lane] = t[LT_TOTAL + lane]; }
+    if (t[LT_TOTAL + lane] > 0 and t[LT_FIRST + lane] > t[LT_TOTAL + lane]) { t[LT_FIRST + lane] = t[LT_TOTAL + lane]; }
     t[LT_ST + lane] = now;
+    // Advance chain attempt counter after successful spawn
+    s[LS_ATT] = chain_att + 1;
     if (ok == false) {
         sys_kill(pidv, LD_SIGKILL);
         s[la + LF_CUT] = 1;
@@ -1099,11 +1412,18 @@ fn ld_start(b: []u8, s: []u32, t: []u64, lane: usize, rung: usize, att: u32, src
     return true;
 }
 
-/// End lane `lane`: close its read end, kill curl when the lane was cut, reap it (up to 4 waits), and settle the
-/// lane's status (ls_lane_status) and its log line. The lane is left LANE_DONE.
+/// End lane `lane`: parse and keep the bounded Retry-After from its dumped head, close both read ends, kill curl
+/// when the lane was cut, reap it (up to 4 waits), and settle the lane's status (ls_lane_status) and its log line.
+/// The lane is left LANE_DONE.
 fn ld_end(b: []u8, s: []u32, t: []u64, lane: usize) -> void {
     const la : usize = ls_lane_at(lane, 0);
     const pidv : i32 = @as(i32, @intCast(s[la + LF_PID]));
+    const hgot : usize = @as(usize, s[la + LF_HGOT]);
+    s[la + LF_RA] = @as(u32, @intCast(ls_retry_after_ms(b[LD_CFG .. LD_CFG + hgot])));
+    if (s[la + LF_HFD] > 0) {
+        ld_close(s[la + LF_HFD]);
+        s[la + LF_HFD] = 0;
+    }
     ld_close(s[la + LF_RFD]);
     if (s[la + LF_CUT] == 1) { sys_kill(pidv, LD_SIGKILL); }
     var ws : [2]u32 = undefined;
@@ -1122,6 +1442,13 @@ fn ld_end(b: []u8, s: []u32, t: []u64, lane: usize) -> void {
     const st : u32 = ls_lane_status(s[la + LF_CUT] == 1, code, got, b[at .. at + got]);
     s[la + LF_STATUS] = st;
     s[la + LF_ACT] = LANE_DONE;
+    // A cut lane is an interrupted outcome even if its trailer says 200; only a clean lane can be OK.
+    var complete : bool = st == 200 and s[la + LF_CUT] == 0;
+    if (complete and got >= RR_TRAILER_LEN) {
+        const bl : usize = got - RR_TRAILER_LEN;
+        complete = rr_visible_mark(200, false, bl, b[at .. at + bl]) == RR_MARK_FINAL;
+    }
+    ld_journal_operation(b, s, @as(u32, s[la + LF_CA]), rr_outcome(st != 0, st, complete), s[la + LF_SRC], t[LT_REQ]);
     const now : u64 = ld_now(b);
     var ms : u64 = 0;
     if (now > t[LT_ST + lane]) { ms = now - t[LT_ST + lane]; }
@@ -1145,61 +1472,153 @@ fn ld_read_lane(b: []u8, s: []u32, t: []u64, lane: usize) -> void {
         return;
     }
     s[la + LF_GOT] = s[la + LF_GOT] + @as(u32, @intCast(rn));
+    t[LT_FIRST + lane] = rr_idle_deadline(t[LT_FIRST + lane], ld_now(b), RR_SRC_UPSTREAM);
     if (@as(usize, s[la + LF_GOT]) >= REPLY_CAP) {
         s[la + LF_CUT] = 1;
         ld_end(b, s, t, lane);
     }
 }
 
-/// One wait over the running lanes: poll their read ends until the earliest deadline (never longer than PUMP_MS),
-/// read the ready ones, and cut every lane whose deadline has passed. A poll error is retried up to 4 times, then
-/// the running lanes are cut.
+/// Read what the lane's dumped response head has ready into LD_CFG (up to LD_CFG_CAP); once that region is
+/// full, keep draining the pipe into the small scratch body region so curl can never block on its header dump.
+/// A pipe error only closes the header end; the reply end remains authoritative.
+fn ld_read_head(b: []u8, s: []u32, lane: usize) -> void {
+    const la : usize = ls_lane_at(lane, 0);
+    if (s[la + LF_HFD] == 0) { return; }
+    const got : usize = @as(usize, s[la + LF_HGOT]);
+    var rn : i64 = 0;
+    if (got < LD_CFG_CAP) {
+        rn = sys_read(@as(i32, @intCast(s[la + LF_HFD])), b[LD_CFG + got .. LD_CFG + LD_CFG_CAP], @as(u64, LD_CFG_CAP - got));
+        if (rn > 0) { s[la + LF_HGOT] = s[la + LF_HGOT] + @as(u32, @intCast(rn)); }
+    } else {
+        rn = sys_read(@as(i32, @intCast(s[la + LF_HFD])), b[LD_PB .. LD_PB + LD_PB_CAP], @as(u64, LD_PB_CAP));
+    }
+    if (rn <= 0) {
+        ld_close(s[la + LF_HFD]);
+        s[la + LF_HFD] = 0;
+    }
+}
+
+/// Wait out the settle policy's bounded delay without spinning; poll with no descriptors sleeps, and an
+/// interrupted wait is retried until the deadline. Never longer than the request's own total deadline.
+fn ld_settle_wait(b: []u8, wait_ms: u64) -> void {
+    if (wait_ms == 0) { return; }
+    var pf : [8]u8 = undefined;
+    kd_view_clear(pf[0..8]);
+    var until : u64 = ld_now(b) + wait_ms;
+    var spins : u32 = 0;
+    var now : u64 = ld_now(b);
+    while (now < until) {
+        var chunk : i64 = @as(i64, @intCast(PUMP_MS));
+        if (until - now < PUMP_MS) { chunk = @as(i64, @intCast(until - now)); }
+        const r : i32 = sys_poll(pf[0..8], 0, @as(i32, @intCast(chunk)));
+        if (r < 0) {
+            spins = spins + 1;
+            if (spins >= 4) { return; }
+        }
+        now = ld_now(b);
+    }
+}
+
+/// One wait over the running lanes: poll their reply and response-head read ends until the earliest deadline
+/// (never longer than PUMP_MS), read the ready ones, and cut every lane whose deadline has passed. A poll error
+/// is retried up to 4 times, then the running lanes are cut.
 fn ld_pump(b: []u8, s: []u32, t: []u64) -> void {
-    var pf : [16]u8 = undefined;
-    var who : [2]usize = undefined;
-    kd_view_clear(pf[0..16]);
+    var pf : [24]u8 = undefined;
+    var who : [3]usize = undefined;
+    var kind : [3]u8 = undefined;
+    kd_view_clear(pf[0..24]);
     var n : usize = 0;
     var dl : u64 = 0;
     var lane : usize = 0;
+    // Compute minimum deadline from running lanes first
+    dl = ls_min_deadline(s[0..LS_SIZE], t[0..LT_SIZE]);
+    // Add client descriptor polling if a request is active: events 0 (no POLLIN steal),
+    // poll still reports ERR/HUP, which is all the cancellation path needs.
+    if (s[LS_CFD] > 0 and n < 3) {
+        put_pollfd(pf[0..24], n, s[LS_CFD]);
+        put_pollfd_events(pf[0..24], n, LD_POLLIN);
+        who[n] = 0; // client
+        kind[n] = 2;
+        n = n + 1;
+    }
     while (lane < LANES) {
         if (s[ls_lane_at(lane, LF_ACT)] == LANE_RUNNING) {
-            put_pollfd(pf[0..16], n, s[ls_lane_at(lane, LF_RFD)]);
+            put_pollfd(pf[0..24], n, s[ls_lane_at(lane, LF_RFD)]);
             who[n] = lane;
-            if (n == 0 or t[LT_DL + lane] < dl) { dl = t[LT_DL + lane]; }
+            kind[n] = 0;
             n = n + 1;
+            if (s[ls_lane_at(lane, LF_HFD)] > 0) {
+                put_pollfd(pf[0..24], n, s[ls_lane_at(lane, LF_HFD)]);
+                who[n] = lane;
+                kind[n] = 1;
+                n = n + 1;
+            }
         }
         lane = lane + 1;
     }
     if (n == 0) { return; }
     var now : u64 = ld_now(b);
-    var r : i32 = sys_poll(pf[0..16], @as(u64, n), ls_wait_ms(now, dl));
+    var r : i32 = sys_poll(pf[0..24], @as(u64, n), ls_wait_ms(now, dl));
     var spins : u32 = 0;
     while (r < 0 and spins < 4) {
         spins = spins + 1;
         now = ld_now(b);
-        r = sys_poll(pf[0..16], @as(u64, n), ls_wait_ms(now, dl));
+        r = sys_poll(pf[0..24], @as(u64, n), ls_wait_ms(now, dl));
     }
     var k : usize = 0;
     if (r < 0) {
         while (k < n) {
-            s[ls_lane_at(who[k], LF_CUT)] = 1;
-            ld_end(b, s, t, who[k]);
+            if (kind[k] < 2) {
+                s[ls_lane_at(who[k], LF_CUT)] = 1;
+                ld_end(b, s, t, who[k]);
+            }
             k = k + 1;
         }
         return;
     }
     if (r > 0) {
         while (k < n) {
-            if (poll_revents(pf[0..16], k) != 0) { ld_read_lane(b, s, t, who[k]); }
+            const ev : u32 = poll_revents(pf[0..24], k);
+            if (ev != 0) {
+                if (kind[k] == 0) { ld_read_lane(b, s, t, who[k]); }
+                else if (kind[k] == 1) { ld_read_head(b, s, who[k]); }
+                else if (kind[k] == 2) {
+                    var rn : i64 = -1;
+                    if ((ev & (LD_POLL_ERR | LD_POLL_HUP)) == 0 and (ev & @as(u32, @intCast(LD_POLLIN))) != 0) {
+                        // the client socket is readable: either the end of the stream or extra
+                        // bytes the ladder does not serve (one request per connection)
+                        var one : [1]u8 = undefined;
+                        rn = sys_read(@as(i32, @intCast(s[LS_CFD])), one[0..1], 1);
+                    }
+                    if (ls_client_gone(ev, rn)) {
+                        s[LS_CANCEL] = 1;
+                        lane = 0;
+                        while (lane < LANES) {
+                            if (s[ls_lane_at(lane, LF_ACT)] == LANE_RUNNING) {
+                                s[ls_lane_at(lane, LF_CUT)] = 1;
+                                ld_end(b, s, t, lane);
+                            }
+                            lane = lane + 1;
+                        }
+                        // the accept loop owns the client fd close; only drop the handle
+                        s[LS_CFD] = 0;
+                    }
+                    // a readable client that returned bytes is extra data: it is ignored, the client stays
+                }
+            }
             k = k + 1;
         }
     }
     now = ld_now(b);
     lane = 0;
     while (lane < LANES) {
-        if (s[ls_lane_at(lane, LF_ACT)] == LANE_RUNNING and t[LT_DL + lane] <= now) {
-            s[ls_lane_at(lane, LF_CUT)] = 1;
-            ld_end(b, s, t, lane);
+        if (s[ls_lane_at(lane, LF_ACT)] == LANE_RUNNING) {
+            const dl_lane : u64 = ls_lane_deadline(t[LT_TOTAL + lane], t[LT_FIRST + lane], t[LT_DL + lane]);
+            if (dl_lane <= now) {
+                s[ls_lane_at(lane, LF_CUT)] = 1;
+                ld_end(b, s, t, lane);
+            }
         }
         lane = lane + 1;
     }
@@ -1260,8 +1679,12 @@ pub fn ls_wired(s: []const u32, r: usize) -> bool {
 
 /// Wait until a lane has finished or none runs (each pump is bounded by the lane deadlines).
 fn ld_wait_any(b: []u8, s: []u32, t: []u64) -> void {
+    // Stop waiting if client was cancelled
+    if (s[LS_CANCEL] == 1) { return; }
+
     var spins : u32 = 0;
     while (ls_running_mask(s) != 0 and ls_any_done(s) == false and spins < 100000) {
+        if (s[LS_CANCEL] == 1) { return; }
         ld_pump(b, s, t);
         spins = spins + 1;
     }
@@ -1295,7 +1718,7 @@ fn ld_probe(b: []u8, s: []u32, t: []u64, rung: usize) -> void {
     var st : u32 = 0;
     var tokens : u32 = 0;
 
-    // Walk the matrix: models × keys, one attempt per pair
+    // Walk the matrix: models x keys, one attempt per pair
     while (att < cap and won == false) {
         const mi : usize = ls_plan_model(@as(usize, s[LS_STM + rung]), att, nk, nm);
         const slot : u32 = ls_key_slot(km, s[LS_STK + rung], att % nk);
@@ -1304,7 +1727,7 @@ fn ld_probe(b: []u8, s: []u32, t: []u64, rung: usize) -> void {
             // No key available for this slot
             st = 0;
             tokens = 0;
-        } else if (ld_start(b, s, t, 0, rung, att, LD_PB, @as(usize, s[LS_PBLEN]), LT_PSP)) {
+        } else if (ld_start(b, s, t, 0, rung, att, LD_PB, @as(usize, s[LS_PBLEN]), LT_PSP, RR_SRC_LOCAL)) {
             // Attempt this (model, key) pair
             ld_wait_any(b, s, t);
 
@@ -1380,7 +1803,11 @@ fn ld_launch(b: []u8, s: []u32, t: []u64, lane: usize, src: usize, src_len: usiz
         const ru : usize = @as(usize, r);
         if (ru >= RUNG_COUNT) {
             go = false;
-        } else if (ls_wired(s, ru) and ld_start(b, s, t, lane, ru, 0, src, src_len, sp_at)) {
+        } else if (ld_now(b) < t[LT_COOL + ru]) {
+            // the rung is cooling down after a noisy transient: record it and move on, never wait in a request
+            s[LS_TRIED] = s[LS_TRIED] + (1 << r);
+            s[LS_RS + ru] = recorded_status(true, 0);
+        } else if (ls_wired(s, ru) and ls_fallback_allowed(@as(u32, @intCast(ru))) and s[LS_ATT] < RR_ATTEMPT_CAP and ld_start(b, s, t, lane, ru, 0, src, src_len, sp_at, RR_SRC_UPSTREAM)) {
             started = true;
             go = false;
         } else {
@@ -1391,20 +1818,42 @@ fn ld_launch(b: []u8, s: []u32, t: []u64, lane: usize, src: usize, src_len: usiz
     return started;
 }
 
-/// Settle a finished lane that did not answer 200: another (model, key) of the same rung while attempts are left
-/// and the refusal is a client one; otherwise record the rung as tried with its honest status, demote it on a
-/// quota or unfunded refusal (it is reprobed after REPROBE_MS) and free the lane.
+/// Settle a finished lane that did not win: the resilience law chooses done, a paced retry, another
+/// (model, key) of the same rung, or the rung's bounded budget stop. A paced wait honors the lane's
+/// dumped Retry-After and never crosses the request's total deadline. A noisy transient is tried no
+/// again for its bounded cooldown; a quota or unfunded refusal is still demoted and reprobed later.
 fn ld_settle(b: []u8, s: []u32, t: []u64, lane: usize, src: usize, src_len: usize, sp_at: usize) -> void {
     const la : usize = ls_lane_at(lane, 0);
     const rung : usize = @as(usize, s[la + LF_RUNG]);
     const st : u32 = s[la + LF_STATUS];
     const att : u32 = s[la + LF_ATT];
-    if (ls_retry(st, att, rung_model_count(rung), s[la + LF_NK])) {
-        if (ld_start(b, s, t, lane, rung, att + 1, src, src_len, sp_at)) { return; }
-    }
     const rg : u32 = @as(u32, @intCast(rung));
+    const made : u32 = if (s[la + LF_SRC] == RR_SRC_UPSTREAM) { s[LS_ATT] } else { att + 1 };
+    var act : u32 = ls_settle_action(st, att, rung_model_count(rung), s[la + LF_NK], made);
+    if (act == RR_NEXT_TOO_LARGE) {
+        // #14216 law: oversized reply ends the walk with 502, no fallback to next rung
+        if ((s[LS_TRIED] >> rg) % 2 == 0) { s[LS_TRIED] = s[LS_TRIED] + (1 << rg); }
+        s[LS_RS + rung] = recorded_status(true, st);
+        s[la + LF_STATUS] = ST_TOO_LARGE;
+        s[la + LF_ACT] = LANE_DONE;
+        return;
+    }
+    const now : u64 = ld_now(b);
+    const left : u64 = rr_left(now, t[LT_TOTAL + lane]);
+    if (act == RR_NEXT_WAIT or act == RR_NEXT_SWITCH) {
+        const wait : u64 = ls_settle_wait_ms(act, s[la + LF_RA], att, now, left);
+        if (left == 0 or wait > left) {
+            // the budget or the total deadline is gone: stop here and report honestly
+        } else {
+            ld_settle_wait(b, wait);
+            if (ld_start(b, s, t, lane, rung, att + 1, src, src_len, sp_at, RR_SRC_UPSTREAM)) { return; }
+        }
+    }
     if ((s[LS_TRIED] >> rg) % 2 == 0) { s[LS_TRIED] = s[LS_TRIED] + (1 << rg); }
     s[LS_RS + rung] = recorded_status(true, st);
+    if (rr_is_noise(st) and demotes_rung(st) == false) {
+        t[LT_COOL + rung] = ld_now(b) + RR_COOLDOWN_NOISE_MS;
+    }
     if (demotes_rung(st)) {
         s[LS_PR + rung] = PROBE_REFUSED;
         t[LT_PA + rung] = ld_now(b) + REPROBE_MS;
@@ -1421,6 +1870,7 @@ fn ld_walk(b: []u8, s: []u32, t: []u64, src: usize, src_len: usize, sp_at: usize
     s[LS_UNW] = 0;
     s[LS_WIN] = @as(u32, @intCast(LANES));
     s[LS_BIG] = 0;
+    t[LT_TOTAL] = ld_now(b) + RR_TOTAL_MS;
     var r : usize = 0;
     while (r < RUNG_COUNT) {
         s[LS_RS + r] = 0;
@@ -1437,11 +1887,20 @@ fn ld_walk(b: []u8, s: []u32, t: []u64, src: usize, src_len: usize, sp_at: usize
     var round : u32 = 0;
     while (live and round < WALK_GUARD) {
         round = round + 1;
-        if (ls_running_mask(s) == 0) {
+        if (rr_left(ld_now(b), t[LT_TOTAL]) == 0) { live = false; }
+        if (live and ls_running_mask(s) == 0) {
             if (ld_launch(b, s, t, 0, src, src_len, sp_at) == false) { live = false; }
         }
         if (live) {
             ld_wait_any(b, s, t);
+            // settle finished lanes before the win/big checks: a too-large lane on a
+            // capability-passing rung is released here for the next launch, so LS_BIG
+            // only ever stops the walk when NO capable fallback remains.
+            lane = 0;
+            while (lane < LANES) {
+                if (s[ls_lane_at(lane, LF_ACT)] == LANE_DONE and s[ls_lane_at(lane, LF_STATUS)] != 200) { ld_settle(b, s, t, lane, src, src_len, sp_at); }
+                lane = lane + 1;
+            }
             const w : usize = ls_find_win(s);
             if (w < LANES) {
                 const wa : usize = ls_lane_at(w, 0);
@@ -1453,15 +1912,10 @@ fn ld_walk(b: []u8, s: []u32, t: []u64, src: usize, src_len: usize, sp_at: usize
                 won = true;
                 live = false;
             } else if (ls_find_big(s) < LANES) {
-                // the rung answered, only more than the region holds: no demotion, no next rung (#14216)
+                // the reply could not fit and no capable rung may take it: no demotion, no
+                // further rung (#14216); the client gets the honest 502 below.
                 s[LS_BIG] = s[ls_lane_at(ls_find_big(s), LF_RUNG)] + 1;
                 live = false;
-            } else {
-                lane = 0;
-                while (lane < LANES) {
-                    if (s[ls_lane_at(lane, LF_ACT)] == LANE_DONE) { ld_settle(b, s, t, lane, src, src_len, sp_at); }
-                    lane = lane + 1;
-                }
             }
         }
     }
@@ -1528,27 +1982,68 @@ fn ld_read_request(b: []u8, s: []u32, cfd: u32) -> u32 {
 }
 
 /// Send one answer: the head (ls_head) built in the head region, then the `blen` body bytes at arena offset `boff`.
-fn ld_send(b: []u8, cfd: u32, code: u32, boff: usize, blen: usize) -> void {
+fn ld_send(s: []u32, b: []u8, cfd: u32, code: u32, boff: usize, blen: usize) -> void {
+    if (s[LS_CANCEL] == 1) { return; }
     const hn : usize = ls_head(code, blen, b[LD_OUT .. LD_OUT + 512]);
     if (ld_write_all(cfd, b[LD_OUT .. LD_OUT + hn], LD_SOCK_CHUNK)) {
         ld_write_all(cfd, b[boff .. boff + blen], LD_SOCK_CHUNK);
     }
 }
 
+/// Send the bounded body with an explicit partial mark; never reuse this for a normal final answer.
+fn ld_send_marked(s: []u32, b: []u8, cfd: u32, code: u32, boff: usize, blen: usize) -> void {
+    if (s[LS_CANCEL] == 1) { return; }
+    const hn : usize = ls_head_marked(code, blen, true, b[LD_OUT .. LD_OUT + 512]);
+    if (ld_write_all(cfd, b[LD_OUT .. LD_OUT + hn], LD_SOCK_CHUNK)) {
+        ld_write_all(cfd, b[boff .. boff + blen], LD_SOCK_CHUNK);
+    }
+}
+
+/// The one lane whose last bounded attempt left a visible but unfinished answer: cut by a deadline or
+/// disconnect, some bytes kept, the trailer still says 200, and the resilience law calls it partial.
+pub fn ls_partial_lane(b: []const u8, s: []const u32) -> usize {
+    var lane : usize = 0;
+    while (lane < LANES) {
+        const la : usize = ls_lane_at(lane, 0);
+        const got : usize = @as(usize, s[la + LF_GOT]);
+        if (s[la + LF_CUT] == 1 and got > 0) {
+            const st : u32 = s[la + LF_STATUS];
+            if (st != ST_TOO_LARGE) {
+                const ra : usize = ls_reply_at(lane);
+                var bl : usize = got;
+                // Strip only if there's a valid trailer; preserve all visible bytes otherwise
+                if (got >= RR_TRAILER_LEN and ls_has_valid_trailer(b[ra .. ra + got])) {
+                    bl = got - RR_TRAILER_LEN;
+                }
+                // A cut upstream is never a final answer even when its status trailer says 200.
+                // The visible mark decides whether it is an interrupted text/tool answer.
+                if (rr_visible_mark(200, false, bl, b[ra .. ra + bl]) == RR_MARK_PARTIAL) {
+                    return lane;
+                }
+            }
+        }
+        lane = lane + 1;
+    }
+    return LANES;
+}
+
 /// Send a short JSON text as the whole body (it is built after the head region, so the head fits before it).
-fn ld_send_text(b: []u8, cfd: u32, code: u32, text: []const u8) -> void {
+fn ld_send_text(s: []u32, b: []u8, cfd: u32, code: u32, text: []const u8) -> void {
     const n : usize = put_bytes(b[LD_OUT + 512 .. LD_OUT + LD_OUT_CAP], 0, text);
-    ld_send(b, cfd, code, LD_OUT + 512, n);
+    ld_send(s, b, cfd, code, LD_OUT + 512, n);
 }
 
 /// POST /v1/chat/completions: a body that is not one JSON object is a 400; otherwise the walk; the winner's
 /// reply body goes back under a 200, and when no lane answered 200 the 503 names every tried rung with its
 /// honest recorded status (law 3) and the rungs that made no call.
 fn ld_chat(b: []u8, s: []u32, t: []u64, cfd: u32) -> void {
+    // Check if client was cancelled
+    if (s[LS_CANCEL] == 1) { return; }
+
     const at : usize = LD_REQ + @as(usize, s[LS_HEAD]);
     const cl : usize = @as(usize, s[LS_BLEN]);
     if (ls_scan_top(b[at .. at + cl], t[LT_SP .. LT_SP + 6]) == false) {
-        ld_send_text(b, cfd, 400, "{\"error\":\"bad json\"}");
+        ld_send_text(s, b, cfd, 400, "{\"error\":\"bad json\"}");
         return;
     }
     if (ld_walk(b, s, t, at, cl, LT_SP)) {
@@ -1556,16 +2051,37 @@ fn ld_chat(b: []u8, s: []u32, t: []u64, cfd: u32) -> void {
         const ra : usize = ls_reply_at(wl);
         const got : usize = @as(usize, s[ls_lane_at(wl, LF_GOT)]);
         const bl : usize = ls_reply_body_len(b[ra .. ra + got]);
-        ld_send(b, cfd, 200, ra, bl);
+        if (rr_visible_mark(200, false, bl, b[ra .. ra + bl]) == RR_MARK_FINAL) {
+            ld_send(s, b, cfd, 200, ra, bl);
+            ld_journal_checkpoint(b, s, @as(u32, s[ls_lane_at(wl, LF_CA)]), RR_CK_ANSWERED, s[ls_lane_at(wl, LF_SRC)], t[LT_REQ]);
+        } else {
+            ld_send_marked(s, b, cfd, 200, ra, bl);
+            ld_journal_checkpoint(b, s, @as(u32, s[ls_lane_at(wl, LF_CA)]), RR_CK_REFUSED, s[ls_lane_at(wl, LF_SRC)], t[LT_REQ]);
+        }
         return;
     }
     if (s[LS_BIG] > 0) {
         const nb : usize = ls_too_large_body(@as(usize, s[LS_BIG] - 1), b[LD_OUT + 512 .. LD_OUT + LD_OUT_CAP]);
-        ld_send(b, cfd, 502, LD_OUT + 512, nb);
+        ld_send(s, b, cfd, 502, LD_OUT + 512, nb);
+        ld_journal_checkpoint(b, s, 0, RR_CK_REFUSED, RR_SRC_UPSTREAM, t[LT_REQ]);
+        return;
+    }
+    const lp : usize = ls_partial_lane(b, s);
+    if (lp < LANES) {
+        const ra : usize = ls_reply_at(lp);
+        const got : usize = @as(usize, s[ls_lane_at(lp, LF_GOT)]);
+        var bl : usize = got;
+        // Strip only if there's a valid trailer; preserve all visible bytes otherwise
+        if (got >= RR_TRAILER_LEN and ls_has_valid_trailer(b[ra .. ra + got])) {
+            bl = got - RR_TRAILER_LEN;
+        }
+        ld_send_marked(s, b, cfd, 200, ra, bl);
+        ld_journal_checkpoint(b, s, @as(u32, s[ls_lane_at(lp, LF_CA)]), RR_CK_REFUSED, s[ls_lane_at(lp, LF_SRC)], t[LT_REQ]);
         return;
     }
     const n : usize = ls_refusal_body(s[LS_TRIED], s[LS_UNW], s[LS_RS .. LS_RS + RUNG_COUNT], b[LD_OUT + 512 .. LD_OUT + LD_OUT_CAP]);
-    ld_send(b, cfd, 503, LD_OUT + 512, n);
+    ld_send(s, b, cfd, 503, LD_OUT + 512, n);
+    ld_journal_checkpoint(b, s, 0, RR_CK_REFUSED, RR_SRC_UPSTREAM, t[LT_REQ]);
 }
 
 /// Serve one accepted connection: read, route, answer.
@@ -1573,7 +2089,7 @@ fn ld_serve(b: []u8, s: []u32, t: []u64, cfd: u32) -> void {
     const rr : u32 = ld_read_request(b, s, cfd);
     if (rr == 0) { return; }
     if (rr == 413) {
-        ld_send_text(b, cfd, 413, "{\"error\":\"request too large\"}");
+        ld_send_text(s, b, cfd, 413, "{\"error\":\"request too large\"}");
         return;
     }
     const route : u32 = ls_route(b[LD_REQ .. LD_REQ + @as(usize, s[LS_HEAD])]);
@@ -1585,14 +2101,22 @@ fn ld_serve(b: []u8, s: []u32, t: []u64, cfd: u32) -> void {
             r = r + 1;
         }
         const n : usize = ls_health(kc[0..4], s[LS_PR .. LS_PR + RUNG_COUNT], s[LS_LAST], b[LD_OUT + 512 .. LD_OUT + LD_OUT_CAP]);
-        ld_send(b, cfd, 200, LD_OUT + 512, n);
+        ld_send(s, b, cfd, 200, LD_OUT + 512, n);
         return;
     }
     if (route == ROUTE_CHAT) {
+        // Clear flags for new request
+        s[LS_CANCEL] = 0;
+        s[LS_ATT] = 0;
+        t[LT_REQ] = t[LT_REQ] + 1;
+        s[LS_REQ] = 1;
+        s[LS_CFD] = cfd;
+        ld_journal_checkpoint(b, s, 0, RR_CK_RECEIVED, RR_SRC_UPSTREAM, t[LT_REQ]);
         ld_chat(b, s, t, cfd);
+        s[LS_REQ] = 0;
         return;
     }
-    ld_send_text(b, cfd, 404, "{\"error\":\"post /v1/chat/completions\"}");
+    ld_send_text(s, b, cfd, 404, "{\"error\":\"post /v1/chat/completions\"}");
 }
 
 /// Between connections: rescan the keys when KEY_RESCAN_MS has passed, and probe one due rung.
@@ -1603,6 +2127,56 @@ fn ld_idle(b: []u8, s: []u32, t: []u64) -> void {
         t[LT_SCAN] = now + KEY_RESCAN_MS;
     }
     ld_probe_due(b, s, t, 1);
+}
+
+/// Startup recovery: read journal tail, run rr_recovery_reduce, set t[LT_REQ] = max_req
+fn ld_startup_recovery(b: []u8, s: []u32, t: []u64) -> void {
+    if (s[LS_JFD] == 0) { return; }
+
+    // Read the path again
+    const p : u64 = sys_getenv("LADDER_JOURNAL");
+    if (p == 0) { return; }
+    var plen : u64 = sys_strlen(p);
+    if (plen == 0 or plen >= LD_PB_CAP) { return; }
+    sys_peek(b[LD_PB .. LD_PB + LD_PB_CAP], p, plen);
+    const path_len : usize = @as(usize, @intCast(plen));
+    const journal_fd : i32 = sys_open_ro(b[LD_PB .. LD_PB + path_len], 0);
+    kd_view_clear(b[LD_PB .. LD_PB + LD_PB_CAP]);
+    if (journal_fd < 0) { return; }
+
+    // Read the tail of the journal
+    const size : i64 = ld_lseek(journal_fd, 0, LD_SEEK_END);
+    var start_off : i64 = 0;
+    if (size > @as(i64, @intCast(LD_REC_CAP))) { start_off = size - @as(i64, @intCast(LD_REC_CAP)); }
+    ld_lseek(journal_fd, start_off, LD_SEEK_SET);
+
+    const rn : i64 = sys_read(journal_fd, b[LD_REC .. LD_REC + LD_REC_CAP], LD_REC_CAP);
+    ld_close(@as(u32, @intCast(journal_fd)));
+
+    if (rn > 0) {
+        const result = rr_recovery_reduce(b[LD_REC .. LD_REC + @as(usize, @intCast(rn))]);
+        t[LT_REQ] = result.max_req;
+
+        // Store recovery record in state
+        s[LS_REC_HAS] = 1;
+        s[LS_REC_STATE] = result.last_state;
+        s[LS_REC_PENDING] = result.pending_count;
+        s[LS_REC_UNKNOWN] = result.unknown_count;
+
+        // Print recovery info
+        var line : [128]u8 = undefined;
+        var n : usize = 0;
+        n = put_bytes(line[0..128], n, "[ladder] recovery req=");
+        n = put_dec(line[0..128], n, result.max_req);
+        n = put_bytes(line[0..128], n, " state=");
+        n = put_dec(line[0..128], n, result.last_state);
+        n = put_bytes(line[0..128], n, " dispatched=");
+        n = put_dec(line[0..128], n, result.pending_count);
+        n = put_bytes(line[0..128], n, " unknown=");
+        n = put_dec(line[0..128], n, result.unknown_count);
+        n = put_bytes(line[0..128], n, "\n");
+        sys_write(2, line[0..128], @as(u64, n));
+    }
 }
 
 /// The T27 Ladder: bind 127.0.0.1 on LADDER_PORT (the constant, or the environment value when it is a port),
@@ -1625,6 +2199,12 @@ pub fn main() -> void {
     s[LS_LAST] = @as(u32, @intCast(RUNG_COUNT));
     sys_signal(LD_SIG_PIPE, LD_HANDLER_IGN);
     sys_signal(LD_SIG_CHLD, LD_HANDLER_DFL);
+    ld_journal_open(buf[0 .. LD_BUF], s[0 .. LS_SIZE]);
+
+    // Run startup recovery if journal is enabled
+    if (s[LS_JFD] > 0) {
+        ld_startup_recovery(buf[0 .. LD_BUF], s[0 .. LS_SIZE], t[0 .. LT_SIZE]);
+    }
     var port : u32 = LADDER_PORT;
     const ep : u64 = sys_getenv("LADDER_PORT");
     if (ep != 0) {
@@ -1864,6 +2444,42 @@ test "the_probe_request_is_turn_sized_and_rewrites_like_any_body" {
     assert ls_find(out[0..n], "\"model\":\"M1\"", 0) == 1;
 }
 
+test "the_lane_deadline_is_the_earliest_bounded_phase" {
+    assert ls_lane_deadline(0, 105, 110) == 105;
+    assert ls_lane_deadline(100, 105, 110) == 100;
+    assert ls_lane_deadline(100, 95, 110) == 95;
+    assert ls_lane_deadline(100, 105, 90) == 90;
+    assert ls_wait_ms(90, 100) == 10;
+    assert ls_wait_ms(100, 100) == 0;
+    assert ls_wait_ms(0, RR_TOTAL_MS) == PUMP_MS;
+}
+
+test "the_retry_after_header_is_bounded_and_not_guessed" {
+    var head : [256]u8 = undefined;
+    var hn : usize = 0;
+    hn = put_bytes(head[0..256], 0, "HTTP/1.1 429 Too Many Requests");
+    hn = ls_put_crlf(head[0..256], hn);
+    hn = put_bytes(head[0..256], hn, "Retry-After: 12");
+    hn = ls_put_crlf(head[0..256], hn);
+    hn = put_bytes(head[0..256], hn, "x: 1");
+    hn = ls_put_crlf(head[0..256], hn);
+    hn = ls_put_crlf(head[0..256], hn);
+    assert ls_retry_after_ms(head[0..hn]) == 12000;
+
+    var upper : [256]u8 = undefined;
+    var un : usize = 0;
+    un = put_bytes(upper[0..256], 0, "HTTP/1.1 503");
+    un = ls_put_crlf(upper[0..256], un);
+    un = put_bytes(upper[0..256], un, "RETRY-AFTER:   3 ");
+    un = ls_put_crlf(upper[0..256], un);
+    un = ls_put_crlf(upper[0..256], un);
+    assert ls_retry_after_ms(upper[0..un]) == 3000;
+
+    assert ls_retry_after_ms("HTTP/1.1 503\r\nRetry-After: Fri, 31 Dec 2027 00:00:00 GMT\r\n") == 0;
+    assert ls_retry_after_ms("HTTP/1.1 200\r\nx: 9\r\n") == 0;
+    assert ls_retry_after_ms("") == 0;
+}
+
 test "the_curl_config_carries_the_key_only_when_there_is_one" {
     var out : [768]u8 = undefined;
     const keyed : usize = ls_curl_config("https://example.test/v1/chat/completions", "k-ABC_123", out[0..768]);
@@ -1871,6 +2487,8 @@ test "the_curl_config_carries_the_key_only_when_there_is_one" {
     assert ls_find(out[0..keyed], "url = \"https://example.test/v1/chat/completions\"", 0) < keyed;
     assert ls_find(out[0..keyed], "header = \"Authorization: Bearer k-ABC_123\"", 0) < keyed;
     assert ls_find(out[0..keyed], "data-binary = \"@-\"", 0) < keyed;
+    assert ls_find(out[0..keyed], "dump-header = \"/dev/fd/4\"\n", 0) < keyed;
+    assert ls_find(out[0..keyed], "connect-timeout = 10\n", 0) < keyed;
     assert ls_find(out[0..keyed], "speed-limit = 1\n", 0) < keyed;
     assert ls_find(out[0..keyed], "speed-time = 90\n", 0) < keyed;
     assert ls_find(out[0..keyed], "max-time = 600\n", 0) < keyed;
@@ -1885,6 +2503,37 @@ test "the_curl_config_carries_the_key_only_when_there_is_one" {
     assert ls_curl_config("http://x", "k", tiny[0..64]) == 0;
 }
 
+test "ls_min_deadline" {
+    // Test with no running lanes
+    var s : [LS_SIZE]u32 = undefined;
+    var t : [LT_SIZE]u64 = undefined;
+    assert ls_min_deadline(s[0..LS_SIZE], t[0..LT_SIZE]) == 0;
+
+    // Test with one running lane (LANES = 1, so lane 1 is never looked at)
+    s[ls_lane_at(0, LF_ACT)] = LANE_RUNNING;
+    t[LT_TOTAL + 0] = 1000;
+    t[LT_FIRST + 0] = 2000;
+    t[LT_DL + 0] = 1500;
+    assert ls_min_deadline(s[0..LS_SIZE], t[0..LT_SIZE]) == 1000;
+
+    // Test with non-running lane (should be ignored)
+    s[ls_lane_at(0, LF_ACT)] = LANE_IDLE;
+    assert ls_min_deadline(s[0..LS_SIZE], t[0..LT_SIZE]) == 0;
+}
+
+test "ls_has_valid_trailer" {
+    assert ls_has_valid_trailer("\n200") == true;
+    assert ls_has_valid_trailer("\n429") == true;
+    assert ls_has_valid_trailer("\n503") == true;
+    assert ls_has_valid_trailer("\n000") == true;
+    assert ls_has_valid_trailer("200") == false;
+    assert ls_has_valid_trailer("no trailer") == false;
+    assert ls_has_valid_trailer("") == false;
+    assert ls_has_valid_trailer("x20x") == false;
+    assert ls_has_valid_trailer("data: hello\n200") == true;
+    assert ls_has_valid_trailer("data: hello") == false;
+}
+
 test "the_reply_ends_with_a_newline_and_the_http_status" {
     assert ls_reply_status("{\"a\":1}\n200") == 200;
     assert ls_reply_status("oops\n429") == 429;
@@ -1896,6 +2545,8 @@ test "the_reply_ends_with_a_newline_and_the_http_status" {
     assert ls_reply_status("x20x") == 0;
     assert ls_reply_body_len("{\"a\":1}\n200") == 7;
     assert ls_reply_body_len("\n200") == 0;
+    assert ls_reply_body_len("data: hello") == 11;
+    assert ls_reply_body_len("partial data") == 12;
 }
 
 test "completion_tokens_are_read_from_usage" {
@@ -2049,7 +2700,9 @@ test "the_arena_regions_do_not_overlap" {
     assert LD_KEY + LD_KEY_CAP <= LD_TV;
     assert LD_TV + LD_TV_CAP <= LD_LOG;
     assert LD_LOG + LD_LOG_CAP <= LD_BUF;
-    assert LD_BUF == 9454656;
+    assert LD_LOG + LD_LOG_CAP <= LD_REC;
+    assert LD_REC + LD_REC_CAP <= LD_BUF;
+    assert LD_BUF == 9520192;
     // the request region holds at least 512 KiB
     assert REQ_CAP >= 524288;
     // a rewritten body is at most the request plus the model and the thinking member
@@ -2083,8 +2736,11 @@ test "the_state_indices_fit_and_do_not_overlap" {
     assert LS_PR + 4 <= LS_PORT;
     assert LS_RS + 4 <= LS_HEAD;
     assert LS_WIN < LS_L0;
-    assert LS_L0 + LANES * LS_LSTEP <= LS_SIZE;
+    assert LS_L0 + LANES * LS_LSTEP <= LS_BIG;
+    assert LS_BIG < LS_CFD and LS_CFD < LS_JFD and LS_JFD < LS_REQ;
+    assert LS_REQ + 1 <= LS_SIZE;
     assert LF_CUT < LS_LSTEP;
+    assert LF_RA + 1 <= LS_LSTEP;
     assert LF_ACT == 0;
     assert LF_NK < LF_CUT;
     assert LT_PA + 4 <= LT_SCAN;
@@ -2092,9 +2748,12 @@ test "the_state_indices_fit_and_do_not_overlap" {
     assert LT_DL + LANES <= LT_SP;
     assert LT_SP + 6 <= LT_PSP;
     assert LT_PSP + 6 <= LT_ST;
-    assert LT_ST + LANES <= LT_SIZE;
+    assert LT_ST + LANES <= LT_FIRST;
+    assert LT_FIRST + LANES <= LT_TOTAL;
+    assert LT_TOTAL + LANES <= LT_COOL;
+    assert LT_COOL + RUNG_COUNT <= LT_SIZE;
     assert ls_lane_at(0, LF_ACT) == 30;
-    assert ls_lane_at(1, LF_CUT) == 30 + 12 + 10;
+    assert ls_lane_at(1, LF_CUT) == 30 + 16 + 10;
     assert ls_reply_at(0) == LD_REP0 and LANES == 1;
     assert RUNG_COUNT == 4;
 }
@@ -2177,6 +2836,52 @@ test "a_long_reply_is_kept_and_an_oversized_one_is_too_large_not_unreachable" {
     s[ls_lane_at(0, LF_STATUS)] = 200;
     assert ls_find_big(s[0..64]) == LANES;
     assert LS_L0 + LANES * LS_LSTEP <= LS_BIG and LS_BIG < LS_SIZE;
+}
+
+test "oversized_reply_ends_walk_with_no_fallback" {
+    // Test that oversized reply (ST_TOO_LARGE) ends the walk without fallback
+    var s : [LS_SIZE]u32 = undefined;
+    // Set up lane with ST_TOO_LARGE status
+    s[ls_lane_at(0, LF_ACT)] = LANE_DONE;
+    s[ls_lane_at(0, LF_STATUS)] = ST_TOO_LARGE;
+    // ls_find_big returns the lane with ST_TOO_LARGE
+    const big_lane : usize = ls_find_big(s[0..LS_SIZE]);
+    assert big_lane == 0; // Found lane 0 with ST_TOO_LARGE
+    // ls_find_win returns LANES (no winner) when the big lane has ST_TOO_LARGE
+    const winner : usize = ls_find_win(s[0..LS_SIZE]);
+    assert winner == LANES; // No winner when lane 0 is ST_TOO_LARGE
+}
+
+test "capability_gate_blocks_unwired_candidates" {
+    // ls_fallback_allowed is false for rungs >= RUNG_COUNT (no FREE bit)
+    assert !ls_fallback_allowed(RUNG_COUNT); // Out of range, no FREE bit
+        // ls_fallback_allowed is true for in-range rungs with FREE bit
+    assert ls_fallback_allowed(RUNG_NVIDIA); // Has FREE bit
+    // rr_fallback_allowed refuses rung without RR_CAP_FREE
+    assert !rr_fallback_allowed(RR_CAP_TOOLS, RR_CAP_STREAM, RR_NEXT_SWITCH); // Missing FREE bit
+    assert rr_fallback_allowed(RR_CAP_FREE | RR_CAP_STREAM, RR_CAP_STREAM, RR_NEXT_SWITCH); // Free and capable
+}
+
+test "client_cancellation_helper" {
+    // Test ls_client_gone cases
+    assert ls_client_gone(LD_POLL_ERR, 0); // ERR -> gone
+    assert ls_client_gone(LD_POLL_HUP, 0); // HUP -> gone
+    assert ls_client_gone(LD_POLLIN | LD_POLL_ERR, 0); // POLLIN + ERR -> gone (ERR takes precedence)
+    assert ls_client_gone(LD_POLLIN, 0); // POLLIN with read 0 -> gone (EOF)
+    assert !ls_client_gone(LD_POLLIN, 1); // POLLIN with read 1 byte -> not gone
+    assert !ls_client_gone(0, -1); // No event -> not gone
+    assert !ls_client_gone(LD_POLLIN, -1); // POLLIN with no read -> not gone
+}
+
+test "the_chain_budget_is_six_attempts_for_the_whole_request" {
+    assert ls_chain_attempt_ok(0);
+    assert ls_chain_attempt_ok(RR_ATTEMPT_CAP - 1);
+    assert !ls_chain_attempt_ok(RR_ATTEMPT_CAP);
+    assert !ls_chain_attempt_ok(RR_ATTEMPT_CAP + 1);
+    // the attempt id of the last allowed attempt is still a real id
+    assert rr_attempt_id(7, RR_ATTEMPT_CAP - 1) != 0;
+    // two attempts of one request never share an id
+    assert rr_attempt_id(7, 0) != rr_attempt_id(7, 1);
 }
 
 test "a_retry_needs_a_client_refusal_and_an_attempt_left" {

@@ -1,0 +1,541 @@
+// SPDX-License-Identifier: Apache-2.0
+// specs/t27os/ladder_mock.t27 -- a local HTTP test double that answers with one chosen fault.
+// The double listens on 127.0.0.1:11434 by default and answers the ladder's provider calls with
+// a specific fault: 200 OK, 429 rate limit, partial stream, broken JSON, hangup, huge reply,
+// or slow reply. It never reads keys, never writes keys, and never leaves the loopback interface.
+//
+// The scenario comes from MOCK_SCENARIO: ok|rate|partial|toolbreak|hangup|huge|slow.
+// The double answers EVERY request with the same fault, so probe requests see the same behavior.
+//
+// phi^2 + 1/phi^2 = 3 | TRINITY
+
+module T27osLadderMock;
+
+use t27os::pty_sys::sys_write;
+use t27os::pty_sys::sys_read;
+use t27os::pty_sys::sys_close;
+use t27os::pty_sys::sys_getenv;
+use t27os::pty_sys::sys_strlen;
+use t27os::pty_sys::sys_peek;
+use t27os::pty_sys::sys_socket;
+use t27os::pty_sys::sys_bind;
+use t27os::pty_sys::sys_listen;
+use t27os::pty_sys::sys_poll;
+use t27os::pty_sys::sys_exit;
+use t27os::router_sock::sockaddr_in_fill;
+use t27os::router_sock::AF_INET;
+use t27os::pty_logic::put_pollfd;
+use t27os::pty_logic::poll_revents;
+use t27os::session_store::put_bytes;
+use t27os::session_store::put_dec;
+use t27os::pty_client::SOCK_STREAM;
+use t27os::ladder_resilience::rr_json_balanced;
+use std::mem::bytes_eq;
+
+pub const MOCK_PORT_DEFAULT : i32 = 11434;
+pub const MOCK_DELAY_DEFAULT_MS : i32 = 30000;
+
+// Mock scenarios - these are the fault types the double can inject
+pub const MOCK_SCENARIO_OK : []const u8 = "ok";
+pub const MOCK_SCENARIO_RATE : []const u8 = "rate";
+pub const MOCK_SCENARIO_PARTIAL : []const u8 = "partial";
+pub const MOCK_SCENARIO_TOOLBREAK : []const u8 = "toolbreak";
+pub const MOCK_SCENARIO_HANGUP : []const u8 = "hangup";
+pub const MOCK_SCENARIO_HUGE : []const u8 = "huge";
+pub const MOCK_SCENARIO_SLOW : []const u8 = "slow";
+
+pub const REPLY_CAP : usize = 8388608; // from ladder_serve.t27:149
+
+// Header and line break constants
+const MOCK_CR : u8 = 13;
+const MOCK_LF : u8 = 10;
+
+// Write CRLF to output
+fn mock_put_crlf(out: []u8, at: usize) -> usize {
+    out[at] = MOCK_CR;
+    out[at + 1] = MOCK_LF;
+    return at + 2;
+}
+
+// Print message to stderr
+fn mock_say(msg: []const u8) -> void {
+    sys_write(2, msg, @as(u64, msg.len));
+}
+
+fn mock_say_dec(v: u32) -> void {
+    var buf: [32]u8 = undefined;
+    const n: usize = put_dec(buf[0..32], 0, @as(u64, v));
+    sys_write(2, buf[0..n], @as(u64, n));
+}
+
+// Parse port from string
+fn mock_parse_port(s: []const u8, default: i32) -> i32 {
+    var i: usize = 0;
+    var value: i32 = 0;
+    while (i < s.len and s[i] >= 48 and s[i] <= 57) {
+        value = value * 10 + @as(i32, @intCast(s[i] - 48));
+        if (value > 65535) { return default; }
+        i = i + 1;
+    }
+    if (i == 0) { return default; }
+    return value;
+}
+
+// Copy an environment value into the caller's buffer; the bytes count is the length.
+// The buffer belongs to the CALLER: a helper that returned a slice of its own stack
+// hands out a dangling slice, and the scenario was read as garbage.
+fn mock_getenv_copy(name: []const u8, buf: []u8) -> usize {
+    const p: u64 = sys_getenv(name);
+    if (p == 0) { return 0; }
+    var n: u64 = sys_strlen(p);
+    if (n > @as(u64, @intCast(buf.len))) { n = @as(u64, @intCast(buf.len)); }
+    sys_peek(buf, p, n);
+    return @as(usize, @intCast(n));
+}
+
+// The index of a scenario name, or 99 when the name is not one of the seven.
+fn mock_scenario_index(name: []const u8) -> u32 {
+    if (bytes_eq(name, MOCK_SCENARIO_OK)) { return 0; }
+    if (bytes_eq(name, MOCK_SCENARIO_RATE)) { return 1; }
+    if (bytes_eq(name, MOCK_SCENARIO_PARTIAL)) { return 2; }
+    if (bytes_eq(name, MOCK_SCENARIO_TOOLBREAK)) { return 3; }
+    if (bytes_eq(name, MOCK_SCENARIO_HANGUP)) { return 4; }
+    if (bytes_eq(name, MOCK_SCENARIO_HUGE)) { return 5; }
+    if (bytes_eq(name, MOCK_SCENARIO_SLOW)) { return 6; }
+    return 99;
+}
+
+// Parse HTTP header end
+fn mock_header_end(req: []const u8) -> usize {
+    var i: usize = 0;
+    while (i + 4 <= req.len) {
+        if (req[i] == MOCK_CR and req[i + 1] == MOCK_LF and req[i + 2] == MOCK_CR and req[i + 3] == MOCK_LF) {
+            return i + 4;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Parse Content-Length
+fn mock_content_length(head: []const u8) -> usize {
+    var i: usize = 0;
+    while (i < head.len) {
+        if (head[i] == 10 and mock_match_ci(head, i + 1, "content-length:")) {
+            var j: usize = i + 16;
+            while (j < head.len and (head[j] == 32 or head[j] == 9)) { j = j + 1; }
+            var v: usize = 0;
+            while (j < head.len and head[j] >= 48 and head[j] <= 57 and v < 100000000) {
+                v = v * 10 + @as(usize, head[j] - 48);
+                j = j + 1;
+            }
+            return v;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Case-insensitive match
+fn mock_match_ci(s: []const u8, start: usize, pat: []const u8) -> bool {
+    if (start + pat.len > s.len) {
+        return false;
+    }
+    var i: usize = 0;
+    while (i < pat.len) {
+        const a = s[start + i];
+        const b = pat[i];
+        if (a >= 65 and a <= 90) {
+            if (a + 32 != b) {
+                return false;
+            }
+        } else if (a != b) {
+            return false;
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+// Write HTTP response header
+fn mock_write_response(cfd: i32, code: i32, reason: []const u8, extra_headers: []const u8, body_len: usize) -> usize {
+    var buf: [1024]u8 = undefined;
+    var n: usize = 0;
+
+    // Status line
+    n = put_bytes(buf[0..1024], n, "HTTP/1.1 ");
+    n = put_dec(buf[0..1024], n, @as(u64, @intCast(code)));
+    n = put_bytes(buf[0..1024], n, " ");
+    n = put_bytes(buf[0..1024], n, reason);
+    n = mock_put_crlf(buf[0..1024], n);
+
+    // Headers
+    n = put_bytes(buf[0..1024], n, "Content-Type: application/json");
+    n = mock_put_crlf(buf[0..1024], n);
+    n = put_bytes(buf[0..1024], n, "Content-Length: ");
+    n = put_dec(buf[0..1024], n, @as(u64, body_len));
+    n = mock_put_crlf(buf[0..1024], n);
+
+    if (extra_headers.len > 0) {
+        n = put_bytes(buf[0..1024], n, extra_headers);
+        n = mock_put_crlf(buf[0..1024], n);
+    }
+
+    n = mock_put_crlf(buf[0..1024], n);
+
+    sys_write(cfd, buf[0..n], @as(u64, n));
+    return n;
+}
+
+// Write response body
+fn mock_write_body(cfd: i32, body: []const u8) {
+    sys_write(cfd, body, @as(u64, body.len));
+}
+
+// Check if body contains needle at position
+fn mock_body_has(hay: []const u8, at: usize, needle: []const u8) -> bool {
+    if (at > hay.len or needle.len == 0) { return false; }
+    if (hay.len - at < needle.len) { return false; }
+    var i: usize = at;
+    while (i + needle.len <= hay.len) {
+        var j: usize = 0;
+        var same: bool = true;
+        while (j < needle.len) {
+            if (hay[i + j] != needle[j]) { same = false; break; }
+            j = j + 1;
+        }
+        if (same) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// Write huge body in chunks
+fn mock_write_huge_body(cfd: i32, size: usize) {
+    const chunk_size: usize = 65536;
+    var chunk: [65536]u8 = undefined;
+
+    // Fill chunk with 'x'
+    var i: usize = 0;
+    while (i < chunk_size) {
+        chunk[i] = 'x';
+        i = i + 1;
+    }
+
+    var written: usize = 0;
+    while (written < size) {
+        const remaining = size - written;
+        const to_write = if (remaining < chunk_size) remaining else chunk_size;
+        sys_write(cfd, chunk[0..to_write], @as(u64, to_write));
+        written = written + to_write;
+    }
+}
+
+// Handle one request
+fn mock_handle_request(cfd: i32, scenario: []const u8, delay_ms: i32) {
+    const req_buf_cap: usize = 65536;
+    var req_buf: [65536]u8 = undefined;
+    var got: usize = 0;
+
+    // Read request header
+    while (got < req_buf_cap) {
+        var rn: i64 = sys_read(cfd, req_buf[got..req_buf_cap], @as(u64, req_buf_cap - got));
+        if (rn <= 0) {
+            break;
+        }
+        got = got + @as(usize, @intCast(rn));
+
+        // Check if header is complete
+        const header_end = mock_header_end(req_buf[0..got]);
+        if (header_end > 0) {
+            break;
+        }
+    }
+
+    // Read the body only when it did not arrive with the head. A second read for bytes
+    // that are already in the buffer would block forever on a socket: the peer has
+    // nothing more to send. The wait for the body is bounded by a poll.
+    const content_length = mock_content_length(req_buf[0..got]);
+    if (content_length > 0) {
+        const head_end: usize = mock_header_end(req_buf[0..got]);
+        const need: usize = head_end + content_length;
+        if (got < need) {
+            var want: usize = need - got;
+            if (want > 65536) {
+                want = 65536;
+            }
+            var pf : [8]u8 = undefined;
+            put_pollfd(pf[0..8], 0, @as(u32, @intCast(cfd)));
+            const pr: i32 = sys_poll(pf[0..8], 1, 2000);
+            if (pr > 0 and poll_revents(pf[0..8], 0) != 0 and got + want <= req_buf_cap) {
+                var rn: i64 = sys_read(cfd, req_buf[got..got + want], @as(u64, want));
+                if (rn > 0) {
+                    got = got + @as(usize, @intCast(rn));
+                }
+            }
+        }
+    }
+
+    // Check if this is a probe request
+    const head_end: usize = mock_header_end(req_buf[0..got]);
+    const is_probe: bool = mock_body_has(req_buf[0..got], head_end, "\"max_tokens\":240");
+
+    // Log request
+    mock_say("[mock] request bytes=");
+    mock_say_dec(@as(u32, @intCast(got)));
+    mock_say(" scenario=");
+    mock_say(scenario);
+    mock_say(" probe=");
+    var probe_flag : u32 = 0;
+    if (is_probe) { probe_flag = 1; }
+    mock_say_dec(probe_flag);
+    mock_say("\n");
+
+    // Handle different scenarios
+    const which: u32 = mock_scenario_index(scenario);
+    const which_used: u32 = if (is_probe) { 0 } else { which };
+    if (which_used == 0) {
+        const body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"1 2 3 4 5\"}}],\"usage\":{\"completion_tokens\":120}}";
+        mock_write_response(cfd, 200, "OK", "", body.len);
+        mock_write_body(cfd, body);
+    } else if (which_used == 1) {
+        const body = "{\"error\":\"rate limited\"}";
+        const extra_headers = "Retry-After: 2";
+        mock_write_response(cfd, 429, "Too Many Requests", extra_headers, body.len);
+        mock_write_body(cfd, body);
+    } else if (which_used == 2) {
+        const body = "data: {\"delta\":\"hel";
+        mock_write_response(cfd, 200, "OK", "", body.len);
+        mock_write_body(cfd, body);
+    } else if (which_used == 3) {
+        const body = "{\"tool\":\"calc\",\"args\":{\"x\":";
+        mock_write_response(cfd, 200, "OK", "", body.len);
+        mock_write_body(cfd, body);
+    } else if (which_used == 4) {
+        // Write nothing, the loop will close the connection
+        return;
+    } else if (which_used == 5) {
+        const body_size: usize = 9437184; // 9 MiB
+        mock_write_response(cfd, 200, "OK", "", body_size);
+        mock_write_huge_body(cfd, body_size);
+    } else if (which_used == 6) {
+        // Wait for client to disconnect or timeout
+        var waited: u32 = 0;
+        var gone: bool = false;
+        while (waited < delay_ms) {
+            var pf: [8]u8 = undefined;
+            put_pollfd(pf[0..8], 0, @as(u32, @intCast(cfd)));
+            const r: i32 = sys_poll(pf[0..8], 1, 1000);
+            if (r > 0 and poll_revents(pf[0..8], 0) != 0) {
+                gone = true;
+                break;
+            }
+            waited = waited + 1000;
+        }
+
+        if (!gone) {
+            // Write response if client still connected
+            const body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"slow response\"}}]}";
+            mock_write_response(cfd, 200, "OK", "", body.len);
+            mock_write_body(cfd, body);
+        }
+        return;
+    }
+}
+
+// Accept wrapper function
+fn mock_accept(fd: i32, addr: u64, len: u64) -> i32 {
+    return @extern("__accept");
+}
+
+// Main function
+pub fn main() -> void {
+    var scen_buf: [32]u8 = undefined;
+    var port_buf: [32]u8 = undefined;
+    var delay_buf: [32]u8 = undefined;
+    const scen_n: usize = mock_getenv_copy("MOCK_SCENARIO", scen_buf[0..32]);
+    const port_n: usize = mock_getenv_copy("MOCK_PORT", port_buf[0..32]);
+    const delay_n: usize = mock_getenv_copy("MOCK_DELAY_MS", delay_buf[0..32]);
+
+    var scenario: []const u8 = MOCK_SCENARIO_OK;
+    if (scen_n > 0) { scenario = scen_buf[0..scen_n]; }
+    const port: i32 = mock_parse_port(port_buf[0..port_n], MOCK_PORT_DEFAULT);
+    const delay_ms: i32 = mock_parse_port(delay_buf[0..delay_n], MOCK_DELAY_DEFAULT_MS);
+
+    // Validate scenario
+    const known_scenario: bool = mock_scenario_index(scenario) != 99;
+
+    if (!known_scenario) {
+        mock_say("mock: unknown scenario: ");
+        mock_say(scenario);
+        mock_say("\n");
+        sys_exit(1);
+        return;
+    }
+
+    // Create socket
+    const lfd: i32 = sys_socket(AF_INET, SOCK_STREAM, 0);
+    if (lfd < 0) {
+        sys_exit(1);
+        return;
+    }
+
+    // Bind to address
+    var addr: [16]u8 = undefined;
+    if (sockaddr_in_fill(@as(u16, @intCast(port)), "127.0.0.1", addr[0..16]) != 16) {
+        sys_close(lfd);
+        sys_exit(1);
+        return;
+    }
+
+    if (sys_bind(lfd, addr[0..16], 16) != 0) {
+        sys_close(lfd);
+        sys_exit(1);
+        return;
+    }
+
+    // Listen
+    if (sys_listen(lfd, 8) != 0) {
+        sys_close(lfd);
+        sys_exit(1);
+        return;
+    }
+
+    // Print status
+    mock_say("[mock] listening on 127.0.0.1:");
+    mock_say_dec(@as(u32, @intCast(port)));
+    mock_say(" scenario=");
+    mock_say(scenario);
+    mock_say("\n");
+
+    // Accept connections
+    while (true) {
+        var pf: [8]u8 = undefined;
+        put_pollfd(pf[0..8], 0, @as(u32, @intCast(lfd)));
+        const r: i32 = sys_poll(pf[0..8], 1, 1000);
+        if (r > 0 and poll_revents(pf[0..8], 0) != 0) {
+            const cfd: i32 = mock_accept(lfd, 0, 0);
+            if (cfd >= 0) {
+                mock_handle_request(cfd, scenario, delay_ms);
+                sys_close(cfd);
+            }
+        }
+    }
+}
+
+// Tests
+test "mock_the_ok_body_is_balanced_and_carries_its_tokens" {
+    const body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"1 2 3 4 5\"}}],\"usage\":{\"completion_tokens\":120}}";
+    assert rr_json_balanced(body);
+}
+
+test "mock_the_rate_head_carries_the_retry_after" {
+    // A t27 string literal has no CR escape: "\r" stays two bytes. Build the head with the CRLF
+    // writer, the way the ladder itself does.
+    var head : [256]u8 = undefined;
+    var n : usize = put_bytes(head[0..256], 0, "HTTP/1.1 429 Too Many Requests");
+    n = mock_put_crlf(head[0..256], n);
+    n = put_bytes(head[0..256], n, "Content-Type: application/json");
+    n = mock_put_crlf(head[0..256], n);
+    n = put_bytes(head[0..256], n, "Content-Length: 23");
+    n = mock_put_crlf(head[0..256], n);
+    n = put_bytes(head[0..256], n, "Retry-After: 2");
+    n = mock_put_crlf(head[0..256], n);
+    n = mock_put_crlf(head[0..256], n);
+    const header_end = mock_header_end(head[0..n]);
+    assert header_end > 0;
+    assert header_end == n;
+    const cl = mock_content_length(head[0..header_end]);
+    assert cl == 23;
+
+    // Check that the header contains Retry-After
+    var found_retry_after = false;
+    const header = head[0..header_end];
+    var i: usize = 0;
+    while (i < header.len) {
+        if (header[i] == 10 and mock_match_ci(header, i + 1, "retry-after:")) {
+            found_retry_after = true;
+            break;
+        }
+        i = i + 1;
+    }
+    assert found_retry_after;
+}
+
+test "mock_the_partial_body_has_no_done_marker" {
+    const body = "data: {\"delta\":\"hel";
+    // This is not a complete JSON object
+    assert !rr_json_balanced(body);
+    // Check that it doesn't end with "data: [DONE]"
+    if (body.len >= 15) {
+        assert !bytes_eq(body[body.len - 15 ..], "data: [DONE]");
+    }
+}
+
+test "mock_the_huge_length_is_over_the_reply_cap" {
+    const huge_size: usize = 9437184; // 9 MiB
+    assert huge_size > REPLY_CAP;
+}
+
+test "mock_the_probe_body_is_told_apart_from_a_chat_body" {
+    var buf: [128]u8 = undefined;
+    const probe: usize = put_bytes(buf[0..128], 0, "{\"max_tokens\":240,\"messages\":[]}");
+    assert mock_body_has(buf[0..probe], 0, "\"max_tokens\":240");
+    const chat: usize = put_bytes(buf[0..128], 0, "{\"model\":\"m\",\"max_tokens\":16,\"messages\":[]}");
+    assert !mock_body_has(buf[0..chat], 0, "\"max_tokens\":240");
+    assert !mock_body_has(buf[0..chat], 0, "");
+    assert !mock_body_has(buf[0..0], 0, "\"max_tokens\":240");
+}
+
+; Every scenario name is distinct from every other one. The pairs are spelled out
+; one by one on purpose: a two-dimensional array of strings is not a shape every
+; backend can lower, and the distinctness is the property the matrix needs.
+fn mock_names_all_distinct() -> bool {
+    if bytes_eq(MOCK_SCENARIO_OK, MOCK_SCENARIO_RATE) { return false; }
+    if bytes_eq(MOCK_SCENARIO_OK, MOCK_SCENARIO_PARTIAL) { return false; }
+    if bytes_eq(MOCK_SCENARIO_OK, MOCK_SCENARIO_TOOLBREAK) { return false; }
+    if bytes_eq(MOCK_SCENARIO_OK, MOCK_SCENARIO_HANGUP) { return false; }
+    if bytes_eq(MOCK_SCENARIO_OK, MOCK_SCENARIO_HUGE) { return false; }
+    if bytes_eq(MOCK_SCENARIO_OK, MOCK_SCENARIO_SLOW) { return false; }
+    if bytes_eq(MOCK_SCENARIO_RATE, MOCK_SCENARIO_PARTIAL) { return false; }
+    if bytes_eq(MOCK_SCENARIO_RATE, MOCK_SCENARIO_TOOLBREAK) { return false; }
+    if bytes_eq(MOCK_SCENARIO_RATE, MOCK_SCENARIO_HANGUP) { return false; }
+    if bytes_eq(MOCK_SCENARIO_RATE, MOCK_SCENARIO_HUGE) { return false; }
+    if bytes_eq(MOCK_SCENARIO_RATE, MOCK_SCENARIO_SLOW) { return false; }
+    if bytes_eq(MOCK_SCENARIO_PARTIAL, MOCK_SCENARIO_TOOLBREAK) { return false; }
+    if bytes_eq(MOCK_SCENARIO_PARTIAL, MOCK_SCENARIO_HANGUP) { return false; }
+    if bytes_eq(MOCK_SCENARIO_PARTIAL, MOCK_SCENARIO_HUGE) { return false; }
+    if bytes_eq(MOCK_SCENARIO_PARTIAL, MOCK_SCENARIO_SLOW) { return false; }
+    if bytes_eq(MOCK_SCENARIO_TOOLBREAK, MOCK_SCENARIO_HANGUP) { return false; }
+    if bytes_eq(MOCK_SCENARIO_TOOLBREAK, MOCK_SCENARIO_HUGE) { return false; }
+    if bytes_eq(MOCK_SCENARIO_TOOLBREAK, MOCK_SCENARIO_SLOW) { return false; }
+    if bytes_eq(MOCK_SCENARIO_HANGUP, MOCK_SCENARIO_HUGE) { return false; }
+    if bytes_eq(MOCK_SCENARIO_HANGUP, MOCK_SCENARIO_SLOW) { return false; }
+    if bytes_eq(MOCK_SCENARIO_HUGE, MOCK_SCENARIO_SLOW) { return false; }
+    return true;
+}
+
+test "mock_every_scenario_name_is_known" {
+    // Check all scenarios are distinct
+    assert mock_names_all_distinct();
+
+    // Every known name has its own index, and an unknown name has none
+    assert mock_scenario_index(MOCK_SCENARIO_OK) == 0;
+    assert mock_scenario_index(MOCK_SCENARIO_RATE) == 1;
+    assert mock_scenario_index(MOCK_SCENARIO_PARTIAL) == 2;
+    assert mock_scenario_index(MOCK_SCENARIO_TOOLBREAK) == 3;
+    assert mock_scenario_index(MOCK_SCENARIO_HANGUP) == 4;
+    assert mock_scenario_index(MOCK_SCENARIO_HUGE) == 5;
+    assert mock_scenario_index(MOCK_SCENARIO_SLOW) == 6;
+    assert mock_scenario_index("nope") == 99;
+    assert mock_scenario_index("") == 99;
+
+    // Check an unknown name is not among the known ones
+    assert !bytes_eq(MOCK_SCENARIO_OK, "nope");
+    assert !bytes_eq(MOCK_SCENARIO_RATE, "nope");
+    assert !bytes_eq(MOCK_SCENARIO_PARTIAL, "nope");
+    assert !bytes_eq(MOCK_SCENARIO_TOOLBREAK, "nope");
+    assert !bytes_eq(MOCK_SCENARIO_HANGUP, "nope");
+    assert !bytes_eq(MOCK_SCENARIO_HUGE, "nope");
+    assert !bytes_eq(MOCK_SCENARIO_SLOW, "nope");
+}

@@ -1,0 +1,1031 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/t27os/ladder_resilience.t27 -- the recovery contract for the T27 Ladder (#14234).
+; A model failure must not lose the caller's task, repeat a completed external act, or wait for a
+; manual "go". This spec owns the bounded decisions; ladder_serve.t27 only moves bytes. It is pure:
+; no socket, key, model content or file path is read here. Names and numbers only in the journal.
+// contract continues
+; Transport law: a deadline has four separate phases. CONNECT bounds making the upstream socket,
+; FIRST bounds the wait for the first upstream byte, IDLE bounds silence after bytes have begun,
+; and TOTAL bounds one whole attempt. A local heartbeat, a poll tick or our own log line never
+; resets any phase; only a received upstream byte resets IDLE. The old single "speed-time" wait is
+; not a first-response deadline and cannot be reused as one.
+// contract continues
+; Volume law: the existing caps are not raised. The reply cap counts raw upstream bytes (HTTP/SSE
+; framing, reasoning deltas, tool-call argument deltas and the ladder status trailer), not visible
+; answer text. An over-cap reply is a bounded refusal, never an implicit memory raise.
+// contract continues
+; Recovery law: one attempt chain gets a request_id, every bounded retry in it an attempt_id, and
+; every externally visible act an operation_id. Attempts are bounded and spaced by full jitter;
+; a provider-supplied Retry-After is honoured only inside the cap. A rung is cooled down on a
+; provider rate/funding refusal; service noise rests without demotion. Fallback goes only to a
+; rung whose free and capability bits cover the request. A partial stream is marked partial, an
+; unfinished tool-JSON object is never executed, and a Stop suppresses automatic task restart.
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module T27osLadderResilience;
+
+use std::mem::bytes_eq;
+use t27os::session_store::put_bytes;
+use t27os::session_store::put_dec;
+
+// ---- deadlines, unchanged volume caps ------------------------------------------------------------------------
+
+pub const RR_CONNECT_MS : u64 = 10000;
+pub const RR_FIRST_MS : u64 = 30000;
+pub const RR_IDLE_MS : u64 = 90000;
+pub const RR_TOTAL_MS : u64 = 600000;
+/// One attempt may exceed TOTAL by the lane slack already used by the serve loop.
+pub const RR_LANE_SLACK_MS : u64 = 5000;
+/// The wake cadence only bounds detection lag; it is never a deadline and never resets one.
+pub const RR_POLL_MS : u64 = 30000;
+
+pub const RR_REQUEST_CAP : usize = 524288;
+pub const RR_REPLY_CAP : usize = 8388608;
+/// A single assembled SSE event/tool-argument delta is capped below the total reply cap.
+pub const RR_EVENT_CAP : usize = 262144;
+pub const RR_TRAILER_LEN : usize = 4;
+
+pub const RR_SRC_UPSTREAM : u32 = 1;
+pub const RR_SRC_LOCAL : u32 = 0;
+
+/// Time left to a deadline; an elapsed deadline is zero, never a negative wrap.
+pub fn rr_left(now: u64, deadline: u64) -> u64 {
+    if (deadline <= now) { return 0; }
+    return deadline - now;
+}
+
+/// The poll loop wakes at the nearer of the deadline and the fixed tick.
+pub fn rr_poll_wait(now: u64, deadline: u64) -> u64 {
+    const left : u64 = rr_left(now, deadline);
+    if (left > RR_POLL_MS) { return RR_POLL_MS; }
+    return left;
+}
+
+/// Is a phase still open at now, having started at base with this budget?
+pub fn rr_phase_open(now: u64, base: u64, budget_ms: u64) -> bool {
+    return now < base + budget_ms;
+}
+
+/// Only an upstream byte refreshes the idle phase. Local activity is invisible to it.
+pub fn rr_idle_deadline(previous_deadline: u64, now: u64, source: u32) -> u64 {
+    if (source == RR_SRC_UPSTREAM) { return now + RR_IDLE_MS; }
+    return previous_deadline;
+}
+
+pub fn rr_request_fits(n: usize) -> bool { return n <= RR_REQUEST_CAP; }
+pub fn rr_reply_fits(n: usize) -> bool { return n <= RR_REPLY_CAP; }
+pub fn rr_event_fits(n: usize) -> bool { return n <= RR_EVENT_CAP; }
+
+/// The four phases of one attempt fit inside the lane that serves it.
+pub fn rr_attempt_budget_sane() -> bool {
+    return RR_CONNECT_MS < RR_FIRST_MS
+        and RR_FIRST_MS < RR_IDLE_MS
+        and RR_IDLE_MS < RR_TOTAL_MS
+        and RR_TOTAL_MS + RR_LANE_SLACK_MS < 700000;
+}
+
+// ---- one bounded attempt chain ------------------------------------------------------------------------------
+
+pub const RR_ATTEMPT_CAP : u32 = 6;
+pub const RR_BACKOFF_BASE_MS : u64 = 500;
+pub const RR_BACKOFF_MAX_MS : u64 = 30000;
+/// Full jitter in fixed-point percent: base * (80 + seed % 41) / 100 is 80..120 percent.
+pub const RR_JITTER_STEPS : u64 = 41;
+
+pub const RR_NEXT_DONE : u32 = 1;
+pub const RR_NEXT_TOO_LARGE : u32 = 2;
+pub const RR_NEXT_WAIT : u32 = 3;
+pub const RR_NEXT_SWITCH : u32 = 4;
+pub const RR_NEXT_BUDGET : u32 = 5;
+
+pub const RR_ST_NO_ANSWER : u32 = 0;
+pub const RR_ST_RATE : u32 = 429;
+pub const RR_ST_TIMEOUT : u32 = 408;
+pub const RR_ST_PAYMENT : u32 = 402;
+pub const RR_ST_OVERLOAD : u32 = 529;
+pub const RR_ST_NOISE : u32 = 1305;
+
+/// A bounded chain stops on success, on the over-cap refusal, or when its budget is gone.
+/// Every other provider answer switches to the next permitted attempt.
+pub fn rr_next_action(status: u32, oversized: bool, attempts: u32) -> u32 {
+    if (status == 200 and !oversized) { return RR_NEXT_DONE; }
+    if (oversized) { return RR_NEXT_TOO_LARGE; }
+    if (attempts >= RR_ATTEMPT_CAP) { return RR_NEXT_BUDGET; }
+    if (status == RR_ST_RATE) { return RR_NEXT_WAIT; }
+    return RR_NEXT_SWITCH;
+}
+
+/// Exponential cap with deterministic full jitter: 80..120 percent of the capped base.
+pub fn rr_backoff_ms(attempts: u32, seed: u64) -> u64 {
+    var n : u32 = attempts;
+    if (n == 0) { n = 1; }
+    var amount : u64 = RR_BACKOFF_BASE_MS;
+    var i : u32 = 1;
+    while (i < n and amount < RR_BACKOFF_MAX_MS) {
+        amount = amount * 2;
+        if (amount > RR_BACKOFF_MAX_MS) { amount = RR_BACKOFF_MAX_MS; }
+        i = i + 1;
+    }
+    const pct : u64 = 80 + seed % RR_JITTER_STEPS;
+    return amount * pct / 100;
+}
+
+/// Parse Retry-After seconds. Non-digits are not guessed and return zero; the caller then uses
+/// its own bounded backoff. The result is capped at the total-attempt budget.
+pub fn rr_retry_after_ms(text: []const u8) -> u64 {
+    if (text.len == 0 or text.len > 6) { return 0; }
+    var value : u64 = 0;
+    var i : usize = 0;
+    while (i < text.len) {
+        if (text[i] < 48 or text[i] > 57) { return 0; }
+        value = value * 10 + @as(u64, @intCast(text[i] - 48));
+        i = i + 1;
+    }
+    const ms : u64 = value * 1000;
+    if (ms > RR_TOTAL_MS) { return RR_TOTAL_MS; }
+    return ms;
+}
+
+/// Delay before the next attempt: a bounded provider wait when one was supplied, otherwise
+/// jittered exponential backoff. A switch is not free of pacing either, so it cannot hammer.
+pub fn rr_retry_delay(action: u32, retry_after_text: []const u8, attempts: u32, seed: u64) -> u64 {
+    if (action == RR_NEXT_WAIT) {
+        const supplied : u64 = rr_retry_after_ms(retry_after_text);
+        if (supplied > 0) { return supplied; }
+    }
+    return rr_backoff_ms(attempts, seed);
+}
+
+pub const RR_COOLDOWN_DEMOTE_MS : u64 = 300000;
+pub const RR_COOLDOWN_NOISE_MS : u64 = 60000;
+
+/// A rate or funding refusal demotes and cools the rung; service noise only rests it.
+pub fn rr_demotes(status: u32) -> bool {
+    return status == RR_ST_RATE or status == RR_ST_PAYMENT;
+}
+
+pub fn rr_is_noise(status: u32) -> bool {
+    return status == RR_ST_OVERLOAD or status == RR_ST_NOISE or (status >= 500 and status <= 599);
+}
+
+pub fn rr_cooldown_ms(status: u32, retry_after_text: []const u8) -> u64 {
+    if (rr_demotes(status)) {
+        if (status == RR_ST_RATE) {
+            const supplied : u64 = rr_retry_after_ms(retry_after_text);
+            if (supplied > 0) {
+                if (supplied > RR_COOLDOWN_DEMOTE_MS) { return RR_COOLDOWN_DEMOTE_MS; }
+                return supplied;
+            }
+        }
+        return RR_COOLDOWN_DEMOTE_MS;
+    }
+    if (rr_is_noise(status)) { return RR_COOLDOWN_NOISE_MS; }
+    return 0;
+}
+
+/// Unknown write outcomes are represented, never folded into success or failure.
+pub const RR_OP_PENDING : u32 = 0;
+pub const RR_OP_OK : u32 = 1;
+pub const RR_OP_FAILED : u32 = 2;
+pub const RR_OP_UNKNOWN : u32 = 3;
+
+pub fn rr_outcome(acknowledged: bool, status: u32, complete: bool) -> u32 {
+    if (!acknowledged) { return RR_OP_UNKNOWN; }
+    if (status == 200 and complete) { return RR_OP_OK; }
+    return RR_OP_FAILED;
+}
+
+/// An external write may be repeated only when the prior attempt is known to have failed before
+/// the write and the same operation_id has not exceeded the bounded budget. UNKNOWN never repeats.
+pub fn rr_write_repeat_allowed(outcome: u32, known_not_dispatched: bool, repeats: u32) -> bool {
+    if (outcome != RR_OP_FAILED) { return false; }
+    if (!known_not_dispatched) { return false; }
+    return repeats + 1 <= RR_ATTEMPT_CAP;
+}
+
+pub fn rr_request_id_is_new(previous: u64, candidate: u64) -> bool {
+    return candidate > previous;
+}
+
+pub fn rr_attempt_id(request_id: u64, attempt: u32) -> u64 {
+    if (request_id == 0 or attempt >= 32) { return 0; }
+    return request_id * 32 + @as(u64, attempt);
+}
+
+pub fn rr_operation_id(attempt_id: u64, operation: u32) -> u64 {
+    if (attempt_id == 0 or operation >= 32) { return 0; }
+    return attempt_id * 32 + @as(u64, operation);
+}
+
+/// Journal line, numbers only. It is written before an external act is dispatched and closed
+/// afterwards; a crash therefore leaves PENDING, which is read as UNKNOWN, not success.
+pub fn rr_journal_put(out: []u8, request_id: u64, attempt_id: u64, operation_id: u64, outcome: u32) -> usize {
+    var n : usize = put_bytes(out, 0, "rrv1 req=");
+    n = put_dec(out, n, request_id);
+    out[n] = 32;
+    n = put_bytes(out, n + 1, "att=");
+    n = put_dec(out, n, attempt_id);
+    out[n] = 32;
+    n = put_bytes(out, n + 1, "op=");
+    n = put_dec(out, n, operation_id);
+    out[n] = 32;
+    n = put_bytes(out, n + 1, "out=");
+    n = put_dec(out, n, outcome);
+    out[n] = 10;
+    return n + 1;
+}
+
+// ---- permitted free fallback --------------------------------------------------------------------------------
+
+pub const RR_CAP_FREE : u32 = 1;
+pub const RR_CAP_TOOLS : u32 = 2;
+pub const RR_CAP_LONG_CONTEXT : u32 = 4;
+pub const RR_CAP_STREAM : u32 = 8;
+
+/// A rung may receive the fallback only when it declares free and every capability the request
+/// needs. There is no implicit paid rung: a missing FREE bit fails closed.
+pub fn rr_fallback_allowed(have: u32, need: u32, action: u32) -> bool {
+    if (action != RR_NEXT_SWITCH) { return false; }
+    if ((have & RR_CAP_FREE) == 0) { return false; }
+    return (have & need) == need;
+}
+
+// ---- stream and tool-call completion -----------------------------------------------------------------------
+
+pub fn rr_has(hay: []const u8, needle: []const u8) -> bool {
+    if (needle.len == 0 or hay.len < needle.len) { return false; }
+    var i : usize = 0;
+    while (i <= hay.len - needle.len) {
+        var j : usize = 0;
+        var same : bool = true;
+        while (j < needle.len) {
+            if (hay[i + j] != needle[j]) { same = false; break; }
+            j = j + 1;
+        }
+        if (same) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// Structural JSON balance, ignoring braces inside strings and escaped characters. This is the
+/// minimum gate before tool arguments are executed; a truncated tail stays unbalanced.
+/// Bracket types must match: { requires }, [ requires ].
+pub fn rr_json_balanced(body: []const u8) -> bool {
+    var depth : i64 = 0;
+    var in_string : bool = false;
+    var escaped : bool = false;
+    var i : usize = 0;
+    var opener_stack: [64]u8 = undefined; // Track bracket types
+    var stack_depth: usize = 0;
+
+    while (i < body.len) {
+        const c : u8 = body[i];
+        if (in_string) {
+            if (escaped) { escaped = false; }
+            else if (c == 92) { escaped = true; }
+            else if (c == 34) { in_string = false; }
+        } else {
+            if (c == 34) { in_string = true; }
+            else if (c == 123) { // {
+                if (stack_depth < 64) {
+                    opener_stack[stack_depth] = 123; // {
+                    stack_depth = stack_depth + 1;
+                } else { return false; } // Stack overflow
+                depth = depth + 1;
+            }
+            else if (c == 91) { // [
+                if (stack_depth < 64) {
+                    opener_stack[stack_depth] = 91; // [
+                    stack_depth = stack_depth + 1;
+                } else { return false; } // Stack overflow
+                depth = depth + 1;
+            }
+            else if (c == 125) { // }
+                if (stack_depth == 0 or opener_stack[stack_depth - 1] != 123) { return false; } // Mismatch
+                stack_depth = stack_depth - 1;
+                depth = depth - 1;
+                if (depth < 0) { return false; }
+            }
+            else if (c == 93) { // ]
+                if (stack_depth == 0 or opener_stack[stack_depth - 1] != 91) { return false; } // Mismatch
+                stack_depth = stack_depth - 1;
+                depth = depth - 1;
+                if (depth < 0) { return false; }
+            }
+        }
+        i = i + 1;
+    }
+    return !in_string and !escaped and depth == 0 and body.len > 0 and stack_depth == 0;
+}
+
+pub fn rr_is_stream(body: []const u8) -> bool {
+    return rr_has(body, "data:");
+}
+
+pub fn rr_answer_complete(body: []const u8) -> bool {
+    if (rr_is_stream(body)) { return rr_has(body, "data: [DONE]"); }
+    return rr_json_balanced(body);
+}
+
+pub const RR_MARK_NONE : u32 = 0;
+pub const RR_MARK_FINAL : u32 = 1;
+pub const RR_MARK_PARTIAL : u32 = 2;
+pub const RR_MARK_REFUSED : u32 = 3;
+
+/// A visible answer is final only after a complete stream or balanced JSON. Bytes from an
+/// interrupted upstream are marked partial and are never tool-executable final output.
+pub fn rr_visible_mark(status: u32, oversized: bool, got: usize, body: []const u8) -> u32 {
+    if (oversized or status != 200) { return RR_MARK_REFUSED; }
+    if (!rr_reply_fits(got)) { return RR_MARK_REFUSED; }
+    if (got == 0) { return RR_MARK_NONE; }
+    if (!rr_answer_complete(body)) { return RR_MARK_PARTIAL; }
+    return RR_MARK_FINAL;
+}
+
+/// Incomplete tool-call JSON is never executed. The caller may show the marked partial text.
+pub fn rr_tool_executable(status: u32, oversized: bool, got: usize, body: []const u8) -> bool {
+    if (rr_visible_mark(status, oversized, got, body) != RR_MARK_FINAL) { return false; }
+    return rr_json_balanced(body);
+}
+
+/// A client stop cancels the running upstream attempt but does not discard the saved task.
+pub fn rr_cancel_upstream(client_gone: bool, stop_requested: bool, running: bool) -> bool {
+    if (!running) { return false; }
+    return client_gone or stop_requested;
+}
+
+// ---- checkpoint and restart --------------------------------------------------------------------------------
+
+pub const RR_CK_RECEIVED : u32 = 1;
+pub const RR_CK_DISPATCHED : u32 = 2;
+pub const RR_CK_ANSWERED : u32 = 3;
+pub const RR_CK_REFUSED : u32 = 4;
+
+/// Checkpoint line, numbers only: written when a request is accepted and updated when the last
+/// attempt settles. No model or user content enters it.
+pub fn rr_checkpoint_put(out: []u8, request_id: u64, attempt_id: u64, state: u32) -> usize {
+    var n : usize = put_bytes(out, 0, "rrc1 req=");
+    n = put_dec(out, n, request_id);
+    out[n] = 32;
+    n = put_bytes(out, n + 1, "att=");
+    n = put_dec(out, n, attempt_id);
+    out[n] = 32;
+    n = put_bytes(out, n + 1, "state=");
+    n = put_dec(out, n, state);
+    out[n] = 10;
+    return n + 1;
+}
+
+pub const RR_RESUME_NEW : u32 = 1;
+pub const RR_RESUME_AUTO : u32 = 2;
+pub const RR_RESUME_WAIT_STOP : u32 = 3;
+pub const RR_RESUME_WAIT_UNKNOWN : u32 = 4;
+
+/// Restart policy for a saved request. Stop wins: recovery must not restart a task the user
+/// stopped. An open operation must be reconciled first; it is never silently replayed.
+pub fn rr_restart_action(stop_requested: bool, checkpoint_state: u32, open_unknown: bool) -> u32 {
+    if (stop_requested) { return RR_RESUME_WAIT_STOP; }
+    if (checkpoint_state == RR_CK_RECEIVED or checkpoint_state == RR_CK_DISPATCHED) {
+        if (open_unknown) { return RR_RESUME_WAIT_UNKNOWN; }
+        return RR_RESUME_AUTO;
+    }
+    if (checkpoint_state == RR_CK_ANSWERED or checkpoint_state == RR_CK_REFUSED) { return RR_RESUME_NEW; }
+    return RR_RESUME_NEW;
+}
+
+/// Two simultaneous messages never share a chain: equal ids are the same chain, different
+/// request numbers are distinct even at the same attempt number.
+pub fn rr_same_chain(request_a: u64, attempt_a: u32, request_b: u64, attempt_b: u32) -> bool {
+    return rr_attempt_id(request_a, attempt_a) == rr_attempt_id(request_b, attempt_b);
+}
+
+// ---- contract tests ----------------------------------------------------------------------------------------
+
+test the_deadline_phases_are_separate_and_bounded {
+    assert rr_attempt_budget_sane();
+    assert rr_left(1000, 900) == 0;
+    assert rr_left(1000, 4000) == 3000;
+    assert rr_poll_wait(0, 1000) == 1000;
+    assert rr_poll_wait(0, 40000) == RR_POLL_MS;
+    assert rr_poll_wait(40000, 45000) == 5000;
+    assert rr_phase_open(9999, 0, RR_CONNECT_MS);
+    assert !rr_phase_open(10000, 0, RR_CONNECT_MS);
+    assert rr_idle_deadline(7, 1000, RR_SRC_LOCAL) == 7;
+    assert rr_idle_deadline(7, 1000, RR_SRC_UPSTREAM) == 1000 + RR_IDLE_MS;
+    assert rr_request_fits(RR_REQUEST_CAP);
+    assert !rr_request_fits(RR_REQUEST_CAP + 1);
+    assert rr_reply_fits(RR_REPLY_CAP);
+    assert !rr_reply_fits(RR_REPLY_CAP + 1);
+    assert rr_event_fits(RR_EVENT_CAP);
+    assert !rr_event_fits(RR_EVENT_CAP + 1);
+}
+
+test the_retry_chain_is_bounded_spaced_and_never_repeats_too_large {
+    assert rr_next_action(200, false, 0) == RR_NEXT_DONE;
+    assert rr_next_action(200, true, 0) == RR_NEXT_TOO_LARGE;
+    assert rr_next_action(0, false, RR_ATTEMPT_CAP) == RR_NEXT_BUDGET;
+    assert rr_next_action(429, false, 1) == RR_NEXT_WAIT;
+    assert rr_next_action(503, false, 1) == RR_NEXT_SWITCH;
+    assert rr_backoff_ms(1, 0) == 400;
+    assert rr_backoff_ms(1, 40) == 600;
+    assert rr_backoff_ms(2, 0) == 800;
+    assert rr_backoff_ms(8, 20) >= 24000;
+    assert rr_backoff_ms(8, 20) <= 36000;
+    assert rr_backoff_ms(99, 20) <= 36000;
+    assert rr_retry_after_ms("2") == 2000;
+    assert rr_retry_after_ms("2x") == 0;
+    assert rr_retry_after_ms("10000") == RR_TOTAL_MS;
+    assert rr_retry_delay(RR_NEXT_WAIT, "2", 1, 0) == 2000;
+    assert rr_retry_delay(RR_NEXT_WAIT, "", 1, 0) == 400;
+    assert rr_retry_delay(RR_NEXT_SWITCH, "", 1, 0) == 400;
+    assert rr_cooldown_ms(RR_ST_RATE, "120") == 120000;
+    assert rr_cooldown_ms(RR_ST_RATE, "999999") == RR_COOLDOWN_DEMOTE_MS;
+    assert rr_cooldown_ms(RR_ST_PAYMENT, "") == RR_COOLDOWN_DEMOTE_MS;
+    assert rr_cooldown_ms(RR_ST_NOISE, "") == RR_COOLDOWN_NOISE_MS;
+    assert rr_cooldown_ms(503, "") == RR_COOLDOWN_NOISE_MS;
+    assert rr_cooldown_ms(200, "") == 0;
+    assert rr_demotes(RR_ST_RATE) and rr_demotes(RR_ST_PAYMENT);
+    assert !rr_demotes(RR_ST_NOISE) and !rr_demotes(503);
+}
+
+test unknown_outcomes_have_a_separate_state_and_never_auto_repeat_writes {
+    assert rr_outcome(false, 200, true) == RR_OP_UNKNOWN;
+    assert rr_outcome(true, 200, true) == RR_OP_OK;
+    assert rr_outcome(true, 503, false) == RR_OP_FAILED;
+    assert rr_write_repeat_allowed(RR_OP_UNKNOWN, true, 0) == false;
+    assert rr_write_repeat_allowed(RR_OP_OK, true, 0) == false;
+    assert rr_write_repeat_allowed(RR_OP_FAILED, false, 0) == false;
+    assert rr_write_repeat_allowed(RR_OP_FAILED, true, 0) == true;
+    assert rr_write_repeat_allowed(RR_OP_FAILED, true, RR_ATTEMPT_CAP) == false;
+    const a : u64 = rr_attempt_id(9, 1);
+    const o : u64 = rr_operation_id(a, 2);
+    assert rr_request_id_is_new(9, 10);
+    assert !rr_request_id_is_new(9, 9);
+    assert rr_request_id_is_new(0, 1); // First request from 0 to 1 is allowed
+    assert rr_attempt_id(0, 1) == 0;
+    assert rr_attempt_id(9, 32) == 0;
+    assert rr_operation_id(0, 1) == 0;
+    assert rr_operation_id(a, 32) == 0;
+    var line : [96]u8 = undefined;
+    const n : usize = rr_journal_put(line[0..], 9, a, o, RR_OP_PENDING);
+    assert n > 20 and n <= 96;
+    assert line[0] == 114 and line[1] == 114 and line[n - 1] == 10;
+}
+
+test free_fallback_is_capability_checked_and_fail_closed {
+    const free_tools_stream : u32 = RR_CAP_FREE | RR_CAP_TOOLS | RR_CAP_STREAM;
+    assert rr_fallback_allowed(free_tools_stream, RR_CAP_TOOLS | RR_CAP_STREAM, RR_NEXT_SWITCH);
+    assert !rr_fallback_allowed(RR_CAP_TOOLS | RR_CAP_STREAM, RR_CAP_TOOLS | RR_CAP_STREAM, RR_NEXT_SWITCH);
+    assert !rr_fallback_allowed(free_tools_stream, RR_CAP_LONG_CONTEXT, RR_NEXT_SWITCH);
+    assert !rr_fallback_allowed(free_tools_stream, RR_CAP_TOOLS, RR_NEXT_DONE);
+    assert !rr_fallback_allowed(free_tools_stream, RR_CAP_TOOLS, RR_NEXT_TOO_LARGE);
+    assert !rr_fallback_allowed(free_tools_stream, RR_CAP_TOOLS, RR_NEXT_BUDGET);
+}
+
+test interrupted_answers_are_marked_and_incomplete_tool_json_is_not_executable {
+    const complete : []const u8 = "{\"choices\":[],\"usage\":{}}";
+    const partial : []const u8 = "{\"choices\":[";
+    const sse_done : []const u8 = "data: {\"x\":1}\n\ndata: [DONE]\n";
+    const sse_cut : []const u8 = "data: {\"x\":1}\n\n";
+    assert rr_json_balanced(complete);
+    assert !rr_json_balanced(partial);
+    assert rr_json_balanced("{\"s\":\"a\\\"b\"}");
+    assert !rr_json_balanced("{\"s\":\"unterminated");
+
+    // rr_json_balanced correctly matches bracket types
+    assert !rr_json_balanced("{\"a\":1]");
+    assert !rr_json_balanced("[1,2}");
+    assert !rr_json_balanced("{\"a\":[1,2)}");
+    assert !rr_json_balanced("]}");
+    assert rr_json_balanced("[1,2]");
+    assert rr_json_balanced("{\"a\":[1,2]}");
+    assert rr_json_balanced("{\"a\":{\"b\":[]}}");
+
+    assert rr_answer_complete(sse_done);
+    assert !rr_answer_complete(sse_cut);
+    assert rr_answer_complete(complete);
+    assert !rr_answer_complete(partial);
+    assert rr_visible_mark(200, false, complete.len, complete) == RR_MARK_FINAL;
+    assert rr_visible_mark(200, false, partial.len, partial) == RR_MARK_PARTIAL;
+    assert rr_visible_mark(200, false, 0, "") == RR_MARK_NONE;
+    assert rr_visible_mark(503, false, 10, partial) == RR_MARK_REFUSED;
+    assert rr_visible_mark(200, true, RR_REPLY_CAP, complete) == RR_MARK_REFUSED;
+    assert rr_tool_executable(200, false, complete.len, complete);
+    assert !rr_tool_executable(200, false, partial.len, partial);
+    assert !rr_tool_executable(200, false, sse_cut.len, sse_cut);
+    assert rr_cancel_upstream(true, false, true);
+    assert rr_cancel_upstream(false, true, true);
+    assert !rr_cancel_upstream(false, false, true);
+    assert !rr_cancel_upstream(true, false, false);
+}
+
+test checkpoint_restart_and_concurrent_chains_follow_the_contract {
+    var line : [96]u8 = undefined;
+    const n : usize = rr_checkpoint_put(line[0..], 3, 98, RR_CK_DISPATCHED);
+    assert n > 20 and n <= 96 and line[0] == 114;
+    assert rr_restart_action(true, RR_CK_DISPATCHED, false) == RR_RESUME_WAIT_STOP;
+    assert rr_restart_action(false, RR_CK_DISPATCHED, true) == RR_RESUME_WAIT_UNKNOWN;
+    assert rr_restart_action(false, RR_CK_DISPATCHED, false) == RR_RESUME_AUTO;
+    assert rr_restart_action(false, RR_CK_RECEIVED, false) == RR_RESUME_AUTO;
+    assert rr_restart_action(false, RR_CK_ANSWERED, false) == RR_RESUME_NEW;
+    assert rr_restart_action(false, RR_CK_REFUSED, false) == RR_RESUME_NEW;
+    assert rr_restart_action(false, 0, false) == RR_RESUME_NEW;
+    assert rr_same_chain(7, 2, 7, 2);
+    assert !rr_same_chain(7, 2, 8, 2);
+    assert !rr_same_chain(7, 2, 7, 3);
+}
+
+invariant a_partial_upstream_answer_is_never_a_final_tool_dispatcher_input
+    assert rr_tool_executable(200, false, 10, "{\"tool\":") == false
+    assert rr_visible_mark(200, false, 10, "{\"tool\":") == RR_MARK_PARTIAL
+
+/// Parse a recovery version 1 operation row: "rrv1 req=123 att=456 op=789 out=1"
+pub fn rr_parse_rrv1(line: []const u8) -> struct { ok: bool, req: u64, att: u32, op: u64, out: u32 } {
+    if (line.len < 10 or !bytes_eq(line[0..4], "rrv1") or line[4] != ' ') { return .{ .ok = false, .req = 0, .att = 0, .op = 0, .out = 0 }; }
+
+    var req: u64 = 0;
+    var att: u32 = 0;
+    var op: u64 = 0;
+    var out: u32 = 0;
+    var pos: usize = 5;
+    var field: usize = 0; // 0=req, 1=att, 2=op, 3=out
+
+    // Must have all fields in exact order: req= att= op= out=
+    while (pos < line.len and field < 4) {
+        // Check field width before comparing
+        if (field == 2) {
+            if (pos + 3 > line.len) return .{ .ok = false, .req = 0, .att = 0, .op = 0, .out = 0 }; // op= is 3 bytes
+        } else {
+            if (pos + 4 > line.len) return .{ .ok = false, .req = 0, .att = 0, .op = 0, .out = 0 }; // other fields are 4 bytes
+        }
+
+        // Check field name exactly
+        if (field == 0 and !bytes_eq(line[pos..pos+4], "req=")) return .{ .ok = false, .req = 0, .att = 0, .op = 0, .out = 0 };
+        if (field == 1 and !bytes_eq(line[pos..pos+4], "att=")) return .{ .ok = false, .req = 0, .att = 0, .op = 0, .out = 0 };
+        if (field == 2 and !bytes_eq(line[pos..pos+3], "op=")) return .{ .ok = false, .req = 0, .att = 0, .op = 0, .out = 0 };
+        if (field == 3 and !bytes_eq(line[pos..pos+4], "out=")) return .{ .ok = false, .req = 0, .att = 0, .op = 0, .out = 0 };
+
+                // Skip field name based on length
+        if (field == 0) { pos = pos + 4; } // req=
+        else if (field == 1) { pos = pos + 4; } // att=
+        else if (field == 2) { pos = pos + 3; } // op=
+        else { pos = pos + 4; } // out=
+        var start = pos;
+
+        // Parse digits
+        while (pos < line.len and line[pos] >= 48 and line[pos] <= 57) {
+            const digit: u64 = @as(u64, @intCast(line[pos] - 48));
+            if (field == 0) { // req - u64
+                if (req > (18446744073709551615 - digit) / 10) return .{ .ok = false, .req = 0, .att = 0, .op = 0, .out = 0 };
+                req = req * 10 + digit;
+            }
+            if (field == 1) { // att - u32
+                const att_digit: u64 = @as(u64, @intCast(digit));
+                    if (@as(u64, att) > (4294967295 - att_digit) / 10) return .{ .ok = false, .req = 0, .att = 0, .op = 0, .out = 0 };
+                att = att * 10 + @as(u32, @intCast(digit));
+            }
+            if (field == 2) { // op - u64
+                if (op > (18446744073709551615 - digit) / 10) return .{ .ok = false, .req = 0, .att = 0, .op = 0, .out = 0 };
+                op = op * 10 + digit;
+            }
+            if (field == 3) { // out - u32
+                const out_digit: u64 = @as(u64, @intCast(digit));
+                    if (@as(u64, out) > (4294967295 - out_digit) / 10) return .{ .ok = false, .req = 0, .att = 0, .op = 0, .out = 0 };
+                out = out * 10 + @as(u32, @intCast(digit));
+            }
+            pos += 1;
+        }
+
+        // Must have consumed at least one digit
+        if (pos == start) return .{ .ok = false, .req = 0, .att = 0, .op = 0, .out = 0 };
+
+        // Check for space after value or end of line
+        if (field < 3) {
+            if (pos < line.len and line[pos] != ' ') return .{ .ok = false, .req = 0, .att = 0, .op = 0, .out = 0 };
+            if (pos >= line.len) return .{ .ok = false, .req = 0, .att = 0, .op = 0, .out = 0 }; // missing space before next field
+            pos += 1; // skip space
+        } else {
+            // Last field must end line
+            if (pos < line.len) return .{ .ok = false, .req = 0, .att = 0, .op = 0, .out = 0 };
+        }
+
+        field += 1;
+    }
+
+    // Must have parsed all 4 fields
+    if (field != 4) return .{ .ok = false, .req = 0, .att = 0, .op = 0, .out = 0 };
+
+    return .{ .ok = true, .req = req, .att = att, .op = op, .out = out };
+}
+
+/// Parse a recovery checkpoint row: "rrc1 req=123 att=456 state=7"
+pub fn rr_parse_rrc1(line: []const u8) -> struct { ok: bool, req: u64, att: u32, state: u32 } {
+    if (line.len < 10 or !bytes_eq(line[0..4], "rrc1") or line[4] != ' ') { return .{ .ok = false, .req = 0, .att = 0, .state = 0 }; }
+
+    var req: u64 = 0;
+    var att: u32 = 0;
+    var state: u32 = 0;
+    var pos: usize = 5;
+    var field: usize = 0; // 0=req, 1=att, 2=state
+
+    // Must have all fields in exact order: req= att= state=
+    while (pos < line.len and field < 3) {
+        // Check field width before comparing
+        if (field == 2) {
+            if (pos + 6 > line.len) return .{ .ok = false, .req = 0, .att = 0, .state = 0 }; // state= is 6 bytes
+        } else {
+            if (pos + 4 > line.len) return .{ .ok = false, .req = 0, .att = 0, .state = 0 }; // other fields are 4 bytes
+        }
+
+        // Check field name exactly
+        if (field == 0 and !bytes_eq(line[pos..pos+4], "req=")) return .{ .ok = false, .req = 0, .att = 0, .state = 0 };
+        if (field == 1 and !bytes_eq(line[pos..pos+4], "att=")) return .{ .ok = false, .req = 0, .att = 0, .state = 0 };
+        if (field == 2 and !bytes_eq(line[pos..pos+6], "state=")) return .{ .ok = false, .req = 0, .att = 0, .state = 0 };
+
+                // Skip field name based on length
+        if (field == 0) { pos = pos + 4; } // req=
+        else if (field == 1) { pos = pos + 4; } // att=
+        else { pos = pos + 6; } // state=
+        var start = pos;
+
+        // Parse digits
+        while (pos < line.len and line[pos] >= 48 and line[pos] <= 57) {
+            const digit: u64 = @as(u64, @intCast(line[pos] - 48));
+            if (field == 0) { // req - u64
+                if (req > (18446744073709551615 - digit) / 10) return .{ .ok = false, .req = 0, .att = 0, .state = 0 };
+                req = req * 10 + digit;
+            }
+            if (field == 1) { // att - u32
+                const att_digit: u64 = @as(u64, @intCast(digit));
+                if (@as(u64, att) > (4294967295 - att_digit) / 10) return .{ .ok = false, .req = 0, .att = 0, .state = 0 };
+                att = att * 10 + @as(u32, @intCast(digit));
+            }
+            if (field == 2) { // state - u32
+                const state_digit: u64 = @as(u64, @intCast(digit));
+                if (@as(u64, state) > (4294967295 - state_digit) / 10) return .{ .ok = false, .req = 0, .att = 0, .state = 0 };
+                state = state * 10 + @as(u32, @intCast(digit));
+            }
+            pos += 1;
+        }
+
+        // Must have consumed at least one digit
+        if (pos == start) return .{ .ok = false, .req = 0, .att = 0, .state = 0 };
+
+        // Check for space after value or end of line
+        if (field < 2) {
+            if (pos < line.len and line[pos] != ' ') return .{ .ok = false, .req = 0, .att = 0, .state = 0 };
+            if (pos >= line.len) return .{ .ok = false, .req = 0, .att = 0, .state = 0 }; // missing space before next field
+            pos += 1; // skip space
+        } else {
+            // Last field must end line
+            if (pos < line.len) return .{ .ok = false, .req = 0, .att = 0, .state = 0 };
+        }
+
+        field += 1;
+    }
+
+    // Must have parsed all 3 fields
+    if (field != 3) return .{ .ok = false, .req = 0, .att = 0, .state = 0 };
+
+    return .{ .ok = true, .req = req, .att = att, .state = state };
+}
+
+pub fn rr_next_request_id(max_req: u64) -> u64 {
+    return max_req + 1;
+}
+
+/// Recovery reducer over the journal tail. max_req is the highest request id seen in ANY
+/// valid row (operation or checkpoint). has_state and last_state describe the checkpoint of
+/// that highest request, and are false when that request has no checkpoint of its own.
+/// pending_count is the number of operation slots that carry a pending row (a dispatch was
+/// recorded). unknown_count is the number of those slots with no terminal row (the outcome
+/// of that external act is unknown, so it is never replayed and never reported as success).
+pub fn rr_recovery_reduce(lines: []const u8) -> struct { max_req: u64, has_state: bool, last_state: u32, pending_count: u32, unknown_count: u32 } {
+    var max_req: u64 = 0;
+    var has_state: bool = false;
+    var last_state: u32 = 0;
+    var pending_count: u32 = 0;
+    var unknown_count: u32 = 0;
+
+    // Use fixed-size arrays to track operation ids (up to 64 ops)
+    var ops: [64]u64 = undefined;
+    var pending: [64]bool = undefined;
+    var terminal: [64]bool = undefined;
+    var op_count: u32 = 0;
+    // The two flags start false. They are written out slot by slot because the
+    // array-repeat form is not a shape every backend can lower.
+    var zi: usize = 0;
+    while (zi < 64) {
+        pending[zi] = false;
+        terminal[zi] = false;
+        zi = zi + 1;
+    }
+
+    var pos: usize = 0;
+    while (pos < lines.len) {
+        const start = pos;
+        while (pos < lines.len and lines[pos] != 10) { pos = pos + 1; }
+        const line = lines[start..pos];
+        pos = pos + 1; // skip newline
+
+        if (line.len >= 5) {
+            if (bytes_eq(line[0..4], "rrv1")) {
+                const op = rr_parse_rrv1(line);
+                if (op.ok) {
+                    // Update max request id from any valid row
+                    if (op.req > max_req) {
+                        max_req = op.req;
+                        has_state = false;
+                        last_state = 0;
+                    }
+
+                    // Find or add operation id
+                    var found: bool = false;
+                    var j: usize = 0;
+                    while (j < op_count) {
+                        if (ops[j] == op.op) {
+                            found = true;
+                            // Update existing slot
+                            if (op.out == 0) {
+                                pending[j] = true;
+                            } else {
+                                terminal[j] = true;
+                            }
+                            break;
+                        }
+                        j = j + 1;
+                    }
+
+                    // Add new slot if not found and have space
+                    if (!found and op_count < 64) {
+                        ops[op_count] = op.op;
+                        if (op.out == 0) {
+                            pending[op_count] = true;
+                        } else {
+                            terminal[op_count] = true;
+                        }
+                        op_count = op_count + 1;
+                    }
+                }
+            } else if (bytes_eq(line[0..4], "rrc1")) {
+                const cp = rr_parse_rrc1(line);
+                if (cp.ok) {
+                    // Update max request id from any valid row
+                    if (cp.req > max_req) {
+                        max_req = cp.req;
+                        has_state = false; // New highest request has no checkpoint yet
+                    }
+                    // Keep checkpoint only for the current highest request
+                    if (cp.req == max_req) {
+                        has_state = true;
+                        last_state = cp.state;
+                    }
+                }
+            }
+        }
+    }
+
+    // Count from slots, not rows
+    pending_count = 0;
+    unknown_count = 0;
+    var i: usize = 0;
+    while (i < op_count) {
+        if (pending[i]) {
+            pending_count = pending_count + 1;
+            if (!terminal[i]) {
+                unknown_count = unknown_count + 1;
+            }
+        }
+        i = i + 1;
+    }
+
+    return .{ .max_req = max_req, .has_state = has_state, .last_state = last_state, .pending_count = pending_count, .unknown_count = unknown_count };
+}
+
+test "rr_parse_rrv1_valid" {
+    const line = "rrv1 req=123 att=456 op=789 out=1";
+    const result = rr_parse_rrv1(line);
+    assert result.ok;
+    assert result.req == 123;
+    assert result.att == 456;
+    assert result.op == 789;
+    assert result.out == 1;
+}
+
+test "rr_parse_rrv1_shortest_valid" {
+    const line = "rrv1 req=1 att=2 op=3 out=4";
+    const result = rr_parse_rrv1(line);
+    assert result.ok;
+    assert result.req == 1;
+    assert result.att == 2;
+    assert result.op == 3;
+    assert result.out == 4;
+}
+
+test "rr_parse_rrv1_wrong_prefix" {
+    assert !rr_parse_rrv1("rrv2 req=123 att=456 op=789 out=1").ok;
+    assert !rr_parse_rrv1("rrc1 req=123 att=456 op=789 out=1").ok;
+}
+
+test "rr_parse_rrv1_missing_out" {
+    assert !rr_parse_rrv1("rrv1 req=123 att=456 op=789").ok;
+}
+
+test "rr_parse_rrv1_extra_field" {
+    assert !rr_parse_rrv1("rrv1 req=123 att=456 op=789 out=1 extra").ok;
+}
+
+test "rr_parse_rrv1_wrong_field" {
+    assert !rr_parse_rrv1("rrv1 rq=123 att=456 op=789 out=1").ok;
+    assert !rr_parse_rrv1("rrv1 req=1 attempt=456 op=789 out=1").ok;
+}
+
+test "rr_parse_rrv1_empty_value" {
+    assert !rr_parse_rrv1("rrv1 req= att=456 op=789 out=1").ok;
+}
+
+test "rr_parse_rrv1_non_digit" {
+    assert !rr_parse_rrv1("rrv1 req=1a att=456 op=789 out=1").ok;
+    assert !rr_parse_rrv1("rrv1 req=123 att=4x6 op=789 out=1").ok;
+}
+
+test "rr_parse_rrv1_trailing_garbage" {
+    assert !rr_parse_rrv1("rrv1 req=123 att=456 op=789 out=4 x").ok;
+}
+
+test "rr_parse_rrv1_u64_overflow" {
+    // Test u64 overflow for req
+    const big_req = "18446744073709551615"; // max u64, valid
+    const overflow_req = "18446744073709551616"; // one past max u64, rejected
+    assert rr_parse_rrv1("rrv1 req=18446744073709551615 att=1 op=1 out=1").ok;
+    assert !rr_parse_rrv1("rrv1 req=18446744073709551616 att=1 op=1 out=1").ok;
+}
+
+test "rr_parse_rrv1_u32_overflow" {
+    // Test u32 overflow for att
+    assert rr_parse_rrv1("rrv1 req=1 att=4294967295 op=1 out=1").ok; // 4294967295 is valid u32
+    assert !rr_parse_rrv1("rrv1 req=1 att=4294967296 op=1 out=1").ok; // 4294967296 overflows u32
+}
+
+test "rr_parse_rrv1_value_with_space" {
+    assert !rr_parse_rrv1("rrv1 req=12 3 att=456 op=789 out=1").ok;
+    assert !rr_parse_rrv1("rrv1 req=123 att=456 op=78 9 out=1").ok;
+}
+
+test "rr_parse_rrc1_valid" {
+    const line = "rrc1 req=123 att=456 state=7";
+    const result = rr_parse_rrc1(line);
+    assert result.ok;
+    assert result.req == 123;
+    assert result.att == 456;
+    assert result.state == 7;
+}
+
+test "rr_parse_rrc1_shortest_valid" {
+    const line = "rrc1 req=1 att=2 state=3";
+    const result = rr_parse_rrc1(line);
+    assert result.ok;
+    assert result.req == 1;
+    assert result.att == 2;
+    assert result.state == 3;
+}
+
+test "rr_parse_rrc1_wrong_prefix" {
+    assert !rr_parse_rrc1("rrv1 req=123 att=456 state=7").ok;
+}
+
+test "rr_parse_rrc1_missing_state" {
+    assert !rr_parse_rrc1("rrv1 req=123 att=456").ok;
+}
+
+test "rr_parse_rrc1_extra_field" {
+    assert !rr_parse_rrc1("rrc1 req=123 att=456 state=7 extra").ok;
+}
+
+test "rr_parse_rrc1_wrong_field" {
+    assert !rr_parse_rrc1("rrc1 req=123 attempt=456 state=7").ok;
+}
+
+test "rr_parse_rrc1_empty_value" {
+    assert !rr_parse_rrc1("rrc1 req= att=456 state=7").ok;
+}
+
+test "rr_parse_rrc1_non_digit" {
+    assert !rr_parse_rrc1("rrc1 req=123 att=4x6 state=7").ok;
+}
+
+test "rr_parse_rrc1_trailing_garbage" {
+    assert !rr_parse_rrc1("rrc1 req=123 att=456 state=7 x").ok;
+}
+
+test "rr_parse_rrc1_u32_overflow" {
+    assert !rr_parse_rrc1("rrc1 req=123 att=456 state=4294967296").ok; // 4294967296 overflows u32
+}
+
+test "rr_recovery_reduce" {
+    // A pending row followed by a terminal row for the SAME operation id
+    const lines = "rrv1 req=1 att=1 op=5 out=0\nrrv1 req=1 att=1 op=5 out=1\nrrc1 req=1 att=1 state=7";
+    const result = rr_recovery_reduce(lines);
+    assert result.max_req == 1;
+    assert result.has_state;
+    assert result.last_state == 7;
+    assert result.pending_count == 1; // one dispatch was recorded
+    assert result.unknown_count == 0; // op 5 is not unknown
+}
+
+test "rr_recovery_reduce_two_different_pending" {
+    // Two different pending operation ids
+    const lines = "rrv1 req=1 att=1 op=1 out=0\nrrv1 req=1 att=1 op=2 out=0\nrrc1 req=1 att=1 state=7";
+    const result = rr_recovery_reduce(lines);
+    assert result.max_req == 1;
+    assert result.has_state;
+    assert result.last_state == 7;
+    assert result.pending_count == 2;
+    assert result.unknown_count == 2;
+}
+
+test "rr_recovery_reduce_terminal_alone" {
+    // A terminal row alone (no pending row)
+    const lines = "rrv1 req=1 att=1 op=5 out=1";
+    const result = rr_recovery_reduce(lines);
+    assert result.max_req == 1;
+    assert result.has_state == false;
+    assert result.pending_count == 0; // terminal row only: no pending row
+    assert result.unknown_count == 0;
+}
+
+test "rr_recovery_reduce_checkpoint_only" {
+    // A checkpoint row for request 7 with NO operation row
+    const lines = "rrc1 req=7 att=1 state=3";
+    const result = rr_recovery_reduce(lines);
+    assert result.max_req == 7;
+    assert result.has_state;
+    assert result.last_state == 3;
+    assert result.pending_count == 0; // checkpoint row only: no operation row
+    assert result.unknown_count == 0;
+}
+
+test "rr_recovery_reduce_checkpoint_later_wins" {
+    // Two checkpoints for the same request: the later state wins
+    const lines = "rrv1 req=1 att=1 op=1 out=0\nrrc1 req=1 att=1 state=5\nrrc1 req=1 att=1 state=7\nrrv1 req=1 att=1 op=1 out=1";
+    const result = rr_recovery_reduce(lines);
+    assert result.max_req == 1;
+    assert result.has_state;
+    assert result.last_state == 7; // Later checkpoint wins
+    assert result.pending_count == 1; // one dispatch was recorded
+    assert result.unknown_count == 0;
+}
+
+test "rr_recovery_reduce_malformed_between_valid" {
+    const lines = "rrv1 req=1 att=1 op=1 out=0\ninvalid line\nrrv1 req=1 att=1 op=1 out=1";
+    const result = rr_recovery_reduce(lines);
+    assert result.max_req == 1;
+    assert result.has_state == false; // No checkpoint for this request
+    assert result.pending_count == 1; // one dispatch was recorded
+    assert result.unknown_count == 0;
+}
+
+test "rr_recovery_reduce_checkpoint_higher_req" {
+    // A checkpoint for request 3 followed by a checkpoint for request 7
+    const lines = "rrc1 req=3 att=1 state=5\nrrc1 req=7 att=1 state=10";
+    const result = rr_recovery_reduce(lines);
+    assert result.max_req == 7;
+    assert result.has_state;
+    assert result.last_state == 10; // Checkpoint for highest request wins
+    assert result.pending_count == 0; // checkpoint rows only: no operation row
+    assert result.unknown_count == 0;
+}
+
+test "rr_next_request_id" {
+    assert rr_next_request_id(0) == 1;
+    assert rr_next_request_id(7) == 8;
+}
+
+test "durable_identity_uniqueness" {
+    // Test that request ids are strictly increasing
+    assert rr_request_id_is_new(0, 1) == true;  // First request
+    assert rr_request_id_is_new(1, 2) == true;  // Second request
+    assert rr_request_id_is_new(2, 1) == false; // No reuse
+    assert rr_request_id_is_new(5, 5) == false; // No same id
+}
+
+test "attempt_operation_uniqueness" {
+    const req1: u64 = 1;
+    const req2: u64 = 2;
+    const att1: u32 = 1;
+    const att2: u32 = 2;
+
+    // Different requests have different attempt ids
+    assert rr_attempt_id(req1, att1) != rr_attempt_id(req2, att1);
+    assert rr_attempt_id(req1, att1) != rr_attempt_id(req1, att2);
+
+    // Different attempts have different operation ids
+    const aid1 = rr_attempt_id(req1, att1);
+    const aid2 = rr_attempt_id(req1, att2);
+    assert rr_operation_id(aid1, 1) != rr_operation_id(aid2, 1);
+}
+
+invariant an_unknown_external_outcome_never_repeats_a_write
+    assert rr_write_repeat_allowed(RR_OP_UNKNOWN, true, 0) == false
+    assert rr_outcome(false, 200, true) == RR_OP_UNKNOWN

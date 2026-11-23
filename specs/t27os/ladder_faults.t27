@@ -1,0 +1,214 @@
+; The staged fault matrix for ladder resilience V2 (issue 14234).
+; Every scenario is a pure replay of the fault against the resilience contract:
+; no provider, no socket and no file is touched. The matrix names are the ten
+; required faults: rate limit, first provider down, all down, mid-text break,
+; mid-tool-json break, lost tool ack, oversized reply, restart, stop, and two
+; simultaneous chains. Escaped quotes stay inside one assert line.
+
+use t27os::ladder_resilience::RR_NEXT_DONE;
+use t27os::ladder_resilience::RR_NEXT_TOO_LARGE;
+use t27os::ladder_resilience::RR_NEXT_WAIT;
+use t27os::ladder_resilience::RR_NEXT_SWITCH;
+use t27os::ladder_resilience::RR_NEXT_BUDGET;
+use t27os::ladder_resilience::RR_ATTEMPT_CAP;
+use t27os::ladder_resilience::RR_BACKOFF_MAX_MS;
+use t27os::ladder_resilience::RR_TOTAL_MS;
+use t27os::ladder_resilience::rr_next_action;
+use t27os::ladder_resilience::rr_backoff_ms;
+use t27os::ladder_resilience::rr_retry_after_ms;
+use t27os::ladder_resilience::rr_retry_delay;
+use t27os::ladder_resilience::rr_cooldown_ms;
+use t27os::ladder_resilience::RR_CAP_FREE;
+use t27os::ladder_resilience::RR_CAP_STREAM;
+use t27os::ladder_resilience::RR_CAP_TOOLS;
+use t27os::ladder_resilience::RR_CAP_LONG_CONTEXT;
+use t27os::ladder_resilience::rr_fallback_allowed;
+use t27os::ladder_resilience::RR_MARK_NONE;
+use t27os::ladder_resilience::RR_MARK_FINAL;
+use t27os::ladder_resilience::RR_MARK_PARTIAL;
+use t27os::ladder_resilience::RR_MARK_REFUSED;
+use t27os::ladder_resilience::rr_visible_mark;
+use t27os::ladder_resilience::rr_tool_executable;
+use t27os::ladder_resilience::rr_json_balanced;
+use t27os::ladder_resilience::RR_OP_PENDING;
+use t27os::ladder_resilience::RR_OP_OK;
+use t27os::ladder_resilience::RR_OP_FAILED;
+use t27os::ladder_resilience::RR_OP_UNKNOWN;
+use t27os::ladder_resilience::rr_outcome;
+use t27os::ladder_resilience::rr_write_repeat_allowed;
+use t27os::ladder_resilience::RR_ATTEMPT_CAP;
+use t27os::ladder_resilience::rr_request_id_is_new;
+use t27os::ladder_resilience::rr_attempt_id;
+use t27os::ladder_resilience::rr_operation_id;
+use t27os::ladder_resilience::rr_journal_put;
+use t27os::ladder_resilience::rr_checkpoint_put;
+use t27os::ladder_resilience::RR_CK_RECEIVED;
+use t27os::ladder_resilience::RR_CK_DISPATCHED;
+use t27os::ladder_resilience::RR_CK_ANSWERED;
+use t27os::ladder_resilience::RR_CK_REFUSED;
+use t27os::ladder_resilience::RR_RESUME_NEW;
+use t27os::ladder_resilience::RR_RESUME_AUTO;
+use t27os::ladder_resilience::RR_RESUME_WAIT_STOP;
+use t27os::ladder_resilience::RR_RESUME_WAIT_UNKNOWN;
+use t27os::ladder_resilience::rr_restart_action;
+use t27os::ladder_resilience::rr_same_chain;
+use t27os::ladder_resilience::rr_cancel_upstream;
+use t27os::ladder_resilience::rr_reply_fits;
+use t27os::ladder_resilience::RR_ST_RATE;
+use t27os::ladder_resilience::rr_recovery_reduce;
+use t27os::ladder_resilience::rr_next_request_id;
+use std::mem::bytes_eq;
+
+; Scenario 1: a 429 is answered by a bounded wait that honors Retry-After, and
+; the same oversized or stale chain is never repeated past the attempt cap.
+test "fault_1_rate_limit_waits_bounded_and_never_repeats_past_cap" {
+    assert rr_next_action(RR_ST_RATE, false, 0) == RR_NEXT_WAIT;
+    const w : u64 = rr_retry_delay(RR_NEXT_WAIT, "3", 1, 123456789);
+    assert w >= 2000 and w <= 3000;
+    assert rr_backoff_ms(4, 999) <= RR_BACKOFF_MAX_MS;
+    var a : u32 = 0;
+    while (a < RR_ATTEMPT_CAP - 1) {
+        assert rr_next_action(RR_ST_RATE, false, a) == RR_NEXT_WAIT;
+        a = a + 1;
+    }
+    assert rr_next_action(RR_ST_RATE, false, RR_ATTEMPT_CAP) == RR_NEXT_BUDGET;
+}
+
+; Scenario 2: when the first rung dies the next free, capability-complete rung
+; completes the task; a paid or under-capable rung is never eligible.
+test "fault_2_first_provider_down_switches_to_a_free_capable_rung" {
+    const have : u32 = RR_CAP_FREE | RR_CAP_STREAM | RR_CAP_TOOLS | RR_CAP_LONG_CONTEXT;
+    assert rr_next_action(500, false, 0) == RR_NEXT_SWITCH;
+    assert rr_fallback_allowed(have, have, RR_NEXT_SWITCH);
+    assert !rr_fallback_allowed(have & ~RR_CAP_TOOLS, have, RR_NEXT_SWITCH);
+    assert !rr_fallback_allowed(have, have, RR_NEXT_DONE);
+}
+
+; Scenario 3: when every rung is down the chain stops at the bounded budget,
+; keeps a refused checkpoint and waits instead of starting a new provider loop.
+test "fault_3_all_providers_down_stops_bounded_and_refuses_honestly" {
+    assert rr_next_action(503, false, RR_ATTEMPT_CAP) == RR_NEXT_BUDGET;
+    assert rr_next_action(0, false, RR_ATTEMPT_CAP) == RR_NEXT_BUDGET;
+    assert rr_restart_action(false, RR_CK_REFUSED, false) == RR_RESUME_NEW;
+    assert rr_restart_action(false, RR_CK_REFUSED, false) != RR_RESUME_WAIT_STOP;
+    assert rr_cooldown_ms(402, "") >= 60000;
+}
+
+; Scenario 4: a stream cut mid-text yields a partial mark and never a final one;
+; two provider answers are never spliced into one body.
+test "fault_4_mid_text_stream_break_marks_partial_not_final" {
+    const cut : []const u8 = "data: {\"delta\":\"hel";
+    assert !rr_json_balanced(cut);
+    assert rr_visible_mark(200, false, cut.len, cut) == RR_MARK_PARTIAL;
+    const done : []const u8 = "data: {}\n\ndata: [DONE]\n\n";
+    assert rr_visible_mark(200, false, done.len, done) == RR_MARK_FINAL;
+    assert rr_visible_mark(200, false, 0, "") == RR_MARK_NONE;
+}
+
+; Scenario 5: tool JSON cut mid-arguments is never executable final input.
+test "fault_5_mid_tool_json_break_is_not_executable" {
+    const half : []const u8 = "{\"tool\":\"mail\",\"args\":{\"to\":\"a@b";
+    assert !rr_json_balanced(half);
+    assert rr_tool_executable(200, false, half.len, half) == false;
+    const whole : []const u8 = "{\"tool\":\"calc\",\"args\":{\"x\":2}}";
+    assert rr_tool_executable(200, false, whole.len, whole);
+}
+
+; Scenario 6: a tool that ran but whose ack was lost is OUTCOME_UNKNOWN and is
+; never auto-repeated; only a known-not-dispatched failure may repeat a write.
+test "fault_6_lost_tool_ack_is_unknown_and_never_repeats" {
+    assert rr_outcome(false, 0, true) == RR_OP_UNKNOWN;
+    assert rr_write_repeat_allowed(RR_OP_UNKNOWN, false, 0) == false;
+    assert rr_write_repeat_allowed(RR_OP_UNKNOWN, true, 0) == false;
+    assert rr_write_repeat_allowed(RR_OP_PENDING, false, 0) == false;
+    assert rr_write_repeat_allowed(RR_OP_FAILED, true, 1);
+    assert rr_write_repeat_allowed(RR_OP_OK, false, 1) == false;
+    assert rr_write_repeat_allowed(RR_OP_FAILED, true, RR_ATTEMPT_CAP) == false;
+}
+
+; Scenario 7: a reply past the cap is refused before replay, and the chain is
+; not resent byte-for-byte; the too-large decision is its own terminal action.
+test "fault_7_oversized_reply_is_refused_and_never_resent" {
+    assert !rr_reply_fits(8388608 + 1);
+    assert rr_reply_fits(8388608);
+    assert rr_next_action(0, true, 0) == RR_NEXT_TOO_LARGE;
+    assert rr_visible_mark(200, true, 8388608, "{}") == RR_MARK_REFUSED;
+    assert rr_next_action(RR_ST_RATE, true, 0) == RR_NEXT_TOO_LARGE;
+}
+
+; Scenario 8: after a process restart the durable journal and checkpoint resume
+; the task once: pending chains auto-resume, answered ones stay done, and every
+; resumed attempt carries a new attempt id on the same request id.
+test "fault_8_restart_restores_chain_from_checkpoint_with_new_attempt_id" {
+    assert rr_restart_action(false, RR_CK_RECEIVED, false) == RR_RESUME_AUTO;
+    assert rr_restart_action(false, RR_CK_DISPATCHED, true) == RR_RESUME_WAIT_UNKNOWN;
+    assert rr_restart_action(false, RR_CK_ANSWERED, false) == RR_RESUME_NEW;
+    var out : [128]u8 = undefined;
+    const n : usize = rr_journal_put(out[0..128], 7, rr_attempt_id(7, 2), rr_operation_id(rr_attempt_id(7, 2), 1), RR_OP_PENDING);
+    assert n > 0;
+    var c : [64]u8 = undefined;
+    const m : usize = rr_checkpoint_put(c[0..64], 7, rr_attempt_id(7, 2), RR_CK_RECEIVED);
+    assert m > 0;
+    assert rr_attempt_id(7, 3) != rr_attempt_id(7, 2);
+    assert rr_attempt_id(7, 2) != rr_attempt_id(8, 2);
+
+    // A dispatched operation without a terminal row is marked UNKNOWN
+    const open : []const u8 = "rrv1 req=7 att=97 op=3105 out=0\n";
+    const r1 = rr_recovery_reduce(open);
+    assert r1.max_req == 7;
+    assert r1.pending_count == 1;
+    assert r1.unknown_count == 1;
+    assert rr_next_request_id(r1.max_req) == 8;
+
+    // The same operation with its terminal row: the outcome is known
+    const closed : []const u8 = "rrv1 req=7 att=97 op=3105 out=0\nrrv1 req=7 att=97 op=3105 out=1\n";
+    const r2 = rr_recovery_reduce(closed);
+    assert r2.max_req == 7;
+    assert r2.pending_count == 1;
+    assert r2.unknown_count == 0;
+
+    // A terminal row alone: the outcome is known
+    const only : []const u8 = "rrv1 req=7 att=97 op=3105 out=1\n";
+    const r3 = rr_recovery_reduce(only);
+    assert r3.max_req == 7;
+    assert r3.pending_count == 0;
+    assert r3.unknown_count == 0;
+}
+
+; Scenario 9: a user Stop cancels the upstream and the recovery after it does
+; not restart the task; a Stop must not be mistaken for a transport fault.
+test "fault_9_user_stop_cancels_and_recovery_does_not_restart" {
+    assert rr_cancel_upstream(false, true, true);
+    assert rr_cancel_upstream(true, false, true);
+    assert !rr_cancel_upstream(false, false, true);
+    assert rr_restart_action(true, RR_CK_DISPATCHED, false) == RR_RESUME_WAIT_STOP;
+    assert rr_restart_action(true, RR_CK_ANSWERED, false) == RR_RESUME_WAIT_STOP;
+}
+
+; Scenario 10: two simultaneous messages keep separate chains: request ids are
+; new, attempt and operation ids never collide across chains.
+test "fault_10_two_chains_never_mix_state_or_ids" {
+    assert rr_request_id_is_new(11, 12);
+    assert !rr_request_id_is_new(11, 11);
+    const a1 : u64 = rr_attempt_id(11, 1);
+    const b1 : u64 = rr_attempt_id(12, 1);
+    assert a1 != b1;
+    assert !rr_same_chain(11, 1, 11, 2);
+    assert !rr_same_chain(11, 1, 12, 1);
+    assert rr_operation_id(a1, 1) != rr_operation_id(a1, 2);
+    assert rr_operation_id(a1, 1) != rr_operation_id(b1, 1);
+}
+
+; The journal rows keep the honest, bounded account: a pending row at dispatch,
+; a terminal row at settle, and one checkpoint per visible terminal state.
+test "the_fault_log_stays_bounded_and_honest" {
+    var out : [128]u8 = undefined;
+    const n : usize = rr_journal_put(out[0..128], 3, rr_attempt_id(3, 1), rr_operation_id(rr_attempt_id(3, 1), 1), RR_OP_PENDING);
+    const row : []const u8 = "rrv1 req=3 att=97 op=3105 out=0\n";
+    var i : usize = 0;
+    while (i < row.len) {
+        assert out[i] == row[i];
+        i = i + 1;
+    }
+    assert n == row.len;
+}
