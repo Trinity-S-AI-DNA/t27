@@ -265,11 +265,12 @@ case "$cmd" in
     # never touches worktrees.
     dsh_root="${DSH_HOME:-$HOME/.dsh}"
     command -v zstd >/dev/null 2>&1 || die "dev: zstd not found"
-    fast=0; watch=0
+    fast=0; watch=0; as_json=0
     shift_cmd="dev"
     while [ "$#" -gt 1 ]; do
       case "$2" in
         --running) fast=1 ;;
+        --json) as_json=1 ;;
         --watch)
           watch="${3:-5}"
           case "$watch" in ''|*[!0-9]*) die "dev: --watch needs a number of seconds" ;; esac
@@ -277,7 +278,7 @@ case "$cmd" in
           [ "$watch" -le 60 ] || die "dev: --watch above 60s makes no sense here"
           shift
           ;;
-        *) die "dev: unknown flag '$2' (--running, --watch [SEC])" ;;
+        *) die "dev: unknown flag '$2' (--running, --json, --watch [SEC])" ;;
       esac
       shift
     done
@@ -288,15 +289,9 @@ case "$cmd" in
       echo "  fix: set DSH_HOME to the dsh state root, or run once as the dsh user"
       exit 1
     fi
-    screen() {
+    collect() {
     free="$(free_gib)"
     now="$(date +%s)"
-    printf 'AGENT FLEET -- %s -- %s GiB free -- scan %s%s\n' \
-      "$(date '+%Y-%m-%d %H:%M %z')" "$free" \
-      "$( [ "$fast" = 1 ] && echo fast || echo full )" \
-      "$(awk -v f="$free" 'BEGIN { print (f + 0 < 8) ? "  LOW DISK (<8 GiB, no heavy work)" : "" }')"
-    printf '%-24s %-20s %-8s %-6s %-9s %-5s %-22s %-18s %-5s %-10s %-24s %-10s %-10s %s\n' \
-      WORKSPACE MODEL STATUS SID TOKENS LAST RESUME GOAL STEP DECISION NEXT_SAFE_TASK BLOCKERS SRC T27L_LOG
     rows=""
     n_run=0; n_idle=0; n_unk=0; n_skip=0; seen=0
     # Liveness in ONE lsof call over every lock (350 separate calls spent a
@@ -451,6 +446,15 @@ print(ver + "\x1f" + "\x1f".join([str(j.get("goal") or ""), str(j.get("milestone
       # first, then newest activity, then the workspace name.
       rows="${rows}${ord}|${last}|${ws}|${sid}|${model}|${st}|${tok}|${rstate}|${goal}|${step}|${dec}|${nxt}|${blk}|${src}|${t27l}${flag}\n"
     done
+    }
+    screen() {
+    collect
+    printf 'AGENT FLEET -- %s -- %s GiB free -- scan %s%s\n' \
+      "$(date '+%Y-%m-%d %H:%M %z')" "$free" \
+      "$( [ "$fast" = 1 ] && echo fast || echo full )" \
+      "$(awk -v f="$free" 'BEGIN { print (f + 0 < 8) ? "  LOW DISK (<8 GiB, no heavy work)" : "" }')"
+    printf '%-24s %-20s %-8s %-6s %-9s %-5s %-22s %-18s %-5s %-10s %-24s %-10s %-10s %s\n' \
+      WORKSPACE MODEL STATUS SID TOKENS LAST RESUME GOAL STEP DECISION NEXT_SAFE_TASK BLOCKERS SRC T27L_LOG
     printf '%b' "$rows" | sort -t'|' -k1,1n -k2,2r -k3,3 | while IFS='|' read -r ord last ws sid model st tok rstate goal step dec nxt blk src t27l; do
       printf '%-24.24s %-20.20s %-8s %-6s %-9.9s %-5s %-22.22s %-18.18s %-5.5s %-10.10s %-24.24s %-10.10s %-10.10s %s\n' \
         "$ws" "$model" "$st" "$sid" "$tok" "$last" "$rstate" "$goal" "$step" "$dec" "$nxt" "$blk" "$src" "$t27l"
@@ -487,6 +491,78 @@ HEOF
     printf 'fleet health: blocked %s, stale-resume %s, no-state %s, foreign-schema %s\n' \
       "$n_blocked" "$n_stale_r" "$n_nostate" "$n_foreign"
     }
+    json_screen() {
+    # V5 step 2: the same rows, one stable JSON document. The table stays the
+    # default; JSON adds, not replaces. Schema: meta + health + sessions[];
+    # every session carries all fields, "" for absent -- a consumer never
+    # has to guess whether a missing key means "empty" or "dropped".
+    printf '%s' "$rows" | python3 -c '
+import json, sys
+now_iso = sys.argv[1]; free = sys.argv[2]; scan = sys.argv[3]; skip = sys.argv[4]
+sessions = []
+for line in sys.stdin.read().split("\n"):
+    if not line.strip():
+        continue
+    p = line.split("|")
+    # ord,last,ws,sid,model,st,tok,rstate,goal,step,dec,nxt,blk,src,t27l[+flag]
+    flag = ""
+    t27l = p[14] if len(p) > 14 else ""
+    if " STALE(" in t27l:
+        t27l, flag = t27l.split(" STALE(", 1)
+        flag = "STALE(" + flag
+    sessions.append({
+        "workspace": p[2] if len(p) > 2 else "",
+        "sid": p[3] if len(p) > 3 else "",
+        "model": p[4] if len(p) > 4 else "",
+        "status": p[5] if len(p) > 5 else "",
+        "tokens": p[6] if len(p) > 6 else "",
+        "last_activity": p[1] if len(p) > 1 else "",
+        "resume_state": p[7] if len(p) > 7 else "",
+        "goal": p[8] if len(p) > 8 else "",
+        "milestone": p[9] if len(p) > 9 else "",
+        "last_owner_decision": p[10] if len(p) > 10 else "",
+        "next_safe_task": p[11] if len(p) > 11 else "",
+        "blockers": p[12] if len(p) > 12 else "",
+        "provenance": p[13] if len(p) > 13 else "",
+        "t27l_log": t27l,
+        "stale_flag": flag,
+    })
+blocked = sum(1 for s in sessions if s["resume_state"] == "BLOCKED_OWNER_DECISION")
+stale_r = sum(1 for s in sessions if s["resume_state"] == "STALE")
+nostate = sum(1 for s in sessions if s["resume_state"] == "NO_RESUME_STATE")
+foreign = sum(1 for s in sessions if "!" in s["provenance"])
+doc = {
+    "schema": "tri-dev-fleet/1",
+    "generated_at": now_iso,
+    "disk_free_gib": float(free) if free else None,
+    "scan": scan,
+    "skipped_old_idle": int(skip) if skip else 0,
+    "health": {
+        "running": sum(1 for s in sessions if s["status"] == "running"),
+        "idle": sum(1 for s in sessions if s["status"] == "idle"),
+        "unknown": sum(1 for s in sessions if s["status"] == "unknown"),
+        "blocked": blocked,
+        "stale_resume": stale_r,
+        "no_state": nostate,
+        "foreign_schema": foreign,
+    },
+    "sessions": sessions,
+}
+print(json.dumps(doc, ensure_ascii=False, indent=1))
+' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$free" "$( [ "$fast" = 1 ] && echo fast || echo full )" "$n_skip"
+    }
+    if [ "$as_json" = 1 ]; then
+      # The JSON document IS the screen: no table, no banner, nothing silent.
+      collect
+      if [ "$watch" -gt 0 ]; then
+        while true; do
+          json_screen
+          sleep "$watch"
+        done
+      fi
+      json_screen
+      exit 0
+    fi
     # --watch re-runs the screen in this foreground process: no daemon, no
     # background job, Ctrl-C stops it. The interval is clamped to the owner's
     # 2-60s band at parse time.
