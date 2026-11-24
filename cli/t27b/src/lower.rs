@@ -7322,7 +7322,7 @@ impl<'a> Lower<'a> {
                 simple_repeat_elem(init) || init.kind == NodeKind::ExprStructLit
             })
         });
-        let Some(mut e) = e.take().filter(|_| ok) else {
+        let Some(mut e) = e.take().filter(|_| ok).map(|mut decl| decl.children.remove(0)) else {
             return self.reject(
                 "ExprArrayLiteral(text element)",
                 format!("`[{}]`: element `{}` is not a literal, a name or a call (the reference pastes its text)", whole, text),
