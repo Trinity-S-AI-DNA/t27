@@ -1527,7 +1527,6 @@ impl<'a> Lower<'a> {
         scan_addr_taken(body, &mut self.addr_taken);
         self.collect_ref_vars(body);
         self.slice_locals.clear();
-        eprintln!("DEBUG begin_body: slice_locals cleared, size={}", self.slice_locals.len());
         self.tuple_locals.clear();
         self.tuple_names.clear();
         self.dead_lits.clear();
@@ -2313,10 +2312,7 @@ impl<'a> Lower<'a> {
                             format!("`{}` = `[{}]` is passed where a slice is declared", name, init.extra_size.trim()),
                         );
                     };
-                    eprintln!("DEBUG slice_local: called for name={}, extra_size={:?}", name, init.extra_size);
-        eprintln!("DEBUG slice_local: name={}, extra_size={:?}, children={:?}", name, init.extra_size, init.children.len());
         self.bind(&name, Binding::Mem(arr_place.clone()));
-                    eprintln!("DEBUG slice_local: bound {} to slice arr_place={:?}", name, arr_place.addr);
                     return Ok(());
                 }
             }
@@ -5426,7 +5422,6 @@ impl<'a> Lower<'a> {
         // `&x` of a slice local is the same slice (`arraylit`).
         let local = arraylit::addr_of_name(n).unwrap_or(n);
         if local.kind == NodeKind::ExprIdentifier && self.slice_locals.contains_key(&local.name) {
-            eprintln!("DEBUG arg_as: slice_local {} found", local.name);
             let elem = match want {
                 LTy::Slice(elem, _) => Some((**elem).clone()),
                 LTy::Str => Some(LTy::S(Ty::U8)),
@@ -7046,7 +7041,6 @@ impl<'a> Lower<'a> {
 
     /// `dst op= rhs` for any place.
     fn store(&mut self, mut dst: Place, op: &str, rhs: &Node, out: &mut Vec<Stmt>) -> R<()> {
-        eprintln!("DEBUG store: dst.ty={:?}, dst.addr.kind={:?}, dst.mutable={}", dst.ty, dst.addr.kind, dst.mutable);
         if !dst.mutable {
             return self.reject("StmtAssign", "assignment through a constant".into());
         }
