@@ -28,9 +28,13 @@ pub const SignedApproval = struct {
     sig : [64]u8,
 };
 
+// F6: new_text_hash commits to the text the invariant becomes; the proposer is the holder of a verified
+// proposer_sig over the signed message, never a bare field (proposer must equal proposer_sig.holder)
 pub const Amendment = struct {
     target_invariant : u8,
     proposer : u16,
+    new_text_hash : [64]u8,
+    proposer_sig : SignedApproval,
     approvals : [5]SignedApproval,
     rationale_public : bool,
     independent_review : bool,
@@ -130,17 +134,28 @@ fn b2u(b: bool) -> u8 {
     return 0;
 }
 
-// digest an approver signs: every field that gives the amendment its meaning
+fn put_hash(buf: []u8, at: usize, h: [64]u8) -> usize {
+    var i : usize = 0;
+    while (i < 64) {
+        buf[at + i] = h[i];
+        i = i + 1;
+    }
+    return at + 64;
+}
+
+// digest of the amendment itself: every field that gives it meaning, including the new-text hash
+// (signatures excluded). The staged upgrade path signs a wider proposal digest that contains this one.
 pub fn amendment_digest(a: Amendment) -> [64]u8 {
-    var buf : [32]u8 = [0] ** 32;
-    var k : usize = put(buf[0..32], 0, a.target_invariant);
-    k = put(buf[0..32], k, (a.proposer >> 8) as u8);
-    k = put(buf[0..32], k, (a.proposer & 255) as u8);
-    k = put(buf[0..32], k, b2u(a.rationale_public));
-    k = put(buf[0..32], k, b2u(a.independent_review));
-    k = put_u32(buf[0..32], k, a.discussion_days);
-    k = put_u32(buf[0..32], k, a.old_rules_version);
-    k = put_u32(buf[0..32], k, a.new_rules_version);
+    var buf : [96]u8 = [0] ** 96;
+    var k : usize = put(buf[0..96], 0, a.target_invariant);
+    k = put(buf[0..96], k, (a.proposer >> 8) as u8);
+    k = put(buf[0..96], k, (a.proposer & 255) as u8);
+    k = put(buf[0..96], k, b2u(a.rationale_public));
+    k = put(buf[0..96], k, b2u(a.independent_review));
+    k = put_u32(buf[0..96], k, a.discussion_days);
+    k = put_u32(buf[0..96], k, a.old_rules_version);
+    k = put_u32(buf[0..96], k, a.new_rules_version);
+    k = put_hash(buf[0..96], k, a.new_text_hash);
     return sha256::hash_hex(buf[0..k]);
 }
 
@@ -148,15 +163,42 @@ pub fn valid_target(inv: u8) -> bool {
     return inv >= rights_schema::INV_HUMAN_PRIMACY and inv <= rights_schema::INV_REVERSIBILITY;
 }
 
-pub fn amendment_allowed(a: Amendment) -> bool {
+pub fn text_hash_present(a: Amendment) -> bool {
+    var i : usize = 0;
+    while (i < 64) {
+        if (a.new_text_hash[i] != 0) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// F6: the proposer is the registered holder whose signature over msg verifies; proposer 0 or a
+// proposer that differs from the signer is refused
+pub fn proposer_ok(a: Amendment, msg: []const u8) -> bool {
+    const h : u16 = a.proposer_sig.holder;
+    if (h == 0) { return false; }
+    if (!is_mandate_holder(h)) { return false; }
+    if (a.proposer != h) { return false; }
+    return ed25519::verify(key_of(h), msg, a.proposer_sig.sig);
+}
+
+// approvers and the proposer all sign msg; the staged path passes the full proposal digest
+pub fn amendment_allowed_over(a: Amendment, msg: []const u8) -> bool {
     if (!valid_target(a.target_invariant)) { return false; }
-    const d : [64]u8 = amendment_digest(a);
-    if (count_verified(d[0..64], a.approvals, a.proposer) < QUORUM) { return false; }
+    if (!text_hash_present(a)) { return false; }
+    if (!proposer_ok(a, msg)) { return false; }
+    if (count_verified(msg, a.approvals, a.proposer) < QUORUM) { return false; }
     if (!a.rationale_public) { return false; }
     if (!a.independent_review) { return false; }
     if (a.discussion_days < DISCUSSION_DAYS_MIN) { return false; }
     if (a.new_rules_version <= a.old_rules_version) { return false; }
     return true;
+}
+
+// standalone quorum check: the signed message is the amendment digest (no staged proposal around it)
+pub fn amendment_allowed(a: Amendment) -> bool {
+    const d : [64]u8 = amendment_digest(a);
+    return amendment_allowed_over(a, d[0..64]);
 }
 
 pub fn role_can(role: u8, power: u8) -> bool {
@@ -167,11 +209,15 @@ pub fn single_signature_is_enough() -> bool {
     return QUORUM <= 1;
 }
 
-// test helper: an amendment signed by the first n test-seed holders (proposer 0 = external)
+pub const TEST_PROPOSER : u16 = 505;
+
+// test helper: an amendment proposed (and signed) by TEST_PROPOSER, approved by the first n test-seed holders
 pub fn proposed_amendment(count: u32) -> Amendment {
     var a = Amendment{
         .target_invariant = rights_schema::INV_DUE_PROCESS,
-        .proposer = 0,
+        .proposer = TEST_PROPOSER,
+        .new_text_hash = sha256::hash_hex("sol-amendment-text-v1"),
+        .proposer_sig = no_approval(),
         .approvals = no_approvals(),
         .rationale_public = true,
         .independent_review = true,
@@ -180,6 +226,7 @@ pub fn proposed_amendment(count: u32) -> Amendment {
         .new_rules_version = rights_schema::RULES_VERSION + 1,
     };
     const d : [64]u8 = amendment_digest(a);
+    a.proposer_sig = sign_as(TEST_PROPOSER, d[0..64]);
     var i : u32 = 0;
     while (i < count and i < 5) {
         a.approvals[i as usize] = sign_as(MANDATE_HOLDERS[i as usize], d[0..64]);

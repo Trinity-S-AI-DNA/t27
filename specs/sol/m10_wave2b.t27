@@ -1,0 +1,204 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/sol/m10_wave2b.t27 -- M10 remediation wave 2b: one test per scenario of Trinity-S-AI-DNA/t27#14133.
+; F6: approvers and the proposer sign the FULL proposal digest; the amendment carries a new-text hash; the proposer
+; is the holder of a verified proposer signature. F12: edge inputs refuse instead of trapping.
+; Uses the TEST keys of sol::constitutional_quorum only. phi^2 + 1/phi^2 = 3 | TRINITY
+
+module sol_m10_wave2b;
+
+use sol::rights_schema;
+use sol::constitutional_quorum;
+use sol::constitutional_upgrade;
+use sol::decision_ledger;
+use sol::evidence_seal;
+use sol::evidence_graph;
+use sol::appeal_ops;
+use tri::crypto::sha256;
+use std::mem::bytes_eq;
+
+const AUDITOR : u16 = 404;
+const PROPOSER : u16 = 505;
+
+// unsigned proposal over the default test amendment (rules 1 -> 2), review days 100..140
+fn draft(a: constitutional_quorum::Amendment, cur: constitutional_upgrade::RulesVersion) -> constitutional_upgrade::UpgradeProposal {
+    return constitutional_upgrade::UpgradeProposal{
+        .amendment = a,
+        .rationale_digest = sha256::hash_hex("rationale-published"),
+        .proposed_day = 100,
+        .review_closed_day = 140,
+        .prev_rules_digest = cur.digest,
+        .audit = constitutional_quorum::no_approval(),
+    };
+}
+
+fn quorum_ok(p: constitutional_upgrade::UpgradeProposal) -> bool {
+    const pd : [64]u8 = constitutional_upgrade::proposal_digest(p);
+    return constitutional_quorum::amendment_allowed_over(p.amendment, pd[0..64]);
+}
+
+fn signed_a(g: constitutional_upgrade::RulesVersion) -> constitutional_upgrade::UpgradeProposal {
+    return constitutional_upgrade::sign_proposal(draft(constitutional_quorum::proposed_amendment(0), g), 3, PROPOSER);
+}
+
+fn zero_hash(h: [64]u8) -> bool {
+    var i : usize = 0;
+    while (i < 64) {
+        if (h[i] != 0) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn ledger_chain6() -> [6]decision_ledger::LedgerEntry {
+    const z = decision_ledger::zero_entry();
+    var c : [6]decision_ledger::LedgerEntry = [z, z, z, z, z, z];
+    c[0] = decision_ledger::genesis();
+    var i : usize = 1;
+    while (i < 6) {
+        c[i] = decision_ledger::append(c[i - 1], c[i - 1].entry_hash, rights_schema::VERDICT_DENY, 7);
+        i = i + 1;
+    }
+    return c;
+}
+
+fn bundle(tag: []const u8) -> rights_schema::EvidenceBundle {
+    return rights_schema::EvidenceBundle{
+        .source_count = 3, .verified_source_count = 3, .model_tag = tag,
+        .rules_version = 1, .tradeoff_recorded = true, .alternatives_recorded = true,
+    };
+}
+
+test "approvals collected for proposal A do not validate proposal B (rationale, review window)" {
+    const g = constitutional_upgrade::genesis_rules();
+    const pa = signed_a(g);
+    assert constitutional_upgrade::upgrade_allowed(g, constitutional_upgrade::audit_as(pa, AUDITOR)) == true;
+    // B keeps the amendment and every approval, changes one field, and is re-audited so only the approvals can refuse it
+    var b = pa;
+    b.rationale_digest = sha256::hash_hex("a-different-rationale");
+    assert quorum_ok(b) == false;
+    assert constitutional_upgrade::upgrade_allowed(g, constitutional_upgrade::audit_as(b, AUDITOR)) == false;
+    var c = pa;
+    c.review_closed_day = 150;
+    assert quorum_ok(c) == false;
+    assert constitutional_upgrade::upgrade_allowed(g, constitutional_upgrade::audit_as(c, AUDITOR)) == false;
+    var d = pa;
+    d.proposed_day = 90;
+    assert constitutional_upgrade::upgrade_allowed(g, constitutional_upgrade::audit_as(d, AUDITOR)) == false;
+    // the same approvals still carry the original proposal
+    assert quorum_ok(pa) == true;
+}
+
+test "two amendments to one invariant with different new text do not share approvals" {
+    const a1 = constitutional_quorum::proposed_amendment(3);
+    var a2 = a1;
+    a2.new_text_hash = sha256::hash_hex("a-different-new-text");
+    const d1 : [64]u8 = constitutional_quorum::amendment_digest(a1);
+    const d2 : [64]u8 = constitutional_quorum::amendment_digest(a2);
+    assert bytes_eq(d1[0..64], d2[0..64]) == false;
+    assert constitutional_quorum::amendment_allowed(a1) == true;
+    assert constitutional_quorum::amendment_allowed(a2) == false;
+    // an amendment with no new-text hash at all is refused
+    var a3 = constitutional_quorum::proposed_amendment(3);
+    a3.new_text_hash = [0] ** 64;
+    assert constitutional_quorum::amendment_allowed(a3) == false;
+}
+
+test "the proposer is taken from a verified proposer signature, not a field" {
+    const g = constitutional_upgrade::genesis_rules();
+    const ok = constitutional_quorum::proposed_amendment(3);
+    assert constitutional_quorum::amendment_allowed(ok) == true;
+    // proposer 0 to dodge proposer exclusion
+    var zero = ok;
+    zero.proposer = 0;
+    assert constitutional_quorum::amendment_allowed(zero) == false;
+    // proposer field names one holder, the signature belongs to another
+    var liar = ok;
+    liar.proposer = 202;
+    assert constitutional_quorum::amendment_allowed(liar) == false;
+    // no proposer signature at all
+    var unsigned = ok;
+    unsigned.proposer_sig = constitutional_quorum::no_approval();
+    assert constitutional_quorum::amendment_allowed(unsigned) == false;
+    // a flipped bit in the proposer signature
+    var flipped = ok;
+    flipped.proposer_sig.sig[5] = flipped.proposer_sig.sig[5] ^ 1;
+    assert constitutional_quorum::amendment_allowed(flipped) == false;
+    // proposer exclusion follows the signed identity: 202 proposes, so its approval no longer counts (101, 303 left)
+    const p = constitutional_upgrade::sign_proposal(draft(constitutional_quorum::proposed_amendment(0), g), 3, 202);
+    assert quorum_ok(p) == false;
+    assert constitutional_upgrade::upgrade_allowed(g, constitutional_upgrade::audit_as(p, AUDITOR)) == false;
+}
+
+test "prune_allowed refuses near u32 max instead of trapping" {
+    assert evidence_seal::prune_allowed(10, 4294967295) == false;
+    assert evidence_seal::prune_allowed(10, 4294967294) == false;
+    assert evidence_seal::prune_allowed(10, 8) == true;
+    assert evidence_seal::prune_allowed(10, 9) == false;
+    assert evidence_seal::prune_allowed(4294967295, 4294967293) == true;
+    assert evidence_seal::prune_allowed(4294967295, 4294967294) == false;
+    assert evidence_seal::prune_allowed(4294967295, 0) == true;
+}
+
+test "open_ops and tick near u32 max refuse instead of trapping" {
+    const d : [64]u8 = sha256::hash_hex("decision-w2b");
+    const none : [5]u16 = [0, 0, 0, 0, 0];
+    const bad = appeal_ops::open_ops("APPEAL-W2B", d, 55, 303, 505, none, 4294967290);
+    assert bad.case.is_open == false;
+    assert bad.case.independent == false;
+    assert appeal_ops::irreversible_effects_suspended(bad) == true;
+    const edge = appeal_ops::open_ops("APPEAL-W2B", d, 55, 303, 505, none, 4294967266);
+    assert edge.case.is_open == false;
+    const last = appeal_ops::open_ops("APPEAL-W2B", d, 55, 303, 505, none, 4294967265);
+    assert last.case.is_open == true;
+    assert last.deadline_day == 4294967295;
+    // a normal case ticked at u32 max escalates with a saturated deadline
+    const ops = appeal_ops::open_ops("APPEAL-W2B", d, 55, 303, 505, none, 100);
+    assert ops.case.is_open == true;
+    const t = appeal_ops::tick(ops, 4294967295);
+    assert t.outcome == appeal_ops::OUTCOME_ESCALATED;
+    assert t.deadline_day == 4294967295;
+}
+
+test "a fingerprint with an over-long model_tag or norm id is refused, not overflowed" {
+    var big : [300]u8 = [0] ** 300;
+    var i : usize = 0;
+    while (i < 300) {
+        big[i] = 97;
+        i = i + 1;
+    }
+    const a : [64]u8 = sha256::hash_hex("action-one");
+    const x = evidence_graph::build("UDHR-3", a, bundle(big[0..300]), rights_schema::VERDICT_DENY);
+    assert x.node_count == 0;
+    assert zero_hash(x.root) == true;
+    assert zero_hash(evidence_graph::fingerprint("UDHR-3", a, bundle(big[0..256]), rights_schema::VERDICT_DENY)) == true;
+    assert zero_hash(evidence_graph::fingerprint(big[0..300], a, bundle("sol-eval-0.1"), rights_schema::VERDICT_DENY)) == true;
+    // the 255-byte maximum still fits and gives a real root
+    const y = evidence_graph::build("UDHR-3", a, bundle(big[0..255]), rights_schema::VERDICT_DENY);
+    assert y.node_count == 7;
+    assert zero_hash(y.root) == false;
+    const z = evidence_graph::build(big[0..255], a, bundle(big[0..255]), rights_schema::VERDICT_DENY);
+    assert z.node_count == 7;
+    assert zero_hash(z.root) == false;
+}
+
+test "a manifest over a 5 and 6 entry chain is produced, deterministic and binds every entry" {
+    var c = ledger_chain6();
+    assert decision_ledger::verify_chain(c[0..5]) == true;
+    assert decision_ledger::verify_chain(c[0..6]) == true;
+    const m5 : [64]u8 = decision_ledger::manifest(c[0..5]);
+    const m5b : [64]u8 = decision_ledger::manifest(c[0..5]);
+    const m6 : [64]u8 = decision_ledger::manifest(c[0..6]);
+    const m4 : [64]u8 = decision_ledger::manifest(c[0..4]);
+    assert bytes_eq(m5[0..64], m5b[0..64]) == true;
+    assert bytes_eq(m5[0..64], m6[0..64]) == false;
+    assert bytes_eq(m5[0..64], m4[0..64]) == false;
+    var changed = c;
+    changed[4].record_hash = sha256::hash_hex("tampered-last");
+    const mt : [64]u8 = decision_ledger::manifest(changed[0..5]);
+    assert bytes_eq(m5[0..64], mt[0..64]) == false;
+    // and the signed manifest works at 6 entries
+    const sm = evidence_seal::seal_manifest(c[0..6], AUDITOR);
+    assert sm.length == 6;
+    assert evidence_seal::verify_manifest(c[0..6], sm, evidence_seal::auditor_key(AUDITOR)) == true;
+    assert evidence_seal::verify_manifest(c[0..5], sm, evidence_seal::auditor_key(AUDITOR)) == false;
+}

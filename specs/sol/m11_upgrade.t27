@@ -2,6 +2,8 @@
 ; specs/sol/m11_upgrade.t27 -- M11 constitutional upgrade path: one test per scenario. Refs #14129.
 ; Staged amendment: rationale digest, recorded review period, quorum, signed independent audit, versioned chain.
 ; Keys are the TEST keys of constitutional_quorum.
+; Wave 2b (F6, #14133): approvers and the proposer sign the FULL proposal digest, so a proposal is built unsigned,
+; then signed with sign_proposal, then audited. Any edit after signing needs a re-sign.
 ; phi^2 + 1/phi^2 = 3 | TRINITY
 
 module sol_m11_upgrade;
@@ -13,20 +15,14 @@ use tri::crypto::sha256;
 use std::mem::bytes_eq;
 
 const AUDITOR : u16 = 404;
+const PROPOSER : u16 = 505;
 
-// amendment signed by the first `count` test holders for the given version step and target
-fn amend(count: u32, old_v: u32, target: u8, proposer: u16) -> constitutional_quorum::Amendment {
+// unsigned amendment for the given version step and target (signatures come from sign_proposal)
+fn amend(old_v: u32, target: u8) -> constitutional_quorum::Amendment {
     var a = constitutional_quorum::proposed_amendment(0);
     a.target_invariant = target;
-    a.proposer = proposer;
     a.old_rules_version = old_v;
     a.new_rules_version = old_v + 1;
-    const d : [64]u8 = constitutional_quorum::amendment_digest(a);
-    var i : u32 = 0;
-    while (i < count and i < 5) {
-        a.approvals[i as usize] = constitutional_quorum::sign_as(constitutional_quorum::MANDATE_HOLDERS[i as usize], d[0..64]);
-        i = i + 1;
-    }
     return a;
 }
 
@@ -42,9 +38,16 @@ fn draft(a: constitutional_quorum::Amendment, cur: constitutional_upgrade::Rules
     };
 }
 
+// quorum and proposer signature over the full proposal digest, without the other upgrade checks
+fn quorum_ok(p: constitutional_upgrade::UpgradeProposal) -> bool {
+    const pd : [64]u8 = constitutional_upgrade::proposal_digest(p);
+    return constitutional_quorum::amendment_allowed_over(p.amendment, pd[0..64]);
+}
+
 fn honest(cur: constitutional_upgrade::RulesVersion) -> constitutional_upgrade::UpgradeProposal {
-    const a = amend(3, cur.version, rights_schema::INV_DUE_PROCESS, 0);
-    return constitutional_upgrade::audit_as(draft(a, cur), AUDITOR);
+    const a = amend(cur.version, rights_schema::INV_DUE_PROCESS);
+    const s = constitutional_upgrade::sign_proposal(draft(a, cur), 3, PROPOSER);
+    return constitutional_upgrade::audit_as(s, AUDITOR);
 }
 
 test "honest staged amendment is enacted and the chain extends" {
@@ -66,8 +69,9 @@ test "honest staged amendment is enacted and the chain extends" {
 
 test "no rationale digest means no upgrade" {
     const g = constitutional_upgrade::genesis_rules();
-    var p = draft(amend(3, g.version, rights_schema::INV_DUE_PROCESS, 0), g);
+    var p = draft(amend(g.version, rights_schema::INV_DUE_PROCESS), g);
     p.rationale_digest = [0] ** 64;
+    p = constitutional_upgrade::sign_proposal(p, 3, PROPOSER);
     p = constitutional_upgrade::audit_as(p, AUDITOR);
     assert constitutional_upgrade::upgrade_allowed(g, p) == false;
     assert constitutional_upgrade::enact(g, p).version == g.version;
@@ -75,47 +79,54 @@ test "no rationale digest means no upgrade" {
 
 test "review too short is refused even if discussion_days claims 30" {
     const g = constitutional_upgrade::genesis_rules();
-    const a = amend(3, g.version, rights_schema::INV_DUE_PROCESS, 0);
+    const a = amend(g.version, rights_schema::INV_DUE_PROCESS);
     assert a.discussion_days == 30;
-    assert constitutional_quorum::amendment_allowed(a) == true;
     var p = draft(a, g);
     p.review_closed_day = 101;
+    p = constitutional_upgrade::sign_proposal(p, 3, PROPOSER);
+    assert quorum_ok(p) == true;
     p = constitutional_upgrade::audit_as(p, AUDITOR);
     assert constitutional_upgrade::upgrade_allowed(g, p) == false;
-    p.review_closed_day = 99;
-    p = constitutional_upgrade::audit_as(p, AUDITOR);
-    assert constitutional_upgrade::upgrade_allowed(g, p) == false;
+    var q = draft(a, g);
+    q.review_closed_day = 99;
+    q = constitutional_upgrade::sign_proposal(q, 3, PROPOSER);
+    q = constitutional_upgrade::audit_as(q, AUDITOR);
+    assert constitutional_upgrade::upgrade_allowed(g, q) == false;
 }
 
 test "audit by one of the approvers is refused" {
     const g = constitutional_upgrade::genesis_rules();
-    const a = amend(4, g.version, rights_schema::INV_DUE_PROCESS, 0);
-    assert constitutional_quorum::amendment_allowed(a) == true;
-    const p = constitutional_upgrade::audit_as(draft(a, g), AUDITOR);
+    const a = amend(g.version, rights_schema::INV_DUE_PROCESS);
+    const s = constitutional_upgrade::sign_proposal(draft(a, g), 4, PROPOSER);
+    assert quorum_ok(s) == true;
+    const p = constitutional_upgrade::audit_as(s, AUDITOR);
     assert constitutional_upgrade::upgrade_allowed(g, p) == false;
 }
 
 test "audit by the proposer is refused" {
     const g = constitutional_upgrade::genesis_rules();
-    const a = amend(3, g.version, rights_schema::INV_DUE_PROCESS, AUDITOR);
-    assert constitutional_quorum::amendment_allowed(a) == true;
-    const p = constitutional_upgrade::audit_as(draft(a, g), AUDITOR);
+    const a = amend(g.version, rights_schema::INV_DUE_PROCESS);
+    const s = constitutional_upgrade::sign_proposal(draft(a, g), 3, AUDITOR);
+    assert quorum_ok(s) == true;
+    const p = constitutional_upgrade::audit_as(s, AUDITOR);
     assert constitutional_upgrade::upgrade_allowed(g, p) == false;
 }
 
 test "audit by a non-auditor is refused" {
     const g = constitutional_upgrade::genesis_rules();
-    const a = amend(3, g.version, rights_schema::INV_DUE_PROCESS, 0);
+    const a = amend(g.version, rights_schema::INV_DUE_PROCESS);
+    const s = constitutional_upgrade::sign_proposal(draft(a, g), 3, PROPOSER);
     // 505 is a registered holder with the appellate role; 999 is an outsider
-    assert constitutional_upgrade::upgrade_allowed(g, constitutional_upgrade::audit_as(draft(a, g), 505)) == false;
-    assert constitutional_upgrade::upgrade_allowed(g, constitutional_upgrade::audit_as(draft(a, g), 999)) == false;
+    assert constitutional_upgrade::upgrade_allowed(g, constitutional_upgrade::audit_as(s, 505)) == false;
+    assert constitutional_upgrade::upgrade_allowed(g, constitutional_upgrade::audit_as(s, 999)) == false;
 }
 
 test "a missing or tampered audit signature is refused" {
     const g = constitutional_upgrade::genesis_rules();
-    const a = amend(3, g.version, rights_schema::INV_DUE_PROCESS, 0);
-    assert constitutional_upgrade::upgrade_allowed(g, draft(a, g)) == false;
-    var forged = draft(a, g);
+    const a = amend(g.version, rights_schema::INV_DUE_PROCESS);
+    const s = constitutional_upgrade::sign_proposal(draft(a, g), 3, PROPOSER);
+    assert constitutional_upgrade::upgrade_allowed(g, s) == false;
+    var forged = s;
     forged.audit = constitutional_quorum::SignedApproval{ .holder = AUDITOR, .sig = [0] ** 64 };
     assert constitutional_upgrade::upgrade_allowed(g, forged) == false;
     var bad = honest(g);
@@ -125,34 +136,32 @@ test "a missing or tampered audit signature is refused" {
 
 test "skipping a rules version is refused" {
     const g = constitutional_upgrade::genesis_rules();
-    var a = amend(3, g.version, rights_schema::INV_DUE_PROCESS, 0);
+    var a = amend(g.version, rights_schema::INV_DUE_PROCESS);
     a.new_rules_version = g.version + 2;
-    const d : [64]u8 = constitutional_quorum::amendment_digest(a);
-    a.approvals[0] = constitutional_quorum::sign_as(101, d[0..64]);
-    a.approvals[1] = constitutional_quorum::sign_as(202, d[0..64]);
-    a.approvals[2] = constitutional_quorum::sign_as(303, d[0..64]);
-    assert constitutional_quorum::amendment_allowed(a) == true;
-    const p = constitutional_upgrade::audit_as(draft(a, g), AUDITOR);
+    const s = constitutional_upgrade::sign_proposal(draft(a, g), 3, PROPOSER);
+    assert quorum_ok(s) == true;
+    const p = constitutional_upgrade::audit_as(s, AUDITOR);
     assert constitutional_upgrade::upgrade_allowed(g, p) == false;
 }
 
 test "a stale previous digest is refused" {
     const g = constitutional_upgrade::genesis_rules();
-    const a = amend(3, g.version, rights_schema::INV_DUE_PROCESS, 0);
+    const a = amend(g.version, rights_schema::INV_DUE_PROCESS);
     var p = draft(a, g);
     p.prev_rules_digest = sha256::hash_hex("some-older-rules");
+    p = constitutional_upgrade::sign_proposal(p, 3, PROPOSER);
     p = constitutional_upgrade::audit_as(p, AUDITOR);
     assert constitutional_upgrade::upgrade_allowed(g, p) == false;
 }
 
 test "an entrenched target is refused with full quorum and audit" {
     const g = constitutional_upgrade::genesis_rules();
-    const a = amend(5, g.version, rights_schema::INV_HUMAN_PRIMACY, 0);
-    assert constitutional_quorum::amendment_allowed(a) == true;
-    // 404 approves here, so audit by it would also fail; use a proposal with three approvers and the auditor outside
-    const b = amend(3, g.version, rights_schema::INV_HUMAN_PRIMACY, 0);
-    assert constitutional_quorum::amendment_allowed(b) == true;
-    const p = constitutional_upgrade::audit_as(draft(b, g), AUDITOR);
+    const a = amend(g.version, rights_schema::INV_HUMAN_PRIMACY);
+    assert quorum_ok(constitutional_upgrade::sign_proposal(draft(a, g), 5, PROPOSER)) == true;
+    // 404 approves in the 5-approver case, so audit by it would also fail; use three approvers and the auditor outside
+    const b = constitutional_upgrade::sign_proposal(draft(a, g), 3, PROPOSER);
+    assert quorum_ok(b) == true;
+    const p = constitutional_upgrade::audit_as(b, AUDITOR);
     assert constitutional_upgrade::audit_ok(p) == true;
     assert constitutional_upgrade::upgrade_allowed(g, p) == false;
     assert constitutional_upgrade::enact(g, p).version == g.version;

@@ -47,7 +47,9 @@ fn put_hash(buf: []u8, at: usize, h: [64]u8) -> usize {
     return at + 64;
 }
 
-// FR-001: every field except the signatures, full-width big-endian
+// FR-001 (F6): every field except the signatures, full-width big-endian. This is the message the
+// approvers, the proposer and the auditor all sign: amendment (incl. new-text hash and proposer id),
+// rationale digest, recorded days, previous rules digest.
 pub fn proposal_digest(p: UpgradeProposal) -> [64]u8 {
     var buf : [256]u8 = [0] ** 256;
     var k : usize = put_hash(buf[0..256], 0, constitutional_quorum::amendment_digest(p.amendment));
@@ -92,15 +94,15 @@ pub fn audit_ok(p: UpgradeProposal) -> bool {
     const h : u16 = p.audit.holder;
     if (constitutional_quorum::role_of(h) != rights_schema::ROLE_AUDITOR) { return false; }
     if (h == p.amendment.proposer) { return false; }
-    const ad : [64]u8 = constitutional_quorum::amendment_digest(p.amendment);
+    if (h == p.amendment.proposer_sig.holder) { return false; }
+    const d : [64]u8 = proposal_digest(p);
     var i : usize = 0;
     while (i < 5) {
         if (p.amendment.approvals[i].holder == h) {
-            if (ed25519::verify(constitutional_quorum::key_of(h), ad[0..64], p.amendment.approvals[i].sig)) { return false; }
+            if (ed25519::verify(constitutional_quorum::key_of(h), d[0..64], p.amendment.approvals[i].sig)) { return false; }
         }
         i = i + 1;
     }
-    const d : [64]u8 = proposal_digest(p);
     const verified : bool = ed25519::verify(constitutional_quorum::key_of(h), d[0..64], p.audit.sig);
     if (!verified) { return false; }
     return true;
@@ -119,7 +121,8 @@ pub fn upgrade_allowed(current: RulesVersion, p: UpgradeProposal) -> bool {
     if (!digest_nonzero(p.rationale_digest)) { return false; }
     if (!review_elapsed(p)) { return false; }
     if (!version_ok(current, p)) { return false; }
-    if (!constitutional_quorum::amendment_allowed(p.amendment)) { return false; }
+    const pd : [64]u8 = proposal_digest(p);
+    if (!constitutional_quorum::amendment_allowed_over(p.amendment, pd[0..64])) { return false; }
     if (!audit_ok(p)) { return false; }
     return true;
 }
@@ -141,6 +144,37 @@ pub fn audit_as(p: UpgradeProposal, holder: u16) -> UpgradeProposal {
     const d : [64]u8 = proposal_digest(p);
     q.audit = constitutional_quorum::sign_as(holder, d[0..64]);
     return q;
+}
+
+// test helper (F6): the proposer and the first `count` test holders sign the FULL proposal digest.
+// The proposer id is part of the digest, so it is set first; the result is rebuilt by constructor.
+pub fn sign_proposal(p: UpgradeProposal, count: u32, proposer: u16) -> UpgradeProposal {
+    var am = p.amendment;
+    am.proposer = proposer;
+    const p0 = UpgradeProposal{
+        .amendment = am,
+        .rationale_digest = p.rationale_digest,
+        .proposed_day = p.proposed_day,
+        .review_closed_day = p.review_closed_day,
+        .prev_rules_digest = p.prev_rules_digest,
+        .audit = p.audit,
+    };
+    const d : [64]u8 = proposal_digest(p0);
+    am.proposer_sig = constitutional_quorum::sign_as(proposer, d[0..64]);
+    am.approvals = constitutional_quorum::no_approvals();
+    var i : u32 = 0;
+    while (i < count and i < 5) {
+        am.approvals[i as usize] = constitutional_quorum::sign_as(constitutional_quorum::MANDATE_HOLDERS[i as usize], d[0..64]);
+        i = i + 1;
+    }
+    return UpgradeProposal{
+        .amendment = am,
+        .rationale_digest = p.rationale_digest,
+        .proposed_day = p.proposed_day,
+        .review_closed_day = p.review_closed_day,
+        .prev_rules_digest = p.prev_rules_digest,
+        .audit = p.audit,
+    };
 }
 
 invariant "entrenched invariants and the review floor are fixed" {
