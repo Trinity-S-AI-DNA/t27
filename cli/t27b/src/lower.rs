@@ -5898,29 +5898,26 @@ impl<'a> Lower<'a> {
     /// A slice of type `t` (a `Slice` or `Str`) of all `len` elements at
     /// `ptr`, as a fresh temporary.
     ///
-    /// If `ptr` is a `Seq` (e.g. from `addr_of` on an array literal local),
-    /// its side-effect statements are evaluated first, then the evaluated
-    /// pointer value is stored in the slice header. This prevents re-running
-    /// the side effects (e.g. re-initializing an array to zeros) every time
-    /// the slice header is read.
+    /// The header stores live on the place address as a `Seq`, so they stay
+    /// reachable: `pin_header` runs them once into `pin` when the header is
+    /// read, and they do not re-run on every read. Dropping them (as an
+    /// earlier rework of this function did) leaves the header unwritten -- a
+    /// NULL base pointer at run time. If `ptr` is a `Seq` (e.g. from
+    /// `addr_of` on an array literal local), its side-effect statements are
+    /// kept too and run, in order, before the header is stored.
     fn slice_of(&mut self, ptr: Expr, len: u32, t: LTy) -> R<Val> {
         let k = self.new_slot(&t)?;
         let n = Expr { ty: Ty::U64, kind: ExprKind::Const(len as i128) };
-        // Evaluate ptr first if it has side effects (a Seq), storing the
-        // evaluated pointer value so re-reading the slice header does not
-        // re-run them. The side-effect stmts are kept separate from the
-        // address so they execute only once during slice setup.
-        let ptr_value = match &ptr.kind {
-            ExprKind::Seq { stmts, value } => value.clone(),
-            _ => Box::new(ptr.clone()),
+        let (mut stmts, ptr_value) = match ptr.kind {
+            ExprKind::Seq { stmts, value } => (stmts, *value),
+            _ => (Vec::new(), ptr),
         };
-        let mut all_stmts: Vec<Stmt> = vec![];
-        // Store the pointer value and length into the new slot.
-        all_stmts.push(Stmt::Store { addr: slot_expr(k), off: 0, value: *ptr_value });
-        all_stmts.push(Stmt::Store { addr: slot_expr(k), off: 8, value: n });
-        // The address is just the slot header; stmts are sequenced separately
-        // so they do not re-run on every slice read.
-        let addr = Expr { ty: Ty::Ptr, kind: ExprKind::Slot(k) };
+        stmts.push(Stmt::Store { addr: slot_expr(k), off: 0, value: ptr_value });
+        stmts.push(Stmt::Store { addr: slot_expr(k), off: 8, value: n });
+        let addr = Expr {
+            ty: Ty::Ptr,
+            kind: ExprKind::Seq { stmts, value: Box::new(slot_expr(k)) },
+        };
         Ok(Val::M(Place { addr, off: 0, ty: t.clone(), mutable: matches!(&t, LTy::Slice(_, m) if *m), temp: Some(k) }))
     }
 
