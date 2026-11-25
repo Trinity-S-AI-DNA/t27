@@ -1,0 +1,173 @@
+; SPDX-Snippet-Id: T27F-vf-contrast
+; The WCAG 2.1 contrast-ratio check over the vf_theme token tables.
+; This is the check the corpus keeps naming and no spec owned:
+;   vf_snapshot.t27 defers contrast next to the a11y fields,
+;   vf_theme.t27 states its rule is W3C AERT and "not WCAG 2",
+;   ui_targets.t27 lists glass contrast as a plan constant no spec checks (A4),
+;   sieve_design_law.t27 marks F5 accessibility MISSING.
+; One home: this spec. Those pointers stay pointers; this file copies no table.
+; Formula (WCAG 2.1): channel sRGB v/255 to linear
+;   v <= 0.04045 -> v / 12.92, else ((v + 0.055) / 1.055)^2.4
+;   12.92 = 323/25, 0.055 = 11/200, 1.055 = 211/200, so the big branch base is
+;   (200c + 2805) / 53805 for the 8-bit channel c
+;   L = 0.2126 R + 0.7152 G + 0.0722 B, ratio = (L1 + 0.05) / (L2 + 0.05), L1 >= L2
+; Integer contract: every value is fixed point Q20 (2^20), ratio in thousandths
+;   (4.5:1 -> 4500). No float, matching the u32 style of vf_theme. Truncation
+;   costs a few milli; asserted ranges leave a 20-milli margin, floors are far
+;   from the boundary (measured margins below are four-digit).
+; Scope, matching the AERT precedent in vf_theme.t27
+;   (test every_label_passes_aert_on_its_fill): the label-on-own-fill pair of
+;   text, button and badge in each of the three themes. Finding recorded, not
+;   fixed here: the white labels of the light stack, input, card and list would
+;   fail AA on their own fills (measured under 2000) -- light is not changed.
+; The light button pair that fails the AERT colour rule (451 < 500) passes
+; WCAG AA with room to spare; the two rules disagree and this spec says so.
+; Refs gHashTag/t27#13426 (see, not Closes -- #13426 is an epic)
+; phi^2 + 1/phi^2 = 3 | TRINITY
+module VfContrast;
+use t27f::ui_plan::THEME_LIGHT;
+use t27f::ui_plan::THEME_DARK;
+use t27f::ui_plan::THEME_HIGH_CONTRAST;
+use t27f::visual_factory_contract::VF_TEXT;
+use t27f::visual_factory_contract::VF_BUTTON;
+use t27f::visual_factory_contract::VF_BADGE;
+use t27f::visual_factory_contract::VF_STACK;
+use t27f::visual_factory_contract::VF_INPUT;
+use t27f::visual_factory_contract::VF_CARD;
+use t27f::visual_factory_contract::VF_LIST;
+use t27f::vf_theme::vf_fill;
+use t27f::vf_theme::vf_label;
+
+; 2^20, the fixed point every luminance value is scaled to
+pub const Q20 : u64 = 1048576;
+; WCAG AA floor for ordinary text, 4.5:1 in thousandths
+pub const WCAG_AA_MILLI : u64 = 4500;
+; the 0.05 offset in the ratio denominator at Q20, 52428.8 rounded up one tick
+pub const K05_Q20 : u64 = 52429;
+
+; one 8-bit sRGB channel to its WCAG 2.1 linear-light value at Q20
+pub fn vf_srgb_lin_q20(c: u32) -> u64 {
+    let v : u64 = c as u64;
+    if v <= 10 {
+        return (5 * v * Q20) / 16473;
+    }
+    let base : u64 = ((200 * v + 2805) * Q20) / 53805;
+    var y : u64 = Q20;
+    var it : u64 = 0;
+    while it < 24 {
+        let y2 : u64 = (y * y) / Q20;
+        let y4 : u64 = (y2 * y2) / Q20;
+        let y5 : u64 = (y4 * y) / Q20;
+        if y5 >= base {
+            let step : u64 = ((y5 - base) * Q20) / (5 * y4);
+            if step >= y {
+                y = 1;
+            } else {
+                y = y - step;
+            }
+        }
+        it = it + 1;
+    }
+    let r2 : u64 = (y * y) / Q20;
+    let r4 : u64 = (r2 * r2) / Q20;
+    let r8 : u64 = (r4 * r4) / Q20;
+    return (r8 * r4) / Q20;
+}
+
+; WCAG 2.1 relative luminance of an 0xRRGGBB colour at Q20
+pub fn vf_luma_q20(c: u32) -> u64 {
+    let r : u64 = vf_srgb_lin_q20((c >> 16) & 255);
+    let g : u64 = vf_srgb_lin_q20((c >> 8) & 255);
+    let b : u64 = vf_srgb_lin_q20(c & 255);
+    return (2126 * r + 7152 * g + 722 * b) / 10000;
+}
+
+; the WCAG 2.1 contrast ratio of two 0xRRGGBB colours, in thousandths
+pub fn vf_ratio_milli(fg: u32, bg: u32) -> u64 {
+    var l1 : u64 = vf_luma_q20(fg);
+    var l2 : u64 = vf_luma_q20(bg);
+    var tmp : u64 = 0;
+    if l1 < l2 {
+        tmp = l1;
+        l1 = l2;
+        l2 = tmp;
+    }
+    let n : u64 = l1 + K05_Q20;
+    let d : u64 = l2 + K05_Q20;
+    let q : u64 = (n * Q20) / d;
+    return (q * 1000) / Q20;
+}
+
+; the label-on-fill ratio the theme table pairs for a theme and kind
+pub fn vf_pair_ratio_milli(t: u8, k: u8) -> u64 {
+    return vf_ratio_milli(vf_label(t, k), vf_fill(t, k));
+}
+
+test srgb_endpoints_are_0_and_1 {
+    assert vf_srgb_lin_q20(0) == 0;
+    assert vf_srgb_lin_q20(255) <= Q20;
+    assert vf_srgb_lin_q20(255) >= Q20 - 4;
+}
+
+test srgb_linear_is_strictly_monotone {
+    var c : u32 = 0;
+    while c < 255 {
+        assert vf_srgb_lin_q20(c) < vf_srgb_lin_q20(c + 1);
+        c = c + 1;
+    }
+}
+
+test luma_of_white_and_black {
+    assert vf_luma_q20(0x000000) == 0;
+    assert vf_luma_q20(0xFFFFFF) <= Q20;
+    assert vf_luma_q20(0xFFFFFF) >= Q20 - 20;
+}
+
+; lin(255) is exactly Q20 (base == Q20, the Newton step is 0, the power chain
+; is exact), so each pure channel pins its weight: (w * Q20) / 10000
+test luma_pins_the_channel_weights {
+    assert vf_srgb_lin_q20(255) == Q20;
+    assert vf_luma_q20(0xFF0000) == 222927;
+    assert vf_luma_q20(0x00FF00) == 749941;
+    assert vf_luma_q20(0x0000FF) == 75707;
+}
+
+test ratio_bounds_and_symmetry {
+    assert vf_ratio_milli(0xFFFFFF, 0x000000) >= 20980;
+    assert vf_ratio_milli(0xFFFFFF, 0x000000) <= 21020;
+    assert vf_ratio_milli(0x000000, 0xFFFFFF) >= 20980;
+    assert vf_ratio_milli(0x000000, 0xFFFFFF) <= 21020;
+}
+
+test nc_equal_colours_ratio_is_exactly_1 {
+    assert vf_ratio_milli(0x123456, 0x123456) == 1000;
+    assert vf_ratio_milli(0x000000, 0x000000) == 1000;
+    assert vf_ratio_milli(0xFFFFFF, 0xFFFFFF) == 1000;
+}
+
+test nc_yellow_on_white_fails_badly {
+    assert vf_ratio_milli(0xFFFF00, 0xFFFFFF) < 2000;
+    assert vf_ratio_milli(0xFFFF00, 0xFFFFFF) > 1000;
+}
+
+test the_nine_label_pairs_meet_wcag_aa {
+    assert vf_pair_ratio_milli(THEME_LIGHT, VF_TEXT) >= WCAG_AA_MILLI;
+    assert vf_pair_ratio_milli(THEME_LIGHT, VF_BUTTON) >= WCAG_AA_MILLI;
+    assert vf_pair_ratio_milli(THEME_LIGHT, VF_BADGE) >= WCAG_AA_MILLI;
+    assert vf_pair_ratio_milli(THEME_DARK, VF_TEXT) >= WCAG_AA_MILLI;
+    assert vf_pair_ratio_milli(THEME_DARK, VF_BUTTON) >= WCAG_AA_MILLI;
+    assert vf_pair_ratio_milli(THEME_DARK, VF_BADGE) >= WCAG_AA_MILLI;
+    assert vf_pair_ratio_milli(THEME_HIGH_CONTRAST, VF_TEXT) >= WCAG_AA_MILLI;
+    assert vf_pair_ratio_milli(THEME_HIGH_CONTRAST, VF_BUTTON) >= WCAG_AA_MILLI;
+    assert vf_pair_ratio_milli(THEME_HIGH_CONTRAST, VF_BADGE) >= WCAG_AA_MILLI;
+}
+
+; finding, recorded and not fixed: these labels are not drawn on these fills
+; today, the renderer paints page-level text over parent fills; if a token
+; swap ever puts a label on its own light fill this test turns red
+test finding_light_self_fill_labels_would_fail_aa {
+    assert vf_pair_ratio_milli(THEME_LIGHT, VF_STACK) < 2000;
+    assert vf_pair_ratio_milli(THEME_LIGHT, VF_INPUT) < 2000;
+    assert vf_pair_ratio_milli(THEME_LIGHT, VF_CARD) < 2000;
+    assert vf_pair_ratio_milli(THEME_LIGHT, VF_LIST) < 2000;
+}
