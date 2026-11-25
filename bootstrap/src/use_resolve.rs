@@ -73,7 +73,14 @@ fn use_path_expr(line: &str) -> Option<&str> {
         Some(i) => &rest[..i],
         None => rest,
     };
-    let path_expr = rest.trim().trim_end_matches(';').trim();
+    // W587: also strip ; comments (old t27 comment style: ; at column 1
+    // followed by space). In use lines, ; is a statement terminator, so
+    // everything after ; is a comment and must be discarded.
+    let rest = match rest.find(';') {
+        Some(i) => &rest[..i],
+        None => rest,
+    };
+    let path_expr = rest.trim();
     if path_expr.is_empty() || !path_expr.contains("::") && path_expr.contains(' ') {
         return None;
     }
@@ -415,18 +422,19 @@ fn qualified_refs(text: &str, modules: &[String]) -> Vec<(String, String, bool)>
 fn identifiers(text: &str) -> HashSet<String> {
     let mut out = HashSet::new();
     for line in text.lines() {
-        let code = match line.find("//") {
-            Some(p) => &line[..p],
-            None => line,
-        };
+        // #13937: t27 comments start at `;`; per-line quote state keeps a `;` in a
+        // literal as code; an escaped quote can cut early -- loud, never silent.
+        let (mut code, mut in_str) = (String::new(), false);
+        for (i, c) in line.char_indices() {
+            if c == '"' { in_str = !in_str; }
+            if !in_str && (c == ';' || (c == '/' && line[i..].starts_with("//"))) { break; }
+            code.push(c);
+        }
         let mut cur = String::new();
         let mut builtin = false;
-        let mut prev = ' ';
-        for c in code.chars() {
+        for (i, c) in code.char_indices() {
             if c.is_alphanumeric() || c == '_' {
-                if cur.is_empty() {
-                    builtin = prev == '@';
-                }
+                if cur.is_empty() { builtin = i > 0 && code[..i].ends_with('@'); }
                 cur.push(c);
             } else {
                 if !builtin && !cur.is_empty() && !cur.chars().next().unwrap().is_ascii_digit() {
@@ -435,7 +443,6 @@ fn identifiers(text: &str) -> HashSet<String> {
                     cur.clear();
                 }
             }
-            prev = c;
         }
         if !builtin && !cur.is_empty() && !cur.chars().next().unwrap().is_ascii_digit() {
             out.insert(cur);
@@ -786,9 +793,8 @@ pub fn resolve(input_path: &Path, source: &str) -> String {
         let ren: String = scoped.iter().filter(|((c, x), o)| *c == d.origin || (*x == d.name && **o == d.origin)).map(|((_, x), o)| format!("{x}\t{o}\n")).collect();
         d.text = sized(|b, n| use_splice::rewrite(d.text.as_bytes(), imports.get(&d.origin).map_or("", String::as_str).as_bytes(), names.as_bytes(), ren.as_bytes(), b, n));
     }
-    if !out.ends_with('\n') {
-        out.push('\n');
-    }
+    let tail = out.split_off(use_splice::tail_start(out.as_bytes())); // #13366: before a trailing `endmodule`
+    if !out.ends_with('\n') { out.push('\n'); }
     out.push_str("\n// ---- resolved from `use` (t27c) ----\n");
     for (name, origins) in &ambiguous {
         out.push_str(&format!(
@@ -806,7 +812,7 @@ pub fn resolve(input_path: &Path, source: &str) -> String {
         out.push_str(&d.text);
         out.push('\n');
     }
-    out
+    out + &tail
 }
 
 /// The enums declared by the specs this one imports, as
@@ -1160,6 +1166,8 @@ mod missing_use_tests {
         assert_eq!(use_path_expr("use ;"), None);
         assert_eq!(use_path_expr("// use a::b;"), None);
         assert_eq!(use_path_expr("user::x;"), None);
+        // W587: ; comments are stripped, so `use foo::bar; some comment` parses as foo::bar
+        assert_eq!(use_path_expr("use foo::bar; some comment"), Some("foo::bar"));
     }
 
     #[test]

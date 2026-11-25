@@ -6,7 +6,7 @@
 
 pub const VERSION_MAJOR: u32 = 0;
 
-pub const VERSION_MINOR: u32 = 2;
+pub const VERSION_MINOR: u32 = 3;
 
 pub const VERSION_PATCH: u32 = 0;
 
@@ -1254,6 +1254,8 @@ pub const LIVE_URL: &'static str = "https://github.com/gHashTag/t27/releases/dow
 pub const LIVE_DIR: &'static str = "/.t27os/live/";
 
 pub const F_LIVE: &'static str = "live.t27";
+
+pub const F_LIVE_DEV: &'static str = "live-dev.t27";
 
 pub fn rl_fetch(out: &mut [u8], cap: usize, w: usize, url: &'static str, dst: &'static str) -> usize {
     let mut k: usize = rl_put(out, cap, w, "[ -s ");
