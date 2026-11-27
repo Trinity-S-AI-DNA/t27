@@ -770,3 +770,9 @@ No files under `specs/t27os/` mutated; gates untouched; no commit/push.
 - SCOPE: gate repair + evidence of the M1 lane only; no production spec mutated
   beyond the sanctioned vf_guard table rows; no push; commit next, SHA appended
   below after the hooks accept it.
+- LANDED (2026-11-28 03:59 +07): commit f7c61c7c4 "t27b: emit freestanding
+  AArch64 ET_EXEC boot images via --exec (Refs #8951)" on branch
+  dsh-b17900ae-cd9f; hooks green: own-language 1.22s, secret-gate 1.01s,
+  vf-write-gate 0.61s, commit-msg ok; 12 files, +1582/-51. Parked locally as
+  refs/heads/rescue/t27os-task1-m1-bootprint (never pushed; landing is
+  owner-gated per P5).
