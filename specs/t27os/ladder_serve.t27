@@ -9,8 +9,8 @@
 // Laws of ladder.t27 followed here: law 3 (the 503 names every rung that was tried, with its class), law 6
 // (thinking off on the zai GLM head unless the client asked for it), law 7 (service noise never demotes; only
 // 429/402 do), law 8 (a rung without a key or without a probed 200 makes no network call and is recorded as
-// unwired). ladder_speed.t27: the walk starts at the last good rung (sticky) and the first two wired rungs are
-// hedged -- both fire, the first 200 wins and the other call is killed.
+// unwired). ladder_speed.t27: the walk starts at the last good rung (sticky), and the retired V3 concurrent
+// hedge is not an executable path -- at most one upstream provider call is in flight.
 //
 // Shape: the pure fns below (ls_* , tested) own every byte decision -- the request head, the JSON member the
 // rewrite replaces, the curl config, the reply split, the key rotation, the health and 503 bodies. The host
@@ -19,11 +19,10 @@
 // Keychain by account name through keys_host.kc_get_n. A key is read when a call needs it, goes to curl on a
 // pipe (never argv, never a file), and its copy is wiped at once; no key value is ever logged.
 //
-// Known limits, stated so they are not found by surprise: one client connection is served at a time (the
-// hedge runs two UPSTREAM calls at once, not two clients); a request body is capped at REQ_CAP and a reply at
-// REPLY_CAP; JSON is checked structurally (one object, balanced), not fully validated; a rung's noise rest
-// (NOISE_REST_S) is not kept -- a noisy rung is simply tried again on the next request; keys are rescanned
-// every KEY_RESCAN_MS, not live.
+// Known limits, stated so they are not found by surprise: one client connection and one upstream provider call
+// are served at a time; a request body is capped at REQ_CAP and a reply at REPLY_CAP; JSON is checked
+// structurally (one object, balanced), not fully validated; a rung's noise rest (NOISE_REST_S) is not kept --
+// a noisy rung is simply tried again on the next request; keys are rescanned every KEY_RESCAN_MS, not live.
 //
 // Keys by Keychain account name only (service ai.t27.os; keys.t27 keychain_account_n). Never print one.
 // phi^2 + 1/phi^2 = 3 | TRINITY
@@ -37,8 +36,17 @@ use t27os::ladder::RUNG_OPENROUTER;
 use t27os::ladder::PROBE_NONE;
 use t27os::ladder::PROBE_OK;
 use t27os::ladder::PROBE_REFUSED;
+use t27os::ladder::PROBE_STEP_NEXT;
+use t27os::ladder::PROBE_STEP_HOLD;
+use t27os::ladder::PROBE_STEP_STOP;
+use t27os::ladder::PROBE_CAP;
+use t27os::ladder::probe_step;
+use t27os::ladder::probe_end;
+use t27os::ladder::probe_restart_model;
+use t27os::ladder::rung_probe_cap;
 use t27os::ladder::LADDER_PORT;
 use t27os::ladder::CALL_TIMEOUT_MS;
+use t27os::ladder::CALL_MAX_MS;
 use t27os::ladder::zai_thinking_off;
 use t27os::ladder::demotes_rung;
 use t27os::ladder::probe_after;
@@ -68,6 +76,7 @@ use t27os::keys::sec_key_safe;
 use t27os::keys_host::kc_get_n;
 use t27os::pty_proto::get_u64;
 use t27os::pty_logic::put_pollfd;
+use t27os::pty_logic::put_pollfd_events;
 use t27os::pty_logic::poll_revents;
 use t27os::pty_logic::tv_ms;
 use t27os::pty_client::SOCK_STREAM;
@@ -80,7 +89,6 @@ use t27os::pty_sys::sys_peek;
 use t27os::pty_sys::sys_socket;
 use t27os::pty_sys::sys_bind;
 use t27os::pty_sys::sys_listen;
-use t27os::pty_sys::sys_accept;
 use t27os::pty_sys::sys_poll;
 use t27os::pty_sys::sys_kill;
 use t27os::pty_sys::sys_waitpid;
@@ -94,16 +102,23 @@ use t27os::keys::sec_exit_code;
 // ---- limits ------------------------------------------------------------------------------------------------
 
 /// The largest request (head and body) the loop reads; a bigger one is answered 413.
-pub const REQ_CAP : usize = 28672;
-/// The largest upstream reply (body plus the status trailer) the loop keeps.
-pub const REPLY_CAP : usize = 24576;
+pub const REQ_CAP : usize = 524288;
+/// The largest upstream reply (body plus the status trailer) the loop keeps. #14216: 24 KiB cut every
+/// streamed answer of a few hundred lines (an SSE reply repeats the envelope per token) and turned it into
+/// a generic 503. #14229: the cap counts the raw SSE bytes, about 250 bytes of JSON envelope per token chunk,
+/// so 512 KiB held only about 2000 chunks and one long agent reply (a large file written in one turn) hit
+/// 502 after a minute of streaming; 8 MiB holds about 33000 chunks. A reply that still fills it is answered
+/// 502 "reply too large" (ST_TOO_LARGE), never sent truncated.
+pub const REPLY_CAP : usize = 8388608;
+/// The lane status of a reply that filled its region: not an HTTP status, not a refusal, not silence.
+pub const ST_TOO_LARGE : u32 = 1;
 /// The most (model, key) attempts one rung gets before it counts as refused.
 pub const ATTEMPT_CAP : u32 = 6;
 /// A refused or unprobed rung is probed again after this long.
 pub const REPROBE_MS : u64 = 300000;
 /// The keys are read again after this long (idle ticks only).
 pub const KEY_RESCAN_MS : u64 = 300000;
-/// The backstop past CALL_TIMEOUT_MS after which a lane that curl did not end is killed.
+/// The backstop past CALL_MAX_MS after which a lane that curl did not end is killed.
 pub const LANE_SLACK_MS : u64 = 5000;
 pub const ROUTE_OTHER : u32 = 0;
 pub const ROUTE_HEALTH : u32 = 1;
@@ -111,8 +126,11 @@ pub const ROUTE_CHAT : u32 = 2;
 
 // ---- bytes -------------------------------------------------------------------------------------------------
 
+pub const LS_CR : u8 = 13;
+pub const LS_LF : u8 = 10;
+
 pub fn ls_ws(c: u8) -> bool {
-    return c == 32 or c == 9 or c == 10 or c == 13;
+    return c == 32 or c == 9 or c == LS_LF or c == LS_CR;
 }
 
 pub fn ls_lower(c: u8) -> u8 {
@@ -149,11 +167,26 @@ fn ls_match_ci(hay: []const u8, at: usize, lower_needle: []const u8) -> bool {
 // ---- the request -------------------------------------------------------------------------------------------
 
 /// Just past the blank line that ends the head; 0 while the head is not complete.
+/// The delimiter is compared as bytes: the native backend keeps an escaped CR as a backslash pair.
 pub fn ls_header_end(req: []const u8) -> usize {
-    const blank : []const u8 = "\r\n\r\n";
-    const i : usize = ls_find(req, blank, 0);
-    if (i >= req.len) { return 0; }
-    return i + blank.len;
+    var i : usize = 0;
+    while (i + 4 <= req.len) {
+        if (req[i] == LS_CR and req[i + 1] == LS_LF and req[i + 2] == LS_CR and req[i + 3] == LS_LF) {
+            return i + 4;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+/// The index of the first CRLF in b, or b.len when there is none.
+pub fn ls_find_crlf(b: []const u8) -> usize {
+    var i : usize = 0;
+    while (i + 2 <= b.len) {
+        if (b[i] == LS_CR and b[i + 1] == LS_LF) { return i; }
+        i = i + 1;
+    }
+    return b.len;
 }
 
 /// The Content-Length of a head (any case of the name); 0 when there is none.
@@ -177,7 +210,7 @@ pub fn ls_content_length(head: []const u8) -> usize {
 
 /// Which of the two routes the request line asks for; everything else is ROUTE_OTHER.
 pub fn ls_route(head: []const u8) -> u32 {
-    const le : usize = ls_find(head, "\r\n", 0);
+    const le : usize = ls_find_crlf(head);
     const line : []const u8 = head[0 .. le];
     var m : [12]u8 = undefined;
     var p : [64]u8 = undefined;
@@ -388,8 +421,10 @@ pub fn ls_curl_config(url: []const u8, key: []const u8, out: []u8) -> usize {
         n = put_bytes(out, n, key);
         n = put_bytes(out, n, "\"\n");
     }
-    n = put_bytes(out, n, "data-binary = \"@-\"\nmax-time = ");
+    n = put_bytes(out, n, "data-binary = \"@-\"\nspeed-limit = 1\nspeed-time = ");
     n = put_dec(out, n, CALL_TIMEOUT_MS / 1000);
+    n = put_bytes(out, n, "\nmax-time = ");
+    n = put_dec(out, n, CALL_MAX_MS / 1000);
     return put_bytes(out, n, "\nwrite-out = \"\\n%{http_code}\"\n");
 }
 
@@ -474,6 +509,8 @@ pub fn ls_attempt_cap(nm: usize, nk: u32) -> u32 {
     return total;
 }
 
+/// The bound of the probe matrix (model_count * key_count) lives in ladder.t27 as PROBE_CAP.
+
 /// The model of attempt `att`: the sticky model, moving to the next one after every key has been tried.
 pub fn ls_plan_model(stm: usize, att: u32, nk: u32, nm: usize) -> usize {
     if (nk == 0 or nm == 0) { return 0; }
@@ -486,6 +523,10 @@ pub fn ls_attempt_goes_on(status: u32) -> bool {
     return status >= 400 and status < 500;
 }
 
+/// Probe decision after one (model, key) attempt, the end state of a rung's probe and the bound of the
+/// matrix all live in ladder.t27 (law 9): probe_step, probe_end and rung_probe_cap. The runtime only
+/// moves bytes; the decision has one home.
+
 // ---- the answers -------------------------------------------------------------------------------------------
 
 pub fn ls_reason(code: u32) -> []const u8 {
@@ -493,8 +534,16 @@ pub fn ls_reason(code: u32) -> []const u8 {
     if (code == 400) { return "Bad Request"; }
     if (code == 404) { return "Not Found"; }
     if (code == 413) { return "Payload Too Large"; }
+    if (code == 502) { return "Bad Gateway"; }
     if (code == 503) { return "Service Unavailable"; }
     return "Error";
+}
+
+/// Write one CRLF pair as bytes; the native backend keeps an escaped CR as a backslash pair.
+pub fn ls_put_crlf(out: []u8, at: usize) -> usize {
+    out[at] = LS_CR;
+    out[at + 1] = LS_LF;
+    return at + 2;
 }
 
 /// The head of an answer: the code, a JSON body of `body_len` bytes, the connection closed after it.
@@ -503,9 +552,16 @@ pub fn ls_head(code: u32, body_len: usize, out: []u8) -> usize {
     n = put_dec(out, n, @as(u64, code));
     n = put_bytes(out, n, " ");
     n = put_bytes(out, n, ls_reason(code));
-    n = put_bytes(out, n, "\r\nContent-Type: application/json\r\nContent-Length: ");
+    n = ls_put_crlf(out, n);
+    n = put_bytes(out, n, "Content-Type: application/json");
+    n = ls_put_crlf(out, n);
+    n = put_bytes(out, n, "Content-Length: ");
     n = put_dec(out, n, @as(u64, body_len));
-    return put_bytes(out, n, "\r\nConnection: close\r\n\r\n");
+    n = ls_put_crlf(out, n);
+    n = put_bytes(out, n, "Connection: close");
+    n = ls_put_crlf(out, n);
+    n = ls_put_crlf(out, n);
+    return n;
 }
 
 pub fn ls_probe_name(p: u32) -> []const u8 {
@@ -560,6 +616,16 @@ pub fn ls_health(keys: []const u32, probe: []const u32, last_good: u32, out: []u
 /// The 503 body (law 3): every rung that was called and refused, in ladder order, with the status it
 /// recorded and its class; then the rungs that made no call. `tried` and `unwired` are rung bit masks,
 /// `rs` the recorded status per rung.
+/// The 502 body when rung `r` answered more than the reply region holds (#14216): the rung and the cap, so
+/// the client sees why, and nothing of the cut reply.
+pub fn ls_too_large_body(r: usize, out: []u8) -> usize {
+    var n : usize = put_bytes(out, 0, "{\"error\":\"reply too large\",\"rung\":");
+    n = ls_put_name(out, n, r);
+    n = put_bytes(out, n, ",\"cap\":");
+    n = put_dec(out, n, @as(u64, REPLY_CAP));
+    return put_bytes(out, n, "}");
+}
+
 pub fn ls_refusal_body(tried: u32, unwired: u32, rs: []const u32, out: []u8) -> usize {
     var n : usize = put_bytes(out, 0, "{\"error\":\"all rungs refused\",\"tried\":[");
     var from : u32 = 0;
@@ -597,47 +663,55 @@ pub fn ls_refusal_body(tried: u32, unwired: u32, rs: []const u32, out: []u8) -> 
 }
 
 // ---- the arena, the state and the small decisions of the host half ----------------------------------------------
-// One stack arena holds every buffer of the loop (ld_*), two small arrays hold its state (LS_* in u32, LT_* in
-// u64, lanes at LS_L0 with LF_* fields). The regions and indices are tested for fit below; nothing here moves
-// a byte, the host fns after this block do. The whole arena is one array and must stay within 131072 bytes: the
-// Verilog width gate (tools/check_verilog_widths.py) refuses a lowered width of 2^20 bits or more, which caps a
-// request at 28 KiB and a kept reply at 24 KiB until the lowering or a heap allocation carries a bigger array.
+// One stack array in main holds every buffer of the loop (ld_*), two small arrays hold its state (LS_* in u32, LT_* in
+// u64, the single provider lane at LS_L0 with LF_* fields). The regions and indices are tested for fit below;
+// nothing here moves a byte, the host fns after this block do. The arena stays on the stack of main, because a
+// t27b Mach-O object has no writable data section and refuses a module-level var. The request region is 512 KiB
+// and the one kept reply 8 MiB (#14229; one lane, so the second reply region is gone), about 9.02 MiB in all.
+// That is more than the default 8 MiB main-thread stack, and main clears the whole arena at start: link the
+// executable with a 16 MiB main stack (ld ... -stack_size 0x1000000), or it faults before it listens.
 
 pub const LD_REQ : usize = 0;
-pub const LD_WB : usize = 28672;
-pub const LD_WB_CAP : usize = 32768;
-pub const LD_REP0 : usize = 61440;
-pub const LD_REP1 : usize = 86016;
-pub const LD_OUT : usize = 110592;
+pub const LD_WB : usize = 524288;
+pub const LD_WB_CAP : usize = 528384;
+pub const LD_REP0 : usize = 1052672;
+pub const LD_OUT : usize = 9441280;
 pub const LD_OUT_CAP : usize = 8192;
-pub const LD_CFG : usize = 118784;
+pub const LD_CFG : usize = 9449472;
 pub const LD_CFG_CAP : usize = 4096;
-pub const LD_PB : usize = 122880;
+pub const LD_PB : usize = 9453568;
 pub const LD_PB_CAP : usize = 512;
-pub const LD_KEY : usize = 123392;
+pub const LD_KEY : usize = 9454080;
 pub const LD_KEY_CAP : usize = 256;
-pub const LD_TV : usize = 123648;
+pub const LD_TV : usize = 9454336;
 pub const LD_TV_CAP : usize = 64;
-pub const LD_LOG : usize = 123712;
+pub const LD_LOG : usize = 9454400;
 pub const LD_LOG_CAP : usize = 256;
-pub const LD_BUF : usize = 123968;
+pub const LD_BUF : usize = 9454656;
+
 
 pub const LS_LISTEN : usize = 0;
 pub const LS_LAST : usize = 1;
+/// The sticky model index of each rung (4 entries). Per rung, because a rung's model index means
+/// nothing in another rung's table: a one-model rung's probe must not erase the model a three-model
+/// rung proved (law 9).
 pub const LS_STM : usize = 2;
-pub const LS_STK : usize = 3;
-pub const LS_KM : usize = 4;
-pub const LS_PR : usize = 8;
-pub const LS_PORT : usize = 12;
-pub const LS_VIS : usize = 13;
-pub const LS_TRIED : usize = 14;
-pub const LS_UNW : usize = 15;
-pub const LS_RS : usize = 16;
-pub const LS_HEAD : usize = 20;
-pub const LS_BLEN : usize = 21;
-pub const LS_PBLEN : usize = 22;
-pub const LS_WIN : usize = 23;
-pub const LS_L0 : usize = 24;
+/// The sticky key slot of each rung (4 entries), per rung for the same reason.
+pub const LS_STK : usize = 6;
+pub const LS_KM : usize = 10;
+pub const LS_PR : usize = 14;
+pub const LS_PORT : usize = 18;
+pub const LS_VIS : usize = 19;
+pub const LS_TRIED : usize = 20;
+pub const LS_UNW : usize = 21;
+pub const LS_RS : usize = 22;
+pub const LS_HEAD : usize = 26;
+pub const LS_BLEN : usize = 27;
+pub const LS_PBLEN : usize = 28;
+pub const LS_WIN : usize = 29;
+/// The rung whose reply filled its region in this walk, plus 1 (0 = none); it ends the walk with a 502.
+pub const LS_BIG : usize = 60;
+pub const LS_L0 : usize = 30;
 pub const LS_LSTEP : usize = 12;
 pub const LS_SIZE : usize = 64;
 pub const LF_ACT : usize = 0;
@@ -658,7 +732,8 @@ pub const LT_SP : usize = 8;
 pub const LT_PSP : usize = 16;
 pub const LT_ST : usize = 22;
 pub const LT_SIZE : usize = 24;
-pub const LANES : usize = 2;
+/// One provider call may be in flight. The former two-lane hedge is retired.
+pub const LANES : usize = 1;
 pub const LANE_IDLE : u32 = 0;
 pub const LANE_RUNNING : u32 = 1;
 pub const LANE_DONE : u32 = 2;
@@ -667,10 +742,9 @@ pub const WALK_GUARD : u32 = 200;
 /// The longest wait of one poll in the pump, so a lane's deadline is looked at at least this often.
 pub const PUMP_MS : u64 = 30000;
 
-/// The arena offset where lane `lane` keeps its reply.
+/// The arena offset where lane `lane` keeps its reply (one lane, one region).
 pub fn ls_reply_at(lane: usize) -> usize {
-    if (lane == 0) { return LD_REP0; }
-    return LD_REP1;
+    return LD_REP0 + lane * 0;
 }
 
 /// The state index of a lane field.
@@ -686,11 +760,13 @@ pub fn ls_wait_ms(now: u64, deadline: u64) -> i32 {
     return @as(i32, @intCast(left));
 }
 
-/// The status a finished lane is given: 0 when it was cut, curl exited with an error, the reply holds no
-/// trailer or filled the whole region; the trailer's HTTP status otherwise.
+/// The status a finished lane is given: ST_TOO_LARGE when the reply filled the whole region; 0 when it was
+/// cut, curl exited with an error or the reply holds no trailer; the trailer's HTTP status otherwise. `reply`
+/// ends where the `got` kept bytes end; only its last 4 bytes (the status trailer) are read.
 pub fn ls_lane_status(cut: bool, code: u32, got: usize, reply: []const u8) -> u32 {
-    if (cut or code != 0 or got < 4 or got >= REPLY_CAP) { return 0; }
-    return ls_reply_status(reply[0 .. got]);
+    if (got >= REPLY_CAP) { return ST_TOO_LARGE; }
+    if (cut or code != 0 or got < 4) { return 0; }
+    return ls_reply_status(reply);
 }
 
 /// After a non-200 answer on attempt `att` (0-based): does the rung try the next (model, key)?
@@ -790,6 +866,10 @@ fn ld_attr_flags(attr: []u8, flags: i32) -> i32 { return @extern("posix_spawnatt
 fn ld_attr_destroy(attr: []u8) -> i32 { return @extern("posix_spawnattr_destroy"); }
 fn ld_setsockopt(fd: i32, level: i32, name: i32, val: []const u8, len: u32) -> i32 { return @extern("setsockopt"); }
 
+/// Darwin's accept entry under its unprefixed name collides with keysync::accept in the native link, so call the
+/// library's cancellation-safe alias. The returned descriptor is the accepted socket, never a decision value.
+fn ld_accept(fd: i32, addr: u64, len: u64) -> i32 { return @extern("__accept"); }
+
 fn ld_close(fd: u32) -> void {
     sys_close(@as(i32, @intCast(fd)));
 }
@@ -813,7 +893,7 @@ fn ld_write_all(fd: u32, data: []const u8, chunk: usize) -> bool {
     var spins : u32 = 0;
     while (live and off < data.len) {
         put_pollfd(pf[0..8], 0, fd);
-        pf[4] = LD_POLLOUT;
+        put_pollfd_events(pf[0..8], 0, @as(u16, @intCast(LD_POLLOUT)));
         const r : i32 = sys_poll(pf[0..8], 1, 5000);
         if (r == 0) {
             live = false;
@@ -866,6 +946,7 @@ fn ld_scan_keys(b: []u8, s: []u32) -> void {
 }
 
 // ---- the upstream call: one lane = one /usr/bin/curl --------------------------------------------------------------
+// The lane count is one, so probes and serves can never overlap provider calls.
 
 /// Start the curl call of lane `lane` for `rung`, attempt `att`: pick the (model, key) the plan names, read that
 /// key from the Keychain, build the body (the `src_len` bytes at arena offset `src`, `sp_at` = where their
@@ -888,8 +969,8 @@ fn ld_start(b: []u8, s: []u32, t: []u64, lane: usize, rung: usize, att: u32, src
     const nm : usize = rung_model_count(rung);
     s[la + LF_NK] = nk;
     if (nk == 0 or nm == 0) { return false; }
-    const mi : usize = ls_plan_model(@as(usize, s[LS_STM]), att, nk, nm);
-    const slot : u32 = ls_key_slot(km, s[LS_STK], att % nk);
+    const mi : usize = ls_plan_model(@as(usize, s[LS_STM + rung]), att, nk, nm);
+    const slot : u32 = ls_key_slot(km, s[LS_STK + rung], att % nk);
     if (slot >= MAX_KEYS) { return false; }
     s[la + LF_MODEL] = @as(u32, @intCast(mi));
     s[la + LF_SLOT] = slot;
@@ -1010,7 +1091,7 @@ fn ld_start(b: []u8, s: []u32, t: []u64, lane: usize, rung: usize, att: u32, src
     s[la + LF_PID] = pid[0];
     s[la + LF_RFD] = po[0];
     s[la + LF_ACT] = LANE_RUNNING;
-    t[LT_DL + lane] = now + CALL_TIMEOUT_MS + LANE_SLACK_MS;
+    t[LT_DL + lane] = now + CALL_MAX_MS + LANE_SLACK_MS;
     t[LT_ST + lane] = now;
     if (ok == false) {
         sys_kill(pidv, LD_SIGKILL);
@@ -1151,12 +1232,21 @@ pub fn ls_any_done(s: []const u32) -> bool {
     return false;
 }
 
-/// The first finished lane that holds a 200 -- either hedged lane wins, even when the other failed first;
-/// LANES when none does.
+/// The finished provider lane that holds a 200; LANES when none does.
 pub fn ls_find_win(s: []const u32) -> usize {
     var lane : usize = 0;
     while (lane < LANES) {
         if (s[ls_lane_at(lane, LF_ACT)] == LANE_DONE and s[ls_lane_at(lane, LF_STATUS)] == 200) { return lane; }
+        lane = lane + 1;
+    }
+    return LANES;
+}
+
+/// The first finished lane whose reply filled its region, or LANES when there is none.
+pub fn ls_find_big(s: []const u32) -> usize {
+    var lane : usize = 0;
+    while (lane < LANES) {
+        if (s[ls_lane_at(lane, LF_ACT)] == LANE_DONE and s[ls_lane_at(lane, LF_STATUS)] == ST_TOO_LARGE) { return lane; }
         lane = lane + 1;
     }
     return LANES;
@@ -1167,7 +1257,7 @@ pub fn ls_wired(s: []const u32, r: usize) -> bool {
     return rung_wired(rung_keyless(r) or s[LS_KM + r] > 0, s[LS_PR + r]);
 }
 
-// ---- the walk: probe, hedge, sticky start, honest status ---------------------------------------------------------
+// ---- the walk: probe, sequential calls, sticky start, honest status --------------------------------------------
 
 /// Wait until a lane has finished or none runs (each pump is bounded by the lane deadlines).
 fn ld_wait_any(b: []u8, s: []u32, t: []u64) -> void {
@@ -1190,31 +1280,84 @@ fn ld_kill_running(b: []u8, s: []u32, t: []u64) -> void {
     }
 }
 
-/// Probe one rung on lane 0: one chat call that needs at least PROBE_TOKENS of answer; probe_after turns the
-/// status and the token count into the rung's state. A rung that is not proven waits REPROBE_MS for the next try.
+/// Probe one rung sequentially through its (model, key) matrix, one attempt per pair.
+/// Updates that rung's sticky start (LS_STM, LS_STK) on success. After a probe that ended in silence
+/// the rung's start model moves on to the next model of its table (law 9).
 fn ld_probe(b: []u8, s: []u32, t: []u64, rung: usize) -> void {
     const la : usize = ls_lane_at(0, 0);
     s[la + LF_ACT] = LANE_IDLE;
-    if (ld_start(b, s, t, 0, rung, 0, LD_PB, @as(usize, s[LS_PBLEN]), LT_PSP) == false) {
-        t[LT_PA + rung] = ld_now(b) + REPROBE_MS;
-        return;
-    }
-    ld_wait_any(b, s, t);
-    if (s[la + LF_ACT] == LANE_RUNNING) {
-        s[la + LF_CUT] = 1;
-        ld_end(b, s, t, 0);
-    }
-    const st : u32 = s[la + LF_STATUS];
+
+    const nm : usize = rung_model_count(rung);
+    const km : u32 = s[LS_KM + rung];
+    const nk : u32 = ls_popcount(km);
+    const cap : u32 = rung_probe_cap(rung, nk);
+
+    var att : u32 = 0;
+    var won : bool = false;
+    var st : u32 = 0;
     var tokens : u32 = 0;
-    if (st == 200) {
-        const got : usize = @as(usize, s[la + LF_GOT]);
-        const bl : usize = ls_reply_body_len(b[LD_REP0 .. LD_REP0 + got]);
-        tokens = ls_completion_tokens(b[LD_REP0 .. LD_REP0 + bl]);
+    var last_mi : usize = @as(usize, s[LS_STM + rung]);
+
+    // Walk the matrix: models × keys, one attempt per pair
+    while (att < cap and won == false) {
+        const mi : usize = ls_plan_model(@as(usize, s[LS_STM + rung]), att, nk, nm);
+        last_mi = mi;
+        const slot : u32 = ls_key_slot(km, s[LS_STK + rung], att % nk);
+
+        if (slot >= MAX_KEYS) {
+            // No key available for this slot
+            st = 0;
+            tokens = 0;
+        } else if (ld_start(b, s, t, 0, rung, att, LD_PB, @as(usize, s[LS_PBLEN]), LT_PSP)) {
+            // Attempt this (model, key) pair
+            ld_wait_any(b, s, t);
+
+            if (s[la + LF_ACT] == LANE_RUNNING) {
+                s[la + LF_CUT] = 1;
+                ld_end(b, s, t, 0);
+            }
+
+            st = s[la + LF_STATUS];
+            if (st == 200) {
+                const got : usize = @as(usize, s[la + LF_GOT]);
+                const bl : usize = ls_reply_body_len(b[LD_REP0 .. LD_REP0 + got]);
+                tokens = ls_completion_tokens(b[LD_REP0 .. LD_REP0 + bl]);
+            }
+        } else {
+            // Could not start the attempt (no key, network error, etc.)
+            st = 0;
+            tokens = 0;
+        }
+
+        // Pure decision: what happens after this attempt?
+        const step : u32 = probe_step(st, tokens, att, cap);
+
+        if (step == PROBE_STEP_HOLD) {
+            // Success! Update this rung's sticky start and mark the rung as proven
+            won = true;
+            s[LS_STM + rung] = @as(u32, @intCast(mi));
+            s[LS_STK + rung] = slot;
+            s[LS_PR + rung] = PROBE_OK;
+        } else if (step == PROBE_STEP_STOP) {
+            // Stop this rung's probe (5xx, timeout, or exhaustion)
+            break;
+        }
+        // PROBE_STEP_NEXT: continue to next attempt
+        att = att + 1;
     }
-    const ps : u32 = probe_after(st, tokens);
-    s[LS_PR + rung] = ps;
-    if (ps != PROBE_OK) { t[LT_PA + rung] = ld_now(b) + REPROBE_MS; }
-    s[la + LF_ACT] = LANE_IDLE;
+
+    if (won == false) {
+        // Probe ended without success
+        s[LS_PR + rung] = probe_end(st, tokens);
+        if (cap > 0 and st == 0) {
+            // Law 9: a probe that ended in silence moves the next probe to the next model;
+            // any other end leaves the start as it was (FR-003)
+            s[LS_STM + rung] = @as(u32, @intCast(probe_restart_model(st, last_mi, nm)));
+        }
+        if (s[LS_PR + rung] != PROBE_OK) {
+            t[LT_PA + rung] = ld_now(b) + REPROBE_MS;
+        }
+    }
 }
 
 /// Probe the rungs that are due, at most `limit` of them.
@@ -1279,14 +1422,14 @@ fn ld_settle(b: []u8, s: []u32, t: []u64, lane: usize, src: usize, src_len: usiz
 }
 
 /// Walk the ladder for the request body (`src_len` bytes at arena offset `src`, spans at t[sp_at..]). Reset the
-/// walk, probe the due rungs, then run: the first two wired rungs from the sticky start are hedged, the first 200
-/// wins and the other lane is cut, the rest is sequential, and a 200 from either hedged lane wins even if the
-/// other failed first. True when a lane holds a 200 (its index is s[LS_WIN]); on false s[LS_TRIED], s[LS_UNW]
-/// and s[LS_RS..] hold the honest account for the 503.
+/// walk, probe the due rungs one at a time, then run the rungs sequentially from the sticky start. The first
+/// 200 wins; no second provider call is started beside it. True when the lane holds a 200 (its index is
+/// s[LS_WIN]); on false s[LS_TRIED], s[LS_UNW] and s[LS_RS..] hold the honest account for the 503.
 fn ld_walk(b: []u8, s: []u32, t: []u64, src: usize, src_len: usize, sp_at: usize) -> bool {
     s[LS_TRIED] = 0;
     s[LS_UNW] = 0;
     s[LS_WIN] = @as(u32, @intCast(LANES));
+    s[LS_BIG] = 0;
     var r : usize = 0;
     while (r < RUNG_COUNT) {
         s[LS_RS + r] = 0;
@@ -1300,27 +1443,27 @@ fn ld_walk(b: []u8, s: []u32, t: []u64, src: usize, src_len: usize, sp_at: usize
     ld_probe_due(b, s, t, @as(u32, @intCast(RUNG_COUNT)));
     var live : bool = true;
     var won : bool = false;
-    var first : bool = true;
     var round : u32 = 0;
     while (live and round < WALK_GUARD) {
         round = round + 1;
         if (ls_running_mask(s) == 0) {
-            var started : u32 = 0;
-            if (ld_launch(b, s, t, 0, src, src_len, sp_at)) { started = started + 1; }
-            if (first and ld_launch(b, s, t, 1, src, src_len, sp_at)) { started = started + 1; }
-            first = false;
-            if (started == 0) { live = false; }
+            if (ld_launch(b, s, t, 0, src, src_len, sp_at) == false) { live = false; }
         }
         if (live) {
             ld_wait_any(b, s, t);
             const w : usize = ls_find_win(s);
             if (w < LANES) {
                 const wa : usize = ls_lane_at(w, 0);
+                const wr : usize = @as(usize, s[wa + LF_RUNG]);
                 s[LS_LAST] = s[wa + LF_RUNG];
-                s[LS_STM] = s[wa + LF_MODEL];
-                s[LS_STK] = s[wa + LF_SLOT];
+                s[LS_STM + wr] = s[wa + LF_MODEL];
+                s[LS_STK + wr] = s[wa + LF_SLOT];
                 s[LS_WIN] = @as(u32, @intCast(w));
                 won = true;
+                live = false;
+            } else if (ls_find_big(s) < LANES) {
+                // the rung answered, only more than the region holds: no demotion, no next rung (#14216)
+                s[LS_BIG] = s[ls_lane_at(ls_find_big(s), LF_RUNG)] + 1;
                 live = false;
             } else {
                 lane = 0;
@@ -1336,6 +1479,18 @@ fn ld_walk(b: []u8, s: []u32, t: []u64, src: usize, src_len: usize, sp_at: usize
 }
 
 // ---- the connection: read a request, answer it ---------------------------------------------------------------------
+
+/// The read verdict for `got` bytes read, head length `he` (0 = not complete yet) and
+/// Content-Length `cl`: 413 = head + body cannot fit REQ_CAP, 1 = complete, 0 = read more.
+pub fn ls_read_verdict(got: usize, he: usize, cl: usize) -> u32 {
+    if (he == 0) {
+        if (got >= REQ_CAP) { return 413; }
+        return 0;
+    }
+    if (he + cl > REQ_CAP) { return 413; }
+    if (got >= he + cl) { return 1; }
+    return 0;
+}
 
 /// Read one request into the request region: poll 5000 ms per wait, read until the head is complete and
 /// head + Content-Length bytes are in. 1 = complete (s[LS_HEAD] = head length, s[LS_BLEN] = body length),
@@ -1364,10 +1519,11 @@ fn ld_read_request(b: []u8, s: []u32, cfd: u32) -> u32 {
                 const he : usize = ls_header_end(b[LD_REQ .. LD_REQ + got]);
                 if (he > 0) {
                     const cl : usize = ls_content_length(b[LD_REQ .. LD_REQ + he]);
-                    if (he + cl > REQ_CAP) {
+                    const v : u32 = ls_read_verdict(got, he, cl);
+                    if (v == 413) {
                         result = 413;
                         live = false;
-                    } else if (got >= he + cl) {
+                    } else if (v == 1) {
                         s[LS_HEAD] = @as(u32, @intCast(he));
                         s[LS_BLEN] = @as(u32, @intCast(cl));
                         result = 1;
@@ -1410,6 +1566,11 @@ fn ld_chat(b: []u8, s: []u32, t: []u64, cfd: u32) -> void {
         const got : usize = @as(usize, s[ls_lane_at(wl, LF_GOT)]);
         const bl : usize = ls_reply_body_len(b[ra .. ra + got]);
         ld_send(b, cfd, 200, ra, bl);
+        return;
+    }
+    if (s[LS_BIG] > 0) {
+        const nb : usize = ls_too_large_body(@as(usize, s[LS_BIG] - 1), b[LD_OUT + 512 .. LD_OUT + LD_OUT_CAP]);
+        ld_send(b, cfd, 502, LD_OUT + 512, nb);
         return;
     }
     const n : usize = ls_refusal_body(s[LS_TRIED], s[LS_UNW], s[LS_RS .. LS_RS + RUNG_COUNT], b[LD_OUT + 512 .. LD_OUT + LD_OUT_CAP]);
@@ -1531,7 +1692,7 @@ pub fn main() -> void {
         put_pollfd(pf[0..8], 0, s[LS_LISTEN]);
         const r : i32 = sys_poll(pf[0..8], 1, 1000);
         if (r > 0 and poll_revents(pf[0..8], 0) != 0) {
-            const cfd : i32 = sys_accept(lfd, 0, 0);
+            const cfd : i32 = ld_accept(lfd, 0, 0);
             if (cfd >= 0) {
                 ld_serve(buf[0 .. LD_BUF], s[0 .. LS_SIZE], t[0 .. LT_SIZE], @as(u32, @intCast(cfd)));
                 sys_close(cfd);
@@ -1545,24 +1706,57 @@ pub fn main() -> void {
 // ---- tests of the pure half ----------------------------------------------------------------------------------
 
 test "a_request_line_routes_health_and_chat_only" {
-    assert ls_route("GET /health HTTP/1.1\r\nHost: x\r\n\r\n") == ROUTE_HEALTH;
-    assert ls_route("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n") == ROUTE_CHAT;
-    assert ls_route("GET /v1/chat/completions HTTP/1.1\r\n\r\n") == ROUTE_OTHER;
-    assert ls_route("POST /health HTTP/1.1\r\n\r\n") == ROUTE_OTHER;
-    assert ls_route("POST /v1/messages HTTP/1.1\r\n\r\n") == ROUTE_OTHER;
+    var req : [96]u8 = undefined;
+    var n : usize = put_bytes(req[0..96], 0, "GET /health HTTP/1.1");
+    n = ls_put_crlf(req[0..96], n);
+    n = put_bytes(req[0..96], n, "Host: x");
+    n = ls_put_crlf(req[0..96], n);
+    n = ls_put_crlf(req[0..96], n);
+    assert ls_route(req[0..n]) == ROUTE_HEALTH;
+    n = put_bytes(req[0..96], 0, "POST /v1/chat/completions HTTP/1.1");
+    n = ls_put_crlf(req[0..96], n);
+    n = put_bytes(req[0..96], n, "Host: x");
+    n = ls_put_crlf(req[0..96], n);
+    n = ls_put_crlf(req[0..96], n);
+    assert ls_route(req[0..n]) == ROUTE_CHAT;
+    assert ls_route("GET /v1/chat/completions HTTP/1.1") == ROUTE_OTHER;
+    assert ls_route("POST /health") == ROUTE_OTHER;
+    assert ls_route("POST /v1/messages") == ROUTE_OTHER;
     assert ls_route("garbage") == ROUTE_OTHER;
     assert ls_route("") == ROUTE_OTHER;
 }
 
 test "the_head_end_and_the_content_length_are_read_in_any_case" {
-    const req : []const u8 = "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\ncontent-LENGTH:  17\r\n\r\n{\"model\":\"abc\"}";
-    const he : usize = ls_header_end(req);
+    var req : [160]u8 = undefined;
+    var n : usize = put_bytes(req[0..160], 0, "POST /v1/chat/completions HTTP/1.1");
+    n = ls_put_crlf(req[0..160], n);
+    n = put_bytes(req[0..160], n, "Host: x");
+    n = ls_put_crlf(req[0..160], n);
+    n = put_bytes(req[0..160], n, "content-LENGTH:  17");
+    n = ls_put_crlf(req[0..160], n);
+    n = ls_put_crlf(req[0..160], n);
+    n = put_bytes(req[0..160], n, "{\"model\":\"abc\"}");
+    const he : usize = ls_header_end(req[0..n]);
     assert he > 0;
-    assert he + 15 == req.len;
-    assert ls_content_length(req[0 .. he]) == 17;
-    assert ls_header_end("POST / HTTP/1.1\r\nHost: x\r\n") == 0;
-    assert ls_content_length("GET /health HTTP/1.1\r\nHost: x\r\n\r\n") == 0;
-    assert ls_content_length("POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\n") == 4;
+    assert he + 15 == n;
+    assert ls_content_length(req[0..he]) == 17;
+    n = put_bytes(req[0..160], 0, "POST / HTTP/1.1");
+    n = ls_put_crlf(req[0..160], n);
+    n = put_bytes(req[0..160], n, "Host: x");
+    n = ls_put_crlf(req[0..160], n);
+    assert ls_header_end(req[0..n]) == 0;
+    n = put_bytes(req[0..160], 0, "GET /health HTTP/1.1");
+    n = ls_put_crlf(req[0..160], n);
+    n = put_bytes(req[0..160], n, "Host: x");
+    n = ls_put_crlf(req[0..160], n);
+    n = ls_put_crlf(req[0..160], n);
+    assert ls_content_length(req[0..n]) == 0;
+    n = put_bytes(req[0..160], 0, "POST / HTTP/1.1");
+    n = ls_put_crlf(req[0..160], n);
+    n = put_bytes(req[0..160], n, "Content-Length: 4");
+    n = ls_put_crlf(req[0..160], n);
+    n = ls_put_crlf(req[0..160], n);
+    assert ls_content_length(req[0..n]) == 4;
 }
 
 test "the_port_parses_or_is_zero" {
@@ -1632,19 +1826,33 @@ test "a_body_that_is_not_one_object_is_refused" {
     assert ls_scan_top("{\"a\":1}  \n", sp[0..6]);
 }
 
-test "thinking_goes_off_on_the_zai_head_unless_the_client_asked" {
+test "the_thinking_member_follows_the_model_not_a_blanket_rule" {
     var sp : [6]u64 = undefined;
     var out : [512]u8 = undefined;
     const plain : []const u8 = "{\"model\":\"x\",\"a\":1}";
+
+    // glm-5.3-flash takes NO thinking member (z.ai answers 400 with 1210 when it carries one)
     assert ls_scan_top(plain, sp[0..6]);
     assert sp[3] == 0;
     var n : usize = ls_rewrite(plain, sp[0..6], "glm-5.3-flash", zai_thinking_off("glm-5.3-flash", sp[3] == 1), out[0..512]);
-    assert bytes_eq(out[0..n], "{\"model\":\"glm-5.3-flash\",\"thinking\":{\"type\":\"disabled\"},\"a\":1}");
+    assert bytes_eq(out[0..n], "{\"model\":\"glm-5.3-flash\",\"a\":1}");
+
+    // glm-4.7-flash and glm-4.5-flash take exactly one disabled member
+    n = ls_rewrite(plain, sp[0..6], "glm-4.7-flash", zai_thinking_off("glm-4.7-flash", sp[3] == 1), out[0..512]);
+    assert bytes_eq(out[0..n], "{\"model\":\"glm-4.7-flash\",\"thinking\":{\"type\":\"disabled\"},\"a\":1}");
+    n = ls_rewrite(plain, sp[0..6], "glm-4.5-flash", zai_thinking_off("glm-4.5-flash", sp[3] == 1), out[0..512]);
+    assert bytes_eq(out[0..n], "{\"model\":\"glm-4.5-flash\",\"thinking\":{\"type\":\"disabled\"},\"a\":1}");
+
+    // A client's own thinking member is preserved, never duplicated
     const asked : []const u8 = "{\"model\":\"x\",\"thinking\":{\"type\":\"enabled\"}}";
     assert ls_scan_top(asked, sp[0..6]);
     assert sp[3] == 1;
     n = ls_rewrite(asked, sp[0..6], "glm-5.3-flash", zai_thinking_off("glm-5.3-flash", sp[3] == 1), out[0..512]);
     assert bytes_eq(out[0..n], "{\"model\":\"glm-5.3-flash\",\"thinking\":{\"type\":\"enabled\"}}");
+    n = ls_rewrite(asked, sp[0..6], "glm-4.7-flash", zai_thinking_off("glm-4.7-flash", sp[3] == 1), out[0..512]);
+    assert bytes_eq(out[0..n], "{\"model\":\"glm-4.7-flash\",\"thinking\":{\"type\":\"enabled\"}}");
+
+    // A model that is not a zai head takes no thinking member
     assert ls_scan_top(plain, sp[0..6]);
     n = ls_rewrite(plain, sp[0..6], "gemma4:31b-cloud", zai_thinking_off("gemma4:31b-cloud", false), out[0..512]);
     assert bytes_eq(out[0..n], "{\"model\":\"gemma4:31b-cloud\",\"a\":1}");
@@ -1672,7 +1880,9 @@ test "the_curl_config_carries_the_key_only_when_there_is_one" {
     assert ls_find(out[0..keyed], "url = \"https://example.test/v1/chat/completions\"", 0) < keyed;
     assert ls_find(out[0..keyed], "header = \"Authorization: Bearer k-ABC_123\"", 0) < keyed;
     assert ls_find(out[0..keyed], "data-binary = \"@-\"", 0) < keyed;
-    assert ls_find(out[0..keyed], "max-time = 90\n", 0) < keyed;
+    assert ls_find(out[0..keyed], "speed-limit = 1\n", 0) < keyed;
+    assert ls_find(out[0..keyed], "speed-time = 90\n", 0) < keyed;
+    assert ls_find(out[0..keyed], "max-time = 600\n", 0) < keyed;
     assert ls_find(out[0..keyed], "write-out = \"\\n%{http_code}\"", 0) < keyed;
     const keyless : usize = ls_curl_config("http://127.0.0.1:11434/v1/chat/completions", "", out[0..768]);
     assert keyless > 0;
@@ -1747,11 +1957,23 @@ test "quota_and_client_refusals_try_the_next_key_but_noise_and_silence_end_the_r
 
 test "the_heads_carry_the_code_the_length_and_close_the_connection" {
     var out : [256]u8 = undefined;
+    var want : [128]u8 = undefined;
     var n : usize = ls_head(200, 7, out[0..256]);
-    assert bytes_eq(out[0..n], "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 7\r\nConnection: close\r\n\r\n");
+    var wn : usize = put_bytes(want[0..128], 0, "HTTP/1.1 200 OK");
+    wn = ls_put_crlf(want[0..128], wn);
+    wn = put_bytes(want[0..128], wn, "Content-Type: application/json");
+    wn = ls_put_crlf(want[0..128], wn);
+    wn = put_bytes(want[0..128], wn, "Content-Length: 7");
+    wn = ls_put_crlf(want[0..128], wn);
+    wn = put_bytes(want[0..128], wn, "Connection: close");
+    wn = ls_put_crlf(want[0..128], wn);
+    wn = ls_put_crlf(want[0..128], wn);
+    assert bytes_eq(out[0..n], want[0..wn]);
+    assert out[15] == LS_CR;
+    assert out[16] == LS_LF;
     n = ls_head(503, 120, out[0..256]);
-    assert ls_find(out[0..n], "HTTP/1.1 503 Service Unavailable\r\n", 0) == 0;
-    assert ls_find(out[0..n], "Content-Length: 120\r\n", 0) < n;
+    assert ls_find(out[0..n], "HTTP/1.1 503 Service Unavailable", 0) == 0;
+    assert ls_find(out[0..n], "Content-Length: 120", 0) < n;
     n = ls_head(404, 0, out[0..256]);
     assert ls_find(out[0..n], "404 Not Found", 0) < n;
     n = ls_head(400, 0, out[0..256]);
@@ -1766,19 +1988,19 @@ test "health_lists_the_rungs_of_the_table_and_no_deepseek" {
     var out : [1024]u8 = undefined;
     keys[0] = 0;
     keys[1] = 2;
-    keys[2] = 0;
-    keys[3] = 1;
+    keys[2] = 1;
+    keys[3] = 0;
     probe[0] = PROBE_REFUSED;
     probe[1] = PROBE_OK;
-    probe[2] = PROBE_OK;
-    probe[3] = PROBE_NONE;
+    probe[2] = PROBE_NONE;
+    probe[3] = PROBE_OK;
     const n : usize = ls_health(keys[0..4], probe[0..4], 1, out[0..1024]);
     assert ls_find(out[0..n], "deepseek", 0) == n;
-    assert ls_find(out[0..n], "\"rungs\":[\"nvidia\",\"zai\",\"ollama\",\"openrouter\"]", 0) < n;
+    assert ls_find(out[0..n], "\"rungs\":[\"nvidia\",\"zai\",\"openrouter\",\"ollama\"]", 0) < n;
     assert ls_find(out[0..n], "{\"rung\":\"nvidia\",\"keys\":0,\"probe\":\"refused\",\"wired\":false}", 0) < n;
     assert ls_find(out[0..n], "{\"rung\":\"zai\",\"keys\":2,\"probe\":\"ok\",\"wired\":true}", 0) < n;
-    assert ls_find(out[0..n], "{\"rung\":\"ollama\",\"keys\":0,\"probe\":\"ok\",\"wired\":true}", 0) < n;
     assert ls_find(out[0..n], "{\"rung\":\"openrouter\",\"keys\":1,\"probe\":\"none\",\"wired\":false}", 0) < n;
+    assert ls_find(out[0..n], "{\"rung\":\"ollama\",\"keys\":0,\"probe\":\"ok\",\"wired\":true}", 0) < n;
     assert ls_find(out[0..n], "\"last_good\":\"zai\"}", 0) < n;
     const m : usize = ls_health(keys[0..4], probe[0..4], 4, out[0..1024]);
     assert ls_find(out[0..m], "\"last_good\":null}", 0) < m;
@@ -1805,22 +2027,22 @@ test "the_503_names_every_tried_rung_with_its_class_and_lists_the_unwired" {
     rs[2] = 0;
     rs[3] = 0;
     var n : usize = ls_refusal_body(3, 12, rs[0..4], out[0..512]);
-    assert bytes_eq(out[0..n], "{\"error\":\"all rungs refused\",\"tried\":[{\"rung\":\"nvidia\",\"status\":403,\"class\":\"denied\"},{\"rung\":\"zai\",\"status\":429,\"class\":\"quota\"}],\"unwired\":[\"ollama\",\"openrouter\"]}");
+    assert bytes_eq(out[0..n], "{\"error\":\"all rungs refused\",\"tried\":[{\"rung\":\"nvidia\",\"status\":403,\"class\":\"denied\"},{\"rung\":\"zai\",\"status\":429,\"class\":\"quota\"}],\"unwired\":[\"openrouter\",\"ollama\"]}");
     rs[2] = 0;
     rs[3] = 503;
     n = ls_refusal_body(12, 3, rs[0..4], out[0..512]);
-    assert ls_find(out[0..n], "{\"rung\":\"ollama\",\"status\":0,\"class\":\"unreachable\"}", 0) < n;
-    assert ls_find(out[0..n], "{\"rung\":\"openrouter\",\"status\":503,\"class\":\"noise\"}", 0) < n;
+    assert ls_find(out[0..n], "{\"rung\":\"openrouter\",\"status\":0,\"class\":\"unreachable\"}", 0) < n;
+    assert ls_find(out[0..n], "{\"rung\":\"ollama\",\"status\":503,\"class\":\"noise\"}", 0) < n;
     assert ls_find(out[0..n], "\"unwired\":[\"nvidia\",\"zai\"]", 0) < n;
     n = ls_refusal_body(0, 15, rs[0..4], out[0..512]);
-    assert bytes_eq(out[0..n], "{\"error\":\"all rungs refused\",\"tried\":[],\"unwired\":[\"nvidia\",\"zai\",\"ollama\",\"openrouter\"]}");
+    assert bytes_eq(out[0..n], "{\"error\":\"all rungs refused\",\"tried\":[],\"unwired\":[\"nvidia\",\"zai\",\"openrouter\",\"ollama\"]}");
 }
 
 test "a_rung_maps_to_its_keychain_provider_and_ollama_has_none" {
     assert ls_provider(RUNG_NVIDIA) == P_NVIDIA;
     assert ls_provider(RUNG_ZAI) == P_ZAI;
     assert ls_provider(RUNG_OPENROUTER) == P_OPENROUTER;
-    assert ls_provider(2) == 99;
+    assert ls_provider(3) == 99;
     assert sticky_start(1, 0) == 1;
     assert sticky_start(1, 2) == 0;
     assert sticky_start(4, 1) == 1;
@@ -1829,18 +2051,16 @@ test "a_rung_maps_to_its_keychain_provider_and_ollama_has_none" {
 test "the_arena_regions_do_not_overlap" {
     assert LD_REQ + REQ_CAP <= LD_WB;
     assert LD_WB + LD_WB_CAP <= LD_REP0;
-    assert LD_REP0 + REPLY_CAP <= LD_REP1;
-    assert LD_REP1 + REPLY_CAP <= LD_OUT;
+    assert LD_REP0 + REPLY_CAP <= LD_OUT;
     assert LD_OUT + LD_OUT_CAP <= LD_CFG;
     assert LD_CFG + LD_CFG_CAP <= LD_PB;
     assert LD_PB + LD_PB_CAP <= LD_KEY;
     assert LD_KEY + LD_KEY_CAP <= LD_TV;
     assert LD_TV + LD_TV_CAP <= LD_LOG;
     assert LD_LOG + LD_LOG_CAP <= LD_BUF;
-    assert LD_REP1 - LD_REP0 == REPLY_CAP;
-    assert LD_BUF == 123968;
-    // the Verilog lowering carries a width of at most 2^20 bits: one array of 131072 bytes is its ceiling
-    assert LD_BUF <= 131072;
+    assert LD_BUF == 9454656;
+    // the request region holds at least 512 KiB
+    assert REQ_CAP >= 524288;
     // a rewritten body is at most the request plus the model and the thinking member
     assert REQ_CAP + 256 <= LD_WB_CAP;
     // the config needs the url, the key and 256 bytes of fixed text
@@ -1849,7 +2069,25 @@ test "the_arena_regions_do_not_overlap" {
     assert LD_PB_CAP >= 300;
 }
 
+test "a_200_kib_body_is_read_and_a_body_over_the_cap_answers_413" {
+    // a 200 KiB body behind a 512-byte head is complete once all of it is in
+    assert ls_read_verdict(512 + 204800, 512, 204800) == 1;
+    assert ls_read_verdict(512 + 100000, 512, 204800) == 0;
+    // the largest body that fits, and one byte more
+    assert ls_read_verdict(REQ_CAP, 512, REQ_CAP - 512) == 1;
+    assert ls_read_verdict(512, 512, REQ_CAP - 511) == 413;
+    // a 600 KiB body is refused before it is read
+    assert ls_read_verdict(1024, 512, 614400) == 413;
+    // a head that never ends is refused at the cap, a short one waits
+    assert ls_read_verdict(REQ_CAP, 0, 0) == 413;
+    assert ls_read_verdict(4096, 0, 0) == 0;
+    // the rewrite region holds a 200 KiB body plus the model and thinking members
+    assert 204800 + 256 <= LD_WB_CAP;
+}
+
 test "the_state_indices_fit_and_do_not_overlap" {
+    assert LS_STM + 4 <= LS_STK;
+    assert LS_STK + 4 <= LS_KM;
     assert LS_KM + 4 <= LS_PR;
     assert LS_PR + 4 <= LS_PORT;
     assert LS_RS + 4 <= LS_HEAD;
@@ -1864,9 +2102,9 @@ test "the_state_indices_fit_and_do_not_overlap" {
     assert LT_SP + 6 <= LT_PSP;
     assert LT_PSP + 6 <= LT_ST;
     assert LT_ST + LANES <= LT_SIZE;
-    assert ls_lane_at(0, LF_ACT) == 24;
-    assert ls_lane_at(1, LF_CUT) == 24 + 12 + 10;
-    assert ls_reply_at(0) == LD_REP0 and ls_reply_at(1) == LD_REP1;
+    assert ls_lane_at(0, LF_ACT) == 30;
+    assert ls_lane_at(1, LF_CUT) == 30 + 12 + 10;
+    assert ls_reply_at(0) == LD_REP0 and LANES == 1;
     assert RUNG_COUNT == 4;
 }
 
@@ -1897,11 +2135,57 @@ test "a_lane_status_is_the_trailer_unless_it_was_cut_or_failed" {
     assert ls_lane_status(false, 256, reply.len, reply) == 0;
     assert ls_lane_status(false, 0, 3, reply) == 0;
     assert ls_lane_status(false, 0, 0, reply) == 0;
-    assert ls_lane_status(false, 0, REPLY_CAP, reply) == 0;
+    assert ls_lane_status(false, 0, REPLY_CAP, reply) == ST_TOO_LARGE;
     const refused : []const u8 = "{}\n429";
     assert ls_lane_status(false, 0, refused.len, refused) == 429;
     const nothing : []const u8 = "\n000";
     assert ls_lane_status(false, 0, nothing.len, nothing) == 0;
+}
+
+test "a_long_reply_is_kept_and_an_oversized_one_is_too_large_not_unreachable" {
+    // #14229: the reply region holds 8 MiB of raw SSE bytes; the request cap is unchanged at 512 KiB
+    assert REPLY_CAP == 8388608;
+    assert REQ_CAP == 524288;
+    assert LD_REP0 + REPLY_CAP <= LD_OUT;
+    assert ls_reply_at(0) + REPLY_CAP <= LD_OUT;
+    // the lane hands over the kept bytes ending at `got`; only their 4-byte status trailer is read, so the
+    // test passes the trailer alone and states the length: short, over the 24 KiB of #14216, over the
+    // 512 KiB of #14217, one 8 MiB reply short by a byte
+    const tail : []const u8 = "}\n200";
+    assert ls_lane_status(false, 0, 16, tail) == 200;
+    assert ls_lane_status(false, 0, 24576 + 4096, tail) == 200;
+    assert ls_lane_status(false, 0, 524288 + 1, tail) == 200;
+    assert ls_lane_status(false, 0, 524288 * 2, tail) == 200;
+    assert ls_lane_status(false, 0, REPLY_CAP - 4096, tail) == 200;
+    assert ls_lane_status(false, 0, REPLY_CAP - 1, tail) == 200;
+    assert ls_lane_status(false, 0, REPLY_CAP - 1, "{}\n429") == 429;
+    assert ls_reply_body_len(tail) == 1;
+    // a reply that fills the region is too large, even when the lane was cut for it, and is no refusal
+    assert ls_lane_status(false, 0, REPLY_CAP, tail) == ST_TOO_LARGE;
+    assert ls_lane_status(true, 0, REPLY_CAP, tail) == ST_TOO_LARGE;
+    assert ls_lane_status(false, 0, REPLY_CAP + 1, tail) == ST_TOO_LARGE;
+    assert ST_TOO_LARGE != 0 and ST_TOO_LARGE != 200;
+    assert demotes_rung(ST_TOO_LARGE) == false;
+    assert ls_attempt_goes_on(ST_TOO_LARGE) == false;
+    // the 502 body names the rung and the cap
+    var out : [128]u8 = undefined;
+    const n : usize = ls_too_large_body(RUNG_NVIDIA, out[0..128]);
+    assert bytes_eq(out[0..n], "{\"error\":\"reply too large\",\"rung\":\"nvidia\",\"cap\":8388608}");
+    assert bytes_eq(ls_reason(502), "Bad Gateway");
+    // the walk finds the too-large lane and not a winner
+    var s : [64]u32 = undefined;
+    var z : usize = 0;
+    while (z < 64) {
+        s[z] = 0;
+        z = z + 1;
+    }
+    s[ls_lane_at(0, LF_ACT)] = LANE_DONE;
+    s[ls_lane_at(0, LF_STATUS)] = ST_TOO_LARGE;
+    assert ls_find_big(s[0..64]) == 0;
+    assert ls_find_win(s[0..64]) == LANES;
+    s[ls_lane_at(0, LF_STATUS)] = 200;
+    assert ls_find_big(s[0..64]) == LANES;
+    assert LS_L0 + LANES * LS_LSTEP <= LS_BIG and LS_BIG < LS_SIZE;
 }
 
 test "a_retry_needs_a_client_refusal_and_an_attempt_left" {
@@ -1966,28 +2250,30 @@ test "the_curl_words_are_the_path_and_the_argv" {
     assert ls_curl_words(words[0..64], offs[0..4]) == 0;
 }
 
-test "the_running_mask_names_the_rungs_of_the_running_lanes" {
+test "only_one_provider_lane_can_be_running" {
     var s : [64]u32 = undefined;
     var z : usize = 0;
     while (z < 64) {
         s[z] = 0;
         z = z + 1;
     }
+    assert LANES == 1;
     assert ls_running_mask(s[0..64]) == 0;
     s[ls_lane_at(0, LF_ACT)] = LANE_RUNNING;
     s[ls_lane_at(0, LF_RUNG)] = 1;
     assert ls_running_mask(s[0..64]) == 2;
+    // A state row outside the active lane cannot create a second provider call.
     s[ls_lane_at(1, LF_ACT)] = LANE_RUNNING;
     s[ls_lane_at(1, LF_RUNG)] = 3;
-    assert ls_running_mask(s[0..64]) == 10;
+    assert ls_running_mask(s[0..64]) == 2;
     s[ls_lane_at(0, LF_ACT)] = LANE_DONE;
-    assert ls_running_mask(s[0..64]) == 8;
+    assert ls_running_mask(s[0..64]) == 0;
     assert ls_any_done(s[0..64]);
     s[ls_lane_at(0, LF_ACT)] = LANE_IDLE;
     assert ls_any_done(s[0..64]) == false;
 }
 
-test "a_200_from_either_hedged_lane_wins_even_when_the_other_failed_first" {
+test "only_a_finished_200_from_the_active_lane_wins" {
     var s : [64]u32 = undefined;
     var z : usize = 0;
     while (z < 64) {
@@ -1996,22 +2282,15 @@ test "a_200_from_either_hedged_lane_wins_even_when_the_other_failed_first" {
     }
     // nothing finished: no winner
     assert ls_find_win(s[0..64]) == LANES;
-    // lane 0 finished with a refusal, lane 1 still runs: no winner yet
+    // a finished refusal is not a winner
     s[ls_lane_at(0, LF_ACT)] = LANE_DONE;
     s[ls_lane_at(0, LF_STATUS)] = 429;
-    s[ls_lane_at(1, LF_ACT)] = LANE_RUNNING;
-    s[ls_lane_at(1, LF_STATUS)] = 0;
     assert ls_find_win(s[0..64]) == LANES;
-    // lane 1 answers 200 after lane 0 failed: lane 1 wins
-    s[ls_lane_at(1, LF_ACT)] = LANE_DONE;
-    s[ls_lane_at(1, LF_STATUS)] = 200;
-    assert ls_find_win(s[0..64]) == 1;
-    // both 200: the first lane
+    // the single lane answers 200
     s[ls_lane_at(0, LF_STATUS)] = 200;
     assert ls_find_win(s[0..64]) == 0;
     // a 200 that is still running is not a win
     s[ls_lane_at(0, LF_ACT)] = LANE_RUNNING;
-    s[ls_lane_at(1, LF_STATUS)] = 503;
     assert ls_find_win(s[0..64]) == LANES;
 }
 
@@ -2035,9 +2314,9 @@ test "a_rung_is_wired_only_with_a_key_and_a_proven_probe" {
     s[LS_PR + RUNG_ZAI] = PROBE_OK;
     assert ls_wired(s[0..64], RUNG_ZAI) == false;
     // the keyless rung needs only the probe
-    assert ls_wired(s[0..64], 2) == false;
-    s[LS_PR + 2] = PROBE_OK;
-    assert ls_wired(s[0..64], 2);
+    assert ls_wired(s[0..64], 3) == false;
+    s[LS_PR + 3] = PROBE_OK;
+    assert ls_wired(s[0..64], 3);
 }
 
 test "the_503_names_the_tried_rungs_with_their_honest_status_and_the_unwired_ones" {
@@ -2045,10 +2324,9 @@ test "the_503_names_the_tried_rungs_with_their_honest_status_and_the_unwired_one
     var out : [1024]u8 = undefined;
     rs[0] = 0;
     rs[1] = 429;
-    rs[2] = 0;
-    rs[3] = 502;
-    // zai and openrouter were called and refused; nvidia and ollama made no call
-    const n : usize = ls_refusal_body(10, 5, rs[0..4], out[0..1024]);
+    rs[2] = 502;
+    rs[3] = 0;
+    const n : usize = ls_refusal_body(6, 9, rs[0..4], out[0..1024]);
     assert n > 0;
     assert ls_find(out[0..n], "\"rung\":\"zai\",\"status\":429", 0) < n;
     assert ls_find(out[0..n], "\"rung\":\"openrouter\",\"status\":502", 0) < n;
@@ -2056,4 +2334,159 @@ test "the_503_names_the_tried_rungs_with_their_honest_status_and_the_unwired_one
     // the unwired rungs are not among the tried ones
     assert ls_find(out[0..n], "\"rung\":\"nvidia\"", 0) >= n;
     assert ls_find(out[0..n], "\"rung\":\"ollama\"", 0) >= n;
+}
+
+test "probe_step_decides_next_action_for_each_matrix_pair" {
+    // Success holds
+    assert probe_step(200, 100, 0, 15) == PROBE_STEP_HOLD;
+    assert probe_step(200, 240, 5, 15) == PROBE_STEP_HOLD;
+
+    // Insufficient tokens advance
+    assert probe_step(200, 99, 1, 15) == PROBE_STEP_NEXT;
+
+    // 4xx refusals advance
+    assert probe_step(429, 0, 2, 15) == PROBE_STEP_NEXT;
+    assert probe_step(402, 0, 3, 15) == PROBE_STEP_NEXT;
+    assert probe_step(400, 0, 4, 15) == PROBE_STEP_NEXT;
+
+    // 5xx and no answer stop
+    assert probe_step(500, 0, 5, 15) == PROBE_STEP_STOP;
+    assert probe_step(503, 0, 6, 15) == PROBE_STEP_STOP;
+    assert probe_step(0, 0, 7, 15) == PROBE_STEP_STOP;
+
+    // Exhaustion stops: the last pair of the matrix ends the walk
+    assert probe_step(429, 0, 13, 15) == PROBE_STEP_NEXT;
+    assert probe_step(429, 0, 14, 15) == PROBE_STEP_STOP;
+}
+
+test "probe_classifies_end_state_correctly" {
+    // 200 with sufficient tokens = PROBE_OK
+    assert probe_end(200, 100) == PROBE_OK;
+    assert probe_end(200, 240) == PROBE_OK;
+
+    // 200 with insufficient tokens = PROBE_NONE (not proof)
+    assert probe_end(200, 99) == PROBE_NONE;
+
+    // 4xx = PROBE_REFUSED
+    assert probe_end(429, 0) == PROBE_REFUSED;
+    assert probe_end(402, 0) == PROBE_REFUSED;
+    assert probe_end(400, 0) == PROBE_REFUSED;
+
+    // 5xx, no answer = PROBE_NONE (transient, not refused)
+    assert probe_end(500, 0) == PROBE_NONE;
+    assert probe_end(503, 0) == PROBE_NONE;
+    assert probe_end(0, 0) == PROBE_NONE;
+}
+
+test "probe_attempt_cap_bounds_matrix_properly" {
+    // ZAI with 5 keys: 3*5 = 15 pairs
+    assert rung_probe_cap(RUNG_ZAI, 5) == 15;
+    assert rung_probe_cap(RUNG_ZAI, 8) == PROBE_CAP; // MAX_KEYS (8) * 3 models
+
+    // Single model rungs
+    assert rung_probe_cap(RUNG_NVIDIA, 5) == 15; // 3 models * 5 keys
+    assert rung_probe_cap(RUNG_OPENROUTER, 5) == 5;
+
+    // Keyless rung
+    assert rung_probe_cap(RUNG_OLLAMA, 1) == 1;
+
+    // Never exceeds PROBE_CAP
+    assert rung_probe_cap(RUNG_ZAI, 100) == PROBE_CAP;
+    assert rung_probe_cap(RUNG_ZAI, 0) == 0;
+}
+
+test "the_sticky_start_is_per_rung_so_one_rung_cannot_erase_another" {
+    var s : [64]u32 = undefined;
+    var z : usize = 0;
+    while (z < 64) { s[z] = 0; z = z + 1; }
+
+    // The zai rung proves model 1 on key slot 4
+    s[LS_STM + RUNG_ZAI] = 1;
+    s[LS_STK + RUNG_ZAI] = 4;
+
+    // A one-model rung proves its own model 0 on key slot 1
+    s[LS_STM + RUNG_NVIDIA] = 0;
+    s[LS_STK + RUNG_NVIDIA] = 1;
+
+    // The zai rung keeps its proven model and key: the other rung did not erase them
+    assert ls_plan_model(@as(usize, s[LS_STM + RUNG_ZAI]), 0, 3, 3) == 1;
+    assert ls_plan_model(@as(usize, s[LS_STM + RUNG_ZAI]), 1, 3, 3) == 1;
+    assert ls_plan_model(@as(usize, s[LS_STM + RUNG_ZAI]), 2, 3, 3) == 1;
+    assert ls_key_slot(0xFF, s[LS_STK + RUNG_ZAI], 0) == 4; // From sticky slot 4
+    assert ls_key_slot(0xFF, s[LS_STK + RUNG_ZAI], 1) == 5; // Next key
+
+    // The one-model rung has its own sticky
+    assert ls_plan_model(@as(usize, s[LS_STM + RUNG_NVIDIA]), 0, 3, 1) == 0;
+    assert ls_key_slot(0xFF, s[LS_STK + RUNG_NVIDIA], 0) == 1;
+}
+
+test "probe_matrix_walks_in_ladder_order" {
+    // Test the planned model sequence for ZAI rung
+    assert ls_plan_model(0, 0, 5, 3) == 0; // First key of model 0
+    assert ls_plan_model(0, 1, 5, 3) == 0; // Second key of model 0
+    assert ls_plan_model(0, 2, 5, 3) == 0; // Third key of model 0
+    assert ls_plan_model(0, 3, 5, 3) == 0; // Fourth key of model 0
+    assert ls_plan_model(0, 4, 5, 3) == 0; // Fifth key of model 0
+    assert ls_plan_model(0, 5, 5, 3) == 1; // First key of model 1
+    assert ls_plan_model(0, 6, 5, 3) == 1; // Second key of model 1
+    assert ls_plan_model(0, 7, 5, 3) == 1; // Third key of model 1
+    assert ls_plan_model(0, 8, 5, 3) == 1; // Fourth key of model 1
+    assert ls_plan_model(0, 9, 5, 3) == 1; // Fifth key of model 1
+    assert ls_plan_model(0, 10, 5, 3) == 2; // First key of model 2
+    assert ls_plan_model(0, 11, 5, 3) == 2; // Second key of model 2
+    assert ls_plan_model(0, 12, 5, 3) == 2; // Third key of model 2
+    assert ls_plan_model(0, 13, 5, 3) == 2; // Fourth key of model 2
+    assert ls_plan_model(0, 14, 5, 3) == 2; // Fifth key of model 2
+
+    // Verify boundary conditions: a model owns nk attempts, so attempt nk is the next model
+    assert ls_plan_model(1, 0, 5, 3) == 1; // Sticky start at model 1
+    assert ls_plan_model(1, 4, 5, 3) == 1; // Still model 1 (its last key)
+    assert ls_plan_model(1, 5, 5, 3) == 2; // Move to next model
+}
+
+test "the_sticky_model_two_yields_45_then_53_then_47" {
+    // The zai table is 0 = glm-5.3-flash, 1 = glm-4.7-flash, 2 = glm-4.5-flash. A sticky start of
+    // model 2 walks 4.5 first, then 5.3, then 4.7, each for its own keys.
+    assert ls_plan_model(2, 0, 5, 3) == 2;
+    assert ls_plan_model(2, 4, 5, 3) == 2;
+    assert ls_plan_model(2, 5, 5, 3) == 0;
+    assert ls_plan_model(2, 9, 5, 3) == 0;
+    assert ls_plan_model(2, 10, 5, 3) == 1;
+    assert ls_plan_model(2, 14, 5, 3) == 1;
+
+    // The names behind those indexes are the measured heads
+    assert bytes_eq(rung_model(RUNG_ZAI, 2), "glm-4.5-flash");
+    assert bytes_eq(rung_model(RUNG_ZAI, 0), "glm-5.3-flash");
+    assert bytes_eq(rung_model(RUNG_ZAI, 1), "glm-4.7-flash");
+}
+
+test "error_scenarios_handled_correctly" {
+    // No key available for slot
+    assert ls_key_slot(0, 0, 0) == MAX_KEYS; // No keys in mask
+
+    // Invalid key index
+    assert ls_key_slot(0xFF, 0, 100) == MAX_KEYS; // nth too large
+
+    // Empty model list
+    assert ls_plan_model(0, 0, 0, 3) == 0; // No keys to cycle
+    assert ls_plan_model(0, 0, 3, 0) == 0; // No models
+
+    // Zero attempts cap
+    assert rung_probe_cap(RUNG_ZAI, 0) == 0;
+    assert rung_probe_cap(RUNG_NVIDIA, 0) == 0;
+}
+
+test "after_a_silent_probe_the_next_probe_plans_the_next_model_first" {
+    // Silence moves the start to model 1; the walk then plans it first, on every key
+    assert ls_plan_model(probe_restart_model(0, 0, 3), 0, 8, 3) == 1;
+    assert ls_plan_model(probe_restart_model(0, 0, 3), 7, 8, 3) == 1;
+
+    // Noise does not move the start (law 7)
+    assert ls_plan_model(probe_restart_model(503, 0, 3), 0, 8, 3) == 0;
+
+    // A one-model rung is unchanged
+    assert ls_plan_model(probe_restart_model(0, 0, 1), 0, 5, 1) == 0;
+
+    // The key start is not part of the move
+    assert ls_key_slot(0xFF, 0, 0) == 0;
 }

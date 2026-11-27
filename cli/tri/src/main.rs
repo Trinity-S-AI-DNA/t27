@@ -18,6 +18,7 @@ mod fleet;
 mod fmtmine;
 mod fpga;
 mod gates;
+#[path = "../../../gen/rust/tri/gendet.rs"] pub mod gendet_rules; // t27c gen-rust of specs/tri/gendet.t27
 mod gendet;
 mod hooks;
 mod inflight;
@@ -33,6 +34,7 @@ mod night;
 mod oneaway;
 mod payout;
 mod window;
+#[path = "../../../gen/rust/tools/tri/modreach.rs"] #[allow(dead_code, unused_parens)] mod modreach_rules; // t27c gen-rust of specs/tools/tri/modreach.t27
 mod modreach;
 mod mutate;
 mod nownote;
@@ -41,6 +43,7 @@ mod piddir;
 mod prcheck;
 mod prose;
 mod quant;
+#[path = "../../../gen/rust/t27os/promotion_manifest.rs"] mod promotion_manifest_rules; // t27c gen-rust of specs/t27os/promotion_manifest.t27 (#14220)
 mod git;
 mod red;
 #[path = "../../../gen/rust/tri/test/report.rs"] #[allow(dead_code, unused_parens)]
@@ -80,6 +83,7 @@ mod pf; // t27c gen-rust of specs/tri/preflight/preflight.t27: the push prefligh
 mod renum;
 mod reseal;
 mod rtl;
+#[path = "../../../gen/rust/tools/tri/scratch.rs"] #[allow(dead_code, unused_parens)] mod scratch_rules; // t27c gen-rust of specs/tools/tri/scratch.t27
 mod scratch;
 mod seals;
 mod skillnum;
@@ -95,6 +99,7 @@ mod vsim;
 #[path = "../../../gen/rust/tri/search_cmd.rs"] #[allow(dead_code)] mod search_cmd; // t27c gen-rust of specs/tri/search_cmd/search_cmd.t27: `tri search`
 #[path = "../../../gen/rust/tri/math_verify.rs"] #[allow(dead_code)] mod math_verify; // t27c gen-rust of specs/tri/math_verify/math_verify.t27: `tri math-verify`
 #[path = "../../../gen/rust/tri/issue_cmd.rs"] #[allow(dead_code)] mod issue_cmd; // t27c gen-rust of specs/tri/issue_cmd/issue_cmd.t27: `tri issue`
+#[path = "../../../gen/rust/tri/uikit_shots.rs"] #[allow(dead_code)] mod uikit_shots; // t27c gen-rust of specs/tri/uikit_shots.t27: `tri uikit`
 #[path = "../../../gen/rust/tri/sync_cmd.rs"] #[allow(dead_code)] mod sync_cmd; // t27c gen-rust of specs/tri/sync_cmd/sync_cmd.t27: `tri sync`
 
 #[derive(Parser)]
@@ -268,6 +273,11 @@ enum Commands {
     Mods {
         #[command(subcommand)]
         action: ModsCmd,
+    },
+    /// The promotion manifest beside SHA256SUMS (#14220).
+    Promo {
+        #[command(subcommand)]
+        action: PromoCmd,
     },
     /// Classify a compiler's error output before quoting a number from it.
     Elab {
@@ -489,6 +499,8 @@ enum Commands {
     MathVerify { #[arg(long, default_value = "all")] suite: String },
     /// Create a GitHub issue (rules: specs/tri/issue_cmd/issue_cmd.t27).
     Issue { #[command(subcommand)] action: IssueAction },
+    /// UI Kit screenshot plan (rules: specs/tri/uikit_shots.t27).
+    Uikit { #[command(subcommand)] action: UikitAction },
     /// Sync GitHub entities to NotebookLM (rules: specs/tri/sync_cmd/sync_cmd.t27).
     Sync { #[command(subcommand)] action: SyncAction },
 }
@@ -497,6 +509,12 @@ enum Commands {
 enum IssueAction {
     /// Create a GitHub issue.
     Create { title: String, #[arg(default_value = "")] desc: String },
+}
+
+#[derive(Subcommand)]
+enum UikitAction {
+    /// Print the shot plan.
+    Shots,
 }
 
 #[derive(Subcommand)]
@@ -765,11 +783,39 @@ fn append_akashic(root: &Path, evt: &AkashicEvent) -> Result<()> {
 
 use std::io::Write;
 
-fn file_sha256(path: &Path) -> Result<String> {
+pub(crate) fn file_sha256(path: &Path) -> Result<String> {
     let data = fs::read(path)?;
     let mut hasher = Sha256::new();
     hasher.update(&data);
     Ok(format!("{:x}", hasher.finalize()))
+}
+
+// tri promo manifest (#14220): the schema (keys, order, caps names) is specs/t27os/promotion_manifest.t27 via its generated module; this wiring adds no key and renames none.
+fn promo_json_esc(s: &str) -> String { s.replace('\\', "\\\\").replace('"', "\\\"") }
+fn promo_json_members(pairs: &[String]) -> String {
+    pairs.iter().map(|p| { let (k, v) = p.split_once('=').unwrap_or((p.as_str(), "")); format!("\"{}\":\"{}\"", promo_json_esc(k), promo_json_esc(v)) }).collect::<Vec<_>>().join(",")
+}
+fn promo_json_render(c: &str, a: &str, d: &str, caps: &[String], envs: &[String], t: &str, b: &str) -> String {
+    let k = &promotion_manifest_rules::KEYS; format!("{{\"{}\":\"{}\",\"{}\":\"{}\",\"{}\":\"{}\",\"{}\":\"{}\",\"{}\":{{{}}},\"{}\":{{{}}},\"{}\":\"{}\",\"{}\":\"{}\"}}", k[0], promotion_manifest_rules::SCHEMA_VERSION, k[1], promo_json_esc(c), k[2], promo_json_esc(a), k[3], d, k[4], promo_json_members(caps), k[5], promo_json_members(envs), k[6], promo_json_esc(t), k[7], promo_json_esc(b))
+}
+#[derive(Subcommand)]
+enum PromoCmd {
+    /// Print promotion-manifest.json from measured inputs (#14220).
+    Manifest {
+        #[arg(long)] commit: String,
+        #[arg(long)] binary: std::path::PathBuf,
+        #[arg(long)] asset: String,
+        #[arg(long = "cap")] caps: Vec<String>,
+        #[arg(long = "env")] envs: Vec<String>,
+        #[arg(long)] toolchain: String,
+        #[arg(long = "build-command")] build_command: String,
+    },
+}
+fn promo_run(a: &PromoCmd) -> Result<()> {
+    let PromoCmd::Manifest { commit, binary, asset, caps, envs, toolchain, build_command } = a;
+    let digest = file_sha256(binary).context("promo: cannot hash the binary")?;
+    println!("{}", promo_json_render(commit, asset, &digest, caps, envs, toolchain, build_command));
+    Ok(())
 }
 
 fn git_short_hash() -> String {
@@ -1407,6 +1453,7 @@ fn main() -> Result<()> {
         Commands::Harness { action } => match action {
             HarnessCmd::Scratch { gate, self_check } => scratch::run(*gate, *self_check)?,
         },
+        Commands::Promo { action } => promo_run(&action)?,
         Commands::Mods { action } => match action {
             ModsCmd::Orphan { gate, self_check } => {
                 if *self_check {
@@ -1474,6 +1521,16 @@ fn main() -> Result<()> {
                     println!("issue: {title}");
                 } else {
                     bail!("issue title must not be empty")
+                }
+            }
+        },
+        Commands::Uikit { action } => match action {
+            UikitAction::Shots => {
+                if uikit_shots::plan_ok(3, 3, 3, 3) != 0 {
+                    bail!("uikit shot plan invalid")
+                }
+                for i in 0..uikit_shots::shot_count(uikit_shots::SCREEN_COUNT) {
+                    println!("{i}\t{}\t{}\t{}", uikit_shots::shot_name(i), uikit_shots::baseline_path(i), uikit_shots::diff_path(i));
                 }
             }
         },
