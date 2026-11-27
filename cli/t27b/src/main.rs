@@ -15,7 +15,7 @@ use t27b::timing::Phases;
 #[path = "../../../gen/rust/tri/t27b/check_budget.rs"] #[allow(dead_code, unused_parens)] mod check_budget; // --check fuel policy, t27c gen-rust of specs/tri/t27b/check_budget.t27 (#6664)
 #[path = "../../../gen/rust/tri/t27b/watch_build.rs"] #[allow(dead_code, unused_parens)] mod watch_build; // `t27b watch`: when to build, the temp path, when --then runs (#10859)
 use t27b::blockers::{self, Reference, Verdicts};
-use t27b::{a64, front, lower, macho, wasm32_emitter};
+use t27b::{a64, execimg, front, lower, macho, wasm32_emitter};
 
 const EXIT_FAIL: u8 = 1;
 const EXIT_UNSUPPORTED: u8 = 2;
@@ -68,6 +68,8 @@ struct Opts {
     runner: Vec<String>,
     blockers: bool,
     elf: bool,
+    /// `--exec` (`t27b build`): emit the freestanding boot image, not an object file.
+    exec: bool,
     /// `--target wasm32` (`t27b build`): emit a WebAssembly module, not an object file.
     target: Option<String>,
     reference: Option<String>,
@@ -104,6 +106,7 @@ fn parse_args() -> Result<Opts, String> {
         runner: Vec::new(),
         blockers: false,
         elf: cfg!(target_os = "linux"),
+        exec: false,
         target: None,
         reference: None,
         reference_cache: None,
@@ -123,6 +126,7 @@ fn parse_args() -> Result<Opts, String> {
             "--blockers" => o.blockers = true,
             "--elf" => o.elf = true,
             "--macho" => o.elf = false,
+            "--exec" => o.exec = true,
             "--target" => {
                 let t = args.next().ok_or("--target needs a value")?;
                 if t != "wasm32" {
@@ -480,6 +484,20 @@ fn cmd_build(prog: &Program, ph: &mut Phases, o: &Opts) -> ExitCode {
     let Some(out) = o.out.clone() else {
         return usage("build needs -o <out.o>");
     };
+    if o.exec {
+        // The M1 boot image (specs/tri/t27b/exec_entry.t27): independent of the
+        // input program, so emit it before codegen runs.
+        let img = execimg::boot_image();
+        let w = ph.time("write", || std::fs::write(&out, &img));
+        if let Err(e) = w {
+            errln!("t27b: cannot write {}: {}", out, e);
+            return ExitCode::from(EXIT_IO);
+        }
+        if o.time {
+            errln!("t27b exec image: {} bytes", img.len());
+        }
+        return ExitCode::SUCCESS;
+    }
     let code = ph.time("codegen", || codegen::compile(prog, if o.elf { TrapStyle::Elf } else { TrapStyle::Brk }, false));
     let code = match code {
         Ok(c) => c,

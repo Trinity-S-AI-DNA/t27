@@ -25,6 +25,28 @@ pub mod a64;
 pub mod blockers;
 pub mod codegen;
 pub mod eval;
+
+/// The gen-rust law of the freestanding boot stub (specs/tri/t27b/exec_entry.t27),
+/// mounted like wasm_law; the execimg shim below composes it.
+#[path = "../../../gen/rust/tri/t27b/exec_entry.rs"]
+#[allow(dead_code, unused_parens, unused_mut, unused_assignments, unused_variables, non_snake_case, non_upper_case_globals, clippy::all)]
+pub mod exec_entry_law;
+
+/// The freestanding boot image (`t27b build --exec`, M1 of the OS boot ladder,
+/// see specs/tri/t27b/exec_entry.t27): the gen-rust stub mounted behind a thin shim.
+pub mod execimg {
+    /// The marker the stub prints before leaving: the bytes the spec's tests pin.
+    pub const MARKER : &str = "KDKD";
+
+    /// The whole image: header, one PT_LOAD, stub. Sized by the law, byte-identical to its tests.
+    pub fn boot_image() -> Vec<u8> {
+        use super::exec_entry_law as spec;
+        let mut w = vec![0u8; spec::entry_image_size(MARKER.len())];
+        let n = spec::write_entry(&mut w, MARKER.as_bytes());
+        w.truncate(n);
+        w
+    }
+}
 pub mod front;
 pub mod ir;
 pub mod jit;

@@ -1,0 +1,180 @@
+module T27bUseProbeB;
+
+//! The consumer side of the t27b cross-module `use` probe (program evidence,
+//! issue #8951 cell). Three tests separate two worlds: if the locally inlined
+//! control finds the needle but the `use`-imported call does not, t27b lowers
+//! an imported plain function to a stub, and every green test that depends on
+//! one is a hidden vacuous pass.
+
+use t27os::session_store::put_bytes;
+use tri::t27b::use_probe_a::probe_find;
+use tri::t27b::use_probe_a::ABSENT;
+
+pub const BEARER : str = "Bearer ";
+pub const REDACTED : str = "[REDACTED]";
+pub const REDACT_FAIL : usize = 4294967295;
+
+fn put_checked(out: []u8, at: usize, s: []const u8) -> usize {
+    if (at == REDACT_FAIL or at + s.len > out.len) { return REDACT_FAIL; }
+    return put_bytes(out, at, s);
+}
+
+/// Byte-for-byte copy of specs/t27os/native_policy.t27 redact_bearer with
+/// find_from replaced by its probe twin. If this fails while the twin itself
+/// passes, the culprit is the chain around it, not the imported find loop.
+fn replica_redact_bearer(text: []const u8, out: []u8) -> usize {
+    var n : usize = 0;
+    var i : usize = 0;
+    while (i < text.len) {
+        const hit : usize = probe_find(text, BEARER, i);
+        if (hit == ABSENT) {
+            return put_checked(out, n, text[i..text.len]);
+        }
+        const start : usize = hit + 7;
+        n = put_checked(out, n, text[i..start]);
+        var e : usize = start;
+        while (e < text.len and text[e] != 32 and text[e] != 10 and text[e] != 13 and text[e] != 34) {
+            e = e + 1;
+        }
+        n = put_checked(out, n, REDACTED);
+        if (n == REDACT_FAIL) { return n; }
+        i = e;
+    }
+    return n;
+}
+
+/// The same loop, inlined locally: the control that must always work.
+fn local_find(hay: []const u8, needle: []const u8, from: usize) -> usize {
+    if (needle.len == 0) { return 4294967295; }
+    var i : usize = from;
+    while (i + needle.len <= hay.len) {
+        var k : usize = 0;
+        var same : bool = true;
+        while (k < needle.len) {
+            if (hay[i + k] != needle[k]) { same = false; }
+            k = k + 1;
+        }
+        if (same) { return i; }
+        i = i + 1;
+    }
+    return 4294967295;
+}
+
+test "the_replica_redacts_in_first_slot" {
+    const text : []const u8 = "Authorization: Bearer abc.def-123\r\nHost: x\r\n";
+    var out : [96]u8 = undefined;
+    const n : usize = replica_redact_bearer(text, out[0..96]);
+    assert n == 43;
+}
+
+test "the_local_control_finds_the_needle" {
+    const hay : []const u8 = "Authorization: Bearer abc";
+    assert local_find(hay, "Bearer ", 0) == 15;
+}
+
+test "the_use_imported_fn_finds_the_needle" {
+    const hay : []const u8 = "Authorization: Bearer abc";
+    assert probe_find(hay, "Bearer ", 0) == 15;
+}
+
+test "the_use_imported_fn_reports_not_found" {
+    const hay : []const u8 = "no needle here";
+    assert probe_find(hay, "Bearer ", 0) == ABSENT;
+}
+
+test "the_replica_redacts_the_bearer_header" {
+    const text : []const u8 = "Authorization: Bearer abc.def-123\r\nHost: x\r\n";
+    var out : [96]u8 = undefined;
+    const n : usize = replica_redact_bearer(text, out[0..96]);
+    assert n == 43;
+    const want : []const u8 = "Authorization: Bearer [REDACTED]\r\nHost: x\r\n";
+    var i : usize = 0;
+    while (i < n) {
+        assert out[i] == want[i];
+        i = i + 1;
+    }
+}
+
+/// The same body with the needle spelled as a []const u8 literal instead of a
+/// `str` constant. If this passes while its str-const twin fails, the culprit
+/// is the str-to-slice coercion at the call site.
+fn replica_redact_literal(text: []const u8, out: []u8) -> usize {
+    var n : usize = 0;
+    var i : usize = 0;
+    while (i < text.len) {
+        const hit : usize = probe_find(text, "Bearer ", i);
+        if (hit == ABSENT) {
+            return put_checked(out, n, text[i..text.len]);
+        }
+        const start : usize = hit + 7;
+        n = put_checked(out, n, text[i..start]);
+        var e : usize = start;
+        while (e < text.len and text[e] != 32 and text[e] != 10 and text[e] != 13 and text[e] != 34) {
+            e = e + 1;
+        }
+        n = put_checked(out, n, REDACTED);
+        if (n == REDACT_FAIL) { return n; }
+        i = e;
+    }
+    return n;
+}
+
+test "the_literal_twin_redacts_the_bearer_header" {
+    const text : []const u8 = "Authorization: Bearer abc.def-123\r\nHost: x\r\n";
+    var out : [96]u8 = undefined;
+    const n : usize = replica_redact_literal(text, out[0..96]);
+    assert n == 43;
+}
+
+test "the_str_const_len_and_direct_find" {
+    const hay : []const u8 = "Authorization: Bearer abc";
+    assert BEARER.len == 7;
+    assert probe_find(hay, BEARER, 0) == 15;
+}
+
+/// The same call moved into a plain function body: where the defect lives.
+fn in_fn_find(hay: []const u8) -> usize {
+    return probe_find(hay, BEARER, 0);
+}
+
+test "the_in_fn_str_const_needle_value_is_pinned" {
+    const hay : []const u8 = "Authorization: Bearer abc";
+    assert in_fn_find(hay) == 15;
+}
+
+/// Minimal str+loop+variable-from probe: the find call inside a while loop
+/// with a mutable from, no other machinery. Twin pair with the needle spelled
+/// as the str constant versus the []const u8 literal.
+fn loop_find(text: []const u8, use_const: bool) -> usize {
+    var first : usize = 4294967295;
+    var i : usize = 0;
+    while (i < text.len) {
+        var hit : usize = 4294967295;
+        if (use_const) { hit = probe_find(text, BEARER, i); }
+        if (!use_const) { hit = probe_find(text, "Bearer ", i); }
+        if (first == 4294967295 and hit != 4294967295) { first = hit; }
+        if (hit == 4294967295) { return first; }
+        i = hit + 1;
+    }
+    return first;
+}
+
+test "the_loop_str_twin_finds_the_first_hit" {
+    const text : []const u8 = "Authorization: Bearer abc.def-123\r\nHost: x\r\n";
+    assert loop_find(text, true) == 15;
+}
+
+test "the_loop_literal_twin_finds_the_first_hit" {
+    const text : []const u8 = "Authorization: Bearer abc.def-123\r\nHost: x\r\n";
+    assert loop_find(text, false) == 15;
+}
+
+/// The failing replica body called fresh from its own new test, twice.
+test "the_replica_redacts_from_a_fresh_test" {
+    const text : []const u8 = "Authorization: Bearer abc.def-123\r\nHost: x\r\n";
+    var out : [96]u8 = undefined;
+    const n1 : usize = replica_redact_bearer(text, out[0..96]);
+    assert n1 == 43;
+    const n2 : usize = replica_redact_bearer(text, out[0..96]);
+    assert n2 == 43;
+}

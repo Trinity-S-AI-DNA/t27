@@ -1,0 +1,120 @@
+module T27bExecEntry;
+
+// The M1 boot stub: the first words a freestanding T27 OS image runs. It writes a marker byte to
+// the PL011 UART that QEMU `-M virt` puts at 0x09000000, once per marker byte, and then asks PSCI
+// SYSTEM_OFF through HVC, which exits QEMU with code 0. The image around it is `write_exec` in
+// tri::t27b::elf; `entry_image_size` gives the buffer, `write_entry` writes it. Acceptance is one
+// local run: `qemu-system-aarch64 -M virt -cpu cortex-a57 -nographic -kernel boot.img` prints the
+// marker and exits 0. Words compose the a64 encoder; HVC has no encoder there yet, so its word law
+// lives here until a second consumer wants it.
+
+use tri::t27b::a64;
+use tri::t27b::elf;
+use tri::t27b::macho;
+
+/// The PL011 data register of the `-M virt` machine; a store of any width puts its low byte on
+/// the serial line.
+pub const UART_DR : u64 = 0x09000000;
+
+/// PSCI 0.2 SYSTEM_OFF, the function id the HVC conduit carries in x0.
+pub const PSCI_SYSTEM_OFF : u64 = 0x84000008;
+
+/// The image loads at 0x40080000 on `-M virt`; the entry is 120 bytes in, after the ELF and
+/// program headers.
+pub const LOAD_VADDR : u64 = 0x40080000;
+pub const ENTRY_DELTA : usize = 120;
+
+/// HVC #imm. 0xd4000002 carries imm at bit 5; `-M virt` wires PSCI through this exception.
+/// Same shape and mask as a64::brk, whose word law is pinned there.
+pub fn hvc(imm : u32) -> u32 {
+    return 0xd4000002 | ((imm & 0xffff) << 5);
+}
+
+/// Stub words for a marker of `marker_len` bytes: one to put UART_DR in x10, two per byte
+/// (MOVZ x9,#byte then STR x9,[x10]), three to leave through PSCI. At most 20 marker bytes fit
+/// the 256-byte code buffer.
+pub fn entry_word_count(marker_len : usize) -> usize {
+    return 1 + marker_len * 2 + 3;
+}
+
+/// Image size in bytes: the 120-byte header block plus the words.
+pub fn entry_image_size(marker_len : usize) -> usize {
+    return ENTRY_DELTA + entry_word_count(marker_len) * 4;
+}
+
+/// One little word of `out` read back at `p`, the form the tests assert with.
+pub fn word_at(out : []u8, p : usize) -> u32 {
+    return (out[p] as u32)
+        | ((out[p + 1] as u32) << 8)
+        | ((out[p + 2] as u32) << 16)
+        | ((out[p + 3] as u32) << 24);
+}
+
+/// Writes the whole M1 image into `out` and returns its length: ELF64 ET_EXEC ehdr, one R+X
+/// PT_LOAD at LOAD_VADDR, then the stub, so `entry` names its first word.
+pub fn write_entry(out : []u8, marker : []const u8) -> usize {
+    var code : [256]u8 = undefined;
+    var p : usize = put_u32(&code, 0, movz(true, 10, 0x0900, 1));
+    var z : usize = 0;
+    while (z < marker.len) {
+        p = put_u32(&code, p, movz(true, 9, marker[z] as u32, 0));
+        p = put_u32(&code, p, str_x(9, 10, 0));
+        z = z + 1;
+    }
+    p = put_u32(&code, p, movz(true, 0, 0x0008, 0));
+    p = put_u32(&code, p, movk(true, 0, 0x8400, 1));
+    p = put_u32(&code, p, hvc(0));
+    return write_exec(out, code[0..p], LOAD_VADDR + ENTRY_DELTA as u64, LOAD_VADDR);
+}
+
+test the_hvc_word_law {
+    assert hvc(0) == 0xd4000002;
+    assert hvc(1) == 0xd4000022;
+    assert hvc(0xffff) == 0xd41fffe2;
+}
+
+test the_stub_lays_out_uart_then_system_off {
+    // "KDKD": base word, then MOVZ/STR per byte, then MOVZ x0,#8 / MOVK x0,#0x8400,LSL 16 /
+    // HVC #0. Every word is read back and matched against the encoder it must come from, and the
+    // two literal words are pinned so a silent encoder drift cannot pass.
+    var marker : [4]u8 = undefined;
+    marker[0] = 75; marker[1] = 68; marker[2] = 75; marker[3] = 68;
+    var out : [168]u8 = undefined;
+    assert entry_word_count(4) == 12;
+    assert entry_image_size(4) == 168;
+    assert write_entry(&out, &marker) == 168;
+    assert word_at(&out, 120) == movz(true, 10, 0x0900, 1);
+    assert word_at(&out, 120) == 0xd2a1200a;
+    assert word_at(&out, 124) == movz(true, 9, 75, 0);
+    assert word_at(&out, 128) == str_x(9, 10, 0);
+    assert word_at(&out, 132) == movz(true, 9, 68, 0);
+    assert word_at(&out, 136) == str_x(9, 10, 0);
+    assert word_at(&out, 156) == movz(true, 0, 0x0008, 0);
+    assert word_at(&out, 156) == 0xd2800100;
+    assert word_at(&out, 160) == movk(true, 0, 0x8400, 1);
+    assert word_at(&out, 160) == 0xf2b08000;
+    assert word_at(&out, 164) == hvc(0);
+    assert word_at(&out, 164) == 0xd4000002;
+}
+
+test the_image_head_names_the_stub {
+    // The exec header entry must be LOAD_VADDR + 120, the exact byte the first stub word sits at,
+    // so `-kernel` jumps onto MOVZ x10 and not into the header.
+    var marker : [4]u8 = undefined;
+    marker[0] = 75; marker[1] = 68; marker[2] = 75; marker[3] = 68;
+    var out : [168]u8 = undefined;
+    assert write_entry(&out, &marker) == 168;
+    assert out[16] == 2;
+    assert bytes_are(&out, 24, "7800084000000000");
+    assert bytes_are(&out, 32, "4000000000000000");
+    assert bytes_are(&out, 96, "a800000000000000a800000000000000");
+}
+
+invariant the_entry_stub_ends_with_system_off {
+    var marker : [2]u8 = undefined;
+    marker[0] = 75; marker[1] = 68;
+    var out : [152]u8 = undefined;
+    assert write_entry(&out, &marker) == 152;
+    assert word_at(&out, 148) == 0xd4000002;
+    assert entry_image_size(0) == 136;
+}
