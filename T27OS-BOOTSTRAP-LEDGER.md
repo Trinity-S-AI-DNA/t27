@@ -851,3 +851,29 @@ No files under `specs/t27os/` mutated; gates untouched; no commit/push.
   noted.
 - Open: TASK.md + TASK_PROTOCOL.md full read; ORDER-report assembly; release rerun
   once disk frees; n>1 sampling; M2 gate.
+
+### P6 interim ORDER report (2026-11-28 17:45 +07, goal_round 6-9)
+
+- ORDER: T27_OS_UNIFIED_NATIVE_PLATFORM_V1 (program start 2026-11-26 +07). Interim
+  state, nothing posted externally (approval gate); this ledger is the delivery.
+- LANDED commits on dsh-b17900ae-cd9f (base 6a6bc3fc4): f7c61c7c4 (M1 boot print,
+  12 files +1582/-51, hooks green), c55ca461f (ledger SHA record), 98d4e6102
+  (escape-literal root cause, 6 files +449/-13, hooks green), 121df32d5 (disk-floor
+  deferral + plan child 3 sharpened, +34). Local rescue ref: rescue/t27os-task1-m1-bootprint
+  = f7c61c7c4 (never pushed). HEAD after 121df32d5; working tree clean.
+- EVIDENCE TIERS: M1 boot LOCAL_MEASURED (debug binary, n=1, QEMU cortex-a57,
+  serial KDKD EXIT=0); native_log diagnosis DUAL_COMPILER_MEASURED (t27c + t27b
+  agree: escape set = {LF, backslash}; literal a\nb\\c\rd = 8 bytes; usage 22);
+  release-binary rerun and n>1 sampling PENDING (disk floor: 4-5 GiB free vs 5.4
+  required; both worktree-adjacent caches belong to other active sessions, kept).
+- WITHDRAWN: CHECKPOINT-6b order/state-pollution verdict for the native_log pair
+  (CHECKPOINT-6d). STILL OPEN: use_probe_b bearer beacon (10/1/11) order-sensitivity.
+- GATES: M2-M6 blocked on new skill cells / owner OK (specs/t27os outside cell 8951);
+  GitHub posting blocked on owner approval (plan draft ready, children 1-6 drafted);
+  one owner decision queued: escape-set remedy (a) compiler issue vs (b) test-pin
+  correction for native_log (plan child 3).
+- READ ORDER COMPLETE this program: AGENTS.md, SOUL.md, docs/T27-CONSTITUTION.md,
+  TASK.md, docs/coordination/TASK_PROTOCOL.md, OWNERS.md (root; specs/t27f and
+  cli/t27b OWNERS consulted earlier rounds). Supersedes the earlier open item.
+- PHASE STATE: P1-P5 COMPLETE; P6 M1 COMPLETE + rounds 2-9 evidence; M2-M6 pending
+  gates; next unblocked work when disk frees: release rerun, then n>1 sampling.
