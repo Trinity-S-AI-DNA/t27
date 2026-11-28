@@ -832,3 +832,22 @@ No files under `specs/t27os/` mutated; gates untouched; no commit/push.
   registration now complete for all three probe paths (108 rows total: 105 original
   + 3 probe entries); `t27c test` → All 20 tests passed. All paths ready for commit.
 
+
+### P6 addendum (2026-11-28 14:45 +07): disk floor blocks the release rerun; plan draft sharpened
+
+- Disk check before the release build: `df -g .` = 460 total / 405 used / **4 GiB free**
+  -- BELOW the 5.4 GiB build/worktree floor (owner law 2026-10-25). The release rerun of
+  the M1 boot print (release-binary tier upgrade) is therefore DEFERRED, not done.
+- Reclaimable-cache survey: only three worktree `target/` caches exist --
+  dsh-d91073f1-e9bd 844M (committed today 02:18, possibly active -- kept),
+  dsh-de6c67fa-6de6 379M (dirty -- kept), this worktree 310M (active); main clone
+  target 683M holds the in-use t27c/t27b release binaries (kept). Nothing reclaimed:
+  the 2 GiB drop since 03:59 was not agent litter in the watched roots.
+- Mandatory read progress: docs/T27-CONSTITUTION.md (157 lines) and SOUL.md (263 lines)
+  read in full this round; T27OS-GITHUB-PLAN-DRAFT.md (55 lines) read in full.
+- Plan draft child 3 sharpened with the CHECKPOINT-6d diagnosis (still DRAFT,
+  approval-gated, nothing posted): remedy fork (a) compiler escape-set issue vs
+  (b) test-pin correction 7->8 / 13->92 / 24->22, with the order-pollution withdrawal
+  noted.
+- Open: TASK.md + TASK_PROTOCOL.md full read; ORDER-report assembly; release rerun
+  once disk frees; n>1 sampling; M2 gate.

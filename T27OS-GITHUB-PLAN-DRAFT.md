@@ -32,6 +32,21 @@ dependency named. Bodies drafted in this file; numbers TBD on creation.
    Requirements: make the 3 named failing tests pass WITHOUT weakening them.
    DoD: t27b test 13/13 and 15/15 quoted; no test deleted or loosened.
    Dep: none; blocks M3 (durable actor events).
+   Diagnosis 2026-11-28 (ledger CHECKPOINT-6d, commit 98d4e6102): two of the
+   failures are spec/test disagreements rooted in a language-level gap -- T27
+   string literals decode only `\n` and `\\`; `\r` stays as backslash+r
+   (measured: `a\nb\\c\rd` = 8 bytes, not 7, under BOTH t27c and t27b;
+   log_literal_probe.t27 matrix 6/5/11). `usage_payload(22,9)` computes 22
+   bytes under both compilers (repro `usage_length_is_22` PASSES); the test
+   pin `== 24` cannot hold. Remedy fork, owner-gated: (a) add `\r` (and
+   likely `\t`, `\"`) to the literal escape decoder -- a compiler issue on the
+   t27b/t27c escape path, filed separately, then keep the tests as written;
+   or (b) correct the two test pins (plen 7->8, scratch[5] 13->92, usage
+   24->22) -- NOT a weakening: the current pins encode an escape-set the
+   language does not have. The order/state-pollution hypothesis of
+   CHECKPOINT-6b is WITHDRAWN for this pair; only the use_probe_b bearer
+   beacon remains order-sensitive (10/1/11 unchanged).
+
 4. `T27 OS automated QEMU boot gate in lab CI`
    Boundary: Trinity-S-AI-DNA/t27os lab.yml new leg kind (build+boot+assert).
    DoD: one green receipt proves boot on a runner; judge counts FAILs.
