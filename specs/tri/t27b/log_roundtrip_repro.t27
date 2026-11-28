@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: MIT
+// specs/tri/t27b/log_roundtrip_repro.t27 -- self-contained differential repro for the two
+// deterministic failures the fresh-order probe found (#8951 diagnosis; specs/t27os/ untouched).
+// Every fn here is a verbatim inline copy of specs/t27os/native_log.t27 (plus put_dec/put_bytes
+// from session_store.t27 and text_hash from chat_log.t27), so no cross-module import machinery
+// is involved. The failure matrix is split into independent tests: one t27b run yields every bit.
+// Differential law: t27c (reference) must pass every test; any t27b-only failure is a t27b
+// lowering defect. ASCII only (L3). phi^2 + 1/phi^2 = 3 | TRINITY
+
+module T27bLogRoundtripRepro;
+
+// ---- session_store.t27 verbatim ----
+
+pub fn put_dec(out: []u8, at: usize, v: u64) -> usize {
+    var digits : u32 = 1;
+    var t : u64 = v;
+    while (t >= 10) {
+        t = t / 10;
+        digits = digits + 1;
+    }
+    var x : u64 = v;
+    var i : u32 = digits;
+    while (i > 0) {
+        out[at + i - 1] = @intCast(48 + x % 10);
+        x = x / 10;
+        i = i - 1;
+    }
+    return at + digits;
+}
+
+pub fn put_bytes(out: []u8, at: usize, s: []const u8) -> usize {
+    var i : usize = 0;
+    while (i < s.len) {
+        out[at + i] = s[i];
+        i = i + 1;
+    }
+    return at + s.len;
+}
+
+// ---- chat_log.t27 verbatim ----
+
+pub fn text_hash(text : []const u8) -> u64 {
+    var h : u64 = 2166136261;
+    var i : usize = 0;
+    while (i < text.len) {
+        h = ((h ^ @as(u64, text[i])) % 4294967296) * 16777619 % 4294967296;
+        i = i + 1;
+    }
+    return h % 4294967296;
+}
+
+// ---- native_log.t27 verbatim ----
+
+const KIND_MAX : u32 = 6;
+const PAYLOAD_MAX : usize = 8192;
+const LOG_BAD : usize = 4294967295;
+
+fn escape_into(out: []u8, at: usize, src: []const u8) -> usize {
+    var n : usize = at;
+    var i : usize = 0;
+    while (i < src.len) {
+        const c : u8 = src[i];
+        if (c == 10) {
+            out[n] = 92;
+            out[n + 1] = 110;
+            n = n + 2;
+        } else if (c == 13) {
+            out[n] = 92;
+            out[n + 1] = 114;
+            n = n + 2;
+        } else if (c == 92) {
+            out[n] = 92;
+            out[n + 1] = 92;
+            n = n + 2;
+        } else {
+            out[n] = c;
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+pub fn format_line(seq: u64, kind: u32, payload: []const u8, out: []u8) -> usize {
+    if (kind < 1 or kind > KIND_MAX or payload.len > PAYLOAD_MAX) { return 0; }
+    if (out.len < 80 + payload.len * 2) { return 0; }
+    var n : usize = put_bytes(out, 0, "E ");
+    n = put_dec(out, n, seq);
+    n = put_bytes(out, n, " ");
+    n = put_dec(out, n, @as(u64, kind));
+    n = put_bytes(out, n, " ");
+    n = put_dec(out, n, @as(u64, payload.len));
+    n = put_bytes(out, n, " ");
+    n = put_dec(out, n, text_hash(payload));
+    n = put_bytes(out, n, " ");
+    n = escape_into(out, n, payload);
+    out[n] = 10;
+    return n + 1;
+}
+
+pub struct Num {
+    v: u64,
+    next: usize,
+    ok: bool,
+}
+
+fn read_dec(buf: []const u8, at: usize) -> Num {
+    var r : Num = Num { v: 0, next: at, ok: false };
+    var i : usize = at;
+    var d : u32 = 0;
+    while (i < buf.len and d < 19 and buf[i] >= 48 and buf[i] <= 57) {
+        r.v = r.v * 10 + @as(u64, buf[i] - 48);
+        d = d + 1;
+        i = i + 1;
+    }
+    if (d == 0 or i >= buf.len or buf[i] != 32) { return r; }
+    r.ok = true;
+    r.next = i + 1;
+    return r;
+}
+
+fn unescape(buf: []const u8, from: usize, to: usize, scratch: []u8) -> usize {
+    var w : usize = 0;
+    var i : usize = from;
+    while (i < to) {
+        if (w >= scratch.len) { return LOG_BAD; }
+        const c : u8 = buf[i];
+        if (c == 92) {
+            if (i + 1 >= to) { return LOG_BAD; }
+            const e : u8 = buf[i + 1];
+            if (e == 110) {
+                scratch[w] = 10;
+            } else if (e == 114) {
+                scratch[w] = 13;
+            } else if (e == 92) {
+                scratch[w] = 92;
+            } else {
+                return LOG_BAD;
+            }
+            i = i + 2;
+        } else {
+            scratch[w] = c;
+            i = i + 1;
+        }
+        w = w + 1;
+    }
+    return w;
+}
+
+pub struct LineInfo {
+    ok: bool,
+    seq: u64,
+    kind: u32,
+    plen: usize,
+    end: usize,
+}
+
+pub fn parse_line(buf: []const u8, at: usize, expect_seq: u64, scratch: []u8) -> LineInfo {
+    var li : LineInfo = LineInfo { ok: false, seq: 0, kind: 0, plen: 0, end: at };
+    if (at + 2 > buf.len or buf[at] != 69 or buf[at + 1] != 32) { return li; }
+    const a : Num = read_dec(buf, at + 2);
+    if (a.ok == false or a.v != expect_seq) { return li; }
+    const b : Num = read_dec(buf, a.next);
+    if (b.ok == false or b.v < 1 or b.v > @as(u64, KIND_MAX)) { return li; }
+    const c : Num = read_dec(buf, b.next);
+    if (c.ok == false or c.v > @as(u64, PAYLOAD_MAX)) { return li; }
+    const d : Num = read_dec(buf, c.next);
+    if (d.ok == false) { return li; }
+    var e : usize = d.next;
+    while (e < buf.len and buf[e] != 10) { e = e + 1; }
+    if (e >= buf.len) { return li; }
+    const got : usize = unescape(buf, d.next, e, scratch);
+    if (got == LOG_BAD or @as(u64, got) != c.v) { return li; }
+    if (text_hash(scratch[0..got]) != d.v) { return li; }
+    li.ok = true;
+    li.seq = a.v;
+    li.kind = @intCast(b.v);
+    li.plen = got;
+    li.end = e + 1;
+    return li;
+}
+
+pub fn request_payload(model: []const u8, max_tokens: u32, out: []u8) -> usize {
+    if (out.len < model.len + 40) { return 0; }
+    var n : usize = put_bytes(out, 0, "model=");
+    n = put_bytes(out, n, model);
+    n = put_bytes(out, n, " max_tokens=");
+    return put_dec(out, n, @as(u64, max_tokens));
+}
+
+pub fn usage_payload(prompt_tokens: u64, completion_tokens: u64, out: []u8) -> usize {
+    if (out.len < 48) { return 0; }
+    var n : usize = put_bytes(out, 0, "prompt=");
+    n = put_dec(out, n, prompt_tokens);
+    n = put_bytes(out, n, " completion=");
+    return put_dec(out, n, completion_tokens);
+}
+
+// ---- the failure matrix: one test per channel ----
+
+// Channel 1: do ok, seq and kind survive the struct round trip?
+test ok_seq_and_kind_survive {
+    var line : [256]u8 = undefined;
+    var scratch : [64]u8 = undefined;
+    const n : usize = format_line(1, 1, "a\nb\\c\rd", line[0..256]);
+    assert n > 0;
+    const li : LineInfo = parse_line(line[0..n], 0, 1, scratch[0..64]);
+    assert li.ok;
+    assert li.seq == 1;
+    assert li.kind == 1;
+}
+
+// Channel 2: does the end field survive?
+test end_survives {
+    var line : [256]u8 = undefined;
+    var scratch : [64]u8 = undefined;
+    const n : usize = format_line(1, 1, "a\nb\\c\rd", line[0..256]);
+    const li : LineInfo = parse_line(line[0..n], 0, 1, scratch[0..64]);
+    assert li.ok;
+    assert li.end == n;
+}
+
+// Channel 3: does the unescaped scratch survive?
+test scratch_survives {
+    var line : [256]u8 = undefined;
+    var scratch : [64]u8 = undefined;
+    const n : usize = format_line(1, 1, "a\nb\\c\rd", line[0..256]);
+    const li : LineInfo = parse_line(line[0..n], 0, 1, scratch[0..64]);
+    assert li.ok;
+    assert scratch[1] == 10 and scratch[3] == 92 and scratch[5] == 13;
+    assert scratch[6] == 100;
+}
+
+// Channel 4: the plen field. Spec semantics force plen == got == c.v == 7 whenever ok is
+// true, so this must pass on a correct lowering. It is the assertion the fresh probe saw fail.
+test plen_is_seven {
+    var line : [256]u8 = undefined;
+    var scratch : [64]u8 = undefined;
+    const n : usize = format_line(1, 1, "a\nb\\c\rd", line[0..256]);
+    const li : LineInfo = parse_line(line[0..n], 0, 1, scratch[0..64]);
+    assert li.ok;
+    assert li.plen == 7;
+}
+
+// Channel 5: the usage payload length the fn body computes (7 + 2 + 12 + 1 = 22). This pins
+// the value the implementation arithmetic yields; the native_log test pins 24 instead.
+test usage_length_is_22 {
+    var out : [96]u8 = undefined;
+    const u : usize = usage_payload(22, 9, out[0..96]);
+    assert u == 22;
+}
+
+// Channel 6: the request payload, control (the probe saw it pass under t27b).
+test request_payload_roundtrip {
+    var out : [96]u8 = undefined;
+    const n : usize = request_payload("m-1", 64, out[0..96]);
+    assert n == 23;
+    const want : []const u8 = "model=m-1 max_tokens=64";
+    var i : usize = 0;
+    while (i < n) {
+        assert out[i] == want[i];
+        i = i + 1;
+    }
+}

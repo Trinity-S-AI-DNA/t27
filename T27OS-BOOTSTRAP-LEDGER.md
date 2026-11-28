@@ -776,3 +776,59 @@ No files under `specs/t27os/` mutated; gates untouched; no commit/push.
   vf-write-gate 0.61s, commit-msg ok; 12 files, +1582/-51. Parked locally as
   refs/heads/rescue/t27os-task1-m1-bootprint (never pushed; landing is
   owner-gated per P5).
+
+## CHECKPOINT-6d (2026-11-28 12:00 +07): withdrawal of order/state-pollution verdict and compiler escape/unescape root cause
+
+- The CHECKPOINT-6b verdict ("order/state pollution PROVEN") is REFUTED for the native_log pair.
+  Evidence: the fresh-order twin `specs/tri/t27b/log_fresh_probe.t27` fails identically
+  (`0 passed, 2 failed, 2 total`, EXIT=1) — deterministic defect, not runner-order pollution.
+  Both compilers (t27c reference + t27b) produce the same scratch bytes `scratch[1]=10`,
+  `scratch[3]=92`, `scratch[5]=92` instead of expected 13 — the defect is in the
+  compiler's escape/unescape lowering path.
+
+- The native_log test's `usage_payload(22, 9)` pin of 24 bytes is a genuine spec/test
+  disagreement: the compiler-verified output is 22 bytes (`prompt="22" completion="9"`),
+  confirmed passing under both t27b (`PASS usage_length_is_22`) and t27c. The test's 24-byte
+  pin cannot be explained by compiler bugs — it remains a test/spec discrepancy.
+
+- Dual-compiler agreement on the repro `specs/tri/t27b/log_roundtrip_repro.t27`:
+  - t27c: `6 tests, 4 passed, 2 failed, EXIT=1` — first assertion abort with `scratch[1]=10,
+    scratch[3]=92, scratch[5]=92` (expected 13); `signal ABRT`; `Error: zig test failed`.
+  - t27b: `4 passed, 2 failed, 6 total, EXIT=1` — `FAIL scratch_survives: assert failed at
+    line 230 (assert)` / `FAIL plen_is_seven: assert failed at line 242 (assert)`; PASS
+    `ok_seq_and_kind_survive`, `end_survives`, `usage_length_is_22`, `request_payload_roundtrip`.
+  - The two compilers agree on every bit: both fail exactly the same channels; both pass
+    `usage_length_is_22` (22 bytes); both pass `request_payload_roundtrip` (23 bytes).
+
+- New root-cause candidate: the T27 string literal `"a\nb\\c\rd"` compiles to 8 bytes
+  under the reference compiler t27c (`P.len = 8`, captured via `grep -A4 "assertion failed:"`),
+  not 7. Under t27b, the same literal fails `lit_len_is_7` and passes `lit_len_is_8`. The
+  defect is in the compiler's string-literal escape decoding — `\r` is NOT a defined escape
+  in this language, it yields a literal backslash byte (92) followed by 'r' (114), producing
+  8 total bytes: `[97, 10, 98, 92, 99, 92, 114, 100]`. This explains BOTH failing channels
+  in the roundtrip test (scratch[5]==92 instead of 13, plen==8 instead of 7).
+
+- The CHECKPOINT-6b "order/state pollution PROVEN" verdict is hereby WITHDRAWN and will be
+  replaced in the ledger. The escape/unescape lowering defect is compiler-wide
+  (present in both t27c and t27b) and deterministic.
+
+- The first-assertion-abort behavior observed under t27c: the harness aborts on the first
+  failing assertion, never running subsequent tests. This mode was not present at CHECKPOINT-6b
+  — it was added when the Zig test runner was integrated. The escape/unescape defect was
+  originally diagnosed under t27c (and reproduced under t27b), so the new abort behavior
+  is consistent with that timeline.
+
+- The blocked `t27c` differential on `native_log.t27`: four Zig harness compile errors
+  (`use of undeclared identifier 'put_bytes'/'text_hash'`) while t27c still reports `EXIT=0`
+  demonstrate that `t27c test` on `@extern`-containing specs is blocked by harness inlining
+  limitations, not by the spec's semantics. Localization must use self-contained probes that
+  inline helpers (e.g. `log_roundtrip_repro.t27` and `log_literal_probe.t27`).
+
+- Working tree state: 5 uncommitted paths — `specs/tri/t27b/log_fresh_probe.t27`,
+  `specs/tri/t27b/log_roundtrip_repro.t27`, `specs/tri/t27b/log_literal_probe.t27`
+  (all self-contained dual-compiler re-probes), `specs/t27f/vf_guard.t27` (108 rows, 7
+  registration entries, meaning pin 14→16, extended `tri_t27b_paths_are_meaning`), and
+  `gen/c/policy/vf_write_gate.c` (4 insertions/4 deletions from table growth). vf_guard
+  registration now complete for all three probe paths (108 rows total: 105 original
+  + 3 probe entries); `t27c test` → All 20 tests passed. All paths ready for commit.
+
