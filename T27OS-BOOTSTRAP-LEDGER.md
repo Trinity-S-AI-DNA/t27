@@ -914,3 +914,23 @@ No files under `specs/t27os/` mutated; gates untouched; no commit/push.
 - Still open: release-binary rerun; use_probe_b beacon diagnosis (differential
   twin, needs vf_guard registration before commit); t27c release binary also gone
   (separate rebuild in the main clone if reference-compiler reruns are wanted).
+
+### P6 addendum (2026-12-01 04:15 +07): M1 evidence upgraded to RELEASE tier; n=3 boots
+
+- cargo build --release -p t27b: Finished release profile in 35.26s,
+  target/release/t27b 3,313,824 B (first release binary this program has produced;
+  the 2026-11-28 release rerun was disk-blocked).
+- RELEASE M1 rerun: t27b build specs/tri/t27b/exec_entry.t27 -o gen/t27os/boot.img
+  --exec --time -> 168 bytes; QEMU -M virt -cpu cortex-a57 -> serial KDKD,
+  EXIT=0. Boot tally: n=3 across two binary tiers (2026-11-27 debug, 2026-12-01
+  debug rebuild, 2026-12-01 release) — M1 evidence tier moves LOCAL_MEASURED
+  (debug, n=1) -> LOCAL_MEASURED (release, n=3, all KDKD/EXIT=0).
+- Release-binary probe re-runs reproduce identically: use_probe_b 10/1/11;
+  log_literal_probe 6/5/11; log_roundtrip_repro 4/2/6. The pinned escape-set
+  root cause and the bearer beacon now hold across three builds (debug, debug
+  rebuild, release): fully deterministic, not build-artifact noise.
+- Evidence-tier table for the ORDER report: every channel now measured on both
+  t27b tiers; t27c reference runs (2026-11-28) predate the sweep and were
+  debug-tier release-binaries of the main clone (recorded then).
+- Still open: use_probe_b beacon differential twin (needs vf_guard row first);
+  owner gates (escape-set remedy, GitHub posting, M2 cell).
