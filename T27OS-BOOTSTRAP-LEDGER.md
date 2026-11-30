@@ -894,3 +894,23 @@ No files under `specs/t27os/` mutated; gates untouched; no commit/push.
   churning disk (law: look before you make one).
 - Worktree state verified: dsh-b17900ae-cd9f clean at 372af62da, gen/t27os/boot.img
   (168 B) survives, ledger intact.
+
+### P6 addendum (2026-12-01 03:47 +07): rebuild after the sweep; all measurements reproduce
+
+- Disk freed to 9 GiB (above the 5.4 GiB floor); cargo build -p t27b (debug) in
+  dsh-b17900ae-cd9f: Finished dev profile in 31.11s, target/debug/t27b 10,149,544 B
+  (same size as the swept binary; fresh build from committed sources at c34e775f5).
+- Probe re-runs on the fresh binary reproduce the 2026-11-28 record EXACTLY:
+  use_probe_b 10 passed / 1 failed (the_replica_redacts_the_bearer_header, line 93);
+  log_literal_probe 6 passed / 5 failed (lit_len_is_7, lit_len_is_10, b5_is_cr,
+  b5_is_r, b6_is_d); log_roundtrip_repro 4 passed / 2 failed (scratch_survives
+  line 230, plen_is_seven line 242). Deterministic across a rebuild: the pinned
+  escape-set root cause and the retained bearer beacon are stable findings.
+- M1 boot image re-emitted: t27b build specs/tri/t27b/exec_entry.t27 -o
+  gen/t27os/boot.img --exec --time -> 168 bytes; QEMU -M virt -cpu cortex-a57
+  -> serial KDKD, EXIT=0. SECOND independent boot (first 2026-11-27, first binary;
+  second 2026-12-01, rebuilt binary) — the n>1 sampling item is satisfied at the
+  debug tier; the release-tier rerun remains open (needs cargo build --release).
+- Still open: release-binary rerun; use_probe_b beacon diagnosis (differential
+  twin, needs vf_guard registration before commit); t27c release binary also gone
+  (separate rebuild in the main clone if reference-compiler reruns are wanted).
