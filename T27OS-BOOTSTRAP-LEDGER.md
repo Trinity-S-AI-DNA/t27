@@ -877,3 +877,20 @@ No files under `specs/t27os/` mutated; gates untouched; no commit/push.
   cli/t27b OWNERS consulted earlier rounds). Supersedes the earlier open item.
 - PHASE STATE: P1-P5 COMPLETE; P6 M1 COMPLETE + rounds 2-9 evidence; M2-M6 pending
   gates; next unblocked work when disk frees: release rerun, then n>1 sampling.
+
+### P6 addendum (2026-12-01 01:45 +07): environment sweep; all compiler binaries gone
+
+- External sweep (not this session): dsh-d91073f1-e9bd worktree REMOVED (was 844M);
+  dsh-de6c67fa-6de6/target 379M -> 65M; THIS worktree target/ (310M, debug t27b)
+  DELETED; main clone /Users/playra/t27/target 683M -> 327M and BOTH release
+  binaries (t27b, t27c) vanished between two checks minutes apart (t27c was listed
+  at 01:33, gone at 01:54; exec attempt EXIT=127).
+- Disk: df -g fluctuates 0->1 GiB free, 100% used, across checks 2026-11-28 18:25
+  through 2026-12-01 02:06 +07. Something is actively allocating and reclaiming.
+- Consequences: (a) probe evidence re-runs (use_probe_b 10/1/11, literal probe
+  6/5/11) are PAUSED, not refuted — the committed specs (98d4e6102) and the
+  recorded measurements remain the durable record; (b) the M1 release rerun now
+  needs BOTH freed disk AND a fresh cargo build; (c) no build is started into the
+  churning disk (law: look before you make one).
+- Worktree state verified: dsh-b17900ae-cd9f clean at 372af62da, gen/t27os/boot.img
+  (168 B) survives, ledger intact.
