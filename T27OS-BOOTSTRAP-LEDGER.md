@@ -934,3 +934,12 @@ No files under `specs/t27os/` mutated; gates untouched; no commit/push.
   debug-tier release-binaries of the main clone (recorded then).
 - Still open: use_probe_b beacon differential twin (needs vf_guard row first);
   owner gates (escape-set remedy, GitHub posting, M2 cell).
+### P6 addendum (2026-12-01 07:19 +07): bearer beacon resolved as the escape-set disagreement; CHECKPOINT-6b family closed
+
+- Differential twin `specs/tri/t27b/use_probe_b_repro.t27` created: self-contained, inlines pf (verbatim copy of the imported probe_find), pb (byte copy) and the replica loop; 10 one-hypothesis tests. Registered as vf_guard row 109 (layer 1 meaning, path len 36): GD_PATH_COUNT 108->109, all three array headers bumped together, gd_layer_count(GL_MEANING) 16->17, test extended. Reference run `t27c test specs/t27f/vf_guard.t27` -> Tests: 20 / All 20 tests passed. / EXIT=0; `gen/c/policy/vf_write_gate.c` regenerated (diff 4/4).
+- t27b debug: 9 passed, 1 failed, 10 total, EXIT=1. ALL argument/find channels PASS: pf from=0 -> 15, pf from=35 -> ABSENT, pf from=22 -> ABSENT; text.len == 46; text[33] == 92; text[34] == 114; replica length 43; head 0..22 matches; REDACTED slot 22..32 matches. FAILS ONLY the tail channel out[32..43] (line 142).
+- t27c (freshly rebuilt release binary in the main clone, 10,739,088 B, 46.00s build) agrees: passes the same first nine tests and aborts at the same tail assert.
+- Root cause localized to index 32: under the pinned escape set `\r` compiles to two bytes (92,114); the token scan treats neither as a terminator and skips both, so the copied tail starts at the LF (out[32] = 10), while the `want` literal keeps its escaped `\r` in place (want[32] = 92). Under CR-as-one-byte (13) semantics the same test passes byte-identically.
+- VERDICT: the use_probe_b bearer beacon is a spec/test disagreement of the SAME class as the native_log pair (CHECKPOINT-6d) -- the language-level `\r` escape gap -- NOT order/state pollution and NOT import/argument mis-lowering. The CHECKPOINT-6b retained order-defect family is CLOSED; t27b's cross-module `use` call lowering is exonerated by the from=35 and from=22 channels.
+- Owner decision queue unchanged, now covering three pinned tests: (a) extend the compiler escape set (`\r`, likely `\t`, `\"`), keep tests as written; or (b) correct the three test pins. No mutation of specs/t27os/ without a new skill cell.
+- Still open: owner gates (GitHub posting of the plan draft; M2 cell), lab-CI rerun of the M1 boot image.
