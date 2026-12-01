@@ -943,3 +943,28 @@ No files under `specs/t27os/` mutated; gates untouched; no commit/push.
 - VERDICT: the use_probe_b bearer beacon is a spec/test disagreement of the SAME class as the native_log pair (CHECKPOINT-6d) -- the language-level `\r` escape gap -- NOT order/state pollution and NOT import/argument mis-lowering. The CHECKPOINT-6b retained order-defect family is CLOSED; t27b's cross-module `use` call lowering is exonerated by the from=35 and from=22 channels.
 - Owner decision queue unchanged, now covering three pinned tests: (a) extend the compiler escape set (`\r`, likely `\t`, `\"`), keep tests as written; or (b) correct the three test pins. No mutation of specs/t27os/ without a new skill cell.
 - Still open: owner gates (GitHub posting of the plan draft; M2 cell), lab-CI rerun of the M1 boot image.
+### P6 addendum (2026-12-01 16:55 +07): owner migration directive; manifest landed
+
+- OWNER DIRECTIVE (2026-12-01, loopback GODMODE channel): product/behavior/
+  domain/hardware-spec code must be `.t27`; the Rust toolchain
+  (compiler.rs, codegen_*.rs, main.rs, entry_points.rs, host/, bridge/, jwt.rs)
+  stays Rust until self-hosting (gen-wasm), because t27c v0.5.2 has no
+  gen-wasm and porting runtime now would depend on a nonexistent capability.
+- LANDED (2026-12-01 16:55 +07): commit 2c20d08f1 "docs: migration policy -
+  behavior to .t27, toolchain Rust until self-hosted (Refs #8951)";
+  docs/MIGRATION_POLICY.md, 100 insertions, 1 file; hooks green, no --no-verify.
+  Content: owner manifest verbatim (MIGRATION_POLICY block, PHASE_1_FILES
+  list of 11, BLOCKED_UNTIL_GEN_WASM items), category table, 3-phase ladder,
+  forbidden list, verdict block.
+- PHASE-1 PORT SCOPE (measured wc -l): behavior_sva 444, behavior_sva_v2 851,
+  catalog_gate 977, cc_gate 202, check_calls 211, impl_status 257,
+  lex_conform 356, math_bayes 409, math_compare 458, formula_eval 524,
+  chimera_engine 210 = 4899 lines over 11 files. Law: one file at a time,
+  .t27 with tests green before the Rust version is deleted (owner ladder).
+- NEXT (unblocked): first port cc_gate.rs (202 lines, smallest) to
+  bootstrap/src/cc_gate.t27 with tests; then check_calls (211), chimera_engine (210).
+- FPGA lane unchanged: chipdb duplicate-name blocker stays owner-gated
+  (patch bbaexport or wait upstream); no work this round.
+- PHASE STATE: P6 M1 COMPLETE (release tier, n=3); P6 M2-M6 owner-gated;
+  Phase-1 migration ports OPEN and unblocked; toolchain t27b debug 10,149,544 B
+  present, release swept again (rebuildable); disk 6 GiB free (floor met).
