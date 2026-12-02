@@ -66,6 +66,8 @@ pub enum NodeKind {
     InvariantBlock,
     TestBlock,
     BenchBlock,
+    EventsBlock,
+    EventRule,
     ExprLiteral,
     ExprIdentifier,
     ExprEnumValue,
@@ -2099,6 +2101,24 @@ the parser used to read it as `{}` followed by a negation",
                 continue;
             }
 
+            // `events <name> { on <event> when <guard> do <action> within <ms> }`
+            // -- the event grammar block (M2). `events` is deliberately NOT a
+            // keyword (the corpus uses it as an identifier in eight specs), so
+            // the block is recognized by shape here, the same way `threadlocal
+            // var` is recognized above: `events` followed by a block name.
+            // Without this arm the block falls into parse_body_stmt and dies as
+            // "unexpected token after expression statement" at module level.
+            if self.current.kind == TokenKind::Ident
+                && self.current.lexeme == "events"
+                && self.peek.kind == TokenKind::Ident
+            {
+                match self.parse_events_block() {
+                    Ok(decl) => module.children.push(decl),
+                    Err(e) => return Err(e),
+                }
+                continue;
+            }
+
             // W458: allow bare expression / assignment statements at module
             // level so functions with array parameters can be called from the
             // module body (e.g. `read_mem(rom_array, idx);`). These are emitted
@@ -2231,6 +2251,15 @@ the parser used to read it as `{}` followed by a negation",
             TokenKind::KwTest => self.parse_test_block(),
             TokenKind::KwInvariant => self.parse_invariant_block(),
             TokenKind::KwBench => self.parse_bench_block(),
+            // `events <name> { on <event> when <guard> do <action> within <ms> }`:
+            // `events` is deliberately NOT a keyword -- the corpus uses it as an
+            // ordinary identifier in eight specs -- so the block is recognized by
+            // SHAPE at top level: an `events` identifier followed by a block name.
+            // A top-level bare identifier is an error either way, so this arm
+            // only ever changes WHICH error the user sees.
+            TokenKind::Ident if self.current.lexeme == "events" && self.peek.kind == TokenKind::Ident => {
+                self.parse_events_block()
+            }
             _ => {
                 // Skip unknown tokens to be resilient
                 let tok = format!("{:?}", self.current.kind);
@@ -6280,6 +6309,115 @@ the parser used to read it as `{}` followed by a negation",
             // Keyword-style test: test name given ... when ... then ...
             self.parse_bdd_clauses(&mut block);
         }
+        Ok(block)
+    }
+
+    /// `events <name> { on <event> when <guard> do <action> within <ms> }`
+    ///
+    /// The event grammar of a reactive spec: the spec states WHICH runtime
+    /// event it reacts to, WHICH fn gates the reaction, WHICH fn performs
+    /// it, and the millisecond bound the runtime owes. Fail-closed on two
+    /// fronts: an event not in the runtime allowlist is a PARSE error (a
+    /// typo'd event name must die here, not as runtime silence), and a
+    /// rule naming a guard/action fn the spec does not declare is refused
+    /// by the gen-logic backend (codegen_js::generate_logic).
+    ///
+    /// `on`/`when`/`do`/`within` lex as identifiers on purpose: adding them
+    /// to the keyword map would break every corpus spec that uses them as
+    /// ordinary names, so the grammar is the shape check below.
+    fn parse_events_block(&mut self) -> Result<Node, String> {
+        const EVENT_ALLOWLIST: [&str; 6] = [
+            "load",
+            "console",
+            "network_fail",
+            "dom_mutation",
+            "dialog",
+            "navigation",
+        ];
+
+        let mut block = Node::new(NodeKind::EventsBlock);
+        self.advance(); // consume 'events'
+        block.name = self.parse_block_name();
+        self.expect(TokenKind::LBrace)?;
+
+        while self.current.kind != TokenKind::RBrace {
+            let rule_line = self.current.line;
+            let mut rule = Node::new(NodeKind::EventRule);
+
+            if self.current.kind != TokenKind::Ident || self.current.lexeme != "on" {
+                return Err(format!(
+                    "events '{}': expected `on <event> when <guard> do <action> within <ms>`, got '{}' at line {}",
+                    block.name, self.current.lexeme, rule_line
+                ));
+            }
+            self.advance(); // consume 'on'
+
+            if self.current.kind != TokenKind::Ident {
+                return Err(format!(
+                    "events '{}': expected event name after `on`, got '{}' at line {}",
+                    block.name, self.current.lexeme, rule_line
+                ));
+            }
+            let event = self.current.lexeme.clone();
+            if !EVENT_ALLOWLIST.contains(&event.as_str()) {
+                return Err(format!(
+                    "events '{}': unknown event '{}' at line {} -- allowed: {}",
+                    block.name,
+                    event,
+                    rule_line,
+                    EVENT_ALLOWLIST.join(", ")
+                ));
+            }
+            rule.name = event;
+            self.advance(); // consume event name
+
+            for (kw, role) in [("when", "guard"), ("do", "action")] {
+                if self.current.kind != TokenKind::Ident || self.current.lexeme != kw {
+                    return Err(format!(
+                        "events '{}': expected `{}` after `on {}`, got '{}' at line {}",
+                        block.name, kw, rule.name, self.current.lexeme, rule_line
+                    ));
+                }
+                self.advance(); // consume the keyword
+                if self.current.kind != TokenKind::Ident {
+                    return Err(format!(
+                        "events '{}': expected {} fn name after `{}`, got '{}' at line {}",
+                        block.name, role, kw, self.current.lexeme, rule_line
+                    ));
+                }
+                if role == "guard" {
+                    rule.extra_type = self.current.lexeme.clone();
+                } else {
+                    rule.extra_field = self.current.lexeme.clone();
+                }
+                self.advance(); // consume the fn name
+            }
+
+            if self.current.kind != TokenKind::Ident || self.current.lexeme != "within" {
+                return Err(format!(
+                    "events '{}': expected `within <ms>` after `do {}`, got '{}' at line {}",
+                    block.name, rule.extra_field, self.current.lexeme, rule_line
+                ));
+            }
+            self.advance(); // consume 'within'
+            if self.current.kind != TokenKind::Number {
+                return Err(format!(
+                    "events '{}': expected millisecond bound after `within`, got '{}' at line {}",
+                    block.name, self.current.lexeme, rule_line
+                ));
+            }
+            rule.value = self.current.lexeme.clone();
+            if rule.value.parse::<u64>().map(|ms| ms == 0).unwrap_or(true) {
+                return Err(format!(
+                    "events '{}': bound after `within` must be a positive integer, got '{}' at line {}",
+                    block.name, rule.value, rule_line
+                ));
+            }
+            self.advance(); // consume the bound
+            rule.line = rule_line as u32;
+            block.children.push(rule);
+        }
+        self.expect(TokenKind::RBrace)?;
         Ok(block)
     }
 
