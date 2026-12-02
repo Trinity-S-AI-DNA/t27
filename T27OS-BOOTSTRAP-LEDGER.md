@@ -968,3 +968,36 @@ No files under `specs/t27os/` mutated; gates untouched; no commit/push.
 - PHASE STATE: P6 M1 COMPLETE (release tier, n=3); P6 M2-M6 owner-gated;
   Phase-1 migration ports OPEN and unblocked; toolchain t27b debug 10,149,544 B
   present, release swept again (rebuildable); disk 6 GiB free (floor met).
+
+### P6 addendum (2026-12-02 15:16 +07): Phase-1 port begins; cc_gate classify lands as .t27
+
+Per the owner migration directive (docs/MIGRATION_POLICY.md) and its NEXT_STEP
+(PORT_PHASE_1_BEHAVIORS), the first of the eleven Phase-1 behavior files is ported.
+
+- PORT: bootstrap/src/cc_gate.t27 (module cc_gate) carries the gate's measured
+  history (W583..W587) and a REAL port of classify -- quoted names collapse to
+  'X', digit runs to one N, the " [-W" tag is cut, text trimmed -- as a pure
+  byte fn; the process-driving run() (fs walk, cc spawn) stays in Rust as the
+  permitted TOOLCHAIN_BOOTSTRAP exception.
+- MEASURED: /Users/playra/t27/target/release/t27c test bootstrap/src/cc_gate.t27
+  -> Module: cc_gate, Tests: 3, All 3 tests passed., EXIT=0.
+- MEASURED: ./target/debug/t27b test bootstrap/src/cc_gate.t27 -> PASS x3,
+  cc_gate: 3 passed, 0 failed, 3 total, EXIT=0 (dual compiler).
+- MEASURED: t27c gen-c bootstrap/src/cc_gate.t27 -> EXIT=0, 4583 bytes of C.
+- REGISTERED: specs/t27f/vf_guard.t27 grows 109 -> 110 rows; bootstrap/src/
+  cc_gate.t27 is the FIRST bootstrap/src row, layer GL_HOST (toolchain surface,
+  agent-writable per gd_allows); GL_HOST count 48 -> 49 in both count asserts;
+  host_layer test gains gd_layer_of + gd_may_write asserts.
+- MEASURED: t27c test specs/t27f/vf_guard.t27 -> Tests: 20, All 20 tests
+  passed., EXIT=0.
+- REGENERATED: gen/c/policy/vf_write_gate.c via t27c gen-c -> EXIT=0,
+  8 changed lines (4 insertions/4 deletions).
+- NEXT: mount the Rust classify twin through the house #[path] pattern and keep
+  its Rust unit tests green against the same two pinned cases, so the twins
+  cannot drift; then check_calls.t27 (211 lines), then chimera_engine.t27 (210).
+- Scope: 4899 Rust lines remain over the 11 Phase-1 files (owner ladder: one
+  file at a time; the Rust version is deleted only after the .t27 port is green
+  and consumed by the build).
+- PHASE STATE: P6 M1 COMPLETE (release tier n=3); M2-M6 owner-gated; Phase-1
+  migration ports OPEN (1/11 started); FPGA chipdb duplicate-name blocker
+  unchanged (owner-gated, no work this round); disk 387 used / 31 GiB free.
