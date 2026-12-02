@@ -472,6 +472,58 @@ pub fn generate_logic(ast: &Node, source_name: &str) -> Result<String, String> {
         }
     }
 
+    // The event grammar (M2 of the browser-agent epic): a spec states which
+    // runtime event it reacts to, gated by which guard fn, performed by
+    // which action fn, within which millisecond bound. The rules ride with
+    // the judge module: guard and action are the fn NAMES this same module
+    // emits, so a rule naming a body the backend could not lower fails at
+    // module link time, and a rule naming an fn the spec does not declare
+    // is refused HERE -- a runtime importing a judge with a dangling rule
+    // is the loud failure this backend owes its consumer.
+    let declared_fns: std::collections::HashSet<&str> = ast
+        .children
+        .iter()
+        .filter(|c| c.kind == NodeKind::FnDecl && !c.name.is_empty())
+        .map(|c| c.name.as_str())
+        .collect();
+    let mut event_rules: Vec<String> = Vec::new();
+    for node in &ast.children {
+        if node.kind != NodeKind::EventsBlock {
+            continue;
+        }
+        for rule in &node.children {
+            if rule.kind != NodeKind::EventRule {
+                continue;
+            }
+            for (role, fname) in [
+                ("guard", rule.extra_type.as_str()),
+                ("action", rule.extra_field.as_str()),
+            ] {
+                if !declared_fns.contains(fname) {
+                    return Err(format!(
+                        "events '{}': rule `on {}` names {} fn '{}' which the spec does not declare",
+                        node.name, rule.name, role, fname
+                    ));
+                }
+            }
+            event_rules.push(format!(
+                "  {{ event: \"{}\", guard: {}, action: {}, timeoutMs: {} }},",
+                rule.name, rule.extra_type, rule.extra_field, rule.value
+            ));
+        }
+    }
+    if !event_rules.is_empty() {
+        out.push_str(
+            "\n// The event grammar, as the runtime imports it: each rule reacts to an\n// allowlisted event, gated by an emitted guard fn, performed by an emitted\n// action fn, within a bound the runtime owes. Same source of truth as the\n// bodies above -- change the spec, regenerate.\n",
+        );
+        out.push_str("export const __EVENTS__ = [\n");
+        for line in &event_rules {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str("];\n");
+    }
+
     out.push_str("\n// Declaration order, which the spec's own laws depend on.\n");
     out.push_str(&format!("export const __DECL_ORDER__ = [{}];\n", list(&decl_order)));
     out.push_str(&missing.finish(&JS));
