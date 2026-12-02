@@ -1305,6 +1305,14 @@ enum Commands {
         input: String,
     },
 
+    /// Generate only the fn bodies of a .t27 spec, as an ES module the
+    /// runtime imports instead of a hand-written judge
+    #[command(name = "gen-logic")]
+    GenLogic {
+        /// Input file path
+        input: String,
+    },
+
     /// Generate a Python module of declarations from a .t27 file
     #[command(name = "gen-python")]
     GenPython {
@@ -5571,6 +5579,19 @@ fn run_gen_ts(input_path: &str) -> anyhow::Result<()> {
 fn run_gen_python(input_path: &str) -> anyhow::Result<()> {
     let (ast, name) = ast_for_codegen(input_path)?;
     print!("{}", codegen_python::generate(&ast, &name).map_err(anyhow::Error::msg)?);
+    Ok(())
+}
+
+/// `gen-logic`: only the fn bodies, as an ES module the runtime imports.
+/// `gen-js` and `gen-ts` proved the compiler can lower a body, but both hand
+/// the consumer a WHOLE module: constants and bodies in one file, so a
+/// runtime wanting only the judge still imported the data layer. This prints
+/// the bodies alone, from the same `fn_body` lowering -- one source of truth
+/// for what a spec's logic says, the artifact the runtime imports instead of
+/// a hand-written copy of the same predicate drifting one edit away.
+fn run_gen_logic(input_path: &str) -> anyhow::Result<()> {
+    let (ast, name) = ast_for_codegen(input_path)?;
+    print!("{}", codegen_js::generate_logic(&ast, &name).map_err(anyhow::Error::msg)?);
     Ok(())
 }
 
@@ -11625,6 +11646,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::GenRust { input } => run_gen_rust(&input)?,
         Commands::GenJs { input } => run_gen_js(&input)?,
         Commands::GenTs { input } => run_gen_ts(&input)?,
+        Commands::GenLogic { input } => run_gen_logic(&input)?,
         Commands::GenPython { input } => run_gen_python(&input)?,
         Commands::GenJson { input } => run_gen_json(&input)?,
         Commands::GenText { input, name, func, buf, output } => run_gen_text(&input, name.as_deref(), func.as_deref(), buf, output.as_deref())?,
@@ -12066,6 +12088,7 @@ fn main() -> anyhow::Result<()> {
         Commands::GenRust { input } => run_gen_rust(&input)?,
         Commands::GenJs { input } => run_gen_js(&input)?,
         Commands::GenTs { input } => run_gen_ts(&input)?,
+        Commands::GenLogic { input } => run_gen_logic(&input)?,
         Commands::GenPython { input } => run_gen_python(&input)?,
         Commands::GenJson { input } => run_gen_json(&input)?,
         Commands::GenText { input, name, func, buf, output } => run_gen_text(&input, name.as_deref(), func.as_deref(), buf, output.as_deref())?,
