@@ -1313,6 +1313,14 @@ enum Commands {
         input: String,
     },
 
+    /// Generate only the fn bodies of a .t27 spec, as a WebAssembly text
+    /// (.wat) module the runtime compiles instead of a hand-written judge
+    #[command(name = "gen-wasm")]
+    GenWasm {
+        /// Input file path
+        input: String,
+    },
+
     /// Generate a Python module of declarations from a .t27 file
     #[command(name = "gen-python")]
     GenPython {
@@ -5592,6 +5600,19 @@ fn run_gen_python(input_path: &str) -> anyhow::Result<()> {
 fn run_gen_logic(input_path: &str) -> anyhow::Result<()> {
     let (ast, name) = ast_for_codegen(input_path)?;
     print!("{}", codegen_js::generate_logic(&ast, &name).map_err(anyhow::Error::msg)?);
+    Ok(())
+}
+
+/// `gen-wasm`: the same fn bodies `gen-logic` lowers, one runtime over.
+/// A judge that must run where JavaScript does not -- inside a sandbox that
+/// only speaks WebAssembly -- imports this instead of a hand-written copy of
+/// the same predicate drifting one edit away. Scalar bodies only: what the
+/// module cannot lower it announces in the NOT EMITTED ledger and counts in
+/// `__NOT_EMITTED_COUNT`, so a runtime refuses a partial judge without
+/// parsing comments.
+fn run_gen_wasm(input_path: &str) -> anyhow::Result<()> {
+    let (ast, name) = ast_for_codegen(input_path)?;
+    print!("{}", codegen_js::generate_wasm(&ast, &name).map_err(anyhow::Error::msg)?);
     Ok(())
 }
 
@@ -11647,6 +11668,7 @@ async fn main() -> anyhow::Result<()> {
         Commands::GenJs { input } => run_gen_js(&input)?,
         Commands::GenTs { input } => run_gen_ts(&input)?,
         Commands::GenLogic { input } => run_gen_logic(&input)?,
+        Commands::GenWasm { input } => run_gen_wasm(&input)?,
         Commands::GenPython { input } => run_gen_python(&input)?,
         Commands::GenJson { input } => run_gen_json(&input)?,
         Commands::GenText { input, name, func, buf, output } => run_gen_text(&input, name.as_deref(), func.as_deref(), buf, output.as_deref())?,
@@ -12089,6 +12111,7 @@ fn main() -> anyhow::Result<()> {
         Commands::GenJs { input } => run_gen_js(&input)?,
         Commands::GenTs { input } => run_gen_ts(&input)?,
         Commands::GenLogic { input } => run_gen_logic(&input)?,
+        Commands::GenWasm { input } => run_gen_wasm(&input)?,
         Commands::GenPython { input } => run_gen_python(&input)?,
         Commands::GenJson { input } => run_gen_json(&input)?,
         Commands::GenText { input, name, func, buf, output } => run_gen_text(&input, name.as_deref(), func.as_deref(), buf, output.as_deref())?,
