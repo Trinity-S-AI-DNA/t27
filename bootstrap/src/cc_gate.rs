@@ -21,6 +21,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The classify law is bootstrap/src/cc_gate.t27; this module is its generated
+/// twin (t27c gen-rust), mounted here so the gate cannot drift from the spec
+/// (L2; owner migration directive, docs/MIGRATION_POLICY.md, Phase 1).
+#[path = "../../gen/rust/bootstrap/src/cc_gate.rs"]
+mod spec;
+
 pub struct Report {
     pub total: usize,
     pub compiled: usize,
@@ -40,30 +46,12 @@ pub struct Report {
 
 /// Strip the parts of a compiler diagnostic that vary per site, so the same
 /// defect counts once: quoted names, numbers, and the trailing `-W…` tag.
+/// Delegates to the generated twin of bootstrap/src/cc_gate.t27.
 fn classify(err: &str) -> String {
-    let mut out = String::with_capacity(err.len());
-    let mut in_quote = false;
-    for c in err.chars() {
-        match c {
-            '\'' => {
-                if !in_quote {
-                    out.push_str("'X'");
-                }
-                in_quote = !in_quote;
-            }
-            _ if in_quote => {}
-            c if c.is_ascii_digit() => {
-                if !out.ends_with('N') {
-                    out.push('N');
-                }
-            }
-            c => out.push(c),
-        }
-    }
-    if let Some(i) = out.find(" [-W") {
-        out.truncate(i);
-    }
-    out.trim().to_string()
+    let bytes = err.as_bytes();
+    let mut out = vec![0u8; bytes.len() * 3 + 4];
+    let n = spec::classify(bytes, &mut out);
+    String::from_utf8_lossy(&out[..n]).into_owned()
 }
 
 fn spec_files(root: &Path, include_scratch: bool) -> Vec<PathBuf> {

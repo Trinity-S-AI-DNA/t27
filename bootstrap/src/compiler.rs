@@ -28244,6 +28244,24 @@ impl RustCodegen {
                     };
                     if stmt.extra_type.is_empty() {
                         self.write_line(&format!("{} {} = {};", kw, stmt.name, val));
+                    } else if stmt.extra_type.trim() == "[]const u8"
+                        && stmt.children[0].kind == NodeKind::ExprLiteral
+                        && stmt.children[0].extra_kind == "string"
+                    {
+                        // A local `[]const u8` bound to a string literal is BYTE
+                        // data, the same way every other position already reads
+                        // that spelling: the parameter path lowers a non-slice-view
+                        // `[]const u8` parameter to `&[u8]`, and the call path turns
+                        // a string-literal argument to such a parameter into `b".."`.
+                        // The binding site was the third position that never learned
+                        // the rule: it kept the module-const choice `&'static str`,
+                        // and rustc answered E0277 -- `the trait SliceIndex<str> is
+                        // not implemented for usize` -- on the three generated tests
+                        // that index `want[i]` in bootstrap/src/cc_gate.t27. Type and
+                        // literal move together: `&[u8]` takes the `b".."` form, and
+                        // neither the parameter path nor the call path needs a
+                        // second rewrite.
+                        self.write_line(&format!("{} {}: &[u8] = b{};", kw, stmt.name, val));
                     } else {
                         self.write_line(&format!("{} {}: {} = {};", kw, stmt.name, typ, val));
                     }
