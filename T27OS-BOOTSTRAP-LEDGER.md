@@ -1001,3 +1001,48 @@ Per the owner migration directive (docs/MIGRATION_POLICY.md) and its NEXT_STEP
 - PHASE STATE: P6 M1 COMPLETE (release tier n=3); M2-M6 owner-gated; Phase-1
   migration ports OPEN (1/11 started); FPGA chipdb duplicate-name blocker
   unchanged (owner-gated, no work this round); disk 387 used / 31 GiB free.
+
+### P6 addendum (2026-12-03 21:25 +07): gen-rust []const u8 literal locals land as byte slices; cc_gate twin wired; seal moved
+
+- COMMIT: 2b9b2829d -- 5 files, +206/-26, hooks green (own-language 1.24s,
+  secret-gate 0.96s, vf-write-gate 0.51s, commit-msg), no --no-verify.
+- COMPILER FIX: bootstrap/src/compiler.rs StmtLocal emitter lowers
+  `let <n>: []const u8 = "<lit>";` to `let <n>: &[u8] = b"<lit>";` -- the
+  third position to learn the rule, after the parameter path (#8971) and the
+  call-argument path. Shared mapper t27_type_to_rust untouched: HashMap keys
+  and struct fields keep the &'static str lowering.
+- ROOT CAUSE: the generated Rust twin indexed want[i] on a str (3 sites at
+  gen/rust/bootstrap/src/cc_gate.rs 91/103/144); cargo build stayed green,
+  cargo test broke with E0277 -- the defect lived in generated #[test] bodies
+  only.
+- SEAL: bootstrap/stage0/FROZEN_HASH moved per FROZEN.md M5 to the sha256 of
+  the new compiler.rs (63738f87...). The build.rs panic was the designed
+  drift detector; the ceremony is update-seal-plus-reasoned-commit.
+- SPEC: cc_gate.t27 gains is_ws, a both-end trim, and a 4th test
+  (classify_trims_both_ends_like_the_rust_twin) so spec and twin trim
+  identically.
+- WIRING: bootstrap/src/cc_gate.rs mounts the generated twin via
+  #[path = "../../gen/rust/bootstrap/src/cc_gate.rs"] mod spec; the
+  hand-written classify became a thin wrapper delegating to spec::classify.
+  The twin is force-added past the gen/ gitignore (precedent:
+  gen/rust/tri/t27b/exec_entry.rs).
+- MEASURED: t27c test bootstrap/src/cc_gate.t27 4/4 EXIT=0 (fixed binary);
+  t27b test 4 passed/0 failed EXIT=0; cargo build -p t27c EXIT=0 (24.57s);
+  cargo test -p t27c cc_gate 6 passed/0 failed (4 twin + 2 wrapper) EXIT=0.
+- BLAST RADIUS (vs master-built release binary de71a5b96): 188 corpus specs
+  declare []const u8 string-literal bindings; exactly 503 binding rewrites
+  across 109 files; zero non-binding output change (4 files' o=2 pairs are
+  identical-text diff-alignment noise); no .as_bytes() on any rewritten
+  name; output deterministic per binary.
+- SUITE STATUS (honest): t27c suite --repo-root . is RED at base too. Master
+  binary run: TOTAL FAILURES 4266, Seal Verify 18 passed/3667 failed, 2 gate
+  failures (getter-parity 109 records/83 getters; gf-rule-unstated 17
+  records), 35 vacuous-invariant specs, EXIT=1. The debug-binary run panics
+  at compiler.rs:15240 (gen-verilog `array_size - 1` on a zero-size array;
+  release wraps silently) -- pre-existing, unrelated to this gen-rust
+  change. Suite repair is separate future work, not this lane.
+- PHASE STATE: P6 M1 COMPLETE (release tier n=3); M2-M6 owner-gated;
+  Phase-1 migration ports 1/11 COMPLETE (cc_gate classify), next
+  check_calls (211 lines), then chimera_engine (210); FPGA chipdb
+  duplicate-name blocker unchanged (owner-gated, no work this round);
+  disk 402 used / 9 GiB free.
