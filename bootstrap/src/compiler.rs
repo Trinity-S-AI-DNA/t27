@@ -66,6 +66,17 @@ pub enum NodeKind {
     InvariantBlock,
     TestBlock,
     BenchBlock,
+    // ECSM (Evidence-Carrying State Machine), parsed CONTEXTUALLY: `machine`,
+    // `initial`, `state`, `on`, `when`, `do`, `within`, `goto`, `terminal` are
+    // NOT lexer keywords -- reserving them would break every corpus spec that
+    // uses those words as identifiers. The module-body parser recognizes the
+    // SHAPE `machine <Ident> {` and parses the block by hand; these three node
+    // kinds are what comes out.
+    MachineDecl,    // machine Name { initial S; state ... }  (initial state in `value`)
+    StateDecl,      // state Name { on ...; terminal; }       ("terminal" marker in `extra_field`)
+    TransitionDecl, // on E when G do A within D goto T;      (event in `name`, guard in `extra_type`,
+                    //                                         action in `extra_field`, deadline in `extra_size`,
+                    //                                         target in `extra_kind`)
     EventsBlock,
     EventRule,
     ExprLiteral,
@@ -2116,6 +2127,20 @@ the parser used to read it as `{}` followed by a negation",
                     Ok(decl) => module.children.push(decl),
                     Err(e) => return Err(e),
                 }
+                continue;
+            }
+
+            // ECSM: `machine <Name> { ... }` -- the spec-first control plane
+            // (browser guard flows, hardware gate/KV datapaths). Contextual
+            // by SHAPE: an `machine` identifier followed by an identifier.
+            // A top-level bare identifier is an error either way, so this arm
+            // only ever changes WHICH error the user sees.
+            if self.current.kind == TokenKind::Ident
+                && self.current.lexeme == "machine"
+                && self.peek.kind == TokenKind::Ident
+            {
+                let machine = self.parse_machine_decl()?;
+                module.children.push(machine);
                 continue;
             }
 
@@ -46921,6 +46946,385 @@ mod m5_decide_tests {
         assert!(!m5_decide(true, true, 1, 0));
         assert!(!m5_decide(true, true, 0, 1));
     }
+}
+
+// ECSM machine-block parsing -- the `machine <Name> { ... }` control-plane
+// grammar, kept in ONE nested module (owner decision 2026-12-02, OPTION_B:
+// t27-native, no new hand-written .rs file; conformance fixtures live in
+// specs/port/bootstrap/src/ecsm_machine_conformance.t27).
+//
+// The keywords (`initial`, `state`, `on`, `when`, `do`, `within`, `goto`,
+// `terminal`) are matched as IDENTIFIER LEXEMES, never as lexer keywords:
+// the corpus uses every one of those words as ordinary identifiers, and
+// reserving any of them would break specs that compile today. Inside a
+// machine block the grammar is positional, so the shape check is exact.
+// The only hook in the module-level dispatch is the contextual SHAPE check
+// (`machine` Ident followed by Ident); everything else -- slots, uniqueness
+// and goto-target gates -- is here.
+// =========================================================================
+
+mod ecsm_machine {
+    use super::{Node, NodeKind, Parser, TokenKind};
+
+    impl Parser {
+        /// Inside a machine block every keyword position is a fixed slot, so a
+        /// non-matching identifier is a hard error naming the slot, not a
+        /// recovery into some other grammar.
+        fn ecsm_is_kw(&self, lexeme: &str) -> bool {
+            self.current.kind == TokenKind::Ident && self.current.lexeme == lexeme
+        }
+
+        fn ecsm_expect_kw(&mut self, lexeme: &str, ctx: &str) -> Result<(), String> {
+            if !self.ecsm_is_kw(lexeme) {
+                return Err(format!(
+                    "machine '{}': expected `{}`, got '{}' at line {}",
+                    ctx, lexeme, self.current.lexeme, self.current.line
+                ));
+            }
+            self.advance();
+            Ok(())
+        }
+
+        fn ecsm_expect_name(&mut self, what: &str, ctx: &str) -> Result<String, String> {
+            if self.current.kind != TokenKind::Ident {
+                return Err(format!(
+                    "machine '{}': expected {} , got '{}' at line {}",
+                    ctx, what, self.current.lexeme, self.current.line
+                ));
+            }
+            let name = self.current.lexeme.clone();
+            self.advance();
+            Ok(name)
+        }
+
+        /// `machine <Name> { initial <S>; state <S> { ... } ... }`
+        pub(super) fn parse_machine_decl(&mut self) -> Result<Node, String> {
+            let mut machine = Node::new(NodeKind::MachineDecl);
+            machine.line = self.current.line as u32;
+            self.advance(); // consume 'machine'
+            machine.name = self.ecsm_expect_name("the machine name", "<machine>")?;
+            self.expect(TokenKind::LBrace)?;
+
+            while self.current.kind != TokenKind::RBrace && self.current.kind != TokenKind::Eof {
+                if self.ecsm_is_kw("initial") {
+                    if !machine.value.is_empty() {
+                        return Err(format!(
+                            "machine '{}': duplicate `initial` at line {} -- exactly one initial state is allowed",
+                            machine.name,
+                            self.current.line
+                        ));
+                    }
+                    self.advance(); // consume 'initial'
+                    machine.value = self.ecsm_expect_name("the initial state name", &machine.name)?;
+                    self.expect(TokenKind::Semicolon)?;
+                } else if self.ecsm_is_kw("state") {
+                    let state = self.parse_state_decl(&machine.name)?;
+                    machine.children.push(state);
+                } else {
+                    return Err(format!(
+                        "machine '{}': expected `initial` or `state`, got '{}' at line {}",
+                        machine.name, self.current.lexeme, self.current.line
+                    ));
+                }
+            }
+            if machine.value.is_empty() {
+                return Err(format!(
+                    "machine '{}': no `initial` state declared -- exactly one is required",
+                    machine.name
+                ));
+            }
+            self.expect(TokenKind::RBrace)?;
+
+            // Static gates, validated over the BUILT AST once the whole block is
+            // parsed (targets may forward-reference states declared later, so
+            // `goto` cannot be validated as a slot error while parsing).
+            // Owner directive 2026-12-02 gates 3-4: unique states, real targets.
+
+            // Gate 3: state names must be unique.
+            let mut names: Vec<(String, u32)> = Vec::new();
+            for st in &machine.children {
+                if let Some((_, first_line)) = names.iter().find(|(n, _)| *n == st.name) {
+                    return Err(format!(
+                        "machine '{}': duplicate state '{}' at line {} -- first declared at line {}; state names must be unique",
+                        machine.name, st.name, st.line, first_line
+                    ));
+                }
+                names.push((st.name.clone(), st.line));
+            }
+            // The initial state must itself be a declared state.
+            if !names.iter().any(|(n, _)| *n == machine.value) {
+                return Err(format!(
+                    "machine '{}': `initial {}` does not name a state declared in this machine",
+                    machine.name, machine.value
+                ));
+            }
+            // Gate 4: `goto` may only target a state of the same machine.
+            for st in &machine.children {
+                for tr in &st.children {
+                    if !names.iter().any(|(n, _)| *n == tr.extra_kind) {
+                        return Err(format!(
+                            "machine '{}': transition '{}::{}' targets unknown state '{}' at line {} -- `goto` must name a state declared in this machine",
+                            machine.name, st.name, tr.name, tr.extra_kind, tr.line
+                        ));
+                    }
+                }
+            }
+            Ok(machine)
+        }
+
+        /// `state <Name> { on <event> when <guard> do <action> within <deadline> goto <T>; ... terminal; }`
+        fn parse_state_decl(&mut self, machine_name: &str) -> Result<Node, String> {
+            let mut state = Node::new(NodeKind::StateDecl);
+            state.line = self.current.line as u32;
+            self.advance(); // consume 'state'
+            state.name = self.ecsm_expect_name("the state name", machine_name)?;
+            self.expect(TokenKind::LBrace)?;
+
+            while self.current.kind != TokenKind::RBrace && self.current.kind != TokenKind::Eof {
+                if self.ecsm_is_kw("terminal") {
+                    if state.extra_field == "terminal" {
+                        return Err(format!(
+                            "machine '{}': state '{}' marks `terminal` twice at line {}",
+                            machine_name, state.name, self.current.line
+                        ));
+                    }
+                    if !state.children.is_empty() {
+                        return Err(format!(
+                            "machine '{}': terminal state '{}' also declares outgoing transitions at line {}",
+                            machine_name,
+                            state.name,
+                            self.current.line
+                        ));
+                    }
+                    self.advance(); // consume 'terminal'
+                    state.extra_field = "terminal".to_string();
+                    self.expect(TokenKind::Semicolon)?;
+                } else if self.ecsm_is_kw("on") {
+                    let tr = self.parse_transition_decl(machine_name, &state.name)?;
+                    state.children.push(tr);
+                } else {
+                    return Err(format!(
+                        "machine '{}': state '{}': expected `on` or `terminal`, got '{}' at line {}",
+                        machine_name, state.name, self.current.lexeme, self.current.line
+                    ));
+                }
+            }
+            self.expect(TokenKind::RBrace)?;
+            Ok(state)
+        }
+
+        /// `on <event> when <guard> do <action> within <deadline> goto <target>;`
+        /// Guard spellings kept as TEXT (`url_allowed`, `!url_allowed`, `true`,
+        /// `false`): the door evaluates them against observation fields, so the
+        /// text IS the semantics, and the checker validates each field below.
+        fn parse_transition_decl(
+            &mut self,
+            machine_name: &str,
+            state_name: &str,
+        ) -> Result<Node, String> {
+            let ctx = format!("{}::{}", machine_name, state_name);
+            let mut tr = Node::new(NodeKind::TransitionDecl);
+            tr.line = self.current.line as u32;
+            self.advance(); // consume 'on'
+            tr.name = self.ecsm_expect_name("the event name", &ctx)?;
+
+            self.ecsm_expect_kw("when", &ctx)?;
+            let mut guard = String::new();
+            if self.current.kind == TokenKind::Bang {
+                self.advance();
+                guard.push('!');
+            }
+            match self.current.kind {
+                TokenKind::Ident => {
+                    guard.push_str(&self.current.lexeme.clone());
+                    self.advance();
+                }
+                TokenKind::KwTrue => {
+                    guard.push_str("true");
+                    self.advance();
+                }
+                TokenKind::KwFalse => {
+                    guard.push_str("false");
+                    self.advance();
+                }
+                _ => {
+                    return Err(format!(
+                        "machine '{}': expected a guard after `when`, got '{}' at line {}",
+                        ctx, self.current.lexeme, self.current.line
+                    ));
+                }
+            }
+            tr.extra_type = guard;
+
+            self.ecsm_expect_kw("do", &ctx)?;
+            tr.extra_field = self.ecsm_expect_name("the action name", &ctx)?;
+
+            self.ecsm_expect_kw("within", &ctx)?;
+            match self.current.kind {
+                // A deadline is a millisecond literal or the NAME of a const the
+                // spec declares; the checker resolves the name and gen-trace
+                // emits the resolved number, so the runtime never re-reads the
+                // spec (layer law: a number the spec owns appears nowhere else).
+                TokenKind::Number | TokenKind::Ident => {
+                    tr.extra_size = self.current.lexeme.clone();
+                    self.advance();
+                }
+                _ => {
+                    return Err(format!(
+                        "machine '{}': expected a deadline after `within`, got '{}' at line {}",
+                        ctx, self.current.lexeme, self.current.line
+                    ));
+                }
+            }
+
+            self.ecsm_expect_kw("goto", &ctx)?;
+            tr.extra_kind = self.ecsm_expect_name("the target state name", &ctx)?;
+            self.expect(TokenKind::Semicolon)?;
+            Ok(tr)
+        }
+    }
+
+}
+
+#[cfg(test)]
+mod tests_ecsm_machine {
+    use super::*;
+
+    fn parse(src: &str) -> Result<Node, String> {
+        Parser::new(Lexer::new(src)).parse()
+    }
+
+    /// Recursive search for the first MachineDecl in the AST.
+    fn find_machine(n: &Node) -> Option<&Node> {
+        if matches!(n.kind, NodeKind::MachineDecl) {
+            return Some(n);
+        }
+        for c in &n.children {
+            if let Some(m) = find_machine(c) {
+                return Some(m);
+            }
+        }
+        None
+    }
+
+    fn find_transition(n: &Node) -> Option<&Node> {
+        for c in &n.children {
+            if matches!(c.kind, NodeKind::TransitionDecl) {
+                return Some(c);
+            }
+            if let Some(t) = find_transition(c) {
+                return Some(t);
+            }
+        }
+        None
+    }
+
+    const MINIMAL: &str = "module m;\n\nmachine kv_control {\n\n  initial Empty;\n\n  state Empty {\n    on token_ready when context_valid\n      do kv_append\n      within 1000\n      goto Appended;\n  }\n\n  state Appended {\n    terminal;\n  }\n}\n";
+
+    // Gate 1: the parser accepts a minimal ECSM.
+    #[test]
+    fn parses_minimal_ecsm() {
+        let ast = parse(MINIMAL).expect("minimal ECSM must parse");
+        let m = find_machine(&ast).expect("AST must contain a MachineDecl node");
+        assert_eq!(m.name, "kv_control");
+        assert_eq!(m.value, "Empty", "initial state recorded in `value`");
+        assert_eq!(m.children.len(), 2, "two states");
+    }
+
+    #[test]
+    fn parses_transition_with_named_deadline_and_terminal() {
+        let body = "module m;\n\nmachine m2 {\n  initial A;\n  state A {\n    on e when g\n      do act\n      within DEADLINE_MS\n      goto A;\n  }\n}\n";
+        let ast = parse(body).expect("named deadline + self-loop must parse");
+        let tr = find_transition(&ast).expect("TransitionDecl in AST");
+        assert_eq!(tr.extra_size, "DEADLINE_MS", "deadline name kept verbatim");
+    }
+
+    // Gate 2: unknown / broken constructs are rejected with a slot error.
+    #[test]
+    fn rejects_unknown_construct_in_machine_block() {
+        let body = "module m;\n\nmachine bad {\n  initial A;\n  frobnicate B;\n  state A { terminal; }\n}\n";
+        let err = parse(body).expect_err("unknown machine-body construct must not parse");
+        assert!(err.contains("expected `initial` or `state`"), "error must name the slot: {err}");
+    }
+
+    // Gate 5: positional slots are exact.
+    #[test]
+    fn rejects_missing_when_slot() {
+        let body = "module m;\n\nmachine m3 {\n  initial A;\n  state A {\n    on e do act within 5 goto A;\n  }\n}\n";
+        let err = parse(body).expect_err("transition without `when` must not parse");
+        assert!(err.contains("expected `when`"), "error must name the `when` slot: {err}");
+    }
+
+    #[test]
+    fn rejects_garbage_deadline() {
+        let body = "module m;\n\nmachine m4 {\n  initial A;\n  state A {\n    on e when g do act within [1,2] goto A;\n  }\n}\n";
+        let err = parse(body).expect_err("non-literal non-name deadline must not parse");
+        assert!(err.contains("deadline"), "error must mention the deadline slot: {err}");
+    }
+
+    // Gate 6: exactly one initial.
+    #[test]
+    fn rejects_machine_without_initial() {
+        let body = "module m;\n\nmachine m5 {\n  state A { terminal; }\n}\n";
+        let err = parse(body).expect_err("machine without `initial` must not parse");
+        assert!(err.contains("initial"), "error must mention `initial`: {err}");
+    }
+
+    #[test]
+    fn rejects_duplicate_initial() {
+        let body = "module m;\n\nmachine m6 {\n  initial A;\n  initial B;\n  state A { terminal; }\n  state B { terminal; }\n}\n";
+        let err = parse(body).expect_err("duplicate `initial` must not parse");
+        assert!(err.contains("duplicate `initial`"), "error must name the violation: {err}");
+    }
+
+    // Gate 3: unique state names.
+    #[test]
+    fn rejects_duplicate_state_name() {
+        let body = "module m;\n\nmachine m7 {\n  initial A;\n  state A { terminal; }\n  state A { terminal; }\n}\n";
+        let err = parse(body).expect_err("duplicate state name must not parse");
+        assert!(err.contains("duplicate state"), "error must name the duplicate state: {err}");
+    }
+
+    // Gate 4: goto targets must exist.
+    #[test]
+    fn rejects_goto_to_unknown_state() {
+        let body = "module m;\n\nmachine m8 {\n  initial A;\n  state A {\n    on e when g do act within 5 goto Nowhere;\n  }\n}\n";
+        let err = parse(body).expect_err("goto to an undeclared state must not parse");
+        assert!(err.contains("Nowhere"), "error must name the unknown target: {err}");
+    }
+
+    #[test]
+    fn rejects_goto_without_target_slot() {
+        let body = "module m;\n\nmachine m9 {\n  initial A;\n  state A {\n    on e when g do act within 5;\n  }\n}\n";
+        let err = parse(body).expect_err("transition without `goto` must not parse");
+        assert!(err.contains("expected `goto`"), "error must name the `goto` slot: {err}");
+    }
+
+    // Gate 7 (negative control): keywords stay unreserved.
+    #[test]
+    fn machine_as_ordinary_identifier_still_parses() {
+        let body = "module m;\n\nfn f(machine: u64) -> u64 { return machine; }\n\ntest machine_is_just_a_name { assert_eq(f(1), 1); }\n";
+        parse(body).expect("`machine` as a parameter name must still parse");
+    }
+
+    #[test]
+    fn bare_machine_assignment_does_not_enter_the_ecsm_arm() {
+        let body = "module m;\n\nvar machine : u64 = 7;\ntest machine_var { assert_eq(machine, 7); }\n";
+        let ast = parse(body).expect("`machine : u64 = 7` must parse as an ordinary declaration");
+        assert!(find_machine(&ast).is_none(), "no MachineDecl may appear for an identifier named machine");
+    }
+}
+
+fn ecsm_find_first_machine(n: &Node) -> Option<&Node> {
+    if matches!(n.kind, NodeKind::MachineDecl) {
+        return Some(n);
+    }
+    for c in &n.children {
+        if let Some(m) = ecsm_find_first_machine(c) {
+            return Some(m);
+        }
+    }
+    None
 }
 
 // M4+S5: the trace seal -- three hashes, one contract.
