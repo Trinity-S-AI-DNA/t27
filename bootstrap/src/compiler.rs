@@ -46832,13 +46832,17 @@ fn m5_typecheck_events(ast: &Node, result: &mut TypeCheckResult, fns: &[String])
 
 // M5: decide() door - pure verdict function for one transition.
 //
-// The only place guard and action outcomes and the time bound are combined
-// into a verdict. No side effects, no fallback: an unmet guard, an unmet
-// action, or a bound of 0 (unsatisfiable -- within 0 ms means the check had
-// no time) each fail the transition. Callers must supply measured facts;
-// decide() invents nothing.
-fn m5_decide(guard_passed: bool, action_passed: bool, within_ms: u64) -> bool {
-    guard_passed && action_passed && within_ms > 0
+// The only place guard and action outcomes, the measured time, and the spec
+// bound are combined into a verdict. No side effects, no fallback:
+//   * an unmet guard or action fails the transition;
+//   * measured_ms = 0 means "no measurement reached the door" -- unsatisfiable,
+//     fail-closed, never true;
+//   * measured_ms must be within the spec's bound_ms (measured <= bound);
+//   * bound_ms = 0 is an unsatisfiable bound (the spec promised no time).
+// Callers must supply measured facts and the spec bound; decide() invents
+// nothing.
+fn m5_decide(guard_passed: bool, action_passed: bool, measured_ms: u64, bound_ms: u64) -> bool {
+    guard_passed && action_passed && measured_ms > 0 && measured_ms <= bound_ms
 }
 
 #[cfg(test)]
@@ -46846,49 +46850,76 @@ mod m5_decide_tests {
     use super::m5_decide;
 
     #[test]
-    fn all_facts_met_passes() {
-        assert!(m5_decide(true, true, 500));
+    fn all_facts_within_bound_passes() {
+        assert!(m5_decide(true, true, 87, 120));
     }
 
     #[test]
     fn unmet_guard_fails() {
-        assert!(!m5_decide(false, true, 500));
+        assert!(!m5_decide(false, true, 87, 120));
     }
 
     #[test]
     fn unmet_action_fails() {
-        assert!(!m5_decide(true, false, 500));
+        assert!(!m5_decide(true, false, 87, 120));
     }
 
     #[test]
     fn both_unmet_fail() {
-        assert!(!m5_decide(false, false, 500));
+        assert!(!m5_decide(false, false, 87, 120));
     }
 
-    // Boundary: within_ms = 0 is unsatisfiable -- a transition that was given
-    // no time cannot have completed within it. Fail-closed, never true.
+    // Boundary: measured_ms = 0 is unsatisfiable -- a transition with no
+    // measurement cannot have completed. Fail-closed, never true.
     #[test]
-    fn zero_bound_fails_even_when_facts_met() {
-        assert!(!m5_decide(true, true, 0));
+    fn zero_measured_fails_even_when_facts_met() {
+        assert!(!m5_decide(true, true, 0, 120));
     }
 
-    // Boundary: u64::MAX must not overflow into a pass; it is simply a pass.
+    // Boundary: measured == bound is the last passing point.
     #[test]
-    fn max_bound_with_facts_met_passes() {
-        assert!(m5_decide(true, true, u64::MAX));
+    fn measured_equals_bound_passes() {
+        assert!(m5_decide(true, true, 120, 120));
+    }
+
+    // Boundary: measured = bound + 1 must fail -- the bound is inclusive.
+    #[test]
+    fn measured_exceeding_bound_fails() {
+        assert!(!m5_decide(true, true, 121, 120));
+    }
+
+    // Boundary: a bound of 0 promises no time; nothing can be within it.
+    #[test]
+    fn zero_bound_fails_even_at_zero_measured() {
+        assert!(!m5_decide(true, true, 0, 0));
+        assert!(!m5_decide(true, true, 1, 0));
+    }
+
+    // Boundary: u64::MAX measured time against a real bound is a miss, not an
+    // overflow into a pass.
+    #[test]
+    fn max_measured_against_small_bound_fails() {
+        assert!(!m5_decide(true, true, u64::MAX, 120));
+    }
+
+    // The only shape u64::MAX passes: bound also at the ceiling.
+    #[test]
+    fn max_measured_max_bound_with_facts_met_passes() {
+        assert!(m5_decide(true, true, u64::MAX, u64::MAX));
     }
 
     #[test]
-    fn max_bound_without_fails() {
-        assert!(!m5_decide(true, false, u64::MAX));
-        assert!(!m5_decide(false, true, u64::MAX));
+    fn max_bound_without_facts_fails() {
+        assert!(!m5_decide(true, false, u64::MAX, u64::MAX));
+        assert!(!m5_decide(false, true, u64::MAX, u64::MAX));
     }
 
-    // Smallest satisfying bound is 1.
+    // Smallest satisfying pair is measured = bound = 1.
     #[test]
-    fn one_ms_is_smallest_passing_bound() {
-        assert!(m5_decide(true, true, 1));
-        assert!(!m5_decide(true, true, 0));
+    fn one_ms_is_smallest_passing_pair() {
+        assert!(m5_decide(true, true, 1, 1));
+        assert!(!m5_decide(true, true, 1, 0));
+        assert!(!m5_decide(true, true, 0, 1));
     }
 }
 
@@ -46924,16 +46955,20 @@ pub fn m5_gen_trace(
             }
             // One line per transition, including unknown events -- the trace
             // must account for every transition the spec declares.
-            let (guard_passed, action_passed, within_ms) = match facts.get(&rule.name) {
+            let (guard_passed, action_passed, measured_ms) = match facts.get(&rule.name) {
                 Some(&(g, a, ms)) => (g, a, ms),
                 // No measured facts for this transition: fail-closed.
                 None => (false, false, 0),
             };
-            let verdict = m5_decide(guard_passed, action_passed, within_ms);
+            // The bound comes from the spec itself (`within <ms>`); the parser
+            // fail-closes on non-positive/non-integer bounds, so an unparsable
+            // value here is defensive only and yields an unsatisfiable bound.
+            let bound_ms = rule.value.parse::<u64>().unwrap_or(0);
+            let verdict = m5_decide(guard_passed, action_passed, measured_ms, bound_ms);
             verdicts.push((rule.name.clone(), verdict));
             lines.push(format!(
-                "{{\"event\":\"{}\",\"guard_passed\":{},\"action_passed\":{},\"within_ms\":{},\"verdict\":{}}}",
-                rule.name, guard_passed, action_passed, within_ms, verdict
+                "{{\"event\":\"{}\",\"guard_passed\":{},\"action_passed\":{},\"measured_ms\":{},\"verdict\":{}}}",
+                rule.name, guard_passed, action_passed, measured_ms, verdict
             ));
         }
     }
@@ -46952,16 +46987,17 @@ mod m5_gen_trace_tests {
     use super::{m5_decide, m5_gen_trace, Node, NodeKind};
     use std::collections::HashMap;
 
-    // A minimal EventsBlock AST with two transitions.
-    fn spec_node(events: &[&str]) -> Node {
+    // A minimal EventsBlock AST with two transitions: (event, bound_ms).
+    fn spec_node(events: &[(&str, u64)]) -> Node {
         let mut block = Node {
             kind: NodeKind::EventsBlock,
             ..Default::default()
         };
-        for ev in events {
+        for (ev, bound) in events {
             block.children.push(Node {
                 kind: NodeKind::EventRule,
                 name: ev.to_string(),
+                value: bound.to_string(),
                 ..Default::default()
             });
         }
@@ -46982,12 +47018,18 @@ mod m5_gen_trace_tests {
         };
         let b = |key: &str| get(key).as_deref() == Some("true");
         let u = |key: &str| get(key).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-        (get("event").unwrap_or_default(), b("guard_passed"), b("action_passed"), u("within_ms"), b("verdict"))
+        (
+            get("event").unwrap_or_default(),
+            b("guard_passed"),
+            b("action_passed"),
+            u("measured_ms"),
+            b("verdict"),
+        )
     }
 
     #[test]
     fn one_line_per_transition_with_all_fields() {
-        let ast = spec_node(&["load", "dialog"]);
+        let ast = spec_node(&[("load", 200), ("dialog", 50)]);
         let mut facts = HashMap::new();
         facts.insert("load".to_string(), (true, true, 120));
         facts.insert("dialog".to_string(), (true, false, 40));
@@ -47006,7 +47048,7 @@ mod m5_gen_trace_tests {
 
         let (ev, g, a, ms, v) = fields(lines[0]);
         assert_eq!(ev, "load");
-        assert!(g && a && v);
+        assert!(g && a && v, "measured 120 within bound 200 must pass");
         assert_eq!(ms, 120);
 
         let (ev, g, a, ms, v) = fields(lines[1]);
@@ -47019,7 +47061,7 @@ mod m5_gen_trace_tests {
 
     #[test]
     fn unmeasured_transition_is_fail_closed() {
-        let ast = spec_node(&["load", "navigation"]);
+        let ast = spec_node(&[("load", 100), ("navigation", 500)]);
         let mut facts = HashMap::new();
         facts.insert("load".to_string(), (true, true, 5));
 
@@ -47047,7 +47089,7 @@ mod m5_gen_trace_tests {
 
     #[test]
     fn verdict_matches_decide() {
-        let ast = spec_node(&["console"]);
+        let ast = spec_node(&[("console", 100)]);
         let mut facts = HashMap::new();
         facts.insert("console".to_string(), (false, true, 999));
 
@@ -47059,7 +47101,51 @@ mod m5_gen_trace_tests {
         assert_eq!(verdicts, vec![("console".to_string(), false)]);
         let text = std::fs::read_to_string(&path).unwrap();
         let (_, g, a, ms, v) = fields(text.lines().next().unwrap());
-        assert_eq!(v, m5_decide(g, a, ms), "trace verdict must be decide()'s verdict, not its own");
+        assert_eq!(
+            v,
+            m5_decide(g, a, ms, 100),
+            "trace verdict must be decide()'s verdict, not its own"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn measured_over_bound_fails() {
+        let ast = spec_node(&[("load", 120)]);
+        let mut facts = HashMap::new();
+        facts.insert("load".to_string(), (true, true, 121));
+
+        let dir = std::env::temp_dir().join("m5_trace_test_4");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("TRACE.jsonl");
+
+        let verdicts = m5_gen_trace(&ast, &facts, &path).unwrap();
+        assert_eq!(
+            verdicts,
+            vec![("load".to_string(), false)],
+            "measured 121 against bound 120 must fail the door"
+        );
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn measured_at_bound_passes() {
+        let ast = spec_node(&[("load", 120)]);
+        let mut facts = HashMap::new();
+        facts.insert("load".to_string(), (true, true, 120));
+
+        let dir = std::env::temp_dir().join("m5_trace_test_5");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("TRACE.jsonl");
+
+        let verdicts = m5_gen_trace(&ast, &facts, &path).unwrap();
+        assert_eq!(
+            verdicts,
+            vec![("load".to_string(), true)],
+            "measured == bound is the last passing point"
+        );
 
         std::fs::remove_dir_all(&dir).ok();
     }
