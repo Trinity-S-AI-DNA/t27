@@ -1046,3 +1046,47 @@ Per the owner migration directive (docs/MIGRATION_POLICY.md) and its NEXT_STEP
   check_calls (211 lines), then chimera_engine (210); FPGA chipdb
   duplicate-name blocker unchanged (owner-gated, no work this round);
   disk 402 used / 9 GiB free.
+
+### P7 addendum (2026-12-04 11:40 +07): check_calls laws ported to .t27, twin wired, gate registered
+
+- COMMIT: fe552df33 -- 5 files, +398/-28, hooks green (own-language 0.89s,
+  secret-gate 1.00s, vf-write-gate 0.66s, commit-msg), no --no-verify.
+- SPEC: bootstrap/src/check_calls.t27 (156 lines) -- is_ws, eq_range,
+  is_scalar_type (the fourteen scalars, all leading '&' stripped),
+  use_path_expr (use-prefix check, W587 comment cut BEFORE the semicolon,
+  trailing ';' and whitespace stripped, n==0 when not a use line or out
+  buffer too small); 7 tests covering all fourteen accepts, aggregate
+  rejects, ampersand strip, comment cut, refusals and padding.
+- WIRING: bootstrap/src/check_calls.rs mounts the generated twin via
+  #[path = "../../gen/rust/bootstrap/src/check_calls.rs"] mod spec;
+  is_scalar_type is a thin wrapper over spec::is_scalar_type(ty.as_bytes());
+  the use_targets parsing law is spec::use_path_expr(line.as_bytes(),
+  &mut line-sized buf) per source line with n==0 -> skip; Rust keeps only
+  the fs law (specs_root path join, set_extension("t27"), is_file()).
+  Twin force-added past the gen/ gitignore (precedent: cc_gate.rs twin).
+- GATE REGISTRATION: specs/t27f/vf_guard.t27 GD_PATH_COUNT 110 -> 111,
+  GD_PATHS gains "bootstrap/src/check_calls.t27" (layer 8, len 29), both
+  GL_HOST count asserts 49 -> 50; gen/c/policy/vf_write_gate.c regenerated.
+- TOOL NOTE (measured): run_gen_c and run_gen_rust (bootstrap/src/main.rs
+  5493/5498) are print!-only -- they write stdout, not files; the twin and
+  the .c are captured by redirect. Proof: on-disk gen/c/policy/
+  vf_write_gate.c is byte-identical (cmp) to fresh `t27c gen-c` output.
+- MEASURED: t27c test bootstrap/src/check_calls.t27 -> Tests: 7, All 7
+  tests passed., EXIT=0; t27b test -> 7 passed, 0 failed, EXIT=0;
+  t27c test specs/t27f/vf_guard.t27 -> All 20 tests passed., EXIT=0;
+  cargo build -p t27c EXIT=0 (38.26s); cargo test -p t27c check_calls ->
+  7 passed/0 failed (generated twin tests) EXIT=0; cargo test -p t27c
+  cc_gate EXIT=0 (regression).
+- DIFFERENTIAL (behavior proof): check-calls --specs-dir specs before the
+  rewiring (hand-written law) vs after (twin law) -- byte-identical, 68
+  findings, md5 41d5eeca524bfc87f9b33d69b47ff33c on both sides, EXIT=0
+  both runs. The port changed zero behavior corpus-wide.
+- SCOPE: Phase-1 migration ports 2/11 COMPLETE (cc_gate classify,
+  check_calls scalar-type + use-path), next chimera_engine (210 lines);
+  push/GitHub remains owner-gated (EVIDENCE_FIRST per
+  DECISION: CONDITIONAL_GO_NEXT_PORT_CHECK_CALLS); suite red at base
+  unchanged (pre-existing, separate lane).
+- PHASE STATE: P6 M1 COMPLETE (release tier n=3); M2-M6 owner-gated;
+  Phase-1 migration ports 2/11 COMPLETE; FPGA chipdb duplicate-name
+  blocker unchanged (owner-gated, no work this round); disk 403 used /
+  8 GiB free.
