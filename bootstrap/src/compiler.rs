@@ -47315,17 +47315,6 @@ mod tests_ecsm_machine {
     }
 }
 
-fn ecsm_find_first_machine(n: &Node) -> Option<&Node> {
-    if matches!(n.kind, NodeKind::MachineDecl) {
-        return Some(n);
-    }
-    for c in &n.children {
-        if let Some(m) = ecsm_find_first_machine(c) {
-            return Some(m);
-        }
-    }
-    None
-}
 
 // M4+S5: the trace seal -- three hashes, one contract.
 //
@@ -47701,5 +47690,802 @@ mod m5_gen_trace_tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+// =============================
+// ECSM trace plan + decide() door -- compiler infrastructure ONLY.
+//
+// The machine itself lives in the .t27 spec (option B): every state, event,
+// guard, action, deadline and terminal mark is READ from the spec. This code
+// (1) emits the trace PLAN and the generated artifacts the Icarus testbench
+// consumes, (2) hashes the evidence, (3) judges observed facts against the
+// spec's own bounds and terminal state, fail-closed. No machine behaviour is
+// implemented here.
+//
+// Artifacts of one `t27c ecsm-gen-trace` run (byte-deterministic):
+//   TRACE.jsonl       plan: one line per transition, declaration order
+//   bounds.mem        hex `within` bounds, $readmemh'd by the testbench
+//   stimulus.mem      hex {target_state<<8 | guard_mask} per transition
+//   ecsm_consts.vh    STATE_W / N_TRANS / S_INITIAL localparams
+//   ecsm_dut.vh       the generated DUT instantiation for the generic tb
+//   <machine>_fsm.v   the generated FSM itself
+//   RESULT.json       trace_sha256 + result_sha256 (both cover trace bytes)
+// =============================
+
+/// One spec-owned transition (a plan line). `bound_ms` is the spec's own
+/// `within` bound resolved to a number: the runtime consumes the artifact
+/// instead of re-reading the spec (layer law).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EcsmTransition {
+    pub machine: String,
+    pub state: String,
+    pub event: String,
+    pub guard: String,
+    pub action: String,
+    pub bound_ms: u64,
+    pub target: String,
+}
+
+/// One observed fact from the runner (Icarus is the first consumer): which
+/// plan position fired, which state the DUT landed in, and the measured
+/// latency in whole milliseconds.
+#[derive(Clone, Debug)]
+pub struct EcsmObservation {
+    pub index: usize,
+    pub state_index: usize,
+    pub measured_ms: u64,
+}
+
+/// One adjudicated plan position in the decided trace. Every line carries
+/// bound_ms, measured_ms and verdict; numbers are bare JSON numbers.
+#[derive(Clone, Debug)]
+pub struct EcsmDecidedLine {
+    pub t: EcsmTransition,
+    pub measured_ms: u64,
+    pub verdict: String, // "pass" | "fail" | "not_reached"
+}
+
+/// The door's ruling. `overall` is derived from the SPEC: every bound honored
+/// AND the run ends in a state the spec marks `terminal`.
+#[derive(Clone, Debug)]
+pub struct EcsmDecision {
+    pub overall: String, // "PASS" | "REJECT"
+    pub reason: Option<String>,
+    pub lines: Vec<EcsmDecidedLine>,
+}
+
+fn ecsm_sha256_hex(parts: &[&[u8]]) -> String {
+    // t27-native sha256 (crate::sha256, generated) -- same standard SHA-256
+    // digests as the sha2 crate, but from the implementation the repo itself
+    // seals with (master-chain law; M4+S5 precedent).
+    crate::sha256::hash_hex(&parts.concat())
+        .iter()
+        .map(|&c| c as char)
+        .collect()
+}
+
+fn ecsm_find_first_machine(n: &Node) -> Option<&Node> {
+    if matches!(n.kind, NodeKind::MachineDecl) {
+        return Some(n);
+    }
+    for c in &n.children {
+        if let Some(m) = ecsm_find_first_machine(c) {
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// A `within` token resolves to a millisecond bound: a numeric literal, or a
+/// `pub const NAME` / `const NAME` declared in the same spec. Anything else
+/// is an error -- no silent defaults.
+fn ecsm_resolve_bound_ms(token: &str, spec_src: &str) -> Result<u64, String> {
+    if let Ok(v) = token.parse::<u64>() {
+        return Ok(v);
+    }
+    for line in spec_src.lines() {
+        let t = line.trim();
+        let rest = match t.strip_prefix("pub const ").or_else(|| t.strip_prefix("const ")) {
+            Some(r) => r,
+            None => continue,
+        };
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        if name != token {
+            continue;
+        }
+        if let Some(eq) = rest.find('=') {
+            let num: String = rest[eq + 1..]
+                .chars()
+                .skip_while(|c| !c.is_ascii_digit())
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(v) = num.parse::<u64>() {
+                return Ok(v);
+            }
+        }
+    }
+    Err(format!(
+        "cannot resolve `within {}` to a millisecond bound: not a literal and not a spec const",
+        token
+    ))
+}
+
+/// Walk the machine AST into the plan. Fails closed on an unresolvable bound.
+fn ecsm_collect_transitions(machine: &Node, spec_src: &str) -> Result<Vec<EcsmTransition>, String> {
+    let mut out = Vec::new();
+    for st in &machine.children {
+        for tr in &st.children {
+            if !matches!(tr.kind, NodeKind::TransitionDecl) {
+                continue;
+            }
+            let bound = ecsm_resolve_bound_ms(&tr.extra_size, spec_src)?;
+            out.push(EcsmTransition {
+                machine: machine.name.clone(),
+                state: st.name.clone(),
+                event: tr.name.clone(),
+                guard: tr.extra_type.clone(),
+                action: tr.extra_field.clone(),
+                bound_ms: bound,
+                target: tr.extra_kind.clone(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Parse a spec into (plan, states in declaration order with their terminal
+/// marks, initial state name). Every value comes from the spec text.
+pub fn ecsm_machine_model(
+    spec_src: &str,
+) -> Result<(Vec<EcsmTransition>, Vec<(String, bool)>, String), String> {
+    let mut parser = Parser::new(Lexer::new(spec_src));
+    let ast = parser.parse().map_err(|e| format!("spec parse error: {e}"))?;
+    let machine = ecsm_find_first_machine(&ast)
+        .ok_or_else(|| "spec contains no `machine` declaration".to_string())?;
+    let plan = ecsm_collect_transitions(machine, spec_src)?;
+    let states: Vec<(String, bool)> = machine
+        .children
+        .iter()
+        .map(|s| (s.name.clone(), s.extra_field == "terminal"))
+        .collect();
+    Ok((plan, states, machine.value.clone()))
+}
+
+/// The plan as JSONL: `bound_ms` is a bare JSON number; the plan carries no
+/// measured fields -- it is spec-owned only.
+pub fn ecsm_plan_jsonl(plan: &[EcsmTransition]) -> String {
+    let mut trace = String::new();
+    for t in plan {
+        let line = serde_json::json!({
+            "machine": t.machine,
+            "state": t.state,
+            "event": t.event,
+            "guard": t.guard,
+            "action": t.action,
+            "bound_ms": t.bound_ms,
+            "target": t.target,
+        });
+        trace.push_str(&line.to_string());
+        trace.push('\n');
+    }
+    trace
+}
+
+fn ecsm_state_width(n_states: usize) -> Result<u32, String> {
+    if n_states == 0 || n_states > 256 {
+        return Err(format!("unsupported state count {}", n_states));
+    }
+    let mut w = 1u32;
+    while (1usize << w) < n_states {
+        w += 1;
+    }
+    Ok(w)
+}
+
+/// One guard spelling -> a Verilog condition over the guard vector `g`.
+/// Supported: `true`, `false`, `ident`, `!ident`. Atoms get bit positions in
+/// first-appearance order. Anything else fails closed.
+fn ecsm_guard_cond(text: &str, atoms: &mut Vec<String>) -> Result<String, String> {
+    if text == "true" {
+        return Ok("1'b1".to_string());
+    }
+    if text == "false" {
+        return Ok("1'b0".to_string());
+    }
+    let (neg, atom) = match text.strip_prefix('!') {
+        Some(a) => (true, a),
+        None => (false, text),
+    };
+    if atom.is_empty() || !atom.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return Err(format!(
+            "unsupported guard spelling `{}` (expected an identifier, `!ident`, `true` or `false`)",
+            text
+        ));
+    }
+    let idx = match atoms.iter().position(|a| a == atom) {
+        Some(i) => i,
+        None => {
+            atoms.push(atom.to_string());
+            atoms.len() - 1
+        }
+    };
+    if idx > 15 {
+        return Err(format!("more than 16 guard atoms in one machine (atom `{}`)", atom));
+    }
+    Ok(if neg {
+        format!("!g[{}]", idx)
+    } else {
+        format!("g[{}]", idx)
+    })
+}
+
+/// Emit every generated artifact from the spec. Byte-deterministic: the same
+/// spec yields byte-identical artifacts (the anti-drift pair runs this twice
+/// and diffs).
+pub fn ecsm_gen_trace(spec_src: &str, out_dir: &std::path::Path) -> Result<(String, String), String> {
+    let (plan, states, initial) = ecsm_machine_model(spec_src)?;
+    if plan.is_empty() {
+        return Err("machine declares no transitions -- nothing to trace".to_string());
+    }
+    let machine_name = plan[0].machine.clone();
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
+
+    // ---- TRACE.jsonl: the plan ----
+    let trace = ecsm_plan_jsonl(&plan);
+    std::fs::write(out_dir.join("TRACE.jsonl"), &trace)
+        .map_err(|e| format!("write TRACE.jsonl: {e}"))?;
+
+    // ---- guard conditions, atoms, masks ----
+    let mut atoms: Vec<String> = Vec::new();
+    let mut conds: Vec<String> = Vec::new();
+    let mut masks: Vec<u64> = Vec::new();
+    for t in &plan {
+        let cond = ecsm_guard_cond(&t.guard, &mut atoms)?;
+        let mask = if t.guard == "true" || t.guard == "false" {
+            0u64
+        } else if let Some(_a) = t.guard.strip_prefix('!') {
+            0u64 // a negated atom fires when its bit is CLEAR: mask leaves it 0
+        } else {
+            let idx = atoms.iter().position(|a| a == &t.guard).ok_or_else(|| {
+                format!("internal: guard atom `{}` missing from the atom table", t.guard)
+            })?;
+            1u64 << idx
+        };
+        conds.push(cond);
+        masks.push(mask);
+    }
+
+    // ---- state indices + widths ----
+    let state_index = |name: &str| -> Result<usize, String> {
+        states
+            .iter()
+            .position(|(n, _)| n == name)
+            .ok_or_else(|| format!("internal: state `{}` not in the spec's state list", name))
+    };
+    let w = ecsm_state_width(states.len())?;
+    let s_init = state_index(&initial)?;
+
+    // ---- bounds.mem + stimulus.mem (consumed by the Icarus testbench) ----
+    let mut bounds = String::new();
+    for t in &plan {
+        bounds.push_str(&format!("{:x}\n", t.bound_ms));
+    }
+    std::fs::write(out_dir.join("bounds.mem"), &bounds)
+        .map_err(|e| format!("write bounds.mem: {e}"))?;
+
+    let mut stim = String::new();
+    for (i, t) in plan.iter().enumerate() {
+        let word = ((state_index(&t.target)? << 8) as u64) | masks[i];
+        stim.push_str(&format!("{:x}\n", word));
+    }
+    std::fs::write(out_dir.join("stimulus.mem"), &stim)
+        .map_err(|e| format!("write stimulus.mem: {e}"))?;
+
+    // ---- ecsm_consts.vh + ecsm_dut.vh ----
+    let consts = format!(
+        "// GENERATED by `t27c ecsm-gen-trace` from `machine {}` -- DO NOT EDIT.\nlocalparam integer STATE_W = {};\nlocalparam integer N_TRANS = {};\nlocalparam integer S_INITIAL = {};\n",
+        machine_name, w, plan.len(), s_init
+    );
+    std::fs::write(out_dir.join("ecsm_consts.vh"), &consts)
+        .map_err(|e| format!("write ecsm_consts.vh: {e}"))?;
+
+    let dut_hook = format!(
+        "// GENERATED by `t27c ecsm-gen-trace` -- DO NOT EDIT.\n{}_fsm #(.STATE_W(STATE_W)) dut(.clk(clk), .rst_n(rst_n), .g(g), .state(state));\n",
+        machine_name
+    );
+    std::fs::write(out_dir.join("ecsm_dut.vh"), &dut_hook)
+        .map_err(|e| format!("write ecsm_dut.vh: {e}"))?;
+
+    // ---- <machine>_fsm.v: the generated FSM itself ----
+    // Case arms exist only for states WITH transitions; states without one
+    // (including terminal states) hold their value by Verilog case law.
+    let mut per_state: Vec<(String, Vec<usize>)> = Vec::new();
+    for (i, t) in plan.iter().enumerate() {
+        match per_state.iter_mut().find(|(s, _)| *s == t.state) {
+            Some((_, v)) => v.push(i),
+            None => per_state.push((t.state.clone(), vec![i])),
+        }
+    }
+    let mut arms = String::new();
+    for (state_name, idxs) in &per_state {
+        if idxs.len() == 1 {
+            arms.push_str(&format!(
+                "                S_{}: if ({}) state <= S_{};\n",
+                state_name, conds[idxs[0]], plan[idxs[0]].target
+            ));
+        } else {
+            arms.push_str(&format!("                S_{}: begin\n", state_name));
+            for (k, idx) in idxs.iter().enumerate() {
+                let kw = if k == 0 { "if" } else { "else if" };
+                arms.push_str(&format!(
+                    "                    {} ({}) state <= S_{};\n",
+                    kw, conds[*idx], plan[*idx].target
+                ));
+            }
+            arms.push_str("                end\n");
+        }
+    }
+    // States WITHOUT transitions (terminal states included) must HOLD their
+    // value -- never fall into the defensive default, which re-enters the
+    // initial state. (Caught live by the slow Icarus run: a terminal state
+    // that sits through many clock edges must stay put.)
+    for (name, _term) in &states {
+        if !per_state.iter().any(|(s, _)| s == name) {
+            arms.push_str(&format!(
+                "                S_{}: state <= S_{};\n",
+                name, name
+            ));
+        }
+    }
+    let mut fsm = format!(
+        "// GENERATED by `t27c ecsm-gen-trace` from `machine {}` -- DO NOT EDIT.\n`timescale 1ns/1ps\n`default_nettype none\nmodule {}_fsm #(parameter integer STATE_W = {}) (\n    input  wire               clk,\n    input  wire               rst_n,\n    input  wire [15:0]        g,\n    output reg  [STATE_W-1:0] state\n);\n",
+        machine_name, machine_name, w
+    );
+    for (name, _term) in &states {
+        fsm.push_str(&format!(
+            "    localparam [STATE_W-1:0] S_{} = {}'d{};\n",
+            name,
+            w,
+            state_index(name)?
+        ));
+    }
+    fsm.push_str(&format!(
+        "\n    always @(posedge clk or negedge rst_n) begin\n        if (!rst_n) state <= S_{};\n        else begin\n            case (state)\n{}                default: state <= S_{};\n            endcase\n        end\n    end\nendmodule\n",
+        initial, arms, initial
+    ));
+    std::fs::write(out_dir.join(format!("{}_fsm.v", machine_name)), &fsm)
+        .map_err(|e| format!("write {}_fsm.v: {e}", machine_name))?;
+
+    // ---- RESULT.json: BOTH hashes cover the trace content (E1) ----
+    let trace_sha = ecsm_sha256_hex(&[trace.as_bytes()]);
+    let result_sha = ecsm_sha256_hex(&[spec_src.as_bytes(), b":ECSM:door", trace.as_bytes()]);
+    let result = serde_json::json!({
+        "door": "ECSM trace plan emitted",
+        "machine": machine_name,
+        "transitions": plan.len(),
+        "trace_sha256": trace_sha,
+        "result_sha256": result_sha,
+    });
+    std::fs::write(
+        out_dir.join("RESULT.json"),
+        serde_json::to_string_pretty(&result).unwrap(),
+    )
+    .map_err(|e| format!("write RESULT.json: {e}"))?;
+    Ok((trace_sha, result_sha))
+}
+
+/// The decide() door. Fail-closed: ANY problem rejects. The overall verdict is
+/// derived from the spec itself -- every bound honored AND the run ends in a
+/// state the spec marks `terminal`. No silent fallback exists in this code.
+pub fn ecsm_decide(
+    spec_src: &str,
+    plan_bytes: &[u8],
+    observed: &[EcsmObservation],
+) -> Result<EcsmDecision, String> {
+    let (expected, states, initial) = ecsm_machine_model(spec_src)?;
+
+    // Strict plan parse: every line needs every field, `bound_ms` numeric.
+    let mut plan: Vec<EcsmTransition> = Vec::new();
+    let nonempty: Vec<&[u8]> = plan_bytes
+        .split(|b| *b == b'\n')
+        .filter(|l| !l.is_empty())
+        .collect();
+    for (i, l) in nonempty.iter().enumerate() {
+        let v: serde_json::Value = serde_json::from_slice(l)
+            .map_err(|e| format!("plan line {}: not JSON: {e}", i + 1))?;
+        let s = |k: &str| -> Result<String, String> {
+            v.get(k)
+                .and_then(|x| x.as_str())
+                .map(|s| s.to_string())
+                .ok_or_else(|| format!("plan line {}: missing string field `{}`", i + 1, k))
+        };
+        let bound_ms = v
+            .get("bound_ms")
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| format!("plan line {}: missing numeric field `bound_ms`", i + 1))?;
+        plan.push(EcsmTransition {
+            machine: s("machine")?,
+            state: s("state")?,
+            event: s("event")?,
+            guard: s("guard")?,
+            action: s("action")?,
+            bound_ms,
+            target: s("target")?,
+        });
+    }
+
+    let reject =
+        |reason: String| EcsmDecision { overall: "REJECT".to_string(), reason: Some(reason), lines: Vec::new() };
+
+    // DRIFT GATE: the plan must be exactly what the spec derives, byte for
+    // byte in field terms. A stale or hand-edited plan is not a plan.
+    let drift = plan.len() != expected.len()
+        || plan.iter().zip(expected.iter()).any(|(a, b)| a != b);
+    if drift {
+        return Ok(reject(
+            "plan does not match the spec (drift) -- refusing to decide".to_string(),
+        ));
+    }
+    if plan.is_empty() {
+        return Ok(reject("spec declares no transitions -- nothing to decide".to_string()));
+    }
+    if plan[0].state != initial {
+        return Ok(reject(format!(
+            "plan starts in state '{}' but the spec's initial state is '{}'",
+            plan[0].state, initial
+        )));
+    }
+
+    // COUNT GATE: extra observations are not silence, missing ones are not skips.
+    if observed.len() != plan.len() {
+        return Ok(reject(format!(
+            "observed {} events for a plan of {} transitions -- refusing",
+            observed.len(),
+            plan.len()
+        )));
+    }
+
+    // PER-LINE: order, landed state, then the spec's own bound -- inclusive
+    // (measured_ms <= bound_ms passes), fail-closed on the first failure.
+    let state_index = |name: &str| -> Result<usize, String> {
+        states
+            .iter()
+            .position(|(n, _)| n == name)
+            .ok_or_else(|| format!("internal: state `{}` not in the spec's state list", name))
+    };
+    let mut lines: Vec<EcsmDecidedLine> = Vec::new();
+    let mut first_fail: Option<String> = None;
+    for (i, t) in plan.iter().enumerate() {
+        let o = &observed[i];
+        if o.index != i {
+            return Ok(reject(format!(
+                "observed fact {} carries event_index {} -- facts must follow the plan order",
+                i + 1,
+                o.index
+            )));
+        }
+        if first_fail.is_some() {
+            lines.push(EcsmDecidedLine {
+                t: t.clone(),
+                measured_ms: o.measured_ms,
+                verdict: "not_reached".to_string(),
+            });
+            continue;
+        }
+        if o.state_index != state_index(&t.target)? {
+            first_fail = Some(format!(
+                "position {}: DUT landed in state '{}' but the plan's target is '{}'",
+                i + 1,
+                states[o.state_index].0,
+                t.target
+            ));
+            lines.push(EcsmDecidedLine {
+                t: t.clone(),
+                measured_ms: o.measured_ms,
+                verdict: "fail".to_string(),
+            });
+            continue;
+        }
+        if o.measured_ms <= t.bound_ms {
+            lines.push(EcsmDecidedLine {
+                t: t.clone(),
+                measured_ms: o.measured_ms,
+                verdict: "pass".to_string(),
+            });
+        } else {
+            first_fail = Some(format!(
+                "position {} ({}::{}) -- transition took {} ms, the spec allows {} ms",
+                i + 1,
+                t.state,
+                t.event,
+                o.measured_ms,
+                t.bound_ms
+            ));
+            lines.push(EcsmDecidedLine {
+                t: t.clone(),
+                measured_ms: o.measured_ms,
+                verdict: "fail".to_string(),
+            });
+        }
+    }
+
+    // TERMINAL GATE: the verdict comes from the spec, not from this code.
+    if first_fail.is_none() {
+        let last = &plan[plan.len() - 1].target;
+        let is_terminal = states.iter().any(|(n, term)| *term && n == last);
+        if !is_terminal {
+            first_fail = Some(format!(
+                "run ends in state '{}' which the spec does not mark `terminal`",
+                last
+            ));
+        }
+    }
+
+    Ok(match first_fail {
+        Some(reason) => EcsmDecision {
+            overall: "REJECT".to_string(),
+            reason: Some(reason),
+            lines,
+        },
+        None => EcsmDecision {
+            overall: "PASS".to_string(),
+            reason: None,
+            lines,
+        },
+    })
+}
+
+/// The decided line (E2): every field, numbers bare (`u64` serializes
+/// unquoted by serde_json).
+pub fn ecsm_decided_line_json(t: &EcsmTransition, measured_ms: u64, verdict: &str) -> String {
+    serde_json::json!({
+        "machine": t.machine,
+        "state": t.state,
+        "event": t.event,
+        "guard": t.guard,
+        "action": t.action,
+        "bound_ms": t.bound_ms,
+        "measured_ms": measured_ms,
+        "verdict": verdict,
+        "target": t.target,
+    })
+    .to_string()
+}
+
+#[cfg(test)]
+mod ecsm_trace_tests {
+    use super::*;
+
+    const MACHINE: &str = "module m;\n\nmachine kv_control {\n  initial Empty;\n\n  state Empty {\n    on token_ready when context_valid do kv_append within 1000 goto Appended;\n  }\n\n  state Appended {\n    on qk_ready when !context_valid do qk_append within 500 goto QKDone;\n  }\n\n  state QKDone {\n    on token_done when context_softmax do softmax within 2000 goto SoftmaxDone;\n  }\n\n  state SoftmaxDone {\n    on token_emit when done do kv_emit within 100 goto TokenEmitted;\n  }\n\n  state TokenEmitted {\n    on done when final do kv_finish within 0 goto Done;\n  }\n\n  state Done {\n    terminal;\n  }\n}\n";
+
+    // Same machine, but Done is NOT marked terminal -- for the terminal gate.
+    const MACHINE_NOT_TERMINAL_END: &str = "module m;\n\nmachine kv_control {\n  initial Empty;\n\n  state Empty {\n    on token_ready when context_valid do kv_append within 1000 goto Appended;\n  }\n\n  state Appended {\n    on qk_ready when !context_valid do qk_append within 500 goto QKDone;\n  }\n\n  state QKDone {\n    on token_done when context_softmax do softmax within 2000 goto SoftmaxDone;\n  }\n\n  state SoftmaxDone {\n    on token_emit when done do kv_emit within 100 goto TokenEmitted;\n  }\n\n  state TokenEmitted {\n    on done when final do kv_finish within 0 goto Done;\n  }\n\n  state Done {\n  }\n}\n";
+
+    fn tmp_dir(tag: u32) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "ecsm_trace_tests_{}_{}",
+            std::process::id(),
+            tag
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn machine_plan() -> (Vec<EcsmTransition>, String) {
+        let (plan, _states, _initial) = ecsm_machine_model(MACHINE).expect("model");
+        let pj = ecsm_plan_jsonl(&plan);
+        (plan, pj)
+    }
+
+    /// Facts for a plan where every transition is instant and lands on target.
+    fn good_facts(plan: &[EcsmTransition]) -> Vec<EcsmObservation> {
+        let (_p, states, _i) = ecsm_machine_model(MACHINE).unwrap();
+        plan.iter()
+            .enumerate()
+            .map(|(i, t)| EcsmObservation {
+                index: i,
+                state_index: states.iter().position(|(n, _)| *n == t.target).unwrap(),
+                measured_ms: 0,
+            })
+            .collect()
+    }
+
+    // ---- E1: both hashes cover the trace bytes; one flipped byte -> new hash ----
+    #[test]
+    fn e1_hashes_cover_trace_bytes_and_flip_with_one_byte() {
+        let dir = tmp_dir(line!());
+        let (trace_sha, result_sha) = ecsm_gen_trace(MACHINE, &dir).expect("gen");
+        let trace = std::fs::read(dir.join("TRACE.jsonl")).expect("read trace");
+        let result: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("RESULT.json")).expect("read result"),
+        )
+        .expect("result json");
+        assert_eq!(result["trace_sha256"].as_str().unwrap(), trace_sha);
+        assert_eq!(result["result_sha256"].as_str().unwrap(), result_sha);
+        assert_eq!(trace_sha, ecsm_sha256_hex(&[&trace]));
+        assert_eq!(
+            result_sha,
+            ecsm_sha256_hex(&[MACHINE.as_bytes(), b":ECSM:door", &trace])
+        );
+        // E1, literally: flip one byte of the trace, see a different hash.
+        let mut flipped = trace.clone();
+        flipped[5] ^= 0x20;
+        assert_ne!(flipped, trace);
+        assert_ne!(ecsm_sha256_hex(&[&flipped]), trace_sha);
+        assert_ne!(
+            ecsm_sha256_hex(&[MACHINE.as_bytes(), b":ECSM:door", &flipped]),
+            result_sha
+        );
+        // And a one-byte change to the SPEC also moves the result hash.
+        let mut spec2 = MACHINE.to_string();
+        spec2 = spec2.replace("within 1000", "within 1001");
+        assert_ne!(
+            ecsm_sha256_hex(&[spec2.as_bytes(), b":ECSM:door", &trace]),
+            result_sha
+        );
+    }
+
+    // ---- E2: decided lines carry every field; numbers are bare ----
+    #[test]
+    fn e2_decided_lines_carry_all_fields_with_bare_numbers() {
+        let (plan, pj) = machine_plan();
+        let obs = good_facts(&plan);
+        let d = ecsm_decide(MACHINE, pj.as_bytes(), &obs).expect("decide");
+        assert_eq!(d.overall, "PASS");
+        // Raw text form: numbers are unquoted JSON numbers, not strings.
+        let raw = ecsm_decided_line_json(&plan[0], 812, "pass");
+        assert!(raw.contains("\"bound_ms\":1000"), "raw: {}", raw);
+        assert!(raw.contains("\"measured_ms\":812"), "raw: {}", raw);
+        assert!(!raw.contains("\"bound_ms\":\""), "raw: {}", raw);
+        assert!(!raw.contains("\"measured_ms\":\""), "raw: {}", raw);
+        // Every line of the decided trace has all nine fields.
+        for l in &d.lines {
+            let line = ecsm_decided_line_json(&l.t, l.measured_ms, &l.verdict);
+            let v: serde_json::Value = serde_json::from_str(&line).expect("line json");
+            for k in [
+                "machine",
+                "state",
+                "event",
+                "guard",
+                "action",
+                "bound_ms",
+                "measured_ms",
+                "verdict",
+                "target",
+            ] {
+                assert!(v.get(k).is_some(), "line missing `{}`: {}", k, line);
+            }
+            assert!(v["bound_ms"].is_u64());
+            assert!(v["measured_ms"].is_u64());
+            assert!(v["verdict"].is_string());
+        }
+    }
+
+    // ---- E3: boundaries -- 0, inclusive bound, u64::MAX, fail-closed gates ----
+    #[test]
+    fn e3_decide_boundaries_fail_closed() {
+        let (plan, pj) = machine_plan();
+
+        // measured 0, bound 1000: PASS
+        let obs = good_facts(&plan);
+        assert_eq!(ecsm_decide(MACHINE, pj.as_bytes(), &obs).unwrap().overall, "PASS");
+
+        // measured == bound: PASS (inclusive <=)
+        let mut obs = good_facts(&plan);
+        obs[0].measured_ms = 1000;
+        assert_eq!(ecsm_decide(MACHINE, pj.as_bytes(), &obs).unwrap().overall, "PASS");
+
+        // bound 0 with measured 0: PASS
+        let mut obs = good_facts(&plan);
+        obs[4].measured_ms = 0; // plan[4] is `within 0`
+        assert_eq!(ecsm_decide(MACHINE, pj.as_bytes(), &obs).unwrap().overall, "PASS");
+
+        // measured = bound + 1: REJECT, first failure names the line
+        let mut obs = good_facts(&plan);
+        obs[0].measured_ms = 1001;
+        let d = ecsm_decide(MACHINE, pj.as_bytes(), &obs).unwrap();
+        assert_eq!(d.overall, "REJECT");
+        assert!(d.reason.as_ref().unwrap().contains("1001"), "{}", d.reason.unwrap());
+        assert_eq!(d.lines[0].verdict, "fail");
+        assert_eq!(d.lines[1].verdict, "not_reached");
+
+        // measured u64::MAX: REJECT
+        let mut obs = good_facts(&plan);
+        obs[0].measured_ms = u64::MAX;
+        let d = ecsm_decide(MACHINE, pj.as_bytes(), &obs).unwrap();
+        assert_eq!(d.overall, "REJECT");
+        assert!(d.reason.as_ref().unwrap().contains("18446744073709551615"));
+
+        // missing observation: REJECT
+        let obs = good_facts(&plan);
+        let d = ecsm_decide(MACHINE, pj.as_bytes(), &obs[..obs.len() - 1]).unwrap();
+        assert_eq!(d.overall, "REJECT");
+
+        // extra observation: REJECT
+        let mut obs = good_facts(&plan);
+        obs.push(EcsmObservation { index: 5, state_index: 0, measured_ms: 0 });
+        assert_eq!(ecsm_decide(MACHINE, pj.as_bytes(), &obs).unwrap().overall, "REJECT");
+
+        // facts out of plan order: REJECT
+        let mut obs = good_facts(&plan);
+        obs[1].index = 0;
+        assert_eq!(ecsm_decide(MACHINE, pj.as_bytes(), &obs).unwrap().overall, "REJECT");
+
+        // wrong landed state: REJECT
+        let mut obs = good_facts(&plan);
+        obs[2].state_index = 0;
+        let d = ecsm_decide(MACHINE, pj.as_bytes(), &obs).unwrap();
+        assert_eq!(d.overall, "REJECT");
+        assert!(d.reason.as_ref().unwrap().contains("landed in state"));
+    }
+
+    #[test]
+    fn e3_terminal_gate_and_drift_gate_fail_closed() {
+        let (plan, pj) = machine_plan();
+        let obs = good_facts(&plan);
+
+        // Drift: a hand-edited plan (bound changed) is refused, not judged.
+        let drifted = pj.replace("\"bound_ms\":1000", "\"bound_ms\":1001");
+        let d = ecsm_decide(MACHINE, drifted.as_bytes(), &obs).unwrap();
+        assert_eq!(d.overall, "REJECT");
+        assert!(d.reason.as_ref().unwrap().contains("drift"));
+
+        // A malformed plan line is an infrastructure error, not a verdict.
+        assert!(ecsm_decide(MACHINE, b"{\"machine\": \"x\"}\n", &obs).is_err());
+
+        // Non-terminal end: every timing passes, the door still rejects.
+        let (plan2, _states2, _initial2) = ecsm_machine_model(MACHINE_NOT_TERMINAL_END).unwrap();
+        let pj2 = ecsm_plan_jsonl(&plan2);
+        let obs2 = good_facts(&plan2);
+        let d2 = ecsm_decide(MACHINE_NOT_TERMINAL_END, pj2.as_bytes(), &obs2).unwrap();
+        assert_eq!(d2.overall, "REJECT");
+        assert!(
+            d2.reason
+                .as_ref()
+                .unwrap()
+                .contains("does not mark `terminal`"),
+            "{}",
+            d2.reason.unwrap()
+        );
+    }
+
+    #[test]
+    fn e4_generated_fsm_holds_terminal_states() {
+        // A terminal state sits through many clock edges in real runs; the
+        // generated FSM must HOLD it, never fall into the defensive default.
+        let dir = tmp_dir(line!());
+        ecsm_gen_trace(MACHINE, &dir).expect("gen");
+        let fsm = std::fs::read_to_string(dir.join("kv_control_fsm.v")).expect("fsm");
+        let (plan, states, _initial) = ecsm_machine_model(MACHINE).unwrap();
+        let with_transitions: Vec<&str> = plan.iter().map(|t| t.state.as_str()).collect();
+        for (name, _term) in &states {
+            if with_transitions.contains(&name.as_str()) {
+                continue;
+            }
+            let hold = format!("S_{}: state <= S_{};", name, name);
+            assert!(fsm.contains(&hold), "FSM must hold `{}`: missing `{}`", name, hold);
+        }
+        assert!(fsm.contains("Done"), "fsm: {}", fsm);
+    }
+
+    #[test]
+    fn e3_plan_matches_derived_model_in_order() {
+        // The plan is derived in declaration order; each line's target is the
+        // next line's state (a connected path), and the first state is initial.
+        let (plan, states, initial) = ecsm_machine_model(MACHINE).unwrap();
+        assert_eq!(plan[0].state, initial);
+        for w in plan.windows(2) {
+            assert_eq!(w[0].target, w[1].state);
+        }
+        let (_p2, states2, _i2) = ecsm_machine_model(MACHINE).unwrap();
+        assert_eq!(states, states2);
+        // And the spec's terminal mark is on Done, the plan's last target.
+        let last = &plan[plan.len() - 1].target;
+        assert!(states.iter().any(|(n, t)| *t && n == last));
     }
 }
