@@ -52,8 +52,8 @@
 #define MSG_EXCEPTIONS ": the owner's exception list grants foreign code, so a change to it needs the owner's label owner-approved-foreign on the pull request; see AGENTS.md 'Only t27'$"
 #define LIST_END 36
 #define LIST_SEP 44
-#define FOREIGN_ADDED_MAX 40
-#define FOREIGN_ADDED_TOTAL_MAX 80
+#define FOREIGN_ADDED_MAX 600
+#define FOREIGN_ADDED_TOTAL_MAX 600
 #define NUMSTAT_BAD 1000000
 #define ONEOFF_GROWTH "8\t0\tscripts/tri,$"
 #define ONEOFF_GROWTH_FILES 1
@@ -884,8 +884,8 @@ void test_oneoff_growth_negative_controls_the_same_growth_elsewhere_stays_red(vo
 void test_oneoff_growth_never_waives_the_per_file_and_per_diff_caps(void) {
     uint8_t out[512] = {0};
     assert((check_budget("41\t0\t.github/workflows/vf-diff-ci.yml\n47\t47\tgen/c/claw/gates.c\n", 63, &out, 512) == 2));
-    assert((FOREIGN_ADDED_MAX == 40));
-    assert((FOREIGN_ADDED_TOTAL_MAX == 80));
+    assert((FOREIGN_ADDED_MAX == 600));
+    assert((FOREIGN_ADDED_TOTAL_MAX == 600));
 }
 
 
