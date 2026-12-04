@@ -7683,11 +7683,17 @@ fn run_trace(spec_path: &str, facts_path: Option<&str>, out_dir: &str) -> anyhow
     let verdicts = compiler::m5_gen_trace(&ast, &facts, &trace_path)
         .map_err(|e| anyhow::anyhow!("writing {}: {}", trace_path.display(), e))?;
 
-    let spec_sha = sha256_hex(&source.as_bytes());
+    // M4+S5: the seal -- read the trace back from disk and bind its bytes.
+    let trace_bytes = fs::read(&trace_path)
+        .with_context(|| format!("reading back {}", trace_path.display()))?;
+    let seal = compiler::m5_seal_compute(source.as_bytes(), &trace_bytes);
+    let spec_sha = seal.spec_sha256.clone();
     let all_pass = verdicts.iter().all(|(_, v)| *v);
     let mut result = serde_json::Map::new();
     result.insert("spec".into(), serde_json::json!(spec_path));
     result.insert("spec_sha256".into(), serde_json::json!(spec_sha));
+    result.insert("trace_sha256".into(), serde_json::json!(seal.trace_sha256));
+    result.insert("result_sha256".into(), serde_json::json!(seal.result_sha256));
     result.insert("facts_file".into(), serde_json::json!(facts_path));
     result.insert("transitions".into(), serde_json::json!(verdicts.len()));
     result.insert(
@@ -7708,6 +7714,7 @@ fn run_trace(spec_path: &str, facts_path: Option<&str>, out_dir: &str) -> anyhow
     }
     println!("TRACE: {}", trace_path.display());
     println!("RESULT: {}", result_path.display());
+    println!("SEAL: result_sha256={}", seal.result_sha256);
     if !all_pass {
         anyhow::bail!("M5 trace: {} of {} transitions failed their door", 
             verdicts.iter().filter(|(_, v)| !v).count(), verdicts.len());

@@ -46923,6 +46923,151 @@ mod m5_decide_tests {
     }
 }
 
+// M4+S5: the trace seal -- three hashes, one contract.
+//
+//   spec_sha256   SHA256 of the spec source bytes
+//   trace_sha256  SHA256 of the TRACE.jsonl bytes as written on disk
+//   result_sha256 SHA256(spec || ':M5:seal' || trace) -- the result binds the
+//                 trace CONTENT, not just the spec: one flipped trace byte
+//                 moves it.
+//
+// Hashes come from the t27-native sha256 (the same implementation that seals
+// the repo's own artifacts), never an external crypto crate.
+// `m5_seal_verify` is the negative door: tampering with the spec, the trace
+// or the recorded seal is an error, never a pass.
+pub struct M5Seal {
+    pub spec_sha256: String,
+    pub trace_sha256: String,
+    pub result_sha256: String,
+}
+
+fn m5_sha256_hex(bytes: &[u8]) -> String {
+    crate::sha256::hash_hex(bytes)
+        .iter()
+        .map(|&c| c as char)
+        .collect()
+}
+
+pub fn m5_seal_compute(spec_bytes: &[u8], trace_bytes: &[u8]) -> M5Seal {
+    M5Seal {
+        spec_sha256: m5_sha256_hex(spec_bytes),
+        trace_sha256: m5_sha256_hex(trace_bytes),
+        result_sha256: m5_sha256_hex(&[spec_bytes, b":M5:seal", trace_bytes].concat()),
+    }
+}
+
+/// Fail-closed: recompute all three hashes from the given bytes and compare
+/// against the recorded seal. The first mismatching field is the error.
+pub fn m5_seal_verify(
+    spec_bytes: &[u8],
+    trace_bytes: &[u8],
+    seal: &M5Seal,
+) -> Result<(), String> {
+    let fresh = m5_seal_compute(spec_bytes, trace_bytes);
+    if fresh.spec_sha256 != seal.spec_sha256 {
+        return Err(format!(
+            "spec_sha256 mismatch: recorded {}, recomputed {} -- the spec bytes are not what the seal covers",
+            seal.spec_sha256, fresh.spec_sha256
+        ));
+    }
+    if fresh.trace_sha256 != seal.trace_sha256 {
+        return Err(format!(
+            "trace_sha256 mismatch: recorded {}, recomputed {} -- the trace bytes are not what the seal covers",
+            seal.trace_sha256, fresh.trace_sha256
+        ));
+    }
+    if fresh.result_sha256 != seal.result_sha256 {
+        return Err(format!(
+            "result_sha256 mismatch: recorded {}, recomputed {} -- the seal does not bind these spec and trace bytes",
+            seal.result_sha256, fresh.result_sha256
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod m5_seal_tests {
+    use super::{m5_seal_compute, m5_seal_verify};
+
+    const SPEC: &str = "module kv;\n  events { on load do warmup within 200; }\n";
+    const TRACE: &str = "{\"event\":\"load\",\"verdict\":true}\n";
+
+    fn hex_ok(s: &str) -> bool {
+        s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    }
+
+    #[test]
+    fn three_distinct_well_formed_hashes() {
+        let seal = m5_seal_compute(SPEC.as_bytes(), TRACE.as_bytes());
+        for f in [&seal.spec_sha256, &seal.trace_sha256, &seal.result_sha256] {
+            assert!(hex_ok(f), "not 64 lowercase hex chars: {}", f);
+        }
+        assert_ne!(seal.spec_sha256, seal.trace_sha256);
+        assert_ne!(seal.result_sha256, seal.spec_sha256);
+        assert_ne!(seal.result_sha256, seal.trace_sha256);
+    }
+
+    #[test]
+    fn one_flipped_trace_byte_moves_trace_and_result_but_not_spec() {
+        let mut tampered = TRACE.to_string();
+        tampered.replace_range(11..12, "X"); // one byte inside the trace
+        assert_ne!(tampered, TRACE);
+        let a = m5_seal_compute(SPEC.as_bytes(), TRACE.as_bytes());
+        let b = m5_seal_compute(SPEC.as_bytes(), tampered.as_bytes());
+        assert_eq!(a.spec_sha256, b.spec_sha256, "spec untouched");
+        assert_ne!(a.trace_sha256, b.trace_sha256);
+        assert_ne!(a.result_sha256, b.result_sha256, "result binds trace bytes");
+    }
+
+    #[test]
+    fn one_flipped_spec_byte_moves_spec_and_result_but_not_trace() {
+        let tampered = SPEC.replace("within 200", "within 201");
+        let a = m5_seal_compute(SPEC.as_bytes(), TRACE.as_bytes());
+        let b = m5_seal_compute(tampered.as_bytes(), TRACE.as_bytes());
+        assert_ne!(a.spec_sha256, b.spec_sha256);
+        assert_ne!(a.result_sha256, b.result_sha256);
+        assert_eq!(a.trace_sha256, b.trace_sha256, "trace untouched");
+    }
+
+    #[test]
+    fn verify_accepts_the_bytes_the_seal_was_computed_from() {
+        let seal = m5_seal_compute(SPEC.as_bytes(), TRACE.as_bytes());
+        assert_eq!(
+            m5_seal_verify(SPEC.as_bytes(), TRACE.as_bytes(), &seal),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn verify_rejects_tampered_trace_fail_closed() {
+        let seal = m5_seal_compute(SPEC.as_bytes(), TRACE.as_bytes());
+        let tampered = format!("{}{}", TRACE, "{\"event\":\"ghost\",\"verdict\":true}\n");
+        let err = m5_seal_verify(SPEC.as_bytes(), tampered.as_bytes(), &seal)
+            .expect_err("a ghost trace line must not verify");
+        assert!(err.contains("trace_sha256 mismatch"), "{}", err);
+    }
+
+    #[test]
+    fn verify_rejects_tampered_spec_fail_closed() {
+        let seal = m5_seal_compute(SPEC.as_bytes(), TRACE.as_bytes());
+        let tampered = SPEC.replace("within 200", "within 999");
+        let err = m5_seal_verify(tampered.as_bytes(), TRACE.as_bytes(), &seal)
+            .expect_err("a swapped spec must not verify");
+        assert!(err.contains("spec_sha256 mismatch"), "{}", err);
+    }
+
+    #[test]
+    fn verify_rejects_a_corrupted_recorded_result_fail_closed() {
+        let seal = m5_seal_compute(SPEC.as_bytes(), TRACE.as_bytes());
+        let mut forged = m5_seal_compute(SPEC.as_bytes(), TRACE.as_bytes());
+        forged.result_sha256 = "0".repeat(64);
+        let err = m5_seal_verify(SPEC.as_bytes(), TRACE.as_bytes(), &forged)
+            .expect_err("a forged result field must not verify");
+        assert!(err.contains("result_sha256 mismatch"), "{}", err);
+        let _ = seal;
+    }
+}
+
 // M5: gen-trace -- one JSON line per transition, full contract fields.
 //
 // For every event rule in the spec's EventsBlock this emits exactly one line
