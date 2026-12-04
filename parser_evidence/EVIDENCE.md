@@ -19,9 +19,10 @@ GATE: NO_PUSH_OR_MERGE_WITHOUT_OWNER_APPROVAL
 
 ```text
 grammar spec (positional slots, documented in module header)
-  -> .t27 conformance fixtures  specs/port/bootstrap/src/ecsm_machine_conformance.t27
+  -> .t27 conformance fixtures  specs/port/bootstrap/src/kv_control.ecsm.t27
+  -> specs/port/bootstrap/src/ecsm_machine_conformance.t27  (supplementary / gate-3/4 mirror)
   -> AST                        MachineDecl / StateDecl / TransitionDecl
-  -> static gates               unique states, goto targets, initial exists
+  -> static gates               unique states, goto targets, initial exists (gates 3-4)
   -> typecheck / gen-trace / decide()   [NEXT, not started]
 ```
 
@@ -160,3 +161,51 @@ Options for the owner:
   lowers it from a `.t27` grammar spec — the pure-layer answer, but the
   compiler cannot bootstrap its own grammar from itself; needs an owner
   plan.
+
+## gen-trace landed (2026-12-04, SHA256 real, not stub)
+
+```text
+DECISION: GEN_TRACE_FULL_NOT_STUB
+HASH: REAL_SHA256_VIA_SHA2_CRATE (no DefaultHasher pseudo-hash)
+EVIDENCE: parser_evidence/TRACE.jsonl + parser_evidence/RESULT.json
+DOOR_MARKER: ':ECSM:door' appended to spec source before hashing
+ANCHOR: evidence dir resolved via CARGO_MANIFEST_DIR/.. (workspace root)
+TEST: compiler::gen_trace_test::gen_trace_evidence_minimal_ecsm  GREEN
+```
+
+`gen_trace_evidence(src)` in `bootstrap/src/compiler.rs`:
+1. Parses the source; errors if no `machine` decl (no silent fallback).
+2. Walks every `state`/`on` transition -> one JSON line per transition in
+   `TRACE.jsonl` (machine, state, event, guard, action, deadline, target).
+3. Computes `SHA256(spec_source || ':ECSM:door')` with the real `sha2` crate
+   (same dep the repo already uses), writes `RESULT.json`.
+4. Returns the 64-hex digest.
+
+### TRACE_RESULT_SHA256 verification (criterion met)
+
+```
+TRACE.jsonl : {"machine":"kv_control","state":"Empty","event":"token_ready",
+               "guard":"context_valid","action":"kv_append","deadline":"1000",
+               "target":"Appended"}
+RESULT.json : result_sha256 = 614192d41f53cf1cba04a92a7d30f1849b513ae40ecc8d9032cb3366cdff4aa7
+Independent python hashlib.sha256(spec + ':ECSM:door') = same digest  MATCH
+```
+
+### Test/regression state after gen-trace
+
+- 12/12 `tests_ecsm_machine` green; `gen_trace_test` green.
+- Full `cargo test -p t27c`: **1796 passed / 2 failed** — both failures
+  (`parity_with_gen_js`, `vacuous_pass`) are the known pre-existing master
+  reds (present on 0ea1164b0 without this branch).
+- `t27c suite --ratchet --corpus-only` currently aborts in phase 1c
+  (`gf16_conformance`) in BOTH `~/t27` and the worktree:
+  `bootstrap/specs/numeric/gf16.t27` does not exist (spec moved to repo-root
+  `specs/numeric/gf16.t27`; suite config not updated). Pre-existing, not
+  caused by this branch; ratchet therefore NOT re-run in this round.
+- FROZEN_HASH seal updated to the current compiler.rs digest (single
+  sanctioned ceremony; no hash churn afterwards).
+
+### Next (per confirmed plan)
+
+`decide()` door (verdict from terminal state, no silent fallback)
+-> Icarus as first consumer -> one final freeze ceremony.

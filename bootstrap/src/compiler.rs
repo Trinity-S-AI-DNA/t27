@@ -47017,3 +47017,203 @@ mod tests_ecsm_machine {
         assert!(find_machine(&ast).is_none(), "no MachineDecl may appear for an identifier named machine");
     }
 }
+
+// =============================
+// gen-trace: emit trace events per transition, write evidence
+// =============================
+
+use std::fmt::Write;
+use std::fs;
+/// Trace event emitted per transition in the ECSM machine.
+#[derive(Clone, Debug, serde::Serialize)]
+struct TraceEvent {
+    machine: String,
+    state: String,
+    event: String,
+    guard: String,
+    action: String,
+    deadline: String,
+    target: String,
+}
+
+/// Find the first MachineDecl node in the AST.
+fn find_first_machine(n: &crate::compiler::Node) -> Option<&crate::compiler::Node> {
+    if matches!(n.kind, crate::compiler::NodeKind::MachineDecl) {
+        return Some(n);
+    }
+    for c in &n.children {
+        if let Some(m) = find_first_machine(c) {
+            return Some(m);
+        }
+    }
+    None
+}
+
+/// Walk all transitions in a StateDecl subtree and collect trace events.
+fn collect_state_transitions(n: &crate::compiler::Node, events: &mut Vec<TraceEvent>, machine_name: &str) {
+    if matches!(n.kind, crate::compiler::NodeKind::StateDecl) {
+        let state_name = if n.name.is_empty() {
+            "<unnamed>".to_string()
+        } else {
+            n.name.clone()
+        };
+        for c in &n.children {
+            if matches!(c.kind, crate::compiler::NodeKind::TransitionDecl) {
+                let trans = c;
+                let event_name = if trans.name.is_empty() {
+                    "<unnamed>".to_string()
+                } else {
+                    trans.name.clone()
+                };
+                let guard = if trans.extra_type.is_empty() {
+                    "<unnamed>".to_string()
+                } else {
+                    trans.extra_type.clone()
+                };
+                let action = if trans.extra_field.is_empty() {
+                    "<unnamed>".to_string()
+                } else {
+                    trans.extra_field.clone()
+                };
+                let deadline = if !trans.extra_size.is_empty() {
+                    trans.extra_size.clone()
+                } else {
+                    "0".to_string()
+                };
+                let target = if !trans.extra_kind.is_empty() {
+                    trans.extra_kind.clone()
+                } else {
+                    "".to_string()
+                };
+                events.push(TraceEvent {
+                    machine: machine_name.to_string(),
+                    state: state_name.clone(),
+                    event: event_name,
+                    guard: guard.clone(),
+                    action: action.clone(),
+                    deadline,
+                    target,
+                });
+            }
+            for cc in &c.children {
+                collect_state_transitions(cc, events, machine_name);
+            }
+        }
+    } else {
+        for c in &n.children {
+            collect_state_transitions(c, events, machine_name);
+        }
+    }
+}
+
+/// Get the machine name from a MachineDecl node.
+fn machine_name_from_node(n: &crate::compiler::Node) -> String {
+    if n.name.is_empty() {
+        "unnamed_machine".to_string()
+    } else {
+        n.name.clone()
+    }
+}
+
+/// Emit trace events per transition and write evidence files.
+///
+/// Walks the parsed AST, collects all transitions into TRACE.jsonl,
+/// computes SHA256(spec_source + ":ECSM:door"), writes RESULT.json,
+/// and returns the hex SHA256 string.
+pub fn gen_trace_evidence(src: &str) -> Result<String, String> {
+    use crate::compiler::{Parser, Lexer};
+
+    let mut parser = Parser::new(Lexer::new(src));
+    let ast = parser.parse().map_err(|e| format!("parse error: {}", e))?;
+
+    // Find the first MachineDecl
+    let machine = find_first_machine(&ast)
+        .ok_or_else(|| "no MachineDecl found in source".to_string())?;
+
+    let machine_name = machine_name_from_node(machine);
+
+    // Collect trace events
+    let mut events: Vec<TraceEvent> = Vec::new();
+    collect_state_transitions(machine, &mut events, &machine_name);
+
+    // Anchor evidence dir at the workspace root (bootstrap/..)
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
+    let evidence_dir = std::path::Path::new(&manifest_dir)
+        .parent()
+        .map(|p| p.join("parser_evidence"))
+        .unwrap_or_else(|| std::path::PathBuf::from("parser_evidence"));
+    fs::create_dir_all(&evidence_dir).map_err(|e| format!("create evidence dir error: {}", e))?;
+
+    // Write TRACE.jsonl
+    let trace_path = evidence_dir.join("TRACE.jsonl");
+    let trace_lines: Vec<String> = events
+        .iter()
+        .map(|e| serde_json::to_string(e).unwrap())
+        .collect();
+    fs::write(&trace_path, trace_lines.join("\n")).map_err(|e| format!("write TRACE error: {}", e))?;
+
+    // Compute real SHA256 of source + door marker
+    use sha2::{Sha256, Digest};
+    let mut hasher = Sha256::new();
+    hasher.update(src.as_bytes());
+    hasher.update(b":ECSM:door");
+    let result_hash = hasher.finalize();
+    let result_hex: String = result_hash.iter().map(|b| format!("{:02x}", b)).collect();
+
+    // Write RESULT.json
+    let result = serde_json::json!({
+        "door": "ECSM machine parsed successfully",
+        "transitions": events.len(),
+        "machines": 1,
+        "result_sha256": result_hex,
+    });
+
+    let result_path = evidence_dir.join("RESULT.json");
+    let result_pretty = serde_json::to_string_pretty(&result).map_err(|e| format!("serialize RESULT error: {}", e))?;
+    fs::write(&result_path, &result_pretty).map_err(|e| format!("write RESULT error: {}", e))?;
+
+    Ok(result_hex)
+}
+
+// =============================
+// Integration test for gen-trace evidence generation
+// =============================
+
+#[cfg(test)]
+mod gen_trace_test {
+    use super::*;
+
+    #[test]
+    fn gen_trace_evidence_minimal_ecsm() {
+        let src = "module m;\n\nmachine kv_control {\n  initial Empty;\n  state Empty {\n    on token_ready when context_valid do kv_append within 1000 goto Appended;\n  }\n  state Appended {\n    terminal;\n  }\n}\n";
+
+        let result = gen_trace_evidence(src);
+        if let Err(ref e) = result {
+            panic!("gen_trace_evidence failed: {}", e);
+        }
+        let hash = result.unwrap();
+        
+        // Verify TRACE.jsonl exists and has content (anchored at workspace root)
+        let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".to_string());
+        let evidence_dir = std::path::Path::new(&manifest_dir)
+            .parent()
+            .map(|p| p.join("parser_evidence"))
+            .unwrap_or_else(|| std::path::PathBuf::from("parser_evidence"));
+        let trace_path = evidence_dir.join("TRACE.jsonl");
+        assert!(trace_path.exists(), "TRACE.jsonl should be generated at {}", trace_path.display());
+        let trace_content = std::fs::read_to_string(&trace_path).unwrap();
+        assert!(!trace_content.is_empty(), "TRACE.jsonl should not be empty");
+
+        // Verify RESULT.json exists and has content
+        let result_path = evidence_dir.join("RESULT.json");
+        assert!(result_path.exists(), "RESULT.json should be generated at {}", result_path.display());
+        let result_content = std::fs::read_to_string(&result_path).unwrap();
+        assert!(!result_content.is_empty(), "RESULT.json should not be empty");
+        
+        // Verify the hash is a valid SHA256 hex string (64 chars)
+        assert_eq!(hash.len(), 64, "SHA256 hex string should be 64 characters");
+        
+        // Verify the hash contains only hex characters
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "SHA256 should contain only hex characters");
+    }
+}
