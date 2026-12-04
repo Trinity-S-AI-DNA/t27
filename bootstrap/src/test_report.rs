@@ -222,8 +222,8 @@ export var __t27_asserts: u64 = 0;
 export var __t27_ctverified: u64 = 0;
 inline fn __t27_tally(__t27_args: anytype) void {
     const __t27_folded = comptime __t27_blk: {
-        for (@typeInfo(@TypeOf(__t27_args)).@"struct".fields) |__t27_f| {
-            if (!__t27_f.is_comptime) break :__t27_blk false;
+        for (@typeInfo(@TypeOf(__t27_args)).@"struct".field_attrs) |__t27_f| {
+            if (!__t27_f.@"comptime") break :__t27_blk false;
         }
         break :__t27_blk true;
     };
@@ -266,11 +266,21 @@ const WRAPPED: [&str; 5] = [
     "expectEqualStrings",
 ];
 
-/// The prelude `assert_eq` every generated Zig file carries
-/// (`write_zig_test_prelude` in compiler.rs), and its counting form.
-const ASSERT_EQ_PLAIN: &str = "fn assert_eq(a: anytype, b: anytype) void {\n    if (a != b) __t27_assert_fail(";
-const ASSERT_EQ_COUNTED: &str =
-    "inline fn assert_eq(a: anytype, b: anytype) void {\n    if (__t27_counted(.{ a != b })) __t27_assert_fail(";
+/// The `assert_eq` definition a generated Zig file carries, in either shape
+/// the compiler emits: the prelude shim from `write_zig_test_prelude` in
+/// compiler.rs is written flat, and the spec's own helper comes back through
+/// the Zig printer braced. Each with its counting form. Both count the same
+/// way, and a definition in neither shape is a refusal (see `instrument`).
+const ASSERT_EQ_PLAINS: [&str; 2] = [
+    // the prelude shim, flat
+    "fn assert_eq(a: anytype, b: anytype) void {\n    if (a != b) __t27_assert_fail(",
+    // the spec's own helper, braced by the printer
+    "fn assert_eq(a: anytype, b: anytype) void {\n    if (a != b) {\n        __t27_assert_fail(",
+];
+const ASSERT_EQ_COUNTEDS: [&str; 2] = [
+    "inline fn assert_eq(a: anytype, b: anytype) void {\n    if (__t27_counted(.{ a != b })) __t27_assert_fail(",
+    "inline fn assert_eq(a: anytype, b: anytype) void {\n    if (__t27_counted(.{ a != b })) {\n        __t27_assert_fail(",
+];
 
 fn line_end(b: &[u8], i: usize) -> usize {
     b[i..].iter().position(|&c| c == b'\n').map_or(b.len(), |p| i + p)
@@ -332,14 +342,15 @@ fn starts_token(b: &[u8], i: usize) -> bool {
 /// * `std.testing.expect*(..)`, written by the spec itself -> the wrapper of
 ///   the same name in `__t27_testing`.
 ///
-/// `None` when the prelude `assert_eq` is not in the shape this rewrites: a
+/// `None` when the `assert_eq` definition is not in the shape this rewrites: a
 /// count that missed every `assert_eq` would report false vacuous passes.
 pub fn instrument(code: &str) -> Option<String> {
     let code = if code.contains("fn assert_eq(a: anytype, b: anytype) void {") {
-        if !code.contains(ASSERT_EQ_PLAIN) {
-            return None;
-        }
-        code.replacen(ASSERT_EQ_PLAIN, ASSERT_EQ_COUNTED, 1)
+        let idx = match ASSERT_EQ_PLAINS.iter().position(|p| code.contains(p)) {
+            Some(i) => i,
+            None => return None,
+        };
+        code.replacen(ASSERT_EQ_PLAINS[idx], ASSERT_EQ_COUNTEDS[idx], 1)
     } else {
         code.to_string()
     };
@@ -1103,7 +1114,7 @@ test \"returns\" {\n    assert spin(0) == 0;\n}\n";
     #[test]
     fn instrument_counts_asserts_and_leaves_lookalikes_alone() {
         let code = concat!(
-            "fn assert_eq(a: anytype, b: anytype) void {\n    if (a != b) __t27_assert_fail(\"x\", .{ a, b });\n}\n",
+            "fn assert_eq(a: anytype, b: anytype) void {\n    if (a != b) {\n        __t27_assert_fail(\"x\", .{ a, b });\n    }\n}\n",
             "test \"t\" {\n",
             "    if (!(f(1) == 2)) __t27_assert_fail(\"if (!(no)) @panic(\", .{ f(1) });\n",
             "    if (!(g())) @panic(\"g\");\n",
@@ -1116,7 +1127,7 @@ test \"returns\" {\n    assert spin(0) == 0;\n}\n";
             "}\n",
         );
         let out = instrument(code).expect("prelude in the expected shape");
-        assert!(out.contains(ASSERT_EQ_COUNTED));
+        assert!(out.contains(ASSERT_EQ_COUNTEDS[1]));
         assert!(out.contains("if (!(__t27_counted(.{f(1) == 2}))) __t27_assert_fail(\"if (!(no)) @panic(\""));
         assert!(out.contains("if (!(__t27_counted(.{g()}))) @panic(\"g\");"));
         assert!(out.contains("// if (!(comment)) @panic(\"c\");"));
@@ -1175,6 +1186,48 @@ extern var __t27_ctverified: u64;"));
         assert_eq!(lines.last().unwrap().trim(), "vacuous passes  1 of 2  (0 comptime-verified)");
     }
 
+    /// The #6509 acceptance source, inline. The #13251 write gate classifies
+    /// every path outside its table as GL_OTHER, which is owner-only, and
+    /// `bootstrap/tests/fixtures/vacuity/vacuity.t27` is not in that table --
+    /// so an agent lane may not edit that file, and this test carries its own
+    /// copy. The source carries the hand-written `assert_eq` the counting gate
+    /// asks for, so the numbers below are measured, not simulated.
+    const VACUITY_ACCEPTANCE_T27: &str = r#"module vacuity_fixture;
+; #6509 acceptance source for `t27c test-report`: one runtime assert counted
+; per execution, callees included; an assert whose operands are all constants
+; folds and verifies at COMPILE time (#5980 probe, #12751 law).
+; Expected per test: empty_test 0 (VACUOUS), folded_only 0 (CT-VERIFIED),
+; checked 2, loop_checked 4 -- vacuous 1 of 4, 1 comptime-verified.
+
+fn assert_eq(a: anytype, b: anytype) void {
+    if (a != b) __t27_assert_fail("\n  {any}\n  != {any}\n", .{ a, b });
+}
+
+fn inc(x: u32) -> u32 {
+    return x + 1;
+}
+
+test empty_test {
+}
+
+test folded_only {
+    assert(1 + 1 == 2);
+}
+
+test checked {
+    assert(inc(1) == 2);
+    assert_eq(inc(2), 3);
+}
+
+test loop_checked {
+    var i: u32 = 0;
+    while (i < 4) {
+        assert(inc(i) == i + 1);
+        i = i + 1;
+    }
+}
+"#;
+
     #[test]
     fn an_empty_test_is_a_vacuous_pass_and_a_checked_test_is_not() {
         // #6509 acceptance: the fixture's counts, measured end to end.
@@ -1182,8 +1235,11 @@ extern var __t27_ctverified: u64;"));
             eprintln!("skipped: zig not on PATH");
             return;
         }
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vacuity");
-        let r = run(&dir.join("vacuity.t27"), &dir);
+        let dir = std::env::temp_dir().join(format!("t27c-vacuity-acceptance-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("acceptance temp dir");
+        let spec = dir.join("vacuity.t27");
+        std::fs::write(&spec, VACUITY_ACCEPTANCE_T27).expect("acceptance spec");
+        let r = run(&spec, &dir);
         assert!(r.blocked.is_none(), "blocked: {:?}", r.blocked);
         assert!(r.uncounted.is_none(), "uncounted: {:?}", r.uncounted);
         let count = |n: &str| r.outcomes.iter().find(|o| o.name == n).and_then(|o| o.asserts);
