@@ -46886,3 +46886,168 @@ mod m5_decide_tests {
         assert!(!m5_decide(true, true, 0));
     }
 }
+
+// M5: gen-trace -- one JSON line per transition, full contract fields.
+//
+// For every event rule in the spec's EventsBlock this emits exactly one line
+// to TRACE.jsonl:
+//   {"event": "...", "guard_passed": bool, "action_passed": bool,
+//    "within_ms": u64, "verdict": bool}
+//
+// Facts come from the caller (the measured results of running the guard and
+// the action, and the measured elapsed time). A transition with no measured
+// facts is fail-closed: guard_passed=false, action_passed=false, within_ms=0,
+// verdict=false. Nothing is invented, nothing silently passes.
+//
+// Returns the number of transitions written.
+fn m5_gen_trace(
+    ast: &Node,
+    facts: &std::collections::HashMap<String, (bool, bool, u64)>,
+    path: &std::path::Path,
+) -> std::io::Result<usize> {
+    use std::io::Write;
+
+    let mut lines: Vec<String> = Vec::new();
+    for child in &ast.children {
+        if child.kind != NodeKind::EventsBlock {
+            continue;
+        }
+        for rule in &child.children {
+            if rule.kind != NodeKind::EventRule {
+                continue;
+            }
+            // One line per transition, including unknown events -- the trace
+            // must account for every transition the spec declares.
+            let (guard_passed, action_passed, within_ms) = match facts.get(&rule.name) {
+                Some(&(g, a, ms)) => (g, a, ms),
+                // No measured facts for this transition: fail-closed.
+                None => (false, false, 0),
+            };
+            let verdict = m5_decide(guard_passed, action_passed, within_ms);
+            lines.push(format!(
+                "{{\"event\":\"{}\",\"guard_passed\":{},\"action_passed\":{},\"within_ms\":{},\"verdict\":{}}}",
+                rule.name, guard_passed, action_passed, within_ms, verdict
+            ));
+        }
+    }
+
+    let count = lines.len();
+    if count > 0 {
+        let mut file = std::fs::File::create(path)?;
+        for line in &lines {
+            writeln!(file, "{}", line)?;
+        }
+    }
+    Ok(count)
+}
+
+#[cfg(test)]
+mod m5_gen_trace_tests {
+    use super::{m5_decide, m5_gen_trace, Node, NodeKind};
+    use std::collections::HashMap;
+
+    // A minimal EventsBlock AST with two transitions.
+    fn spec_node(events: &[&str]) -> Node {
+        let mut block = Node {
+            kind: NodeKind::EventsBlock,
+            ..Default::default()
+        };
+        for ev in events {
+            block.children.push(Node {
+                kind: NodeKind::EventRule,
+                name: ev.to_string(),
+                ..Default::default()
+            });
+        }
+        Node {
+            kind: NodeKind::Module,
+            children: vec![block],
+            ..Default::default()
+        }
+    }
+
+    fn fields(line: &str) -> (String, bool, bool, u64, bool) {
+        let get = |key: &str| -> Option<String> {
+            let marker = format!("\"{}\":", key);
+            let start = line.find(&marker)? + marker.len();
+            let rest = &line[start..];
+            let end = rest.find([',', '}']).unwrap_or(rest.len());
+            Some(rest[..end].trim_matches('"').to_string())
+        };
+        let b = |key: &str| get(key).as_deref() == Some("true");
+        let u = |key: &str| get(key).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+        (get("event").unwrap_or_default(), b("guard_passed"), b("action_passed"), u("within_ms"), b("verdict"))
+    }
+
+    #[test]
+    fn one_line_per_transition_with_all_fields() {
+        let ast = spec_node(&["load", "dialog"]);
+        let mut facts = HashMap::new();
+        facts.insert("load".to_string(), (true, true, 120));
+        facts.insert("dialog".to_string(), (true, false, 40));
+
+        let dir = std::env::temp_dir().join("m5_trace_test_1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("TRACE.jsonl");
+
+        let count = m5_gen_trace(&ast, &facts, &path).unwrap();
+        assert_eq!(count, 2);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "one line per transition");
+
+        let (ev, g, a, ms, v) = fields(lines[0]);
+        assert_eq!(ev, "load");
+        assert!(g && a && v);
+        assert_eq!(ms, 120);
+
+        let (ev, g, a, ms, v) = fields(lines[1]);
+        assert_eq!(ev, "dialog");
+        assert!(g && !a && !v, "unmet action must fail the verdict");
+        assert_eq!(ms, 40);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unmeasured_transition_is_fail_closed() {
+        let ast = spec_node(&["load", "navigation"]);
+        let mut facts = HashMap::new();
+        facts.insert("load".to_string(), (true, true, 5));
+
+        let dir = std::env::temp_dir().join("m5_trace_test_2");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("TRACE.jsonl");
+
+        let count = m5_gen_trace(&ast, &facts, &path).unwrap();
+        assert_eq!(count, 2, "declared transition without facts still gets a line");
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let (ev, g, a, ms, v) = fields(lines[1]);
+        assert_eq!(ev, "navigation");
+        assert!(!g && !a && !v, "no facts => fail-closed, never a silent pass");
+        assert_eq!(ms, 0);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn verdict_matches_decide() {
+        let ast = spec_node(&["console"]);
+        let mut facts = HashMap::new();
+        facts.insert("console".to_string(), (false, true, 999));
+
+        let dir = std::env::temp_dir().join("m5_trace_test_3");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("TRACE.jsonl");
+
+        m5_gen_trace(&ast, &facts, &path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let (_, g, a, ms, v) = fields(text.lines().next().unwrap());
+        assert_eq!(v, m5_decide(g, a, ms), "trace verdict must be decide()'s verdict, not its own");
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
