@@ -27,6 +27,13 @@ use crate::compiler::{Compiler, Node, NodeKind};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+/// The two decidable laws below live in bootstrap/src/check_calls.t27; this
+/// module is their generated twin (t27c gen-rust), mounted here so the check
+/// cannot drift from the spec (L2; owner migration directive,
+/// docs/MIGRATION_POLICY.md, Phase 1).
+#[path = "../../gen/rust/bootstrap/src/check_calls.rs"]
+mod spec;
+
 #[derive(Debug)]
 pub struct Finding {
     pub file: String,
@@ -42,14 +49,10 @@ struct Signature {
     origin: String,
 }
 
+/// Is the parameter type one of the fourteen scalar types? Delegates to the
+/// generated twin of bootstrap/src/check_calls.t27.
 fn is_scalar_type(ty: &str) -> bool {
-    let t = ty.trim().trim_start_matches('&').trim();
-    matches!(
-        t,
-        "i8" | "i16" | "i32" | "i64" | "isize"
-            | "u8" | "u16" | "u32" | "u64" | "usize"
-            | "f32" | "f64" | "bool" | "char"
-    )
+    spec::is_scalar_type(ty.as_bytes())
 }
 
 /// Whether an argument expression is definitely an aggregate value (a struct
@@ -82,23 +85,19 @@ fn walk_calls(node: &Node, f: &mut impl FnMut(&Node)) {
 fn use_targets(source: &str, specs_root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for line in source.lines() {
-        let t = line.trim();
-        let rest = match t.strip_prefix("use ") {
-            Some(r) => r,
-            None => continue,
-        };
         // W587: strip a trailing comment BEFORE the semicolon. A line like
         // `use igla::race::cordic;   // note` left the whole comment inside the
         // module path, so the import silently resolved to nothing -- and the
         // comment in question was one I added in W571 to explain the import.
-        let rest = match rest.find("//") {
-            Some(i) => &rest[..i],
-            None => rest,
-        };
-        let path_expr = rest.trim().trim_end_matches(';').trim();
-        if path_expr.is_empty() {
+        // The law lives in bootstrap/src/check_calls.t27; n == 0 means this
+        // line is not a use line or carries no module path.
+        let bytes = line.as_bytes();
+        let mut buf = vec![0u8; bytes.len()];
+        let n = spec::use_path_expr(bytes, &mut buf);
+        if n == 0 {
             continue;
         }
+        let path_expr = std::str::from_utf8(&buf[..n]).unwrap_or("");
         let mut p = specs_root.to_path_buf();
         for seg in path_expr.split("::") {
             p.push(seg);

@@ -1,0 +1,156 @@
+; bootstrap/src/check_calls.t27 -- the decidable laws of the call-site check.
+;
+; The implementation is bootstrap/src/check_calls.rs: it walks the specs tree,
+; parses ASTs, and reports findings. The two decisions that check makes about
+; plain text -- whether a type name is scalar, and what module path a `use`
+; line names (W587: a trailing comment is stripped BEFORE the semicolon) --
+; live here, so the Rust shell cannot drift from them. This file carries the
+; tests; the Rust module had none.
+
+module check_calls;
+
+; ASCII whitespace: the set str::trim drops on ASCII input.
+fn is_ws(b : u8) -> bool {
+    return b == 32 or b == 9 or b == 10 or b == 11 or b == 12 or b == 13;
+}
+
+; Byte equality of line[s..e] against a literal, without slicing a slice.
+fn eq_range(line : []const u8, s : usize, e : usize, lit : []const u8) -> bool {
+    if (e - s != lit.len) { return false; }
+    var i : usize = 0;
+    while (i < lit.len) {
+        if (line[s + i] != lit[i]) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+; Rust: ty.trim().trim_start_matches('&').trim(), then the 14-name list.
+; trim_start_matches strips ALL leading ampersands, so "&&u8" is scalar too.
+pub fn is_scalar_type(ty : []const u8) -> bool {
+    var s : usize = 0;
+    var e : usize = ty.len;
+    while (s < e and is_ws(ty[s])) { s = s + 1; }
+    while (e > s and is_ws(ty[e - 1])) { e = e - 1; }
+    while (s < e and ty[s] == 38) { s = s + 1; }
+    while (s < e and is_ws(ty[s])) { s = s + 1; }
+    while (e > s and is_ws(ty[e - 1])) { e = e - 1; }
+    if (eq_range(ty, s, e, "i8")) { return true; }
+    if (eq_range(ty, s, e, "i16")) { return true; }
+    if (eq_range(ty, s, e, "i32")) { return true; }
+    if (eq_range(ty, s, e, "i64")) { return true; }
+    if (eq_range(ty, s, e, "isize")) { return true; }
+    if (eq_range(ty, s, e, "u8")) { return true; }
+    if (eq_range(ty, s, e, "u16")) { return true; }
+    if (eq_range(ty, s, e, "u32")) { return true; }
+    if (eq_range(ty, s, e, "u64")) { return true; }
+    if (eq_range(ty, s, e, "usize")) { return true; }
+    if (eq_range(ty, s, e, "f32")) { return true; }
+    if (eq_range(ty, s, e, "f64")) { return true; }
+    if (eq_range(ty, s, e, "bool")) { return true; }
+    if (eq_range(ty, s, e, "char")) { return true; }
+    return false;
+}
+
+; The module path expression one source line names, or length 0 when the line
+; is not a `use` line or names nothing. W587: a `//` comment is cut before
+; the semicolon is handled, so `use a::b;   // note` yields `a::b`.
+; Returns the number of bytes written into out; 0 also when out is too small.
+pub fn use_path_expr(line : []const u8, out : []u8) -> usize {
+    if (out.len < line.len) { return 0; }
+    var s : usize = 0;
+    while (s < line.len and is_ws(line[s])) { s = s + 1; }
+    if (line.len - s < 4) { return 0; }
+    if (line[s] != 117 or line[s + 1] != 115 or line[s + 2] != 101 or line[s + 3] != 32) {
+        return 0;
+    }
+    s = s + 4;
+    var e : usize = line.len;
+    var i : usize = s;
+    while (i + 1 < e) {
+        if (line[i] == 47 and line[i + 1] == 47) {
+            e = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    while (s < e and is_ws(line[s])) { s = s + 1; }
+    while (e > s and is_ws(line[e - 1])) { e = e - 1; }
+    while (e > s and line[e - 1] == 59) { e = e - 1; }
+    while (s < e and is_ws(line[s])) { s = s + 1; }
+    while (e > s and is_ws(line[e - 1])) { e = e - 1; }
+    if (s == e) { return 0; }
+    var n : usize = 0;
+    while (s < e) {
+        out[n] = line[s];
+        n = n + 1;
+        s = s + 1;
+    }
+    return n;
+}
+
+test "is_scalar_type_accepts_the_fourteen_scalars" {
+    assert is_scalar_type("u8");
+    assert is_scalar_type("i32");
+    assert is_scalar_type("usize");
+    assert is_scalar_type("f64");
+    assert is_scalar_type("bool");
+    assert is_scalar_type("char");
+    assert is_scalar_type("isize");
+}
+
+test "is_scalar_type_rejects_aggregates_and_empties" {
+    assert is_scalar_type("MyStruct") == false;
+    assert is_scalar_type("Vec(u8)") == false;
+    assert is_scalar_type("[]const u8") == false;
+    assert is_scalar_type("[3]u8") == false;
+    assert is_scalar_type("") == false;
+    assert is_scalar_type("   ") == false;
+}
+
+test "is_scalar_type_trims_and_strips_all_ampersands" {
+    assert is_scalar_type("  u8  ");
+    assert is_scalar_type("&u8");
+    assert is_scalar_type("&&u8");
+    assert is_scalar_type("& u8");
+    assert is_scalar_type("&MyStruct") == false;
+}
+
+test "use_path_expr_reads_a_plain_use_line" {
+    var out : [256]u8 = undefined;
+    const n : usize = use_path_expr("use igla::race::cordic;", out[0..256]);
+    assert n == 18;
+    const want : []const u8 = "igla::race::cordic";
+    var i : usize = 0;
+    var same : bool = true;
+    while (i < n) {
+        if (out[i] != want[i]) { same = false; }
+        i = i + 1;
+    }
+    assert same;
+}
+
+test "use_path_expr_strips_a_comment_before_the_semicolon_w587" {
+    var out : [256]u8 = undefined;
+    const n : usize = use_path_expr("use igla::race::cordic;   // note", out[0..256]);
+    assert n == 18;
+    assert out[0] == 105;
+    assert out[17] == 99;
+}
+
+test "use_path_expr_refuses_non_use_lines_and_empties" {
+    var out : [256]u8 = undefined;
+    assert use_path_expr("let x : u8 = 1;", out[0..256]) == 0;
+    assert use_path_expr("use ;", out[0..256]) == 0;
+    assert use_path_expr("use", out[0..256]) == 0;
+    assert use_path_expr("", out[0..256]) == 0;
+    assert use_path_expr("user module;", out[0..256]) == 0;
+}
+
+test "use_path_expr_tolerates_padding_and_extra_semicolons" {
+    var out : [256]u8 = undefined;
+    const n : usize = use_path_expr("   use a::b ;;  ", out[0..256]);
+    assert n == 4;
+    assert out[0] == 97;
+    assert out[3] == 98;
+}
