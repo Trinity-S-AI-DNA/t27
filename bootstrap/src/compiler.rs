@@ -46756,3 +46756,71 @@ test t { assert(true); }
         assert!(discard_rhs_kinds(&fn_f_stmts(src, &OptConfig::default())).is_empty());
     }
 }
+
+// M5: typecheck events block - standalone function
+// Validates event rules: on <event> when <guard> do <action> within <ms>
+// during typecheck phase.
+//
+// Allowed events: load, console, network_fail, dom_mutation, dialog, navigation.
+// `when`/`do` must reference declared fns; `within` must be a positive integer.
+fn m5_typecheck_events(ast: &Node, result: &mut TypeCheckResult, fns: &[String]) {
+    let allowed: [&str; 6] = [
+        "load",
+        "console",
+        "network_fail",
+        "dom_mutation",
+        "dialog",
+        "navigation",
+    ];
+    for child in &ast.children {
+        if child.kind == NodeKind::EventsBlock {
+            for rule in &child.children {
+                if rule.kind != NodeKind::EventRule {
+                    continue;
+                }
+                if !allowed.contains(&rule.name.as_str()) {
+                    result
+                        .errors
+                        .push(format!("events: unknown event '{}'", rule.name));
+                    result.error_count += 1;
+                }
+                if !rule.extra_type.is_empty()
+                    && !fns.iter().any(|f| f == &rule.extra_type)
+                {
+                    result.errors.push(format!(
+                        "events: guard fn '{}' is not declared",
+                        rule.extra_type
+                    ));
+                    result.error_count += 1;
+                }
+                if !rule.extra_field.is_empty()
+                    && !fns.iter().any(|f| f == &rule.extra_field)
+                {
+                    result.errors.push(format!(
+                        "events: action fn '{}' is not declared",
+                        rule.extra_field
+                    ));
+                    result.error_count += 1;
+                }
+                if !rule.value.is_empty() {
+                    match rule.value.parse::<u64>() {
+                        Ok(0) => {
+                            result
+                                .errors
+                                .push("events: within bound must be positive".to_string());
+                            result.error_count += 1;
+                        }
+                        Ok(_) => {}
+                        Err(_) => {
+                            result.errors.push(format!(
+                                "events: within bound must be a positive integer, got '{}'",
+                                rule.value
+                            ));
+                            result.error_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
