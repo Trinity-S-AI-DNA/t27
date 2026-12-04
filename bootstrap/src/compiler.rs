@@ -46824,3 +46824,65 @@ fn m5_typecheck_events(ast: &Node, result: &mut TypeCheckResult, fns: &[String])
         }
     }
 }
+
+// M5: decide() door - pure verdict function for one transition.
+//
+// The only place guard and action outcomes and the time bound are combined
+// into a verdict. No side effects, no fallback: an unmet guard, an unmet
+// action, or a bound of 0 (unsatisfiable -- within 0 ms means the check had
+// no time) each fail the transition. Callers must supply measured facts;
+// decide() invents nothing.
+fn m5_decide(guard_passed: bool, action_passed: bool, within_ms: u64) -> bool {
+    guard_passed && action_passed && within_ms > 0
+}
+
+#[cfg(test)]
+mod m5_decide_tests {
+    use super::m5_decide;
+
+    #[test]
+    fn all_facts_met_passes() {
+        assert!(m5_decide(true, true, 500));
+    }
+
+    #[test]
+    fn unmet_guard_fails() {
+        assert!(!m5_decide(false, true, 500));
+    }
+
+    #[test]
+    fn unmet_action_fails() {
+        assert!(!m5_decide(true, false, 500));
+    }
+
+    #[test]
+    fn both_unmet_fail() {
+        assert!(!m5_decide(false, false, 500));
+    }
+
+    // Boundary: within_ms = 0 is unsatisfiable -- a transition that was given
+    // no time cannot have completed within it. Fail-closed, never true.
+    #[test]
+    fn zero_bound_fails_even_when_facts_met() {
+        assert!(!m5_decide(true, true, 0));
+    }
+
+    // Boundary: u64::MAX must not overflow into a pass; it is simply a pass.
+    #[test]
+    fn max_bound_with_facts_met_passes() {
+        assert!(m5_decide(true, true, u64::MAX));
+    }
+
+    #[test]
+    fn max_bound_without_fails() {
+        assert!(!m5_decide(true, false, u64::MAX));
+        assert!(!m5_decide(false, true, u64::MAX));
+    }
+
+    // Smallest satisfying bound is 1.
+    #[test]
+    fn one_ms_is_smallest_passing_bound() {
+        assert!(m5_decide(true, true, 1));
+        assert!(!m5_decide(true, true, 0));
+    }
+}
