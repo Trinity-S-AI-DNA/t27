@@ -7672,7 +7672,7 @@ fn run_trace(spec_path: &str, facts_path: Option<&str>, out_dir: &str) -> anyhow
                 .to_string();
             let g = v.get("guard_passed").and_then(|x| x.as_bool()).unwrap_or(false);
             let a = v.get("action_passed").and_then(|x| x.as_bool()).unwrap_or(false);
-            let ms = v.get("within_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+            let ms = v.get("measured_ms").and_then(|x| x.as_u64()).unwrap_or(0);
             facts.insert(event, (g, a, ms));
         }
     }
