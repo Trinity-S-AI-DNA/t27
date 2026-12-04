@@ -1090,3 +1090,50 @@ Per the owner migration directive (docs/MIGRATION_POLICY.md) and its NEXT_STEP
   Phase-1 migration ports 2/11 COMPLETE; FPGA chipdb duplicate-name
   blocker unchanged (owner-gated, no work this round); disk 403 used /
   8 GiB free.
+
+## P8 -- Suite delta closed: +2 root-caused, vf_guard seal REGEN, proof run
+
+Date: 2026-12-04. Lane: dsh-b17900ae-cd9f (issue #8951).
+- COMMIT: 8f8e67901 "seal: re-stamp vf_guard seal after gate-path
+  registration (REGEN) (Refs #8951)" -- 1 file, +9/-9:
+  .trinity/seals/t27f_t27f_vf_guard.json.
+- ROOT CAUSE (+2, measured): TOTAL FAILURES = distinct-failing-specs
+  (driven by seal-verify enumeration) + gated-phase sum. Gated sum was
+  599 in ALL THREE runs (base 5f852b8b9, HEAD d6d19f76d, post-REGEN
+  8f8e67901) -- zero gated delta from the port. The +2 was exactly two
+  seal-verify flips: (1) specs/t27f/vf_guard.t27 spec_hash stale --
+  caused by this lane's gate-registration edit (fe552df33); (2)
+  specs/port/bootstrap/src/check_calls.t27 gen_hash_rust stale --
+  the pre-existing #7016 port-mirror records the hash of the SHARED
+  committed twin gen/rust/bootstrap/src/check_calls.rs, which this
+  lane's port replaced (saved 96c3dec5... -> current cac10287...).
+- FIX: `t27c seal specs/t27f/vf_guard.t27 --save` (REGEN). built_by
+  t27c-bootstrap@0.5.2+d6d19f76d -- no worktree path embedded (#6913
+  protection verified). tests 19 -> 20 in the record is informational:
+  grep -cE '^[[:space:]]*(pub )?test ' on the spec = 20; verify checks
+  hashes only, which matched at base. No twin seal records exist for
+  vf_guard, so `tri seals sync-twins` has nothing to sync.
+- MEASURED (post-REGEN suite, target/release/t27c suite --repo-root .,
+  /tmp/suite_after_seal.txt, SUITE_EXIT=1, ~55 min wall): TOTAL FAILURES
+  4267 = 3668 distinct + 599 gated; Seal Verify 17 passed/3668 failed
+  (reporting-only phase); GATE FAILURES 2 = 2; PRIMARY (corpus) 163 =
+  163; BLOCKED (gated upstream) 575 = 575; Parse 3612/73, Typecheck
+  3598/87, Gen Zig 3610/75, Gen Rust 3610/75, Gen Verilog 3585/100,
+  Yosys Smoke 6/21, Gen C 3607/78 -- all byte-identical to base.
+  vf_guard seal-verify failure: GONE (0 hits). ACCEPTABLE: no --
+  structurally unreachable with an empty known-failures ledger
+  (suite.rs:2730-2738 requires TOTAL == known.len() == baseline 0).
+- RESIDUAL DELTA vs base 4266 -> 4267 (+1): exactly the check_calls
+  port-mirror seal, INTENTIONAL, per cc_gate precedent: the cc_gate
+  mirror (.trinity/seals/src_port::bootstrap_cc_gate.json) went stale
+  the same way at 2b9b2829d and was left stale; it is one of the +1
+  already inside the base 4266. Per suite law, seal staleness is
+  golden-file drift -- counted and shown, excluded from the corpus
+  defect figure (reporting-only). The mirror spec itself was not
+  touched by this lane and belongs to #7016, so its seal was not
+  re-stamped here.
+- SCOPE: Phase-1 ports 2/11 COMPLETE and evidenced (artifacts shown to
+  owner before any push, EVIDENCE_FIRST); next port chimera_engine
+  (210 lines) needs its own owner GO; push/PR/merge stay owner-gated.
+- PHASE STATE: disk ~6-8 GiB free (single-digit, watch before builds);
+  suite red at base unchanged (pre-existing, separate lane).
