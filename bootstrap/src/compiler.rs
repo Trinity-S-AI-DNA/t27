@@ -46967,8 +46967,8 @@ pub fn m5_gen_trace(
             let verdict = m5_decide(guard_passed, action_passed, measured_ms, bound_ms);
             verdicts.push((rule.name.clone(), verdict));
             lines.push(format!(
-                "{{\"event\":\"{}\",\"guard_passed\":{},\"action_passed\":{},\"measured_ms\":{},\"verdict\":{}}}",
-                rule.name, guard_passed, action_passed, measured_ms, verdict
+                "{{\"event\":\"{}\",\"guard_passed\":{},\"action_passed\":{},\"measured_ms\":{},\"bound_ms\":{},\"verdict\":{}}}",
+                rule.name, guard_passed, action_passed, measured_ms, bound_ms, verdict
             ));
         }
     }
@@ -47008,7 +47008,7 @@ mod m5_gen_trace_tests {
         }
     }
 
-    fn fields(line: &str) -> (String, bool, bool, u64, bool) {
+    fn fields(line: &str) -> (String, bool, bool, u64, u64, bool) {
         let get = |key: &str| -> Option<String> {
             let marker = format!("\"{}\":", key);
             let start = line.find(&marker)? + marker.len();
@@ -47023,6 +47023,7 @@ mod m5_gen_trace_tests {
             b("guard_passed"),
             b("action_passed"),
             u("measured_ms"),
+            u("bound_ms"),
             b("verdict"),
         )
     }
@@ -47046,15 +47047,17 @@ mod m5_gen_trace_tests {
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2, "one line per transition");
 
-        let (ev, g, a, ms, v) = fields(lines[0]);
+        let (ev, g, a, ms, bound, v) = fields(lines[0]);
         assert_eq!(ev, "load");
         assert!(g && a && v, "measured 120 within bound 200 must pass");
         assert_eq!(ms, 120);
+        assert_eq!(bound, 200, "bound_ms comes from the spec into every line");
 
-        let (ev, g, a, ms, v) = fields(lines[1]);
+        let (ev, g, a, ms, bound, v) = fields(lines[1]);
         assert_eq!(ev, "dialog");
         assert!(g && !a && !v, "unmet action must fail the verdict");
         assert_eq!(ms, 40);
+        assert_eq!(bound, 50);
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -47079,10 +47082,11 @@ mod m5_gen_trace_tests {
 
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
-        let (ev, g, a, ms, v) = fields(lines[1]);
+        let (ev, g, a, ms, bound, v) = fields(lines[1]);
         assert_eq!(ev, "navigation");
         assert!(!g && !a && !v, "no facts => fail-closed, never a silent pass");
         assert_eq!(ms, 0);
+        assert_eq!(bound, 500, "bound comes from the spec even without facts");
 
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -47100,10 +47104,10 @@ mod m5_gen_trace_tests {
         let verdicts = m5_gen_trace(&ast, &facts, &path).unwrap();
         assert_eq!(verdicts, vec![("console".to_string(), false)]);
         let text = std::fs::read_to_string(&path).unwrap();
-        let (_, g, a, ms, v) = fields(text.lines().next().unwrap());
+        let (_, g, a, ms, bound, v) = fields(text.lines().next().unwrap());
         assert_eq!(
             v,
-            m5_decide(g, a, ms, 100),
+            m5_decide(g, a, ms, bound),
             "trace verdict must be decide()'s verdict, not its own"
         );
 
