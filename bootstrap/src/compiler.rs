@@ -26516,6 +26516,11 @@ drop the parameter from the declaration and keep it at each use, where it is und
     check_colon_in_field_type(ast, &mut result);
     check_as_slice_type(ast, "", &mut result);
 
+    // M5: events contracts (on/when/within) ride the same typecheck result --
+    // `t27c check` gates on them exactly like every other contract (G1).
+    let m5_fn_names: Vec<String> = fns.iter().map(|f| f.name.clone()).collect();
+    m5_typecheck_events(ast, &mut result, &m5_fn_names);
+
     if result.error_count > 0 {
         result.ok = false;
     }
@@ -46899,15 +46904,16 @@ mod m5_decide_tests {
 // facts is fail-closed: guard_passed=false, action_passed=false, within_ms=0,
 // verdict=false. Nothing is invented, nothing silently passes.
 //
-// Returns the number of transitions written.
-fn m5_gen_trace(
+// Returns one (event, verdict) pair per transition written, in spec order.
+pub fn m5_gen_trace(
     ast: &Node,
     facts: &std::collections::HashMap<String, (bool, bool, u64)>,
     path: &std::path::Path,
-) -> std::io::Result<usize> {
+) -> std::io::Result<Vec<(String, bool)>> {
     use std::io::Write;
 
     let mut lines: Vec<String> = Vec::new();
+    let mut verdicts: Vec<(String, bool)> = Vec::new();
     for child in &ast.children {
         if child.kind != NodeKind::EventsBlock {
             continue;
@@ -46924,6 +46930,7 @@ fn m5_gen_trace(
                 None => (false, false, 0),
             };
             let verdict = m5_decide(guard_passed, action_passed, within_ms);
+            verdicts.push((rule.name.clone(), verdict));
             lines.push(format!(
                 "{{\"event\":\"{}\",\"guard_passed\":{},\"action_passed\":{},\"within_ms\":{},\"verdict\":{}}}",
                 rule.name, guard_passed, action_passed, within_ms, verdict
@@ -46931,14 +46938,13 @@ fn m5_gen_trace(
         }
     }
 
-    let count = lines.len();
-    if count > 0 {
+    if !lines.is_empty() {
         let mut file = std::fs::File::create(path)?;
         for line in &lines {
             writeln!(file, "{}", line)?;
         }
     }
-    Ok(count)
+    Ok(verdicts)
 }
 
 #[cfg(test)]
@@ -46990,8 +46996,9 @@ mod m5_gen_trace_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("TRACE.jsonl");
 
-        let count = m5_gen_trace(&ast, &facts, &path).unwrap();
-        assert_eq!(count, 2);
+        let verdicts = m5_gen_trace(&ast, &facts, &path).unwrap();
+        assert_eq!(verdicts.len(), 2);
+        assert_eq!(verdicts, vec![("load".to_string(), true), ("dialog".to_string(), false)]);
 
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
@@ -47020,8 +47027,13 @@ mod m5_gen_trace_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("TRACE.jsonl");
 
-        let count = m5_gen_trace(&ast, &facts, &path).unwrap();
-        assert_eq!(count, 2, "declared transition without facts still gets a line");
+        let verdicts = m5_gen_trace(&ast, &facts, &path).unwrap();
+        assert_eq!(verdicts.len(), 2, "declared transition without facts still gets a line");
+        assert_eq!(
+            verdicts[1],
+            ("navigation".to_string(), false),
+            "no facts => fail-closed, never a silent pass"
+        );
 
         let text = std::fs::read_to_string(&path).unwrap();
         let lines: Vec<&str> = text.lines().collect();
@@ -47043,7 +47055,8 @@ mod m5_gen_trace_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("TRACE.jsonl");
 
-        m5_gen_trace(&ast, &facts, &path).unwrap();
+        let verdicts = m5_gen_trace(&ast, &facts, &path).unwrap();
+        assert_eq!(verdicts, vec![("console".to_string(), false)]);
         let text = std::fs::read_to_string(&path).unwrap();
         let (_, g, a, ms, v) = fields(text.lines().next().unwrap());
         assert_eq!(v, m5_decide(g, a, ms), "trace verdict must be decide()'s verdict, not its own");
