@@ -271,6 +271,15 @@ const WRAPPED: [&str; 5] = [
 /// compiler.rs is written flat, and the spec's own helper comes back through
 /// the Zig printer braced. Each with its counting form. Both count the same
 /// way, and a definition in neither shape is a refusal (see `instrument`).
+/// Signatures in the raw .t27 source that count as an author `assert_eq`
+/// helper (#14002): the prelude's `anytype` shape and the t27b-parseable
+/// `bool` shape -- `tri golden land` judges a spec with t27b too, and t27b
+/// does not know `anytype`.
+const HELPER_SIGS: [&str; 2] = [
+    "fn assert_eq(a: anytype, b: anytype) void {",
+    "fn assert_eq(a: bool, b: bool) void {",
+];
+
 const ASSERT_EQ_PLAINS: [&str; 2] = [
     // the prelude shim, flat
     "fn assert_eq(a: anytype, b: anytype) void {\n    if (a != b) __t27_assert_fail(",
@@ -342,8 +351,16 @@ fn starts_token(b: &[u8], i: usize) -> bool {
 /// * `std.testing.expect*(..)`, written by the spec itself -> the wrapper of
 ///   the same name in `__t27_testing`.
 ///
-/// `None` when the `assert_eq` definition is not in the shape this rewrites: a
-/// count that missed every `assert_eq` would report false vacuous passes.
+/// A spec may also declare the helper with the t27b-parseable `bool`
+/// signature (#14002): a spec that lands through `tri golden land` is judged
+/// by t27b too (the TEST stage of golden_land), and t27b does not know
+/// `anytype`. Its body lowers to a plain `assert` check, which the generic
+/// pass below counts; the definitions check at the end refuses a helper the
+/// pass missed.
+///
+/// `None` when an `assert_eq` definition is not counted by the shape this
+/// rewrites: a count that missed every `assert_eq` would report false
+/// vacuous passes.
 pub fn instrument(code: &str) -> Option<String> {
     let code = if code.contains("fn assert_eq(a: anytype, b: anytype) void {") {
         let idx = match ASSERT_EQ_PLAINS.iter().position(|p| code.contains(p)) {
@@ -398,8 +415,97 @@ pub fn instrument(code: &str) -> Option<String> {
         }
     }
     out.push_str(&code[from..]);
+    // The definitions check (#14002): every `fn assert_eq` definition in the
+    // generated Zig must hold the counting call in its body -- the exact-shape
+    // rewrite and the generic pass each produce one. A definition that stayed
+    // plain is a helper shape the pass does not know; the report is refused
+    // rather than let its assertions pass uncounted, which would be a vacuous
+    // pass the counter cannot see.
+    if assert_eq_definitions_uncounted(&out) {
+        return None;
+    }
     out.push_str(COUNTER);
     Some(out)
+}
+
+/// True when a `fn assert_eq` definition in the generated Zig holds no
+/// `__t27_counted` call in its body -- a shape the counting pass missed.
+/// Comments and string literals are skipped, so helper text quoted in a
+/// spec's test data (`builtin_parity_table.t27`) is not mistaken for code.
+fn assert_eq_definitions_uncounted(code: &str) -> bool {
+    let b = code.as_bytes();
+    let pat = b"fn assert_eq(";
+    let mut i = 0usize;
+    let mut defs = 0usize;
+    let mut counted = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'"' | b'\'' => i = quoted_end(b, i),
+            _ if b[i..].starts_with(b"//") => i = (line_end(b, i) + 1).min(b.len()),
+            _ if b[i..].starts_with(pat) && starts_token(b, i) => {
+                defs += 1;
+                let Some(open) = body_open_brace(b, i) else {
+                    return true;
+                };
+                let Some(close) = close_brace(b, open) else {
+                    return true;
+                };
+                if code[open..close].contains("__t27_counted") {
+                    counted += 1;
+                }
+                i = close + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    defs > counted
+}
+
+/// Index of the first `{` at paren depth 0 at or after the start of a `fn`
+/// header -- the body's opening brace. Literals are skipped.
+fn body_open_brace(b: &[u8], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut j = start;
+    while j < b.len() {
+        match b[j] {
+            b'"' | b'\'' => j = quoted_end(b, j),
+            b'(' => {
+                depth += 1;
+                j += 1;
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                j += 1;
+            }
+            b'{' if depth == 0 => return Some(j),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// Index of the `}` that closes the `{` at `open`, skipping literals.
+fn close_brace(b: &[u8], open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut j = open;
+    while j < b.len() {
+        match b[j] {
+            b'"' | b'\'' => {
+                j = quoted_end(b, j);
+                continue;
+            }
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j);
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    None
 }
 
 /// The count the counting runner printed after a passing test.
@@ -569,8 +675,9 @@ fn run_limited(spec: &Path, specs_root: &Path, limit: Duration) -> Report {
     // build's own error, the text the lab and t27b compare against.
     // Use the raw source (original .t27) to determine if assert_eq is present,
     // not the generated Zig code, because generated code may contain assert_eq
-    // from infrastructure that shouldn't be counted.
-    let has_assert_eq_in_source = raw.contains("fn assert_eq(a: anytype, b: anytype) void {");
+    // from infrastructure that shouldn't be counted. See HELPER_SIGS for which
+    // source shapes count as an author helper.
+    let has_assert_eq_in_source = HELPER_SIGS.iter().any(|s| raw.contains(s));
     let (counting, uncounted) = match instrument(&code) {
         Some(counted) => {
             if !has_assert_eq_in_source {
@@ -591,10 +698,12 @@ fn run_limited(spec: &Path, specs_root: &Path, limit: Duration) -> Report {
                     Some("the prelude `assert_eq` is not in the shape the counter rewrites".to_string()),
                 )
             } else {
-                // This shouldn't happen normally, but handle gracefully
+                // The definitions check refused the report: the source declares
+                // an `assert_eq` helper whose emitted definition holds no
+                // `__t27_counted` call, so its assertions would pass uncounted.
                 (
                     false,
-                    Some("the prelude `assert_eq` is not in the shape the counter rewrites".to_string()),
+                    Some("counting build: the `assert_eq` helper the source declares is not counted by the counting pass".to_string()),
                 )
             }
         }
@@ -1144,6 +1253,51 @@ test \"returns\" {\n    assert spin(0) == 0;\n}\n";
         // Missing every assert_eq would read as false vacuous passes.
         let code = "fn assert_eq(a: anytype, b: anytype) void {\n    if (!(a == b)) @panic(\"x\");\n}\n";
         assert!(instrument(code).is_none());
+    }
+
+    #[test]
+    fn a_bool_helper_is_counted_and_kept() {
+        // The t27b-parseable helper lowers to a plain `if (!(a == b))` check,
+        // which the generic pass counts; the definitions check keeps it.
+        let code = concat!(
+            "fn assert_eq(a: bool, b: bool) void {\n",
+            "    if (!(a == b)) __t27_assert_fail(\"x\", .{ a, b });\n",
+            "}\n",
+        );
+        let out = instrument(code).expect("the bool helper is counted");
+        assert!(out.contains("__t27_counted"));
+        assert!(out.ends_with(COUNTER));
+    }
+
+    #[test]
+    fn an_uncounted_bool_helper_is_refused() {
+        // The helper's body holds no counted call, so its assertions would pass
+        // uncounted -- the report is refused rather than counted as a pass.
+        let code = concat!(
+            "fn assert_eq(a: bool, b: bool) void {\n",
+            "    if (a != b) { __t27_assert_fail(\"x\", .{ a, b }); }\n",
+            "}\n",
+        );
+        assert!(instrument(code).is_none());
+    }
+
+    #[test]
+    fn helper_text_in_a_comment_or_a_string_is_not_a_definition() {
+        // A spec may quote the helper in its test data; only real code counts.
+        let code = concat!(
+            "fn assert_eq(a: bool, b: bool) void {\n",
+            "    if (!(a == b)) __t27_assert_fail(\"x\", .{ a, b });\n",
+            "}\n",
+            "// fn assert_eq(a: bool, b: bool) void { if (a != b) {} }\n",
+            "const s = \"fn assert_eq(a: bool, b: bool) void { if (a != b) {} }\";\n",
+        );
+        assert!(instrument(code).expect("quoted helper text is not a definition").contains("__t27_counted"));
+    }
+
+    #[test]
+    fn both_helper_signatures_are_accepted() {
+        assert!(HELPER_SIGS.iter().all(|s| s.contains("fn assert_eq(")));
+        assert_eq!(HELPER_SIGS.len(), 2);
     }
 
     #[test]
