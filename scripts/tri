@@ -265,7 +265,7 @@ case "$cmd" in
     # never touches worktrees.
     dsh_root="${DSH_HOME:-$HOME/.dsh}"
     command -v zstd >/dev/null 2>&1 || die "dev: zstd not found"
-    fast=0; watch=0; as_json=0
+    fast=0; watch=0; as_json=0; want_sid=""
     shift_cmd="dev"
     while [ "$#" -gt 1 ]; do
       case "$2" in
@@ -278,7 +278,9 @@ case "$cmd" in
           [ "$watch" -le 60 ] || die "dev: --watch above 60s makes no sense here"
           shift
           ;;
-        *) die "dev: unknown flag '$2' (--running, --json, --watch [SEC])" ;;
+        -*) die "dev: unknown flag '$2' (--running, --json, --watch [SEC])" ;;
+        # One positional session id narrows the screen to that row (dev.t27).
+        *) want_sid="$(printf '%s' "$2" | sed 's/^session-//; s/-.*//')" ;;
       esac
       shift
     done
@@ -446,6 +448,11 @@ print(ver + "\x1f" + "\x1f".join([str(j.get("goal") or ""), str(j.get("milestone
       # first, then newest activity, then the workspace name.
       rows="${rows}${ord}|${last}|${ws}|${sid}|${model}|${st}|${tok}|${rstate}|${goal}|${step}|${dec}|${nxt}|${blk}|${src}|${t27l}${flag}\n"
     done
+    # Positional filter: narrowed rows (no match = DIAG_NO_MATCH); counters follow.
+    if [ -n "$want_sid" ]; then
+      rows="$(printf '%b' "$rows" | awk -F'|' -v s="$want_sid" '$4==s {printf "%s\\n", $0}')"
+      read -r n_run n_idle n_unk <<<"$(printf '%b' "$rows" | awk -F'|' '{c++; if ($6=="running") r++; else if ($6=="idle") i++} END {print r+0, i+0, c-r-i+0}')"
+    fi
     }
     screen() {
     collect
@@ -464,7 +471,10 @@ print(ver + "\x1f" + "\x1f".join([str(j.get("goal") or ""), str(j.get("milestone
       echo "AGENT FLEET -- no rows"
       echo "  root used:   $dsh_root"
       echo "  sessions:    $seen seen"
-      if [ "$fast" = 1 ]; then
+      if [ -n "$want_sid" ]; then
+        echo "  filter:      session '$want_sid' is not in this scan (DIAG_NO_MATCH)"
+        echo "  try:         tri dev (full scan)"
+      elif [ "$fast" = 1 ]; then
         echo "  filter:      --running skipped $n_skip old-idle sessions; none were live or fresh"
         echo "  try:         tri dev (full scan)"
       else
@@ -496,9 +506,14 @@ HEOF
     # default; JSON adds, not replaces. Schema: meta + health + sessions[];
     # every session carries all fields, "" for absent -- a consumer never
     # has to guess whether a missing key means "empty" or "dropped".
-    printf '%s' "$rows" | python3 -c '
-import json, sys
+    # %b + the same sort keys as screen(): both renderings show the same rows.
+    # $1 = framing: "ndjson" (one compact line per tick) or "pretty" (one
+    # indented document); law: dev.t27 JSON_WATCH_FRAMING (ndjson/1).
+    json_mode="${1:-pretty}"
+    printf '%b' "$rows" | sort -t'|' -k1,1n -k2,2r -k3,3 | python3 -c '
+import json, re, sys
 now_iso = sys.argv[1]; free = sys.argv[2]; scan = sys.argv[3]; skip = sys.argv[4]
+mode = sys.argv[5] if len(sys.argv) > 5 else "pretty"
 sessions = []
 for line in sys.stdin.read().split("\n"):
     if not line.strip():
@@ -530,11 +545,16 @@ for line in sys.stdin.read().split("\n"):
 blocked = sum(1 for s in sessions if s["resume_state"] == "BLOCKED_OWNER_DECISION")
 stale_r = sum(1 for s in sessions if s["resume_state"] == "STALE")
 nostate = sum(1 for s in sessions if s["resume_state"] == "NO_RESUME_STATE")
-foreign = sum(1 for s in sessions if "!" in s["provenance"])
+# Foreign schema renders as "STATE[@Nh] v<digits>!" (v1 is known, a bare
+# "STATE" is legacy): the real collector encoding, not a "!" anywhere.
+foreign = sum(1 for s in sessions
+              if re.search(r"STATE(@\d+h)? v\d+!$", s["provenance"] or ""))
+try: disk = float(free) if free else None
+except ValueError: disk = None
 doc = {
     "schema": "tri-dev-fleet/1",
     "generated_at": now_iso,
-    "disk_free_gib": float(free) if free else None,
+    "disk_free_gib": disk,
     "scan": scan,
     "skipped_old_idle": int(skip) if skip else 0,
     "health": {
@@ -548,15 +568,23 @@ doc = {
     },
     "sessions": sessions,
 }
-print(json.dumps(doc, ensure_ascii=False, indent=1))
-' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$free" "$( [ "$fast" = 1 ] && echo fast || echo full )" "$n_skip"
+if mode == "ndjson":
+    print(json.dumps(doc, ensure_ascii=False, separators=(",", ":")))
+else:
+    print(json.dumps(doc, ensure_ascii=False, indent=1))
+' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$free" "$( [ "$fast" = 1 ] && echo fast || echo full )" "$n_skip" "$json_mode"
     }
     if [ "$as_json" = 1 ]; then
       # The JSON document IS the screen: no table, no banner, nothing silent.
       collect
+      if [ -n "$want_sid" ] && [ -z "$rows" ]; then
+        printf 'tri dev: session %s not in this scan (fast skips old idle; full scan = tri dev)\n' \
+          "$want_sid" >&2
+      fi
       if [ "$watch" -gt 0 ]; then
         while true; do
-          json_screen
+          collect
+          json_screen ndjson
           sleep "$watch"
         done
       fi
@@ -564,8 +592,8 @@ print(json.dumps(doc, ensure_ascii=False, indent=1))
       exit 0
     fi
     # --watch re-runs the screen in this foreground process: no daemon, no
-    # background job, Ctrl-C stops it. The interval is clamped to the owner's
-    # 2-60s band at parse time.
+    # background job, Ctrl-C stops it. Both framings re-collect per tick
+    # (screen() collects); a watch that renders one sample forever is not one.
     if [ "$watch" -gt 0 ]; then
       while true; do
         printf '\033[2J\033[H'

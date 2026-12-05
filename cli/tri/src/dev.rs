@@ -14,12 +14,13 @@
 use anyhow::Result;
 use std::process::Command;
 
-pub fn run(running: bool, watch: Option<u32>) -> Result<()> {
+pub fn run(running: bool, watch: Option<u32>, json: bool, sid: Option<String>) -> Result<()> {
     // Candidate collectors, first match wins: the repo the caller stands in,
     // the main clone, and the lane worktree that carries the collector until
     // it lands in master. `tri dev` must work from anywhere -- /tmp has no
     // repo, and a bare "no scripts/tri under <empty>" is not an answer.
-    const LANE: &str = "/Users/playra/t27/.agents/worktrees/dsh-48991503-41d0/scripts/tri";
+    const LANE: &str =
+        "/Users/playra/t27/.agents/worktrees/dsh-6e875f65-d7e3/scripts/tri";
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(out) = Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
@@ -54,6 +55,12 @@ pub fn run(running: bool, watch: Option<u32>) -> Result<()> {
     }
     if let Some(sec) = watch {
         cmd.arg("--watch").arg(sec.to_string());
+    }
+    if json {
+        cmd.arg("--json");
+    }
+    if let Some(sid) = sid {
+        cmd.arg(sid);
     }
     let status = cmd.status().map_err(anyhow::Error::from)?;
     std::process::exit(status.code().unwrap_or(1));

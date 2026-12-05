@@ -143,6 +143,12 @@ enum Commands {
         /// Refresh every N seconds (2..=60) in the foreground; no daemon.
         #[arg(long)]
         watch: Option<u32>,
+        /// Machine-readable output: one tri-dev-fleet/1 JSON document
+        /// instead of the table (same collected rows, V5 step 2).
+        #[arg(long)]
+        json: bool,
+        /// Narrow the screen to one session id (short form or session-<uuid>).
+        sid: Option<String>,
     },
     Skill {
         #[command(subcommand)]
@@ -1325,7 +1331,7 @@ fn main() -> Result<()> {
             let root = find_trinity_root()?;
             cmd_status(&root)?;
         }
-        Commands::Dev { running, watch } => dev::run(*running, *watch)?,
+        Commands::Dev { running, watch, json, sid } => dev::run(*running, *watch, *json, sid.clone())?,
         Commands::Kinds { action } => kinddrift::run(action)?,
         Commands::Lean { action } => leanvac::run(action)?,
         Commands::Skill { action } => {
