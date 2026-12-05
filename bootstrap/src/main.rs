@@ -2074,19 +2074,12 @@ enum Commands {
         path: Option<String>,
     },
 
-    /// M5: typecheck a spec's events block, apply testbench facts, emit TRACE.jsonl + RESULT.json
+    /// M5: typecheck events + facts -> TRACE/RESULT
     #[command(name = "trace")]
     Trace {
-        /// The .t27 spec with the events block
         spec: String,
-
-        /// Facts file from the Icarus testbench: one JSON object per line,
-        /// {"event":"load","guard_passed":true,"action_passed":true,"within_ms":120}.
-        /// A declared transition absent from facts is fail-closed.
         #[arg(long)]
         facts: Option<String>,
-
-        /// Output directory (default: m5-evidence)
         #[arg(long, default_value = "m5-evidence")]
         out: String,
     },
@@ -7631,87 +7624,27 @@ fn board_profile(name: &str) -> anyhow::Result<BoardProfile> {
 /// `fpga-flash` before Wave 549. It exists now, so the ceremony can actually be
 /// performed instead of hand-editing the seal.
 ///
-/// M5 first consumer (G2/G3). Reads a spec with an events block, gates on
-/// typecheck (G1), applies Icarus-testbench facts, and writes TRACE.jsonl
-/// (one line per transition) plus RESULT.json (SHA256 spec + verdict log) to
-/// the output directory. A declared transition with no measured fact is
-/// fail-closed inside `m5_gen_trace` -- nothing silently passes.
+/// M5 first consumer: typecheck gate (G1) + facts -> TRACE/RESULT via the door.
 fn run_trace(spec_path: &str, facts_path: Option<&str>, out_dir: &str) -> anyhow::Result<()> {
-    let source = fs::read_to_string(spec_path)
-        .with_context(|| format!("reading spec {}", spec_path))?;
-    let ast = compiler::Compiler::parse_ast(&source)
-        .map_err(|e| anyhow::anyhow!("Parse error: {}", e))?;
-
-    // G1: the events contracts ride the regular typecheck result.
+    let source = fs::read_to_string(spec_path)?;
+    let ast = compiler::Compiler::parse_ast(&source).map_err(|e| anyhow::anyhow!("Parse error: {e}"))?;
     let tc = compiler::typecheck_ast(&ast);
-    if !tc.ok {
-        for e in &tc.errors {
-            eprintln!("TYPE ERROR: {}", e);
-        }
-        anyhow::bail!("Typecheck failed with {} errors", tc.error_count);
-    }
-
-    // Facts from the testbench: JSONL, one object per line. Unknown keys are
-    // ignored; a line that does not parse is an error, never a skipped fact.
-    let mut facts: std::collections::HashMap<String, (bool, bool, u64)> =
-        std::collections::HashMap::new();
-    if let Some(facts_path) = facts_path {
-        let text = fs::read_to_string(facts_path)
-            .with_context(|| format!("reading facts {}", facts_path))?;
-        for (i, line) in text.lines().enumerate() {
-            let line = line.trim();
-            if line.is_empty() {
-                continue;
-            }
-            let v: serde_json::Value = serde_json::from_str(line)
-                .with_context(|| format!("{} line {}: not JSON", facts_path, i + 1))?;
-            let event = v
-                .get("event")
-                .and_then(|x| x.as_str())
-                .ok_or_else(|| anyhow::anyhow!("{} line {}: missing \"event\"", facts_path, i + 1))?
-                .to_string();
-            let g = v.get("guard_passed").and_then(|x| x.as_bool()).unwrap_or(false);
-            let a = v.get("action_passed").and_then(|x| x.as_bool()).unwrap_or(false);
-            let ms = v.get("measured_ms").and_then(|x| x.as_u64()).unwrap_or(0);
-            facts.insert(event, (g, a, ms));
+    if !tc.ok { for e in &tc.errors { eprintln!("TYPE ERROR: {e}"); } anyhow::bail!("Typecheck failed with {} errors", tc.error_count); }
+    let mut facts = std::collections::HashMap::new();
+    if let Some(f) = facts_path {
+        for line in fs::read_to_string(f)?.lines().filter(|l| !l.trim().is_empty()) {
+            let v: serde_json::Value = serde_json::from_str(line.trim()).with_context(|| format!("{f}: bad JSON"))?;
+            let ev = v.get("event").and_then(|x| x.as_str()).ok_or_else(|| anyhow::anyhow!("{f}: missing event"))?.to_string();
+            facts.insert(ev, (v.get("guard_passed").and_then(|x| x.as_bool()).unwrap_or(false), v.get("action_passed").and_then(|x| x.as_bool()).unwrap_or(false), v.get("measured_ms").and_then(|x| x.as_u64()).unwrap_or(0)));
         }
     }
-
     let out = Path::new(out_dir);
     fs::create_dir_all(out)?;
-    let trace_path = out.join("TRACE.jsonl");
-    let verdicts = compiler::m5_gen_trace(&ast, &facts, &trace_path)
-        .map_err(|e| anyhow::anyhow!("writing {}: {}", trace_path.display(), e))?;
-
-    let spec_sha = sha256_hex(&source.as_bytes());
-    let all_pass = verdicts.iter().all(|(_, v)| *v);
-    let mut result = serde_json::Map::new();
-    result.insert("spec".into(), serde_json::json!(spec_path));
-    result.insert("spec_sha256".into(), serde_json::json!(spec_sha));
-    result.insert("facts_file".into(), serde_json::json!(facts_path));
-    result.insert("transitions".into(), serde_json::json!(verdicts.len()));
-    result.insert(
-        "verdicts".into(),
-        serde_json::json!(
-            verdicts
-                .iter()
-                .map(|(e, v)| serde_json::json!({"event": e, "verdict": v}))
-                .collect::<Vec<_>>()
-        ),
-    );
-    result.insert("all_pass".into(), serde_json::json!(all_pass));
-    let result_path = out.join("RESULT.json");
-    fs::write(&result_path, serde_json::to_string_pretty(&serde_json::Value::Object(result))?)?;
-
-    for (event, verdict) in &verdicts {
-        println!("{} verdict={}", event, verdict);
-    }
-    println!("TRACE: {}", trace_path.display());
-    println!("RESULT: {}", result_path.display());
-    if !all_pass {
-        anyhow::bail!("M5 trace: {} of {} transitions failed their door", 
-            verdicts.iter().filter(|(_, v)| !v).count(), verdicts.len());
-    }
+    let vs = compiler::m5_gen_trace(&ast, &facts, &out.join("TRACE.jsonl")).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let all = vs.iter().all(|(_, v)| *v);
+    fs::write(out.join("RESULT.json"), serde_json::to_string_pretty(&serde_json::json!({"spec": spec_path, "spec_sha256": sha256_hex(source.as_bytes()), "facts_file": facts_path, "transitions": vs.len(), "all_pass": all, "verdicts": vs.iter().map(|(e, v)| serde_json::json!({"event": e, "verdict": v})).collect::<Vec<_>>()}))?)?;
+    for (e, v) in &vs { println!("{e} verdict={v}"); }
+    anyhow::ensure!(all, "M5 trace: {} of {} transitions failed their door", vs.iter().filter(|(_, v)| !v).count(), vs.len());
     Ok(())
 }
 

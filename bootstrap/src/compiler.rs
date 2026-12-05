@@ -23,6 +23,9 @@ mod verilog_void_tail;
 #[path = "../gen/rust/compiler/cse_hoist.rs"]
 #[allow(dead_code, unused_parens)]
 mod cse_hoist;
+// specs/compiler/m5_door.t27 (#14345), gen-rust; never hand-edit.
+#[path = "../gen/rust/compiler/m5_door.rs"]
+mod m5_door;
 #[path = "../gen/rust/compiler/rust_num_suffix.rs"]
 #[allow(dead_code, unused_parens, unused_variables, non_snake_case, clippy::all)]
 mod rust_num_suffix;
@@ -46762,395 +46765,33 @@ test t { assert(true); }
     }
 }
 
-// M5: typecheck events block - standalone function
-// Validates event rules: on <event> when <guard> do <action> within <ms>
-// during typecheck phase.
-//
-// Allowed events: load, console, network_fail, dom_mutation, dialog, navigation.
-// `when`/`do` must reference declared fns; `within` must be a positive integer.
+// M5 door: logic in specs/compiler/m5_door.t27 (generated). Host glue.
 fn m5_typecheck_events(ast: &Node, result: &mut TypeCheckResult, fns: &[String]) {
-    let allowed: [&str; 6] = [
-        "load",
-        "console",
-        "network_fail",
-        "dom_mutation",
-        "dialog",
-        "navigation",
-    ];
-    for child in &ast.children {
-        if child.kind == NodeKind::EventsBlock {
-            for rule in &child.children {
-                if rule.kind != NodeKind::EventRule {
-                    continue;
-                }
-                if !allowed.contains(&rule.name.as_str()) {
-                    result
-                        .errors
-                        .push(format!("events: unknown event '{}'", rule.name));
-                    result.error_count += 1;
-                }
-                if !rule.extra_type.is_empty()
-                    && !fns.iter().any(|f| f == &rule.extra_type)
-                {
-                    result.errors.push(format!(
-                        "events: guard fn '{}' is not declared",
-                        rule.extra_type
-                    ));
-                    result.error_count += 1;
-                }
-                if !rule.extra_field.is_empty()
-                    && !fns.iter().any(|f| f == &rule.extra_field)
-                {
-                    result.errors.push(format!(
-                        "events: action fn '{}' is not declared",
-                        rule.extra_field
-                    ));
-                    result.error_count += 1;
-                }
-                if !rule.value.is_empty() {
-                    match rule.value.parse::<u64>() {
-                        Ok(0) => {
-                            result
-                                .errors
-                                .push("events: within bound must be positive".to_string());
-                            result.error_count += 1;
-                        }
-                        Ok(_) => {}
-                        Err(_) => {
-                            result.errors.push(format!(
-                                "events: within bound must be a positive integer, got '{}'",
-                                rule.value
-                            ));
-                            result.error_count += 1;
-                        }
-                    }
-                }
-            }
-        }
+    let rules = ast.children.iter().filter(|c| c.kind == NodeKind::EventsBlock).flat_map(|c| c.children.iter()).filter(|r| r.kind == NodeKind::EventRule);
+    for r in rules {
+        let mut e = [0u8; 1024];
+        let en = m5_door::m5_rule_errors(r.name.as_bytes(), r.name.len(), !r.extra_type.is_empty(), r.extra_type.as_bytes(), r.extra_type.len(), !r.extra_type.is_empty() && fns.iter().any(|f| f == &r.extra_type), !r.extra_field.is_empty(), r.extra_field.as_bytes(), r.extra_field.len(), !r.extra_field.is_empty() && fns.iter().any(|f| f == &r.extra_field), r.value.as_bytes(), r.value.len(), &mut e, 1024);
+        for l in e[..en].split(|&b| b == b'\n') { if !l.is_empty() { result.errors.push(String::from_utf8_lossy(l).into_owned()); result.error_count += 1; } }
     }
 }
 
-// M5: decide() door - pure verdict function for one transition.
-//
-// The only place guard and action outcomes, the measured time, and the spec
-// bound are combined into a verdict. No side effects, no fallback:
-//   * an unmet guard or action fails the transition;
-//   * measured_ms = 0 means "no measurement reached the door" -- unsatisfiable,
-//     fail-closed, never true;
-//   * measured_ms must be within the spec's bound_ms (measured <= bound);
-//   * bound_ms = 0 is an unsatisfiable bound (the spec promised no time).
-// Callers must supply measured facts and the spec bound; decide() invents
-// nothing.
-fn m5_decide(guard_passed: bool, action_passed: bool, measured_ms: u64, bound_ms: u64) -> bool {
-    guard_passed && action_passed && measured_ms > 0 && measured_ms <= bound_ms
-}
-
-#[cfg(test)]
-mod m5_decide_tests {
-    use super::m5_decide;
-
-    #[test]
-    fn all_facts_within_bound_passes() {
-        assert!(m5_decide(true, true, 87, 120));
-    }
-
-    #[test]
-    fn unmet_guard_fails() {
-        assert!(!m5_decide(false, true, 87, 120));
-    }
-
-    #[test]
-    fn unmet_action_fails() {
-        assert!(!m5_decide(true, false, 87, 120));
-    }
-
-    #[test]
-    fn both_unmet_fail() {
-        assert!(!m5_decide(false, false, 87, 120));
-    }
-
-    // Boundary: measured_ms = 0 is unsatisfiable -- a transition with no
-    // measurement cannot have completed. Fail-closed, never true.
-    #[test]
-    fn zero_measured_fails_even_when_facts_met() {
-        assert!(!m5_decide(true, true, 0, 120));
-    }
-
-    // Boundary: measured == bound is the last passing point.
-    #[test]
-    fn measured_equals_bound_passes() {
-        assert!(m5_decide(true, true, 120, 120));
-    }
-
-    // Boundary: measured = bound + 1 must fail -- the bound is inclusive.
-    #[test]
-    fn measured_exceeding_bound_fails() {
-        assert!(!m5_decide(true, true, 121, 120));
-    }
-
-    // Boundary: a bound of 0 promises no time; nothing can be within it.
-    #[test]
-    fn zero_bound_fails_even_at_zero_measured() {
-        assert!(!m5_decide(true, true, 0, 0));
-        assert!(!m5_decide(true, true, 1, 0));
-    }
-
-    // Boundary: u64::MAX measured time against a real bound is a miss, not an
-    // overflow into a pass.
-    #[test]
-    fn max_measured_against_small_bound_fails() {
-        assert!(!m5_decide(true, true, u64::MAX, 120));
-    }
-
-    // The only shape u64::MAX passes: bound also at the ceiling.
-    #[test]
-    fn max_measured_max_bound_with_facts_met_passes() {
-        assert!(m5_decide(true, true, u64::MAX, u64::MAX));
-    }
-
-    #[test]
-    fn max_bound_without_facts_fails() {
-        assert!(!m5_decide(true, false, u64::MAX, u64::MAX));
-        assert!(!m5_decide(false, true, u64::MAX, u64::MAX));
-    }
-
-    // Smallest satisfying pair is measured = bound = 1.
-    #[test]
-    fn one_ms_is_smallest_passing_pair() {
-        assert!(m5_decide(true, true, 1, 1));
-        assert!(!m5_decide(true, true, 1, 0));
-        assert!(!m5_decide(true, true, 0, 1));
-    }
-}
-
-// M5: gen-trace -- one JSON line per transition, full contract fields.
-//
-// For every event rule in the spec's EventsBlock this emits exactly one line
-// to TRACE.jsonl:
-//   {"event": "...", "guard_passed": bool, "action_passed": bool,
-//    "within_ms": u64, "verdict": bool}
-//
-// Facts come from the caller (the measured results of running the guard and
-// the action, and the measured elapsed time). A transition with no measured
-// facts is fail-closed: guard_passed=false, action_passed=false, within_ms=0,
-// verdict=false. Nothing is invented, nothing silently passes.
-//
-// Returns one (event, verdict) pair per transition written, in spec order.
-pub fn m5_gen_trace(
-    ast: &Node,
-    facts: &std::collections::HashMap<String, (bool, bool, u64)>,
-    path: &std::path::Path,
-) -> std::io::Result<Vec<(String, bool)>> {
-    use std::io::Write;
-
+/// M5 gen-trace: one JSON line per transition.
+pub fn m5_gen_trace(ast: &Node, facts: &std::collections::HashMap<String, (bool, bool, u64)>, path: &std::path::Path) -> std::io::Result<Vec<(String, bool)>> {
+    let rules = ast.children.iter().filter(|c| c.kind == NodeKind::EventsBlock).flat_map(|c| c.children.iter()).filter(|r| r.kind == NodeKind::EventRule);
     let mut lines: Vec<String> = Vec::new();
-    let mut verdicts: Vec<(String, bool)> = Vec::new();
-    for child in &ast.children {
-        if child.kind != NodeKind::EventsBlock {
-            continue;
-        }
-        for rule in &child.children {
-            if rule.kind != NodeKind::EventRule {
-                continue;
-            }
-            // One line per transition, including unknown events -- the trace
-            // must account for every transition the spec declares.
-            let (guard_passed, action_passed, measured_ms) = match facts.get(&rule.name) {
-                Some(&(g, a, ms)) => (g, a, ms),
-                // No measured facts for this transition: fail-closed.
-                None => (false, false, 0),
-            };
-            // The bound comes from the spec itself (`within <ms>`); the parser
-            // fail-closes on non-positive/non-integer bounds, so an unparsable
-            // value here is defensive only and yields an unsatisfiable bound.
-            let bound_ms = rule.value.parse::<u64>().unwrap_or(0);
-            let verdict = m5_decide(guard_passed, action_passed, measured_ms, bound_ms);
-            verdicts.push((rule.name.clone(), verdict));
-            lines.push(format!(
-                "{{\"event\":\"{}\",\"guard_passed\":{},\"action_passed\":{},\"measured_ms\":{},\"bound_ms\":{},\"verdict\":{}}}",
-                rule.name, guard_passed, action_passed, measured_ms, bound_ms, verdict
-            ));
-        }
+    let mut vs: Vec<(String, bool)> = Vec::new();
+    let mut b = [0u8; 1024];
+    for r in rules {
+        let (g, a, m) = match facts.get(&r.name) { Some(&(g, a, m)) => (g, a, m), None => (false, false, 0) };
+        let bd = m5_door::m5_within_value(r.value.as_bytes(), r.value.len());
+        let v = m5_door::m5_decide(g, a, m, bd);
+        let n = m5_door::m5_trace_line(r.name.as_bytes(), r.name.len(), g, a, m, bd, v, &mut b, 1024);
+        lines.push(String::from_utf8_lossy(&b[..n]).into_owned());
+        vs.push((r.name.clone(), v));
     }
-
     if !lines.is_empty() {
-        let mut file = std::fs::File::create(path)?;
-        for line in &lines {
-            writeln!(file, "{}", line)?;
-        }
+        use std::io::Write;
+        std::fs::File::create(path)?.write_all(lines.concat().as_bytes())?;
     }
-    Ok(verdicts)
-}
-
-#[cfg(test)]
-mod m5_gen_trace_tests {
-    use super::{m5_decide, m5_gen_trace, Node, NodeKind};
-    use std::collections::HashMap;
-
-    // A minimal EventsBlock AST with two transitions: (event, bound_ms).
-    fn spec_node(events: &[(&str, u64)]) -> Node {
-        let mut block = Node {
-            kind: NodeKind::EventsBlock,
-            ..Default::default()
-        };
-        for (ev, bound) in events {
-            block.children.push(Node {
-                kind: NodeKind::EventRule,
-                name: ev.to_string(),
-                value: bound.to_string(),
-                ..Default::default()
-            });
-        }
-        Node {
-            kind: NodeKind::Module,
-            children: vec![block],
-            ..Default::default()
-        }
-    }
-
-    fn fields(line: &str) -> (String, bool, bool, u64, u64, bool) {
-        let get = |key: &str| -> Option<String> {
-            let marker = format!("\"{}\":", key);
-            let start = line.find(&marker)? + marker.len();
-            let rest = &line[start..];
-            let end = rest.find([',', '}']).unwrap_or(rest.len());
-            Some(rest[..end].trim_matches('"').to_string())
-        };
-        let b = |key: &str| get(key).as_deref() == Some("true");
-        let u = |key: &str| get(key).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-        (
-            get("event").unwrap_or_default(),
-            b("guard_passed"),
-            b("action_passed"),
-            u("measured_ms"),
-            u("bound_ms"),
-            b("verdict"),
-        )
-    }
-
-    #[test]
-    fn one_line_per_transition_with_all_fields() {
-        let ast = spec_node(&[("load", 200), ("dialog", 50)]);
-        let mut facts = HashMap::new();
-        facts.insert("load".to_string(), (true, true, 120));
-        facts.insert("dialog".to_string(), (true, false, 40));
-
-        let dir = std::env::temp_dir().join("m5_trace_test_1");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("TRACE.jsonl");
-
-        let verdicts = m5_gen_trace(&ast, &facts, &path).unwrap();
-        assert_eq!(verdicts.len(), 2);
-        assert_eq!(verdicts, vec![("load".to_string(), true), ("dialog".to_string(), false)]);
-
-        let text = std::fs::read_to_string(&path).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2, "one line per transition");
-
-        let (ev, g, a, ms, bound, v) = fields(lines[0]);
-        assert_eq!(ev, "load");
-        assert!(g && a && v, "measured 120 within bound 200 must pass");
-        assert_eq!(ms, 120);
-        assert_eq!(bound, 200, "bound_ms comes from the spec into every line");
-
-        let (ev, g, a, ms, bound, v) = fields(lines[1]);
-        assert_eq!(ev, "dialog");
-        assert!(g && !a && !v, "unmet action must fail the verdict");
-        assert_eq!(ms, 40);
-        assert_eq!(bound, 50);
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn unmeasured_transition_is_fail_closed() {
-        let ast = spec_node(&[("load", 100), ("navigation", 500)]);
-        let mut facts = HashMap::new();
-        facts.insert("load".to_string(), (true, true, 5));
-
-        let dir = std::env::temp_dir().join("m5_trace_test_2");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("TRACE.jsonl");
-
-        let verdicts = m5_gen_trace(&ast, &facts, &path).unwrap();
-        assert_eq!(verdicts.len(), 2, "declared transition without facts still gets a line");
-        assert_eq!(
-            verdicts[1],
-            ("navigation".to_string(), false),
-            "no facts => fail-closed, never a silent pass"
-        );
-
-        let text = std::fs::read_to_string(&path).unwrap();
-        let lines: Vec<&str> = text.lines().collect();
-        let (ev, g, a, ms, bound, v) = fields(lines[1]);
-        assert_eq!(ev, "navigation");
-        assert!(!g && !a && !v, "no facts => fail-closed, never a silent pass");
-        assert_eq!(ms, 0);
-        assert_eq!(bound, 500, "bound comes from the spec even without facts");
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn verdict_matches_decide() {
-        let ast = spec_node(&[("console", 100)]);
-        let mut facts = HashMap::new();
-        facts.insert("console".to_string(), (false, true, 999));
-
-        let dir = std::env::temp_dir().join("m5_trace_test_3");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("TRACE.jsonl");
-
-        let verdicts = m5_gen_trace(&ast, &facts, &path).unwrap();
-        assert_eq!(verdicts, vec![("console".to_string(), false)]);
-        let text = std::fs::read_to_string(&path).unwrap();
-        let (_, g, a, ms, bound, v) = fields(text.lines().next().unwrap());
-        assert_eq!(
-            v,
-            m5_decide(g, a, ms, bound),
-            "trace verdict must be decide()'s verdict, not its own"
-        );
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn measured_over_bound_fails() {
-        let ast = spec_node(&[("load", 120)]);
-        let mut facts = HashMap::new();
-        facts.insert("load".to_string(), (true, true, 121));
-
-        let dir = std::env::temp_dir().join("m5_trace_test_4");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("TRACE.jsonl");
-
-        let verdicts = m5_gen_trace(&ast, &facts, &path).unwrap();
-        assert_eq!(
-            verdicts,
-            vec![("load".to_string(), false)],
-            "measured 121 against bound 120 must fail the door"
-        );
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn measured_at_bound_passes() {
-        let ast = spec_node(&[("load", 120)]);
-        let mut facts = HashMap::new();
-        facts.insert("load".to_string(), (true, true, 120));
-
-        let dir = std::env::temp_dir().join("m5_trace_test_5");
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("TRACE.jsonl");
-
-        let verdicts = m5_gen_trace(&ast, &facts, &path).unwrap();
-        assert_eq!(
-            verdicts,
-            vec![("load".to_string(), true)],
-            "measured == bound is the last passing point"
-        );
-
-        std::fs::remove_dir_all(&dir).ok();
-    }
+    Ok(vs)
 }
