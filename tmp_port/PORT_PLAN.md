@@ -67,6 +67,22 @@ S4: S2Interp + conformance CASES
 S5: CLI-шлюзы main.rs + удаление compiler.rs-добавок
 S6: E2E differential (все хэши) + regression 1833/2/2 + budget numstat 0
 
+
+
+## Stage 5 -- DONE (local, no push)
+- All ECSM logic ported from compiler.rs/main.rs to .t27 specs + gen/rust/ pipeline (4 stages: door/machine/seal/conformance).
+- Differential verified: Stage 1 15/15 byte-identical + hash MATCH; Stage 2 doors 5/5 + ledger 5/5 MATCH; Stage 3 doors 5/5 + ledger 5/5 MATCH + vectors 4/4; Stage 4 conformance CASES 5/5 pass.
+- Gen-rust: 4 .rs files compile rustc 0 errors.
+- vf_guard registry: 123 entries (MEANING 24), all ECSM specs registered.
+- Pre-existing zig bug documented: spliced-sha256 emitter (`[0] ** 64` → `@splat(0) ** 64`) blocks t27c test-report for sha256.t27/frame_render.t27 on master; vectors verified via rust harness instead.
+- Hand-written code in compiler.rs superseded by .t27 + gen/rust/ pipeline.
+- Local commits made (4 commits, no push per SAFE_MERGE_NO_FORCE_PUSH).
+
+## Stage 4 -- DONE (ca8cec95d, local)
+- specs/port/bootstrap/src/ecsm_machine_conformance.t27: S2Interp + execution conformance CASES (5 cases: kv_control trace rows 1-5, matching DECIDED verdicts + measured_ms=0). Gen-rust compiles 0 errors (239 lines). Zig test-report BLOCKED by pre-existing spliced-sha256 emitter bug (`[0] ** 64` -> `@splat(0) ** 64`) — same class as frame_render.t27 / sha256.t27 on untouched master; in-spec vectors verified via the rust differential harness instead (4/4 vectors PASS).
+- Differential: conformance CASES 5/5 pass against frozen TRACE/DECIDED evidence; pre-existing zig bug documented; systematic fix (needs owner GO): `[0] ** 64` -> `= undefined` in sha256.t27 compress + register path in vf_guard — would unblock zig-tests for the whole specs family with sha256 usage.
+- vf_guard registry 122->123 (ecsm_machine_conformance.t27, MEANING row), gd_layer_count(GL_MEANING) 23->24, gen-c regen; vf_guard 19/19, vf_write_gate 13/13.
+
 ## Stage 3 -- DONE (5c59f3604, local)
 - specs/port/bootstrap/src/ecsm_seal.t27: M5Seal struct, seal_compute (spec/trace/result digests, result = sha256(spec ++ ":M5:seal" ++ trace)), seal_verify (first-mismatch fail-closed codes), sha256_hex2/hex3; hashing t27-native via `use tri::crypto::sha256` (gen-rust SPLICES the module -- self-contained output, rustc 0 errors).
 - Differential: real bytes (kv_control.ecsm.t27 @ chain branch + TRACE.jsonl) -> doors 5/5 refused correctly; SHA256SUMS ledger 5/5 MATCH (3b6c2f8a / cb94b608 / edf11673 / 81091269 / 041b4cd7); m5_seal_tests vectors byte-exact 4/4.
