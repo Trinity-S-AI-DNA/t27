@@ -23,6 +23,9 @@ mod verilog_void_tail;
 #[path = "../gen/rust/compiler/cse_hoist.rs"]
 #[allow(dead_code, unused_parens)]
 mod cse_hoist;
+// specs/compiler/m5_door.t27 (#14345), gen-rust; never hand-edit.
+#[path = "../gen/rust/compiler/m5_door.rs"]
+mod m5_door;
 #[path = "../gen/rust/compiler/rust_num_suffix.rs"]
 #[allow(dead_code, unused_parens, unused_variables, non_snake_case, clippy::all)]
 mod rust_num_suffix;
@@ -26516,6 +26519,11 @@ drop the parameter from the declaration and keep it at each use, where it is und
     check_colon_in_field_type(ast, &mut result);
     check_as_slice_type(ast, "", &mut result);
 
+    // M5: events contracts (on/when/within) ride the same typecheck result --
+    // `t27c check` gates on them exactly like every other contract (G1).
+    let m5_fn_names: Vec<String> = fns.iter().map(|f| f.name.clone()).collect();
+    m5_typecheck_events(ast, &mut result, &m5_fn_names);
+
     if result.error_count > 0 {
         result.ok = false;
     }
@@ -46755,4 +46763,35 @@ test t { assert(true); }
         assert!(!OptConfig::default().keep_call_discards);
         assert!(discard_rhs_kinds(&fn_f_stmts(src, &OptConfig::default())).is_empty());
     }
+}
+
+// M5 door: logic in specs/compiler/m5_door.t27 (generated). Host glue.
+fn m5_typecheck_events(ast: &Node, result: &mut TypeCheckResult, fns: &[String]) {
+    let rules = ast.children.iter().filter(|c| c.kind == NodeKind::EventsBlock).flat_map(|c| c.children.iter()).filter(|r| r.kind == NodeKind::EventRule);
+    for r in rules {
+        let mut e = [0u8; 1024];
+        let en = m5_door::m5_rule_errors(r.name.as_bytes(), r.name.len(), !r.extra_type.is_empty(), r.extra_type.as_bytes(), r.extra_type.len(), !r.extra_type.is_empty() && fns.iter().any(|f| f == &r.extra_type), !r.extra_field.is_empty(), r.extra_field.as_bytes(), r.extra_field.len(), !r.extra_field.is_empty() && fns.iter().any(|f| f == &r.extra_field), r.value.as_bytes(), r.value.len(), &mut e, 1024);
+        for l in e[..en].split(|&b| b == b'\n') { if !l.is_empty() { result.errors.push(String::from_utf8_lossy(l).into_owned()); result.error_count += 1; } }
+    }
+}
+
+/// M5 gen-trace: one JSON line per transition.
+pub fn m5_gen_trace(ast: &Node, facts: &std::collections::HashMap<String, (bool, bool, u64)>, path: &std::path::Path) -> std::io::Result<Vec<(String, bool)>> {
+    let rules = ast.children.iter().filter(|c| c.kind == NodeKind::EventsBlock).flat_map(|c| c.children.iter()).filter(|r| r.kind == NodeKind::EventRule);
+    let mut lines: Vec<String> = Vec::new();
+    let mut vs: Vec<(String, bool)> = Vec::new();
+    let mut b = [0u8; 1024];
+    for r in rules {
+        let (g, a, m) = match facts.get(&r.name) { Some(&(g, a, m)) => (g, a, m), None => (false, false, 0) };
+        let bd = m5_door::m5_within_value(r.value.as_bytes(), r.value.len());
+        let v = m5_door::m5_decide(g, a, m, bd);
+        let n = m5_door::m5_trace_line(r.name.as_bytes(), r.name.len(), g, a, m, bd, v, &mut b, 1024);
+        lines.push(String::from_utf8_lossy(&b[..n]).into_owned());
+        vs.push((r.name.clone(), v));
+    }
+    if !lines.is_empty() {
+        use std::io::Write;
+        std::fs::File::create(path)?.write_all(lines.concat().as_bytes())?;
+    }
+    Ok(vs)
 }
