@@ -67,6 +67,12 @@ S4: S2Interp + conformance CASES
 S5: CLI-шлюзы main.rs + удаление compiler.rs-добавок
 S6: E2E differential (все хэши) + regression 1833/2/2 + budget numstat 0
 
+## Stage 3 -- DONE (5c59f3604, local)
+- specs/port/bootstrap/src/ecsm_seal.t27: M5Seal struct, seal_compute (spec/trace/result digests, result = sha256(spec ++ ":M5:seal" ++ trace)), seal_verify (first-mismatch fail-closed codes), sha256_hex2/hex3; hashing t27-native via `use tri::crypto::sha256` (gen-rust SPLICES the module -- self-contained output, rustc 0 errors).
+- Differential: real bytes (kv_control.ecsm.t27 @ chain branch + TRACE.jsonl) -> doors 5/5 refused correctly; SHA256SUMS ledger 5/5 MATCH (3b6c2f8a / cb94b608 / edf11673 / 81091269 / 041b4cd7); m5_seal_tests vectors byte-exact 4/4.
+- PRE-EXISTING DEFECT FOUND (not ours): spliced sha256 zig emission is broken -- `[0] ** 64` lowers to `@splat(0) ** 64` (invalid zig); t27c test-report BLOCKED for specs/tri/crypto/sha256.t27, specs/t27f/frame_render.t27 and anything `use`-ing it (incl. ecsm_seal). On untouched master. In-spec vectors verified via the rust harness instead. Proposed systematic fix (needs owner GO): `[0] ** 64` -> `= undefined` in sha256.t27 compress (2 sites, semantic no-op) + register sha256.t27 in vf_guard; note TriSha256.json seal already fails today (bootstrap/gen/rust/tri/crypto/sha256.rs DRIFT) -- pre-existing.
+- vf_guard registry 121->122 (ecsm_seal.t27, MEANING row), gen-c regen; vf_guard 19/19, vf_write_gate 13/13.
+
 ## Stage 2 -- DONE (755ccb055, local)
 - specs/port/bootstrap/src/ecsm_machine.t27: text-in machine_model / resolve_bound_ms / guard_cond (no Node/AST), 14/14 tests PASS, rustc clean.
 - Differential: TEXT of kv_control.machine.t27 -> model (5 trans, 6 states, Done terminal) -> plan_line_json -> 5/5 bytes == frozen TRACE.jsonl; hashes MATCH (3b6c2f8a / cb94b608).

@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: Apache-2.0
+// ecsm_seal -- the M5 seal chain (Option B port of M5Seal / m5_seal_compute
+// / m5_seal_verify / ecsm_sha256_hex from bootstrap/src/compiler.rs).
+;
+; The seal binds exactly three digests, all SHA-256 (t27-native TriSha256,
+; the same implementation that seals the repo's own artifacts -- never an
+; external crypto crate):
+;   spec_sha256   = sha256(spec_bytes)
+;   trace_sha256  = sha256(trace_bytes)
+;   result_sha256 = sha256(spec_bytes ++ ":M5:seal" ++ trace_bytes)
+; `seal_verify` is the negative door: it recomputes all three from the given
+; bytes and compares against the recorded seal; the FIRST mismatching field
+; is the answer. Tampering with the spec, the trace or the recorded seal is
+; an error, never a pass (fail-closed).
+;
+; The hand-written code returned Err(String) with a prose message; this port
+; returns the field CODE (the caller owns the words -- the same split the
+; gate already uses elsewhere). A fresh seal is written through the out
+; pointer, so a caller can show recorded vs recomputed.
+;
+; Style: base+index ranges and out-pointers only -- no slice-typed locals,
+; no bare struct locals (rust emitter limits, see PORT_PLAN.md).
+
+module ecsm_seal;
+
+use tri::crypto::sha256;
+
+    pub const HEX_LEN: usize = 64;
+    pub const DIGEST_LEN: usize = 32;
+
+    /// The recorded seal: three lowercase hex digests (64 bytes each).
+    pub struct M5Seal {
+        spec_sha256: [HEX_LEN]u8,
+        trace_sha256: [HEX_LEN]u8,
+        result_sha256: [HEX_LEN]u8,
+    }
+
+    /// verify() answers, in the order the hand-written code checked them.
+    pub const SEAL_OK: u8 = 0;
+    pub const SEAL_SPEC_MISMATCH: u8 = 1;
+    pub const SEAL_TRACE_MISMATCH: u8 = 2;
+    pub const SEAL_RESULT_MISMATCH: u8 = 3;
+
+    /// Copy src[from..to] into dst, return the length.
+    fn store(dst: []u8, src: []const u8, from: usize, to: usize) -> usize {
+        var i: usize = from;
+        while (i < to) {
+            if ((i - from) < HEX_LEN) {
+                dst[i - from] = src[i];
+            }
+            i += 1;
+        }
+        return to - from;
+    }
+
+    /// Byte equality of two hex digests (fixed 64-byte width).
+    fn eq_hex(a: []const u8, b: []const u8) -> bool {
+        var i: usize = 0;
+        while (i < HEX_LEN) {
+            if (a[i] != b[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    /// sha256(a ++ b) hex, written to out_hex (the 2-part ecsm_sha256_hex).
+    pub fn sha256_hex2(a: []const u8, b: []const u8, out_hex: *[HEX_LEN]u8) -> bool {
+        var st = sha256::init();
+        sha256::update(&st, a[0..a.len]);
+        sha256::update(&st, b[0..b.len]);
+        var d: [DIGEST_LEN]u8 = sha256::final(&st);
+        var r: [HEX_LEN]u8 = sha256::to_hex(d);
+        var i: usize = 0;
+        while (i < HEX_LEN) {
+            out_hex[i] = r[i];
+            i += 1;
+        }
+        return true;
+    }
+
+    /// sha256(a ++ b ++ c) hex (the 3-part ecsm_sha256_hex).
+    pub fn sha256_hex3(a: []const u8, b: []const u8, c: []const u8, out_hex: *[HEX_LEN]u8) -> bool {
+        var st = sha256::init();
+        sha256::update(&st, a[0..a.len]);
+        sha256::update(&st, b[0..b.len]);
+        sha256::update(&st, c[0..c.len]);
+        var d: [DIGEST_LEN]u8 = sha256::final(&st);
+        var r: [HEX_LEN]u8 = sha256::to_hex(d);
+        var i: usize = 0;
+        while (i < HEX_LEN) {
+            out_hex[i] = r[i];
+            i += 1;
+        }
+        return true;
+    }
+
+    /// Compute the seal of spec_bytes and trace_bytes into out.
+    pub fn seal_compute(spec: []const u8, trace: []const u8, out: *M5Seal) -> bool {
+        var h: [HEX_LEN]u8;
+        // spec_sha256
+        var ok1: bool = sha256_hex2(spec, "", &h);
+        var i: usize = 0;
+        while (i < HEX_LEN) {
+            out.spec_sha256[i] = h[i];
+            i += 1;
+        }
+        // trace_sha256
+        var ok2: bool = sha256_hex2(trace, "", &h);
+        i = 0;
+        while (i < HEX_LEN) {
+            out.trace_sha256[i] = h[i];
+            i += 1;
+        }
+        // result_sha256 = spec ++ ":M5:seal" ++ trace
+        var ok3: bool = sha256_hex3(spec, ":M5:seal", trace, &h);
+        i = 0;
+        while (i < HEX_LEN) {
+            out.result_sha256[i] = h[i];
+            i += 1;
+        }
+        return ok1 and (ok2 and ok3);
+    }
+
+    /// Recompute from the given bytes and compare against `recorded`.
+    /// The fresh seal is written to `fresh` so the caller can report
+    /// recorded-vs-recomputed. First mismatching field wins (fail-closed).
+    pub fn seal_verify(spec: []const u8, trace: []const u8, recorded: *M5Seal, fresh: *M5Seal) -> u8 {
+        if (!seal_compute(spec, trace, fresh)) {
+            return SEAL_RESULT_MISMATCH;
+        }
+        if (!eq_hex(&fresh.spec_sha256, &recorded.spec_sha256)) {
+            return SEAL_SPEC_MISMATCH;
+        }
+        if (!eq_hex(&fresh.trace_sha256, &recorded.trace_sha256)) {
+            return SEAL_TRACE_MISMATCH;
+        }
+        if (!eq_hex(&fresh.result_sha256, &recorded.result_sha256)) {
+            return SEAL_RESULT_MISMATCH;
+        }
+        return SEAL_OK;
+    }
+
+    // ------------------------------------------------------------------
+    // Tests -- the hand-written m5_seal_tests vectors, byte-exact.
+    // ------------------------------------------------------------------
+
+    test seal_matches_known_digests {
+        var spec: []const u8 = "module kv;\n  events { on load do warmup within 200; }\n";
+        var trace: []const u8 = "{\"event\":\"load\",\"verdict\":true}\n";
+        var s: M5Seal;
+        assert(seal_compute(spec, trace, &s));
+        var w_spec: []const u8 = "3a48f8c025422d1aec4449e7a18e3eaa533e758ef7fc884da547d95db7411ad3";
+        var w_trace: []const u8 = "de68f93739bfdc674fc056f450e32cd484c446d700c3e36f9420576707ef347a";
+        var w_result: []const u8 = "e3e62a7fd66803ba8b512d724e7005868a39c22a1d69aed4ae321e92edf6c2cf";
+        var i: usize = 0;
+        while (i < HEX_LEN) {
+            assert(s.spec_sha256[i] == w_spec[i]);
+            assert(s.trace_sha256[i] == w_trace[i]);
+            assert(s.result_sha256[i] == w_result[i]);
+            i += 1;
+        }
+    }
+
+    test seal_verify_accepts_intact_pair {
+        var spec: []const u8 = "module kv;\n  events { on load do warmup within 200; }\n";
+        var trace: []const u8 = "{\"event\":\"load\",\"verdict\":true}\n";
+        var recorded: M5Seal;
+        assert(seal_compute(spec, trace, &recorded));
+        var fresh: M5Seal;
+        assert_eq(seal_verify(spec, trace, &recorded, &fresh), SEAL_OK);
+    }
+
+    // Negative door: tampering with the spec bytes must fail on the FIRST
+    // checked field.
+    test seal_verify_refuses_tampered_spec {
+        var spec: []const u8 = "module kv;\n  events { on load do warmup within 201; }\n";
+        var trace: []const u8 = "{\"event\":\"load\",\"verdict\":true}\n";
+        var recorded: M5Seal;
+        assert(seal_compute("module kv;\n  events { on load do warmup within 200; }\n", trace, &recorded));
+        var fresh: M5Seal;
+        assert_eq(seal_verify(spec, trace, &recorded, &fresh), SEAL_SPEC_MISMATCH);
+    }
+
+    test seal_verify_refuses_tampered_trace {
+        var spec: []const u8 = "module kv;\n  events { on load do warmup within 200; }\n";
+        var trace: []const u8 = "{\"event\":\"load\",\"verdict\":false}\n";
+        var recorded: M5Seal;
+        assert(seal_compute(spec, "{\"event\":\"load\",\"verdict\":true}\n", &recorded));
+        var fresh: M5Seal;
+        assert_eq(seal_verify(spec, trace, &recorded, &fresh), SEAL_TRACE_MISMATCH);
+    }
+
+    // Negative door: a corrupted recorded result must fail closed even when
+    // spec and trace digests still match.
+    test seal_verify_refuses_corrupted_result {
+        var spec: []const u8 = "module kv;\n  events { on load do warmup within 200; }\n";
+        var trace: []const u8 = "{\"event\":\"load\",\"verdict\":true}\n";
+        var recorded: M5Seal;
+        assert(seal_compute(spec, trace, &recorded));
+        recorded.result_sha256[0] = 48;
+        var fresh: M5Seal;
+        assert_eq(seal_verify(spec, trace, &recorded, &fresh), SEAL_RESULT_MISMATCH);
+    }
+
+    // The bind is bidirectional: a trace that passes alone must not pass
+    // against a seal made from a different spec (the result digest moves).
+    test seal_result_moves_with_spec_bytes {
+        var trace: []const u8 = "{\"event\":\"load\",\"verdict\":true}\n";
+        var s1: M5Seal;
+        var s2: M5Seal;
+        assert(seal_compute("module kv; v1\n", trace, &s1));
+        assert(seal_compute("module kv; v2\n", trace, &s2));
+        var same_spec: bool = true;
+        var i: usize = 0;
+        while (i < HEX_LEN) {
+            if (s1.spec_sha256[i] != s2.spec_sha256[i]) {
+                same_spec = false;
+            }
+            i += 1;
+        }
+        assert(!same_spec);
+        var fresh: M5Seal;
+        assert_eq(seal_verify("module kv; v1\n", trace, &s2, &fresh), SEAL_SPEC_MISMATCH);
+    }
+
+    test sha256_hex2_is_plain_concat {
+        var a: []const u8 = "ab";
+        var b: []const u8 = "cd";
+        var out: [HEX_LEN]u8;
+        assert(sha256_hex2(a, b, &out));
+        var want: []const u8 = "88d4266fd4e6338d13b845fcf289579d209c897823b9217da3e161936f031589";
+        var i: usize = 0;
+        while (i < HEX_LEN) {
+            assert(out[i] == want[i]);
+            i += 1;
+        }
+    }
+
+    test sha256_hex3_orders_parts {
+        var a: []const u8 = "ab";
+        var c: []const u8 = "cd";
+        var out1: [HEX_LEN]u8;
+        var out2: [HEX_LEN]u8;
+        assert(sha256_hex3(a, "", c, &out1));
+        assert(sha256_hex3(c, "", a, &out2));
+        var differs: bool = false;
+        var i: usize = 0;
+        while (i < HEX_LEN) {
+            if (out1[i] != out2[i]) {
+                differs = true;
+            }
+            i += 1;
+        }
+        assert(differs);
+    }
