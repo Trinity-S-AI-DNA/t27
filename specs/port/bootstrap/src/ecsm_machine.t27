@@ -1,0 +1,830 @@
+// SPDX-License-Identifier: Apache-2.0
+// ecsm_machine -- text-in machine-model parser for the ECSM plan (Option B
+// port of ecsm_resolve_bound_ms / ecsm_guard_cond / ecsm_machine_model from
+// bootstrap/src/compiler.rs). The input is the raw spec TEXT of a machine
+// declaration -- no Node, no AST: the hand-written parser walked the
+// compiler's AST; this scanner reads the same grammar off the bytes, so the
+// whole chain stays inside the .t27 SSOT.
+;
+; The grammar read here (one line each, comments `//...` stripped first):
+;
+;   machine <name> {
+;     initial <state>;
+;     state <s> {
+;       on <event> when <guard> do <action> within <bound> goto <target>;
+;       terminal;
+;     }
+;     ...
+;   }
+;
+; `<guard>` is `true`, `false`, an identifier, or `!` + identifier; guard
+; atoms are interned into a 16-slot table (the 17th fails closed -- the
+; generated Verilog packs guards into one 16-bit word).
+; `<bound>` is a decimal literal or a spec const name resolved against the
+; surrounding spec text (`pub const NAME ... = N;` / `const NAME ... = N;`).
+; Every failure path returns false / 0 and the caller reports it; no partial
+; artifacts are produced (fail-closed).
+;
+; Style note: this spec passes base+index ranges instead of slice locals --
+; the rust backend lowers inline explicit ranges but not slice-typed
+; variables.
+
+module ecsm_machine;
+
+    pub const NAME_CAP: usize = 64;
+    pub const MAX_TRANS: usize = 8;
+    pub const MAX_STATES: usize = 8;
+    pub const GUARD_CAP: usize = 16;
+    pub const GUARD_OUT_CAP: usize = 16;
+
+    // ------------------------------------------------------------------
+    // 1. Result plumbing
+    // ------------------------------------------------------------------
+
+    /// Bound resolution comes back as a [2]u64 array (the struct-by-value
+    /// path hits rust E0381 partial-init in the rust backend; arrays are
+    /// zero-initialized and sound):
+    ///   [0] = 1 resolved / 0 failed
+    ///   [1] = the bound in milliseconds (0 is a LEGAL bound -- kv_control's
+    ///         kv_finish promises zero milliseconds -- so [0] alone gates)
+    pub const BOUND_OK: usize = 0;
+    pub const BOUND_VALUE: usize = 1;
+
+    /// Guard-atom interning table (16 slots; idx > 15 fails closed).
+    pub struct Atoms {
+        count: usize,
+        lens: [GUARD_CAP]usize,
+        names: [1024]u8,
+    }
+
+    /// One spec-owned transition (a plan line) -- byte-copy of the source
+    /// names plus the resolved bound.
+    pub struct TransRec {
+        bound_ms: u64,
+        machine_len: usize,
+        state_len: usize,
+        event_len: usize,
+        guard_len: usize,
+        action_len: usize,
+        target_len: usize,
+        machine: [NAME_CAP]u8,
+        state: [NAME_CAP]u8,
+        event: [NAME_CAP]u8,
+        guard: [NAME_CAP]u8,
+        action: [NAME_CAP]u8,
+        target: [NAME_CAP]u8,
+    }
+
+    /// One state in declaration order with its terminal mark.
+    pub struct StateRec {
+        len: usize,
+        terminal: u8,
+        name: [NAME_CAP]u8,
+    }
+
+    /// The whole machine model: plan + states + initial state.
+    pub struct PlanModel {
+        ok: bool,
+        count: usize,
+        state_count: usize,
+        machine_len: usize,
+        initial_len: usize,
+        machine: [NAME_CAP]u8,
+        initial: [NAME_CAP]u8,
+        terminal: [MAX_STATES]u8,
+        states: [MAX_STATES]StateRec,
+        trans: [MAX_TRANS]TransRec,
+    }
+
+    // ------------------------------------------------------------------
+    // 2. Byte/text helpers
+    // ------------------------------------------------------------------
+
+    pub fn is_ident_byte(c: u8) -> bool {
+        return (((c >= 97) and (c <= 122)) or ((c >= 65) and (c <= 90))) or ((c == 95) or (c >= 48 and (c <= 57)));
+    }
+
+    pub fn is_digit(c: u8) -> bool {
+        return (c >= 48) and (c <= 57);
+    }
+
+    /// True when every byte in src[from..to] is an ASCII digit (the literal
+    /// path of resolve_bound_ms; the hand-written code used u64::parse,
+    /// which accepts nothing else).
+    pub fn all_digits(src: []const u8, from: usize, to: usize) -> bool {
+        if (to == from) {
+            return false;
+        }
+        var i: usize = from;
+        while (i < to) {
+            if (!is_digit(src[i])) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    /// Digits in src[from..to] to u64 (0 for empty). Callers gate on
+    /// all_digits.
+    pub fn u64_from_digits(src: []const u8, from: usize, to: usize) -> u64 {
+        var v: u64 = 0;
+        var i: usize = from;
+        while (i < to) {
+            v = (v * 10) + ((src[i] - 48) as u64);
+            i += 1;
+        }
+        return v;
+    }
+
+    /// Append src at cursor w into dst, respecting cap. New cursor.
+    pub fn put_bytes(dst: []u8, cap: usize, w: usize, src: []const u8) -> usize {
+        var i: usize = 0;
+        while (i < src.len) {
+            if ((w + i) < cap) {
+                dst[w + i] = src[i];
+            }
+            i += 1;
+        }
+        return w + src.len;
+    }
+
+    pub fn eq_bytes(dst: []const u8, n: usize, want: []const u8) -> bool {
+        if (n != want.len) {
+            return false;
+        }
+        var i: usize = 0;
+        while (i < n) {
+            if (dst[i] != want[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    // ------------------------------------------------------------------
+    // 3. Bound resolution (ecsm_resolve_bound_ms)
+    // ------------------------------------------------------------------
+
+    /// Line-oriented const scan over spec_src: for each line trimmed and
+    /// comment-stripped, `pub const NAME` / `const NAME` whose name equals
+    /// token yields the first decimal run after `=`. Literals resolve
+    /// first.
+    pub fn resolve_bound_ms(token: []const u8, spec_src: []const u8) -> [2]u64 {
+        var lit: [2]u64;
+        if (all_digits(token, 0, token.len)) {
+            lit[BOUND_OK] = 1;
+            lit[BOUND_VALUE] = u64_from_digits(token, 0, token.len);
+            return lit;
+        }
+        var i: usize = 0;
+        while (i < spec_src.len) {
+            // find end of line
+            var e: usize = i;
+            while ((e < spec_src.len) and (spec_src[e] != 10)) {
+                e += 1;
+            }
+            // trim leading whitespace
+            var s: usize = i;
+            while ((s < e) and ((spec_src[s] == 32) or (spec_src[s] == 9))) {
+                s += 1;
+            }
+            // strip trailing // comment, then trailing whitespace
+            var cut: usize = e;
+            var t: usize = s;
+            while (t < e) {
+                if ((t + 1 < e) and (spec_src[t] == 47) and (spec_src[t + 1] == 47)) {
+                    cut = t;
+                    t = e + 1;
+                } else {
+                    t += 1;
+                }
+            }
+            while ((cut > s) and ((spec_src[cut - 1] == 32) or (spec_src[cut - 1] == 9) or (spec_src[cut - 1] == 13))) {
+                cut -= 1;
+            }
+            // prefixes: "pub const " (10 bytes) or "const " (6 bytes)
+            var name_at: usize = 0;
+            var has: bool = false;
+            if (((cut - s) >= 10) and (spec_src[s + 0] == 112) and (spec_src[s + 1] == 117) and (spec_src[s + 2] == 98) and (spec_src[s + 3] == 32) and (spec_src[s + 4] == 99) and (spec_src[s + 5] == 111) and (spec_src[s + 6] == 110) and (spec_src[s + 7] == 115) and (spec_src[s + 8] == 116) and (spec_src[s + 9] == 32)) {
+                name_at = s + 10;
+                has = true;
+            } else if (((cut - s) >= 6) and (spec_src[s + 0] == 99) and (spec_src[s + 1] == 111) and (spec_src[s + 2] == 110) and (spec_src[s + 3] == 115) and (spec_src[s + 4] == 116) and (spec_src[s + 5] == 32)) {
+                name_at = s + 6;
+                has = true;
+            }
+            if (has) {
+                var n: usize = name_at;
+                while ((n < cut) and is_ident_byte(spec_src[n])) {
+                    n += 1;
+                }
+                if (n == name_at) {
+                    has = false;
+                }
+                // name must equal token exactly
+                if (has and ((n - name_at) == token.len)) {
+                    var k: usize = 0;
+                    var same: bool = true;
+                    while (k < token.len) {
+                        if (spec_src[name_at + k] != token[k]) {
+                            same = false;
+                        }
+                        k += 1;
+                    }
+                    if (same) {
+                        // find '=', then the first digit run after it
+                        var q: usize = n;
+                        while (q < cut) {
+                            if (spec_src[q] == 61) {
+                                var d: usize = q + 1;
+                                while ((d < cut) and (!is_digit(spec_src[d]))) {
+                                    d += 1;
+                                }
+                                var d2: usize = d;
+                                while ((d2 < cut) and is_digit(spec_src[d2])) {
+                                    d2 += 1;
+                                }
+                                if (d2 > d) {
+                                    var hit: [2]u64;
+                                    hit[BOUND_OK] = 1;
+                                    hit[BOUND_VALUE] = u64_from_digits(spec_src, d, d2);
+                                    return hit;
+                                }
+                                q = cut;
+                            }
+                            q += 1;
+                        }
+                    }
+                }
+            }
+            i = e + 1;
+        }
+        return lit;
+    }
+
+    // ------------------------------------------------------------------
+    // 4. Guard lowering (ecsm_guard_cond)
+    // ------------------------------------------------------------------
+
+    /// Intern + lower one guard spelling into dst. Returns bytes written,
+    /// 0 on error (empty atom, non-identifier bytes, or the 17th atom).
+    /// `true`/`false` lower to `1'b1`/`1'b0` without touching the table.
+    /// Atoms are compared/copied by index into `text` -- no slice locals.
+    pub fn guard_cond(dst: []u8, text: []const u8, atoms: *Atoms) -> usize {
+        var w: usize = 0;
+        if (eq_bytes(text, text.len, "true")) {
+            return put_bytes(dst, GUARD_OUT_CAP, 0, "1'b1");
+        }
+        if (eq_bytes(text, text.len, "false")) {
+            return put_bytes(dst, GUARD_OUT_CAP, 0, "1'b0");
+        }
+        var neg: bool = false;
+        var astart: usize = 0;
+        if ((text.len > 0) and (text[0] == 33)) {
+            neg = true;
+            astart = 1;
+        }
+        var alen: usize = text.len - astart;
+        var ok_atom: bool = alen > 0;
+        var i: usize = astart;
+        while (i < text.len) {
+            if (!is_ident_byte(text[i])) {
+                ok_atom = false;
+            }
+            i += 1;
+        }
+        if (!ok_atom) {
+            return 0;
+        }
+        // intern
+        var idx: usize = 0;
+        var found: bool = false;
+        i = 0;
+        while (i < atoms.count) {
+            if (atoms.lens[i] == alen) {
+                var k: usize = 0;
+                var same: bool = true;
+                while (k < alen) {
+                    if (atoms.names[(i * 64) + k] != text[astart + k]) {
+                        same = false;
+                    }
+                    k += 1;
+                }
+                if (same) {
+                    idx = i;
+                    found = true;
+                }
+            }
+            i += 1;
+        }
+        if (!found) {
+            idx = atoms.count;
+            if (idx > 15) {
+                return 0;
+            }
+            atoms.lens[idx] = alen;
+            var j: usize = 0;
+            while (j < alen) {
+                atoms.names[(idx * 64) + j] = text[astart + j];
+                j += 1;
+            }
+            atoms.count += 1;
+        }
+        if (neg) {
+            w = put_bytes(dst, GUARD_OUT_CAP, 0, "!g[");
+        } else {
+            w = put_bytes(dst, GUARD_OUT_CAP, 0, "g[");
+        }
+        // index digits (0..15: one or two chars)
+        if (idx < 10) {
+            if (w < GUARD_OUT_CAP) {
+                dst[w] = (48 + idx) as u8;
+            }
+            w += 1;
+        } else {
+            if (w < GUARD_OUT_CAP) {
+                dst[w] = 49;
+            }
+            w += 1;
+            if (w < GUARD_OUT_CAP) {
+                dst[w] = (48 + (idx - 10)) as u8;
+            }
+            w += 1;
+        }
+        w = put_bytes(dst, GUARD_OUT_CAP, w, "]");
+        return w;
+    }
+
+    // ------------------------------------------------------------------
+    // 5. The machine scanner (ecsm_machine_model, text-in)
+    // ------------------------------------------------------------------
+
+    /// Copy src[from..to] into dst, return the length.
+    fn store_name(&dst: []u8, src: []const u8, from: usize, to: usize) -> usize {
+        var i: usize = from;
+        while (i < to) {
+            if ((i - from) < NAME_CAP) {
+                dst[i - from] = src[i];
+            }
+            i += 1;
+        }
+        return to - from;
+    }
+
+    /// True when spec_src[from..to] equals the keyword bytes.
+    fn kw_at(src: []const u8, from: usize, to: usize, kw: []const u8) -> bool {
+        if ((to - from) != kw.len) {
+            return false;
+        }
+        var i: usize = 0;
+        while (i < kw.len) {
+            if (src[from + i] != kw[i]) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+
+    /// Parse the FIRST `machine` declaration out of spec_src into out.
+    /// Returns true on success. Comment lines are stripped before matching,
+    /// so the word `machine` inside prose cannot fire.
+    pub fn machine_model(spec_src: []const u8, out: *PlanModel) -> bool {
+        out.ok = false;
+        out.count = 0;
+        out.state_count = 0;
+        out.machine_len = 0;
+        out.initial_len = 0;
+        var si: usize = 0;
+        while (si < MAX_STATES) {
+            out.states[si].len = 0;
+            out.states[si].terminal = 0;
+            out.terminal[si] = 0;
+            si += 1;
+        }
+        var i: usize = 0;
+        var saw_machine: bool = false;
+        var in_state: bool = false;
+        var cur_state: usize = 0;
+        while (i < spec_src.len) {
+            // extract one logical line (comment-stripped, trimmed)
+            var e: usize = i;
+            while ((e < spec_src.len) and (spec_src[e] != 10)) {
+                e += 1;
+            }
+            var s: usize = i;
+            i = e + 1;
+            while ((s < e) and ((spec_src[s] == 32) or (spec_src[s] == 9))) {
+                s += 1;
+            }
+            var cut: usize = e;
+            var t: usize = s;
+            while (t < e) {
+                if ((t + 1 < e) and (spec_src[t] == 47) and (spec_src[t + 1] == 47)) {
+                    cut = t;
+                    t = e + 1;
+                } else {
+                    t += 1;
+                }
+            }
+            while ((cut > s) and ((spec_src[cut - 1] == 32) or (spec_src[cut - 1] == 9) or (spec_src[cut - 1] == 13))) {
+                cut -= 1;
+            }
+            if (cut == s) {
+                continue;
+            }
+            var ll: usize = cut - s;
+            var last: u8 = spec_src[cut - 1];
+
+            if (!saw_machine) {
+                // expect: machine <name> {
+                if ((ll > 9) and kw_at(spec_src, s, s + 8, "machine ") and (last == 123)) {
+                    var ne: usize = cut - 1;
+                    while ((ne > (s + 8)) and ((spec_src[ne - 1] == 32) or (spec_src[ne - 1] == 9))) {
+                        ne -= 1;
+                    }
+                    out.machine_len = store_name(&out.machine, spec_src, s + 8, ne);
+                    saw_machine = true;
+                }
+            } else if (last == 125) {
+                // closing brace: of a state block or of the machine
+                if (in_state) {
+                    out.terminal[cur_state] = out.states[cur_state].terminal;
+                    cur_state += 1;
+                    in_state = false;
+                } else {
+                    break;
+                }
+            } else if ((ll > 8) and kw_at(spec_src, s, s + 8, "initial ")) {
+                // initial <name>;
+                var ne: usize = cut;
+                if (last == 59) {
+                    ne -= 1;
+                }
+                while ((ne > (s + 8)) and ((spec_src[ne - 1] == 32) or (spec_src[ne - 1] == 9))) {
+                    ne -= 1;
+                }
+                out.initial_len = store_name(&out.initial, spec_src, s + 8, ne);
+            } else if ((ll > 6) and kw_at(spec_src, s, s + 6, "state ") and (last == 123)) {
+                // state <name> {
+                var ne: usize = cut - 1;
+                while ((ne > (s + 6)) and ((spec_src[ne - 1] == 32) or (spec_src[ne - 1] == 9))) {
+                    ne -= 1;
+                }
+                if (cur_state < MAX_STATES) {
+                    out.states[cur_state].len = store_name(&out.states[cur_state].name, spec_src, s + 6, ne);
+                    out.states[cur_state].terminal = 0;
+                }
+                in_state = true;
+            } else if (in_state and kw_at(spec_src, s, cut, "terminal;")) {
+                out.states[cur_state].terminal = 1;
+            } else if (in_state and (ll > 3) and (spec_src[s] == 111) and (spec_src[s + 1] == 110) and (spec_src[s + 2] == 32)) {
+                // on <event> when <guard> do <action> within <bound> goto <target>;
+                if (!parse_transition(spec_src, s, cut, &out.machine, out.machine_len, &out.states[cur_state].name, out.states[cur_state].len, &out.trans[out.count], spec_src)) {
+                    return false;
+                }
+                out.count += 1;
+            }
+        }
+        if ((!saw_machine) or in_state) {
+            return false;
+        }
+        out.state_count = cur_state;
+        out.ok = true;
+        return true;
+    }
+
+    /// One `on ... ;` line (line[from..to]) into tr.
+    fn parse_transition(
+        line: []const u8,
+        from: usize,
+        to: usize,
+        machine_name: []const u8,
+        machine_len: usize,
+        state_name: []const u8,
+        state_len: usize,
+        tr: *TransRec,
+        spec_src: []const u8,
+    ) -> bool {
+        tr.bound_ms = 0;
+        tr.machine_len = 0;
+        tr.state_len = 0;
+        tr.event_len = 0;
+        tr.guard_len = 0;
+        tr.action_len = 0;
+        tr.target_len = 0;
+        var z: usize = 0;
+        while (z < machine_len) {
+            tr.machine[z] = machine_name[z];
+            z += 1;
+        }
+        tr.machine_len = machine_len;
+        z = 0;
+        while (z < state_len) {
+            tr.state[z] = state_name[z];
+            z += 1;
+        }
+        tr.state_len = state_len;
+        var p: usize = from + 3; // after "on "
+        // event: ident run
+        var ev: usize = p;
+        while ((ev < to) and is_ident_byte(line[ev])) {
+            ev += 1;
+        }
+        if (ev == p) {
+            return false;
+        }
+        tr.event_len = store_name(&tr.event, line, p, ev);
+        // "when "
+        p = skip_kw(line, ev, to, "when");
+        if (p == 0) {
+            return false;
+        }
+        // guard runs until " do "
+        var gs: usize = p;
+        var ge: usize = gs;
+        while (ge < to) {
+            if ((line[ge] == 32) and kw_at(line, ge + 1, ge + 4, "do ")) {
+                break;
+            }
+            ge += 1;
+        }
+        if (ge == gs) {
+            return false;
+        }
+        tr.guard_len = store_name(&tr.guard, line, gs, ge);
+        // "do "
+        p = skip_kw(line, ge + 1, to, "do");
+        if (p == 0) {
+            return false;
+        }
+        // action runs until " within "
+        var as_: usize = p;
+        var ae: usize = as_;
+        while (ae < to) {
+            if ((line[ae] == 32) and kw_at(line, ae + 1, ae + 8, "within ")) {
+                break;
+            }
+            ae += 1;
+        }
+        if (ae == as_) {
+            return false;
+        }
+        tr.action_len = store_name(&tr.action, line, as_, ae);
+        // "within "
+        p = skip_kw(line, ae + 1, to, "within");
+        if (p == 0) {
+            return false;
+        }
+        var bs: usize = p;
+        var be: usize = bs;
+        while ((be < to) and (line[be] != 32)) {
+            be += 1;
+        }
+        if (be == bs) {
+            return false;
+        }
+        var b: [2]u64 = resolve_bound_ms(line[bs..be], spec_src);
+        if (b[BOUND_OK] != 1) {
+            return false;
+        }
+        tr.bound_ms = b[BOUND_VALUE];
+        // "goto <target>;"
+        p = skip_kw(line, be + 1, to, "goto");
+        if (p == 0) {
+            return false;
+        }
+        var ts: usize = p;
+        var te: usize = to;
+        if (line[te - 1] == 59) {
+            te -= 1;
+        }
+        while ((te > ts) and ((line[te - 1] == 32) or (line[te - 1] == 9))) {
+            te -= 1;
+        }
+        if (te == ts) {
+            return false;
+        }
+        tr.target_len = store_name(&tr.target, line, ts, te);
+        return true;
+    }
+
+    /// Expect line[at..to] to start with "<kw> "; return index after the
+    /// space, or 0.
+    fn skip_kw(line: []const u8, at: usize, to: usize, kw: []const u8) -> usize {
+        var i: usize = at;
+        while ((i < to) and ((line[i] == 32) or (line[i] == 9))) {
+            i += 1;
+        }
+        if ((i + kw.len + 1) > to) {
+            return 0;
+        }
+        if (!kw_at(line, i, i + kw.len, kw)) {
+            return 0;
+        }
+        if (line[i + kw.len] != 32) {
+            return 0;
+        }
+        return i + kw.len + 1;
+    }
+
+    // ------------------------------------------------------------------
+    // 6. Tests
+    // ------------------------------------------------------------------
+
+    test digits_helpers {
+        var s: []const u8 = "1000";
+        assert(all_digits(s, 0, 4));
+        var z: []const u8 = "0";
+        assert(all_digits(z, 0, 1));
+        var e: []const u8 = "";
+        assert(!all_digits(e, 0, 0));
+        var x: []const u8 = "12x";
+        assert(!all_digits(x, 0, 3));
+        var c: []const u8 = "TOKEN_BOUND";
+        assert(!all_digits(c, 0, 11));
+        assert_eq(u64_from_digits(s, 0, 4), 1000);
+        assert_eq(u64_from_digits(z, 0, 1), 0);
+    }
+
+    test resolve_bound_literal_first {
+        var src: []const u8 = "pub const SLOW : u64 = 5000;\n";
+        var t: []const u8 = "1000";
+        var b: [2]u64 = resolve_bound_ms(t, src);
+        assert(b[BOUND_OK] == 1);
+        assert_eq(b[BOUND_VALUE], 1000);
+    }
+
+    test resolve_bound_from_spec_const {
+        var src: []const u8 = "module m;\npub const TOKEN_BOUND : u64 = 1000;\npub const OTHER : u32 = 7;\nconst PLAIN = 9;\n";
+        var t1: []const u8 = "TOKEN_BOUND";
+        var b: [2]u64 = resolve_bound_ms(t1, src);
+        assert(b[BOUND_OK] == 1);
+        assert_eq(b[BOUND_VALUE], 1000);
+        var t2: []const u8 = "OTHER";
+        var b2: [2]u64 = resolve_bound_ms(t2, src);
+        assert(b2[BOUND_OK] == 1);
+        assert_eq(b2[BOUND_VALUE], 7);
+        var t3: []const u8 = "PLAIN";
+        var b3: [2]u64 = resolve_bound_ms(t3, src);
+        assert(b3[BOUND_OK] == 1);
+        assert_eq(b3[BOUND_VALUE], 9);
+    }
+
+    test resolve_bound_const_in_comment_is_not_seen {
+        var src: []const u8 = "// const HIDDEN : u64 = 5;\npub const REAL : u64 = 6;\n";
+        var th: []const u8 = "HIDDEN";
+        var b: [2]u64 = resolve_bound_ms(th, src);
+        assert(b[BOUND_OK] != 1);
+        var tr_: []const u8 = "REAL";
+        var b2: [2]u64 = resolve_bound_ms(tr_, src);
+        assert(b2[BOUND_OK] == 1);
+        assert_eq(b2[BOUND_VALUE], 6);
+    }
+
+    // Negative control: neither literal nor const fails closed.
+    test resolve_bound_unresolvable_fails {
+        var src: []const u8 = "pub const A : u64 = 1;\n";
+        var t: []const u8 = "MISSING";
+        var b: [2]u64 = resolve_bound_ms(t, src);
+        assert(b[BOUND_OK] != 1);
+    }
+
+    test guard_cond_constants {
+        var a: Atoms;
+        a.count = 0;
+        var out: [GUARD_OUT_CAP]u8;
+        var t: []const u8 = "true";
+        var n: usize = guard_cond(&out, t, &a);
+        var w1: []const u8 = "1'b1";
+        assert(eq_bytes(&out, n, w1));
+        var f: []const u8 = "false";
+        n = guard_cond(&out, f, &a);
+        var w2: []const u8 = "1'b0";
+        assert(eq_bytes(&out, n, w2));
+        assert_eq(a.count, 0);
+    }
+
+    test guard_cond_interns_and_negates {
+        var a: Atoms;
+        a.count = 0;
+        var out: [GUARD_OUT_CAP]u8;
+        var t1: []const u8 = "context_valid";
+        var n: usize = guard_cond(&out, t1, &a);
+        var w1: []const u8 = "g[0]";
+        assert(eq_bytes(&out, n, w1));
+        var t2: []const u8 = "!context_valid";
+        n = guard_cond(&out, t2, &a);
+        var w2: []const u8 = "!g[0]";
+        assert(eq_bytes(&out, n, w2));
+        var t3: []const u8 = "done";
+        n = guard_cond(&out, t3, &a);
+        var w3: []const u8 = "g[1]";
+        assert(eq_bytes(&out, n, w3));
+        assert_eq(a.count, 2);
+    }
+
+    test guard_cond_fifteen_is_last_allowed {
+        var a: Atoms;
+        a.count = 0;
+        var out: [GUARD_OUT_CAP]u8;
+        var i: usize = 0;
+        var name: [8]u8;
+        while (i < 16) {
+            name[0] = (97 + i) as u8;
+            var n2: usize = 1;
+            if (i >= 10) {
+                name[1] = (48 + (i - 10)) as u8;
+                n2 = 2;
+            }
+            var n: usize = guard_cond(&out, name[0..n2], &a);
+            if (n == 0) {
+                assert(false);
+            }
+            i += 1;
+        }
+        assert_eq(a.count, 16);
+        // the 17th fails closed
+        var t17: []const u8 = "seventeenth";
+        assert_eq(guard_cond(&out, t17, &a), 0);
+    }
+
+    test guard_cond_rejects_bad_spelling {
+        var a: Atoms;
+        a.count = 0;
+        var out: [GUARD_OUT_CAP]u8;
+        var t1: []const u8 = "!";
+        assert_eq(guard_cond(&out, t1, &a), 0);
+        var t2: []const u8 = "a b";
+        assert_eq(guard_cond(&out, t2, &a), 0);
+        var t3: []const u8 = "";
+        assert_eq(guard_cond(&out, t3, &a), 0);
+    }
+
+    // The real kv_control.machine.t27 shape, compressed but with the same
+    // grammar: 5 transitions, initial Empty, Done terminal, `within 0` is
+    // legal, `!`-negated guard, descending bounds.
+    test machine_model_parses_kv_control_shape {
+        var src: []const u8 = "// kv_control machine -- SSOT\n// Path: Empty -> ... -> Done (machine word in prose must not fire)\nmodule kv_control_machine;\n\nmachine kv_control {\n  initial Empty;\n  state Empty {\n    on token_ready when context_valid do kv_append within 1000 goto Appended;\n  }\n  state Appended {\n    on qk_ready when !context_valid do qk_append within 500 goto QKDone;\n  }\n  state QKDone {\n    on token_done when context_softmax do softmax within 2000 goto SoftmaxDone;\n  }\n  state SoftmaxDone {\n    on token_emit when done do kv_emit within 100 goto TokenEmitted;\n  }\n  state TokenEmitted {\n    on done when final do kv_finish within 0 goto Done;\n  }\n  state Done {\n    terminal;\n  }\n}\n";
+        var m: PlanModel;
+        assert(machine_model(src, &m));
+        assert(m.ok);
+        assert_eq(m.count, 5);
+        assert_eq(m.state_count, 6);
+        assert_eq(m.machine_len, 10);
+        assert_eq(m.initial_len, 5);
+        var w_machine: []const u8 = "kv_control";
+        assert(eq_bytes(&m.machine, m.machine_len, w_machine));
+        var w_initial: []const u8 = "Empty";
+        assert(eq_bytes(&m.initial, m.initial_len, w_initial));
+        var w_done: []const u8 = "Done";
+        assert(eq_bytes(&m.states[5].name, m.states[5].len, w_done));
+        assert_eq(m.states[5].terminal, 1);
+        assert_eq(m.states[0].terminal, 0);
+        // transition 1: on token_ready ... within 1000 goto Appended
+        var w_ev: []const u8 = "token_ready";
+        assert(eq_bytes(&m.trans[0].event, m.trans[0].event_len, w_ev));
+        var w_st: []const u8 = "Empty";
+        assert(eq_bytes(&m.trans[0].state, m.trans[0].state_len, w_st));
+        assert(eq_bytes(&m.trans[0].machine, m.trans[0].machine_len, w_machine));
+        var w_act: []const u8 = "kv_append";
+        assert(eq_bytes(&m.trans[0].action, m.trans[0].action_len, w_act));
+        var w_tg: []const u8 = "Appended";
+        assert(eq_bytes(&m.trans[0].target, m.trans[0].target_len, w_tg));
+        assert_eq(m.trans[0].bound_ms, 1000);
+        assert_eq(m.trans[1].bound_ms, 500);
+        assert_eq(m.trans[2].bound_ms, 2000);
+        assert_eq(m.trans[3].bound_ms, 100);
+        assert_eq(m.trans[4].bound_ms, 0);
+        var w_ev4: []const u8 = "done";
+        assert(eq_bytes(&m.trans[4].event, m.trans[4].event_len, w_ev4));
+    }
+
+    test machine_model_resolves_const_bounds {
+        var src: []const u8 = "pub const FAST_MS : u64 = 1000;\nmodule m;\nmachine kv {\n  initial A;\n  state A {\n    on tick when g do act within FAST_MS goto B;\n  }\n  state B {\n    terminal;\n  }\n}\n";
+        var m: PlanModel;
+        assert(machine_model(src, &m));
+        assert_eq(m.count, 1);
+        assert_eq(m.trans[0].bound_ms, 1000);
+    }
+
+    // Negative controls: unresolvable bound and machine-less text fail
+    // closed.
+    test machine_model_fails_on_unresolvable_bound {
+        var src: []const u8 = "module m;\nmachine kv {\n  initial A;\n  state A {\n    on tick when g do act within NOPE goto B;\n  }\n}\n";
+        var m: PlanModel;
+        assert(!machine_model(src, &m));
+    }
+
+    test machine_model_fails_without_machine {
+        var src: []const u8 = "// the word machine appears only in this comment\nmodule m;\n";
+        var m: PlanModel;
+        assert(!machine_model(src, &m));
+    }
+
+    test machine_model_fails_on_garbage_transition {
+        var src: []const u8 = "machine kv {\n  initial A;\n  state A {\n    on when do within 1 goto B;\n  }\n}\n";
+        var m: PlanModel;
+        assert(!machine_model(src, &m));
+    }

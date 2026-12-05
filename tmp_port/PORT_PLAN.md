@@ -66,3 +66,10 @@ S3: trace/seal (sha256 spec)
 S4: S2Interp + conformance CASES
 S5: CLI-шлюзы main.rs + удаление compiler.rs-добавок
 S6: E2E differential (все хэши) + regression 1833/2/2 + budget numstat 0
+
+## Stage 2 -- DONE (755ccb055, local)
+- specs/port/bootstrap/src/ecsm_machine.t27: text-in machine_model / resolve_bound_ms / guard_cond (no Node/AST), 14/14 tests PASS, rustc clean.
+- Differential: TEXT of kv_control.machine.t27 -> model (5 trans, 6 states, Done terminal) -> plan_line_json -> 5/5 bytes == frozen TRACE.jsonl; hashes MATCH (3b6c2f8a / cb94b608).
+- vf_guard registry 120->121 (ecsm_machine.t27, MEANING row), gen-c regen; vf_guard 19/19, vf_write_gate 13/13.
+- Backend emitter limits discovered (workarounds applied in spec): no slice-typed locals (pass base+index ranges), no open-ended slices [0..] as args (use explicit ranges), no 2D arrays (lower to Vec<u8> -- use flat 1D), bare struct locals hit rust E0381 (init via function call or write through out-pointer; `= undefined` only zero-inits arrays).
+
