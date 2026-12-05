@@ -1,0 +1,68 @@
+# PORT_B: ECSM/M5 -> .t27 + gen/rust/ (2026-12-05)
+
+## Цель
+Лендинг 21-коммитной цепи в рамках бюджета own_language (#7371): ≤40 added/файл,
+≤80 added/PR, added ≤ deleted (shrink-only). Капы не снимаются ничем;
+ONEOFF_GROWTH снимает только shrink-клаузу (exact-diff).
+
+## Инвентаризация hand-written foreign (+2397)
+- compiler.rs +1890:
+  - m5_typecheck_events (39-127) — AST-dependent (Node/TypeCheckResult)
+  - m5_decide (140-142, PURE) + tests 144-220 (~90 строк тестов)
+  - mod ecsm_machine (237-472): Parser-интеграция (ecsm_is_kw/expect_kw/
+    expect_name/parse_machine_decl/parse_state_decl/parse_transition_decl,
+    gates 3-4) — НУЖДАЕТСЯ в Parser/Node/TokenKind, прямая генерация невозможна
+  - tests_ecsm_machine (472-619, ~147)
+  - S2Interp + s2_trace_lines (619-718) + tests (~55)
+  - M5Seal/m5_sha256_hex/m5_seal_compute/m5_seal_verify (718-864) + tests (~95)
+  - m5_gen_trace (864-911) + tests (~196)
+  - ECSM-структуры (1107-1145), ecsm_sha256_hex, find_first_machine (Node),
+    resolve_bound_ms (TEXT), collect_transitions (Node), machine_model,
+    plan_jsonl (PURE), state_width (PURE), guard_cond (TEXT),
+    gen_trace (1357-1508, строки/формат/IO), decide (1513-1663+),
+    decided_line_json (PURE), ecsm_trace_tests (1661+)
+- main.rs +250: CLI-enum (47), run_ecsm_gen_trace (17, IO), run_ecsm_decide
+  (82, serde+IO), run_trace (84, AST+facts+seal+IO), диспетч 2x7
+- ecsm_parsing_verified.rs +257: GENERATED из ecsm_parsing_rules.t27, но лежит
+  в bootstrap/src (не generated root) -> считается бюджетом
+
+## Правила гейта (проверено по specs/policy/own_language.t27)
+- Существующие foreign-файлы (git 'M') редактировать МОЖНО (R_MODIFIED,
+  owner 2026-10-18) — бюджет ограничивает
+- specs/, gen/ (все бэкенды), prose, data — НЕ считаются
+- Делеции бесплатны; "glue (#[path] mount) должен удалять столько же
+  hand-written строк, портируя их в .t27" — прямая цитата спеки
+- Rust-бэкенд существует: gen/rust/ 109 файлов на master; bootstrap уже
+  монтирует gen/rust через #[path] (compiler.rs:12-26 — прецедент)
+
+## Целевая архитектура
+1. Логика -> .t27 спеки (specs/port/bootstrap/src/, расширение
+   kv_control.machine.t27 / ecsm_machine_conformance.t27 / новые модули):
+   - m5_decide, plan_jsonl, state_width, guard_cond, decided_line_json,
+     resolve_bound_ms, seal (sha256+compute/verify), s2_trace_lines,
+     S2Interp-eval, gen_trace-текстовое ядро, decide-ядро, JSONL-парсер фактов
+   - Тесты rust (~950 строк) -> test-блоки спеков (те же векторы)
+2. Генерация -> gen/rust/ (generated root, не считается; байт-в-байт vs
+   старый ecsm_parsing_verified.rs)
+3. bootstrap: #[path]-монтажи + тонкие шлюзы (extract machine-block text ->
+   call gen -> write files). CLI-клей main.rs сжимать: парсинг фактов JSONL
+   тоже в generated-код
+4. Parser-мод (260 строк, Node/TokenKind): машина SSOT потребляется ТЕКСТОВО
+   через сгенерированный парсер; AST-зависимые ф-ии переходят на text-in
+5. Дифференциал: E2E хэши cb94b608/edf11673/3b6c2f8a/d81f04f8/spec-seal —
+   byte-identical на каждой стадии
+
+## Арифметика остатка (оценка)
+- main.rs CLI: ~40-60 строк добавок минимально (3 команды) — на грани капа
+  40/файл; жёстко сжимать или делить команды между PR
+- compiler.rs: шлюзы ~30-40 строк
+- shrink: deletions из эквивалентных hand-written мест master либо
+  ONEOFF_GROWTH (owner, exact-diff) для shrink-клаузы
+
+## Стадии
+S1: чистые ф-ии (decide/plan_jsonl/state_width/decided_line_json) — спецификация+генерация+дифференциал
+S2: текст-парсер машины (resolve_bound_ms/guard_cond/machine_model по TEXT)
+S3: trace/seal (sha256 spec)
+S4: S2Interp + conformance CASES
+S5: CLI-шлюзы main.rs + удаление compiler.rs-добавок
+S6: E2E differential (все хэши) + regression 1833/2/2 + budget numstat 0
