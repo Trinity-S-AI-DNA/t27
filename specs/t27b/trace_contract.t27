@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: Apache-2.0
+// Trace hash contract for the M5 machine trace door (t27b self-build slice).
+//
+// Why this spec exists: RESULT.json must bind the run to its inputs. The
+// contract requires three separate hashes -- spec_sha256 (the spec source),
+// trace_sha256 (the TRACE.jsonl bytes) and result_sha256 (the binding over
+// the spec and trace digests). A one-byte trace change must move
+// trace_sha256 and result_sha256. A spec change moves spec_sha256 and
+// result_sha256 but not trace_sha256. A substituted trace must fail the
+// verifier closed.
+//
+// The SHA-256 implementation below is inlined on purpose: the t27b test
+// executor cannot execute the imported corpus module
+// specs/tri/crypto/sha256.t27 (its const-table literals and buffer idioms
+// are outside the interpreter's measured subset), and the contract must stay
+// executable end to end. The golden vectors are NOT computed by this code;
+// they are external measurements taken with `shasum -a 256` (the oracle).
+// This spec's job is to prove the executable implementation reproduces them.
+//
+// Refs #8951
+module T27bTraceContract;
+
+// 1. Contract rules
+// ═══════════════════════════════════════════════════════════════
+
+pub const RULE_SEPARATE_FIELDS : str = "spec, trace and result hashes are three separate fields";
+pub const RULE_RESULT_INCLUDES_TRACE : str = "result_sha256 covers the TRACE.jsonl content, not only the spec";
+pub const RULE_ONE_BYTE_CHANGES_RESULT : str = "one changed trace byte moves trace_sha256 and result_sha256";
+pub const RULE_SPEC_CHANGE_ISOLATED : str = "a spec change moves spec_sha256 and result_sha256 but not trace_sha256";
+pub const RULE_FAIL_CLOSED : str = "a substituted trace or a wrong digest fails verification";
+
+pub const RULE_COUNT : usize = 5;
+
+// 2. Field contracts (what the trace door must emit)
+// ═══════════════════════════════════════════════════════════════
+
+pub const TRACE_FIELD_COUNT : usize = 6;
+pub const TRACE_FIELDS : [6]str = [
+    "event", "guard_passed", "action_passed", "measured_ms", "bound_ms", "verdict",
+];
+
+pub const RESULT_FIELD_COUNT : usize = 8;
+pub const RESULT_FIELDS : [8]str = [
+    "spec", "spec_sha256", "facts_file", "transitions", "verdicts", "all_pass",
+    "trace_sha256", "result_sha256",
+];
+
+// 3. Golden vectors -- measured with the external oracle (shasum -a 256)
+// ═══════════════════════════════════════════════════════════════
+
+pub const SPEC_TEXT : str = "trace_contract_spec_v1";
+pub const SPEC_TEXT_ALT : str = "trace_contract_spec_v2";
+
+pub const GOLDEN_TRACE_LINE : str = "{\"event\":\"token_ready\",\"guard_passed\":true,\"action_passed\":true,\"measured_ms\":421,\"bound_ms\":1000,\"verdict\":true}";
+pub const GOLDEN_TRACE_LINE_TAMPERED : str = "{\"event\":\"token_ready\",\"guard_passed\":true,\"action_passed\":true,\"measured_ms\":422,\"bound_ms\":1000,\"verdict\":true}";
+
+pub const INVALID_SPEC_MARKER : str = "t27b-invalid-spec-hex";
+pub const INVALID_TRACE_MARKER : str = "t27b-invalid-trace-hex";
+
+// sentinel inputs used by fail-closed tests (65 chars, wrong length on purpose)
+pub const LONG_TEXT : str = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+
+// sha256("trace_contract_spec_v1") / sha256("trace_contract_spec_v2")
+pub const SPEC_HASH : str = "4027fdf6befe157cf19aae5e808ab1a414944afae077d6a6c1f9016f1cde27d5";
+pub const SPEC_HASH_ALT : str = "b0128d6088765b57a739b58173185b05b92483ba560b08f23c315903ee6824c1";
+
+// sha256(GOLDEN_TRACE_LINE) / sha256(GOLDEN_TRACE_LINE_TAMPERED), one byte apart
+pub const TRACE_HASH : str = "8785fe542e9d78c233433c8c1f1ac133d3f372deef58012aaddf4f9c7276c451";
+pub const TRACE_HASH_TAMPERED : str = "73bd4645e530d45337484c11860720a8bffd022561b9a90ac0768d321d2e0548";
+
+// sha256(SPEC_HASH ++ GOLDEN_TRACE_LINE) as one 128-byte ASCII input
+pub const BINDING_HASH : str = "c72b1df581b0137a0e04ec70e5fd05aa303a19ede5a8cb6330853d0b9c6ed105";
+pub const BINDING_HASH_TAMPERED : str = "95732de9fddc2797cdab1a34b30b93078c8288691104f3fd171b226b1304bd59";
+pub const BINDING_HASH_ALT : str = "1b482c07b9b81902c2af4759ecfb875f32ea6102f5e7e4265984ff95da376ea2";
+
+// sha256(INVALID_SPEC_MARKER) / sha256(INVALID_TRACE_MARKER) -- the sentinels
+pub const SENTINEL_SPEC_HASH : str = "ce13ad42c9acda659e24d08faac90d6944ee7809c28e38aa9a63fe3c3802266f";
+pub const SENTINEL_TRACE_HASH : str = "5779a567f32ee72bdb285eaeba8b2f37ee98117ba6d0c1a57bc255b4a919d4ec";
+
+// 4. SHA-256 (FIPS 180-4), executable subset of the t27b interpreter
+// ═══════════════════════════════════════════════════════════════
+// Style follows specs/tri/crypto/sha256.t27: usize arithmetic masked with
+// % M32. Arrays are initialized with explicit element lists; `undefined`
+// and `[0; N]` repeat init are outside the interpreter subset.
+
+pub const M32 : usize = 4294967296;
+
+pub const H0 : [8]usize = [
+    1779033703, 3144134277, 1013904242, 2773480762,
+    1359893119, 2600822924, 528734635, 1541459225,
+];
+
+pub const K : [64]usize = [
+    1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221,
+    3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580,
+    3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986,
+    2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895,
+    666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037,
+    2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344,
+    430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779,
+    1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298,
+];
+
+// ASCII hex digits as byte values (the interpreter compares scalars, not str elements)
+pub const HEXD : [16]u8 = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102];
+
+fn rotr(x: usize, n: usize) -> usize {
+    return (x >> n) | ((x << (32 - n)) % M32);
+}
+
+fn big_sigma0(x: usize) -> usize {
+    return rotr(x, 2) ^ rotr(x, 13) ^ rotr(x, 22);
+}
+
+fn big_sigma1(x: usize) -> usize {
+    return rotr(x, 6) ^ rotr(x, 11) ^ rotr(x, 25);
+}
+
+fn small_sigma0(x: usize) -> usize {
+    return rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3);
+}
+
+fn small_sigma1(x: usize) -> usize {
+    return rotr(x, 17) ^ rotr(x, 19) ^ (x >> 10);
+}
+
+fn ch(x: usize, y: usize, z: usize) -> usize {
+    return (x & y) ^ ((x ^ 4294967295) & z);
+}
+
+fn maj(x: usize, y: usize, z: usize) -> usize {
+    return (x & y) ^ (x & z) ^ (y & z);
+}
+
+// one 64-byte block
+fn compress(st: [8]usize, block: [64]u8) -> [8]usize {
+    var w : [64]usize = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    var v : [8]usize = [0, 0, 0, 0, 0, 0, 0, 0];
+    var t : usize = 0;
+    while (t < 16) {
+        w[t] = (block[t * 4] as usize) * 16777216 + (block[t * 4 + 1] as usize) * 65536
+            + (block[t * 4 + 2] as usize) * 256 + (block[t * 4 + 3] as usize);
+        t += 1;
+    }
+    while (t < 64) {
+        w[t] = (small_sigma1(w[t - 2]) + w[t - 7] + small_sigma0(w[t - 15]) + w[t - 16]) % M32;
+        t += 1;
+    }
+    var k : usize = 0;
+    while (k < 8) {
+        v[k] = st[k];
+        k += 1;
+    }
+    t = 0;
+    while (t < 64) {
+        var t1 : usize = (v[7] + big_sigma1(v[4]) + ch(v[4], v[5], v[6]) + K[t] + w[t]) % M32;
+        var t2 : usize = (big_sigma0(v[0]) + maj(v[0], v[1], v[2])) % M32;
+        v[7] = v[6];
+        v[6] = v[5];
+        v[5] = v[4];
+        v[4] = (v[3] + t1) % M32;
+        v[3] = v[2];
+        v[2] = v[1];
+        v[1] = v[0];
+        v[0] = (t1 + t2) % M32;
+        t += 1;
+    }
+    var r : [8]usize = [
+        1779033703, 3144134277, 1013904242, 2773480762,
+        1359893119, 2600822924, 528734635, 1541459225,
+    ];
+    k = 0;
+    while (k < 8) {
+        r[k] = (st[k] + v[k]) % M32;
+        k += 1;
+    }
+    return r;
+}
+
+// state words -> 64 ASCII hex bytes
+fn to_hex(st: [8]usize) -> [64]u8 {
+    var out : [64]u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    var i : usize = 0;
+    while (i < 8) {
+        var j : usize = 0;
+        while (j < 4) {
+            var b : usize = (st[i] >> (24 - j * 8)) & 255;
+            out[i * 8 + j * 2] = HEXD[b >> 4];
+            out[i * 8 + j * 2 + 1] = HEXD[b & 15];
+            j += 1;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// SHA-256 of a message of len bytes carried in a 128-byte input buffer.
+// len must be <= 128; overlong input returns the invalid-trace sentinel.
+fn sha256_of_bytes(data: [128]u8, len: usize) -> [64]u8 {
+    if (len > 128) {
+        return sha256_of_text(INVALID_TRACE_MARKER, 22);
+    }
+    var pad : [192]u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    var i : usize = 0;
+    while (i < len) {
+        pad[i] = data[i];
+        i += 1;
+    }
+    pad[len] = 128;
+    var blocks : usize = 1;
+    if (len + 9 > 64) {
+        blocks = 2;
+    }
+    if (len + 9 > 128) {
+        blocks = 3;
+    }
+    var total_bits : usize = len * 8;
+    var k : usize = 0;
+    var lpos : usize = 64 * blocks - 8;
+    while (k < 8) {
+        pad[lpos + k] = ((total_bits >> (8 * (7 - k))) & 255) as u8;
+        k += 1;
+    }
+    var st : [8]usize = [
+        1779033703, 3144134277, 1013904242, 2773480762,
+        1359893119, 2600822924, 528734635, 1541459225,
+    ];
+    var b : usize = 0;
+    while (b < blocks) {
+        var blk : [64]u8 = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        var j : usize = 0;
+        while (j < 64) {
+            blk[j] = pad[b * 64 + j];
+            j += 1;
+        }
+        st = compress(st, blk);
+        b += 1;
+    }
+    return to_hex(st);
+}
+
+// SHA-256 of a text of len bytes (the interpreter passes str where []const u8 is expected).
+fn sha256_of_text(text: []const u8, len: usize) -> [64]u8 {
+    var buf : [128]u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    var i : usize = 0;
+    while (i < len) {
+        buf[i] = text[i];
+        i += 1;
+    }
+    return sha256_of_bytes(buf, len);
+}
+
+// 5. Contract functions
+// ═══════════════════════════════════════════════════════════════
+
+// spec_sha256: digest of the spec source bytes.
+// Fails closed on an empty or oversized input (this spec hashes at most 128 bytes).
+pub fn spec_hash(spec_bytes: []const u8) -> [64]u8 {
+    if (spec_bytes.len == 0) {
+        return sha256_of_text(INVALID_SPEC_MARKER, 21);
+    }
+    if (spec_bytes.len > 128) {
+        return sha256_of_text(INVALID_SPEC_MARKER, 21);
+    }
+    return sha256_of_text(spec_bytes, spec_bytes.len);
+}
+
+// trace_sha256: digest of the TRACE.jsonl bytes.
+// Fails closed on an empty or oversized input (this spec hashes at most 128 bytes).
+pub fn trace_hash(trace_bytes: []const u8) -> [64]u8 {
+    if (trace_bytes.len == 0) {
+        return sha256_of_text(INVALID_TRACE_MARKER, 22);
+    }
+    if (trace_bytes.len > 128) {
+        return sha256_of_text(INVALID_TRACE_MARKER, 22);
+    }
+    return sha256_of_text(trace_bytes, trace_bytes.len);
+}
+
+// digest_hex_to_bytes: the 64 ASCII characters of a hex digest as bytes.
+// A wrong-length input returns the invalid-spec sentinel (fail closed).
+fn digest_hex_to_bytes(text: []const u8) -> [64]u8 {
+    if (text.len != 64) {
+        return sha256_of_text(INVALID_SPEC_MARKER, 21);
+    }
+    var out : [64]u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    var i : usize = 0;
+    while (i < 64) {
+        out[i] = text[i];
+        i += 1;
+    }
+    return out;
+}
+
+// binding_of_digests: SHA-256 over the 128-byte ASCII binding
+// spec_digest || trace_digest. Both digests are 64 ASCII hex characters.
+fn binding_of_digests(spec_digest: [64]u8, trace_digest: [64]u8) -> [64]u8 {
+    var buf : [128]u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ];
+    var i : usize = 0;
+    while (i < 64) {
+        buf[i] = spec_digest[i];
+        buf[64 + i] = trace_digest[i];
+        i += 1;
+    }
+    return sha256_of_bytes(buf, 128);
+}
+
+// result_sha256: SHA-256 over the 128-byte ASCII binding spec_digest || trace_digest.
+// Both inputs must be 64-character hex digests; any wrong length returns a
+// sentinel digest instead of a binding (fail closed).
+pub fn result_binding(spec_hex: []const u8, trace_hex: []const u8) -> [64]u8 {
+    if (spec_hex.len != 64) {
+        return sha256_of_text(INVALID_SPEC_MARKER, 21);
+    }
+    if (trace_hex.len != 64) {
+        return sha256_of_text(INVALID_TRACE_MARKER, 22);
+    }
+    var sb : [64]u8 = digest_hex_to_bytes(spec_hex);
+    var tb : [64]u8 = digest_hex_to_bytes(trace_hex);
+    return binding_of_digests(sb, tb);
+}
+
+// fail-closed verifier: true only when claimed matches the recomputed binding
+pub fn verify_result(spec_hex: []const u8, trace_hex: []const u8, claimed: []const u8) -> bool {
+    if (spec_hex.len != 64) {
+        return false;
+    }
+    if (trace_hex.len != 64) {
+        return false;
+    }
+    var h : [64]u8 = result_binding(spec_hex, trace_hex);
+    return hex64_is(h, claimed);
+}
+
+fn verify_binding(spec_hex: []const u8, trace_hex: []const u8, claimed: [64]u8) -> bool {
+    if (spec_hex.len != 64) {
+        return false;
+    }
+    if (trace_hex.len != 64) {
+        return false;
+    }
+    var h : [64]u8 = result_binding(spec_hex, trace_hex);
+    return !hex64_differs(h, claimed);
+}
+
+fn hex64_is(text: [64]u8, want: []const u8) -> bool {
+    if (want.len != 64) {
+        return false;
+    }
+    var i : usize = 0;
+    while (i < 64) {
+        if (text[i] != want[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn hex64_differs(a: [64]u8, b: [64]u8) -> bool {
+    var i : usize = 0;
+    while (i < 64) {
+        if (a[i] != b[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn same_text(a: []const u8, b: []const u8) -> bool {
+    if (a.len != b.len) {
+        return false;
+    }
+    var i : usize = 0;
+    while (i < a.len) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+// 6. Tests -- each maps to one owner requirement
+// ═══════════════════════════════════════════════════════════════
+
+// Requirement: the executable implementation reproduces the external oracle
+test hashes_agree_with_external_oracle {
+    assert(hex64_is(spec_hash(SPEC_TEXT), SPEC_HASH));
+    assert(hex64_is(spec_hash(SPEC_TEXT_ALT), SPEC_HASH_ALT));
+    assert(hex64_is(trace_hash(GOLDEN_TRACE_LINE), TRACE_HASH));
+    assert(hex64_is(trace_hash(GOLDEN_TRACE_LINE_TAMPERED), TRACE_HASH_TAMPERED));
+    assert(hex64_is(result_binding(SPEC_HASH, TRACE_HASH), BINDING_HASH));
+    assert(hex64_is(result_binding(SPEC_HASH, TRACE_HASH_TAMPERED), BINDING_HASH_TAMPERED));
+    assert(hex64_is(result_binding(SPEC_HASH_ALT, TRACE_HASH), BINDING_HASH_ALT));
+}
+
+// Requirement: one changed trace byte moves trace_sha256 and result_sha256
+test one_trace_byte_change_moves_trace_and_result_hashes {
+    var t1 : [64]u8 = trace_hash(GOLDEN_TRACE_LINE);
+    var t2 : [64]u8 = trace_hash(GOLDEN_TRACE_LINE_TAMPERED);
+    assert(hex64_differs(t1, t2));
+    var sb : [64]u8 = digest_hex_to_bytes(SPEC_HASH);
+    var b1 : [64]u8 = binding_of_digests(sb, t1);
+    var b2 : [64]u8 = binding_of_digests(sb, t2);
+    assert(hex64_differs(b1, b2));
+}
+
+// Requirement: a spec change moves the binding but not the trace hash
+test spec_change_moves_binding_but_not_trace_hash {
+    assert(hex64_is(trace_hash(GOLDEN_TRACE_LINE), TRACE_HASH));
+    var tb : [64]u8 = digest_hex_to_bytes(TRACE_HASH);
+    var sb1 : [64]u8 = digest_hex_to_bytes(SPEC_HASH);
+    var sb2 : [64]u8 = digest_hex_to_bytes(SPEC_HASH_ALT);
+    var b1 : [64]u8 = binding_of_digests(sb1, tb);
+    var b2 : [64]u8 = binding_of_digests(sb2, tb);
+    assert(hex64_is(b1, BINDING_HASH));
+    assert(hex64_is(b2, BINDING_HASH_ALT));
+    assert(hex64_differs(b1, b2));
+}
+
+// Requirement: substituted trace or wrong digest fails verification closed
+test verifier_fails_closed_on_substituted_trace {
+    assert(verify_result(SPEC_HASH, TRACE_HASH, BINDING_HASH));
+    assert(!verify_result(SPEC_HASH_ALT, TRACE_HASH, BINDING_HASH));
+    assert(!verify_result(SPEC_HASH, TRACE_HASH_TAMPERED, BINDING_HASH));
+    assert(!verify_result(SPEC_HASH, TRACE_HASH, TRACE_HASH));
+    var s : [64]u8 = result_binding("", TRACE_HASH);
+    assert(hex64_is(s, SENTINEL_SPEC_HASH));
+    assert(!hex64_is(s, BINDING_HASH));
+    assert(!verify_binding("", TRACE_HASH, s));
+    var s2 : [64]u8 = result_binding(SPEC_HASH, "");
+    assert(hex64_is(s2, SENTINEL_TRACE_HASH));
+    var s3 : [64]u8 = result_binding(LONG_TEXT, TRACE_HASH);
+    assert(hex64_is(s3, SENTINEL_SPEC_HASH));
+}
+
+// Requirement: the trace door's field contract stays pinned
+test field_contracts_are_pinned {
+    assert(TRACE_FIELD_COUNT == 6);
+    assert(RESULT_FIELD_COUNT == 8);
+    assert(RULE_COUNT == 5);
+    assert(same_text(TRACE_FIELDS[0], "event"));
+    assert(same_text(TRACE_FIELDS[1], "guard_passed"));
+    assert(same_text(TRACE_FIELDS[2], "action_passed"));
+    assert(same_text(TRACE_FIELDS[3], "measured_ms"));
+    assert(same_text(TRACE_FIELDS[4], "bound_ms"));
+    assert(same_text(TRACE_FIELDS[5], "verdict"));
+    assert(same_text(RESULT_FIELDS[0], "spec"));
+    assert(same_text(RESULT_FIELDS[1], "spec_sha256"));
+    assert(same_text(RESULT_FIELDS[2], "facts_file"));
+    assert(same_text(RESULT_FIELDS[3], "transitions"));
+    assert(same_text(RESULT_FIELDS[4], "verdicts"));
+    assert(same_text(RESULT_FIELDS[5], "all_pass"));
+    assert(same_text(RESULT_FIELDS[6], "trace_sha256"));
+    assert(same_text(RESULT_FIELDS[7], "result_sha256"));
+    assert(hex64_is(sha256_of_text(INVALID_SPEC_MARKER, 21), SENTINEL_SPEC_HASH));
+    assert(hex64_is(sha256_of_text(INVALID_TRACE_MARKER, 22), SENTINEL_TRACE_HASH));
+}
+
+; phi^2 + 1/phi^2 = 3 | TRINITY
