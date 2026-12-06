@@ -7663,6 +7663,12 @@ fn run_trace(spec_path: &str, facts_path: Option<&str>, out_dir: &str) -> anyhow
         .map_err(|e| anyhow::anyhow!("writing {}: {}", trace_path.display(), e))?;
 
     let spec_sha = sha256_hex(&source.as_bytes());
+    // M4+S5: the trace bytes are hashed on their own, and the result digest
+    // binds the two hex digests as ASCII text (specs/t27b/trace_contract.t27).
+    let trace_bytes = fs::read(&trace_path)
+        .with_context(|| format!("reading {}", trace_path.display()))?;
+    let trace_sha = sha256_hex(&trace_bytes);
+    let result_sha = result_binding_hex(&spec_sha, &trace_sha)?;
     let all_pass = verdicts.iter().all(|(_, v)| *v);
     let mut result = serde_json::Map::new();
     result.insert("spec".into(), serde_json::json!(spec_path));
@@ -7679,6 +7685,8 @@ fn run_trace(spec_path: &str, facts_path: Option<&str>, out_dir: &str) -> anyhow
         ),
     );
     result.insert("all_pass".into(), serde_json::json!(all_pass));
+    result.insert("trace_sha256".into(), serde_json::json!(trace_sha));
+    result.insert("result_sha256".into(), serde_json::json!(result_sha));
     let result_path = out.join("RESULT.json");
     fs::write(&result_path, serde_json::to_string_pretty(&serde_json::Value::Object(result))?)?;
 
@@ -7692,6 +7700,18 @@ fn run_trace(spec_path: &str, facts_path: Option<&str>, out_dir: &str) -> anyhow
             verdicts.iter().filter(|(_, v)| !v).count(), verdicts.len());
     }
     Ok(())
+}
+
+/// M4+S5 contract: SHA-256 over the 128 ASCII hex chars `spec || trace`.
+/// Any other length is refused (fail-closed), never silently hashed.
+fn result_binding_hex(spec_hex: &str, trace_hex: &str) -> anyhow::Result<String> {
+    if spec_hex.len() == 64 && trace_hex.len() == 64 {
+        let mut binding = String::with_capacity(128);
+        binding.push_str(spec_hex);
+        binding.push_str(trace_hex);
+        return Ok(sha256_hex(binding.as_bytes()));
+    }
+    anyhow::bail!("hash contract: each digest must be 64 hex chars")
 }
 
 /// Prints `<64-hex-sha256> <repo-relative-path>`, which is the operational line
@@ -12626,4 +12646,26 @@ fn run_classify(specs_dir: &str, include_scratch: bool, verbose: bool) -> anyhow
     println!("  Measured: 5 of the non-SOURCE files parse. `parse-complete` is the");
     println!("  authority on parsing; this one is the authority on what is code.");
     Ok(())
+}
+
+#[cfg(test)]
+mod hash_contract_tests {
+    use super::*;
+
+    // Golden vectors measured with shasum -a 256; the same values are pinned
+    // in specs/t27b/trace_contract.t27.
+    const SPEC_HEX: &str = "4027fdf6befe157cf19aae5e808ab1a414944afae077d6a6c1f9016f1cde27d5";
+    const TRACE_HEX: &str = "8785fe542e9d78c233433c8c1f1ac133d3f372deef58012aaddf4f9c7276c451";
+    const TAMPERED_HEX: &str = "73bd4645e530d45337484c11860720a8bffd022561b9a90ac0768d321d2e0548";
+    const BINDING_HEX: &str = "c72b1df581b0137a0e04ec70e5fd05aa303a19ede5a8cb6330853d0b9c6ed105";
+
+    #[test]
+    fn result_binding_matches_the_external_oracle() {
+        assert_eq!(result_binding_hex(SPEC_HEX, TRACE_HEX).unwrap(), BINDING_HEX);
+        assert!(result_binding_hex("", TRACE_HEX).is_err());
+        assert_ne!(
+            result_binding_hex(SPEC_HEX, TRACE_HEX).unwrap(),
+            result_binding_hex(SPEC_HEX, TAMPERED_HEX).unwrap()
+        );
+    }
 }
