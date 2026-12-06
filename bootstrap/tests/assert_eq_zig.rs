@@ -99,13 +99,56 @@ fn the_zig_prelude_has_a_single_emitter() {
         "the shim is emitted from more than one place"
     );
     assert_eq!(
-        src.matches("self.write_zig_test_prelude();").count(),
+        src.matches("self.write_zig_test_prelude(spec_declares_assert_eq);")
+            .count(),
         2,
         "both Zig emitters must call the shared prelude"
     );
     assert_eq!(
-        src.matches("fn write_zig_test_prelude(&mut self)").count(),
+        src.matches("fn write_zig_test_prelude(&mut self, spec_declares_assert_eq: bool)")
+            .count(),
         1,
         "the shared prelude must be defined once"
+    );
+}
+
+/// A spec that declares its own `assert_eq` must get exactly ONE definition.
+///
+/// The shim would be a duplicate struct member: a Zig file is a struct, and
+/// AstGen rejects a repeated member before Sema runs. #14002's counting gate
+/// requires the helper IN the source, so every spec that opted in was
+/// blocked twice over -- the counting build refused files without the
+/// helper, the plain build refused files with it. The spec's helper wins;
+/// the prelude keeps only `__t27_assert_fail`, which the helper calls.
+const WITH_OWN: &str = "module m;\n\nfn assert_eq(a: anytype, b: anytype) void {\n    if (a != b) __t27_assert_fail(\"\\n  {any}\\n  != {any}\\n\", .{ a, b });\n}\n\nfn f() -> u8 {\n    return 1;\n}\n\ntest t {\n    assert_eq(f(), 1);\n    assert(1 > 0);\n}\n";
+
+#[test]
+fn a_spec_that_declares_assert_eq_gets_no_shim() {
+    let z = gen_zig(WITH_OWN);
+    assert_eq!(
+        z.matches("fn assert_eq(").count(),
+        1,
+        "the spec's helper must be the only assert_eq definition:\n{z}"
+    );
+    assert!(
+        z.contains("fn __t27_assert_fail("),
+        "the panic helper must stay for the spec's own helper:\n{z}"
+    );
+}
+
+/// The helper body names `__t27_assert_fail`, and Zig resolves identifiers
+/// file-wide in AstGen -- an unreferenced function body is still resolved.
+/// So a helper-bearing spec with no test block needs the prelude anyway:
+/// the W601 rule, one step further.
+const WITH_OWN_NO_TESTS: &str = "module m;\n\nfn assert_eq(a: anytype, b: anytype) void {\n    if (a != b) __t27_assert_fail(\"\\n  {any}\\n  != {any}\\n\", .{ a, b });\n}\n\nfn f() -> u8 {\n    return 1;\n}\n";
+
+#[test]
+fn a_helper_without_tests_still_gets_the_panic_helper() {
+    let z = gen_zig(WITH_OWN_NO_TESTS);
+    assert!(z.contains("fn __t27_assert_fail("), "no panic helper:\n{z}");
+    assert_eq!(
+        z.matches("fn assert_eq(").count(),
+        1,
+        "shim leaked into a helper-only file:\n{z}"
     );
 }
