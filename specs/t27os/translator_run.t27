@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/t27os/translator_run.t27 -- the live-translator state-contract smoke (Refs #14250).
+; It runs the REAL contract of specs/t27os/translator_state.t27 on the REAL filesystem:
+; it publishes state lines with the producer entry ts_publish (state every call, a log
+; line only when the stage moved) plus raw ts_append/ts_write, all under target/ts_smoke_home,
+; then drives the producer chain itself (specs/t27os/translator_service.t27: ts_deliver,
+; tr_new -> tr_seal -> tr_done -> ts_publish), reads everything back through the window's
+; own door (ts_path + open + read + ts_stage), checks freshness (a second write replaces
+; the line), the append-only log and the refusal of an empty body, then clears and
+; verifies the clear. Exit 0 only when every check passed; exit 1 counts the failures.
+; Built by t27b like plist_main (libSystem only) and run by hand; a t27b test object
+; cannot run it (test objects link no extern body). ASCII only (L3).
+
+module T27osTranslatorRun;
+
+use t27os::translator_state::ts_append;
+use t27os::translator_state::ts_clear;
+use t27os::translator_state::ts_parse;
+use t27os::translator_state::ts_path;
+use t27os::translator_state::ts_publish;
+use t27os::translator_state::ts_stage;
+use t27os::translator_state::ts_write;
+use t27os::translator_state::TsRead;
+use t27os::translator_state::TS_LOG;
+use t27os::translator_state::TS_STATE;
+use t27os::translator_service::ts_deliver;
+use t27os::translator_service::TSV_OK;
+use t27os::translator_service::TSV_REFUSED;
+use t27os::translator_model::SEG_PARTIAL;
+use t27os::translator_model::SEG_SPOKEN;
+use t27os::translator_model::SEG_TRANSLATED;
+use t27os::pty_sys::sys_close;
+use t27os::pty_sys::sys_exit;
+use t27os::pty_sys::sys_open_ro;
+use t27os::pty_sys::sys_read;
+use t27os::pty_sys::sys_write;
+
+/// The smoke home is inside the repo's gitignored target/ dir: the smoke never
+/// touches a real user home and cleans up after itself.
+pub const SR_HOME : []const u8 = "target/ts_smoke_home";
+
+/// Says which check failed on stdout before the nonzero exit.
+fn sr_say(msg : []const u8) -> void {
+    const sw : i64 = sys_write(@as(i32, 1), msg, @as(u64, msg.len));
+}
+
+/// Counts the newlines currently in the log file through the window's own door
+/// (ts_path + open + read); 9 when the log cannot be read at all.
+fn sr_log_lines(pb : []u8) -> u64 {
+    const n : usize = ts_path(SR_HOME, TS_LOG, pb);
+    pb[n] = 0;
+    const fd : i32 = sys_open_ro(pb[0..n], 0);
+    if (fd < 0) { return 9; }
+    var rb : [128]u8 = undefined;
+    const rn : i64 = sys_read(fd, rb[0..128], 128);
+    const sc : i32 = sys_close(fd);
+    if (rn <= 0) { return 9; }
+    var nl : u64 = 0;
+    var j : usize = 0;
+    while (j < @as(usize, @intCast(rn))) {
+        if (rb[j] == '\n') { nl = nl + 1; }
+        j = j + 1;
+    }
+    return nl;
+}
+
+pub fn main() -> void {
+    var pb : [320]u8 = undefined;
+    var rb : [128]u8 = undefined;
+    var bad : u64 = 0;
+    ts_clear(SR_HOME, pb[0..320]);
+
+    // 1. the service publishes a partial segment: the file exists and the window's
+    //    own door reads back the stage it was told to show
+    if (!ts_write(SR_HOME, 77, 1, SEG_PARTIAL, 0, pb[0..320])) {
+        bad = bad + 1;
+        sr_say("FAIL w1 ts_write\n");
+    }
+    var pn : usize = ts_path(SR_HOME, TS_STATE, pb[0..320]);
+    pb[pn] = 0;
+    var fd : i32 = sys_open_ro(pb[0..pn], 0);
+    if (fd < 0) {
+        bad = bad + 1;
+        sr_say("FAIL r1 open\n");
+    } else {
+        const rn : i64 = sys_read(fd, rb[0..128], 128);
+        const sc : i32 = sys_close(fd);
+        if (rn <= 0) { bad = bad + 1; sr_say("FAIL r1 read\n"); }
+        else {
+            const ev1 : i64 = sys_write(@as(i32, 1), rb[0..@as(usize, @intCast(rn))], @as(u64, @intCast(rn)));
+            if (ts_stage(rb[0..@as(usize, @intCast(rn))]) != SEG_PARTIAL) { bad = bad + 1; sr_say("FAIL r1 stage\n"); }
+        }
+    }
+
+    // 2. freshness: a second write REPLACES the line (truncate-write), so a stale
+    //    stage can never survive its segment
+    if (!ts_write(SR_HOME, 78, 3, SEG_TRANSLATED, 0, pb[0..320])) { bad = bad + 1; sr_say("FAIL w2 ts_write\n"); }
+    pn = ts_path(SR_HOME, TS_STATE, pb[0..320]);
+    pb[pn] = 0;
+    fd = sys_open_ro(pb[0..pn], 0);
+    if (fd < 0) {
+        bad = bad + 1;
+        sr_say("FAIL r2 open\n");
+    } else {
+        const rn : i64 = sys_read(fd, rb[0..128], 128);
+        const sc : i32 = sys_close(fd);
+        if (rn <= 0) { bad = bad + 1; sr_say("FAIL r2 read\n"); }
+        else {
+            const ev2 : i64 = sys_write(@as(i32, 1), rb[0..@as(usize, @intCast(rn))], @as(u64, @intCast(rn)));
+            if (ts_stage(rb[0..@as(usize, @intCast(rn))]) != SEG_TRANSLATED) { bad = bad + 1; sr_say("FAIL r2 stage\n"); }
+        }
+    }
+
+    // 3. the log holds one appended line per publish (two publishes, two lines)
+    if (!ts_append(SR_HOME, 1, SEG_PARTIAL, 0, pb[0..320])) { bad = bad + 1; sr_say("FAIL a1\n"); }
+    if (!ts_append(SR_HOME, 3, SEG_TRANSLATED, 0, pb[0..320])) { bad = bad + 1; sr_say("FAIL a2\n"); }
+    pn = ts_path(SR_HOME, TS_LOG, pb[0..320]);
+    pb[pn] = 0;
+    fd = sys_open_ro(pb[0..pn], 0);
+    if (fd < 0) { bad = bad + 1; sr_say("FAIL l1 open\n"); }
+    else {
+        const rn : i64 = sys_read(fd, rb[0..128], 128);
+        const sc : i32 = sys_close(fd);
+        if (rn < 22) {
+            bad = bad + 1;
+            sr_say("FAIL l1 short\n");
+        } else {
+            const ev3 : i64 = sys_write(@as(i32, 1), rb[0..@as(usize, @intCast(rn))], @as(u64, @intCast(rn)));
+            var nl : u64 = 0;
+            var j : usize = 0;
+            while (j < @as(usize, @intCast(rn))) {
+                if (rb[j] == '\n') { nl = nl + 1; }
+                j = j + 1;
+            }
+            if (nl != 2) { bad = bad + 1; sr_say("FAIL l1 lines\n"); }
+        }
+    }
+
+    // 3b. the producer entry ts_publish: a same-stage publish replaces the state
+    //     line and adds NO log line; a stage change appends exactly one more.
+    const p1 : bool = ts_publish(SR_HOME, pb[0..320], 79, 4, SEG_TRANSLATED, SEG_TRANSLATED, 0);
+    if (!p1) { bad = bad + 1; sr_say("FAIL p1 pub\n"); }
+    const nl1 : u64 = sr_log_lines(pb[0..320]);
+    if (nl1 != 2) { bad = bad + 1; sr_say("FAIL p1 lines\n"); }
+    pn = ts_path(SR_HOME, TS_STATE, pb[0..320]);
+    pb[pn] = 0;
+    fd = sys_open_ro(pb[0..pn], 0);
+    if (fd < 0) { bad = bad + 1; sr_say("FAIL p1 open\n"); }
+    else {
+        const rn : i64 = sys_read(fd, rb[0..128], 128);
+        const sc : i32 = sys_close(fd);
+        if (rn <= 0) { bad = bad + 1; sr_say("FAIL p1 read\n"); }
+        else {
+            const pr : TsRead = ts_parse(rb[0..@as(usize, @intCast(rn))]);
+            if (!pr.ok or pr.seq != 4 or pr.stage != SEG_TRANSLATED) { bad = bad + 1; sr_say("FAIL p1 state\n"); }
+        }
+    }
+    const p2 : bool = ts_publish(SR_HOME, pb[0..320], 80, 5, SEG_SPOKEN, SEG_TRANSLATED, 0);
+    if (!p2) { bad = bad + 1; sr_say("FAIL p2 pub\n"); }
+    const nl2 : u64 = sr_log_lines(pb[0..320]);
+    if (nl2 != 3) { bad = bad + 1; sr_say("FAIL p2 lines\n"); }
+    pn = ts_path(SR_HOME, TS_STATE, pb[0..320]);
+    pb[pn] = 0;
+    fd = sys_open_ro(pb[0..pn], 0);
+    if (fd < 0) { bad = bad + 1; sr_say("FAIL p2 open\n"); }
+    else {
+        const rn : i64 = sys_read(fd, rb[0..128], 128);
+        const sc : i32 = sys_close(fd);
+        if (rn <= 0) { bad = bad + 1; sr_say("FAIL p2 read\n"); }
+        else {
+            const pr : TsRead = ts_parse(rb[0..@as(usize, @intCast(rn))]);
+            if (!pr.ok or pr.seq != 5 or pr.stage != SEG_SPOKEN) { bad = bad + 1; sr_say("FAIL p2 state\n"); }
+        }
+    }
+
+    // 3c. the producer chain (specs/t27os/translator_service.t27): the path a
+    //     finished translation really takes. d1 delivers "day" -> "den": the
+    //     chain moves the stage SEG_SPOKEN -> SEG_TRANSLATED, appends exactly
+    //     one log line and hands the stage out. d2 re-delivers at the same
+    //     stage: state line replaced, no log line. d3 delivers an empty body:
+    //     the chain refuses it and the state file stands untouched.
+    var so : [1]u8 = undefined;
+    so[0] = 0;
+    const d1 : u8 = ts_deliver(SR_HOME, pb[0..320], 81, 6, 6, "day", "den", "ru", SEG_SPOKEN, so[0..1]);
+    if (d1 != TSV_OK) { bad = bad + 1; sr_say("FAIL d1 code\n"); }
+    const nl3 : u64 = sr_log_lines(pb[0..320]);
+    if (nl3 != 4) { bad = bad + 1; sr_say("FAIL d1 lines\n"); }
+    if (so[0] != SEG_TRANSLATED) { bad = bad + 1; sr_say("FAIL d1 stage\n"); }
+    pn = ts_path(SR_HOME, TS_STATE, pb[0..320]);
+    pb[pn] = 0;
+    fd = sys_open_ro(pb[0..pn], 0);
+    if (fd < 0) { bad = bad + 1; sr_say("FAIL d1 open\n"); }
+    else {
+        const rn : i64 = sys_read(fd, rb[0..128], 128);
+        const sc : i32 = sys_close(fd);
+        if (rn <= 0) { bad = bad + 1; sr_say("FAIL d1 read\n"); }
+        else {
+            const pr : TsRead = ts_parse(rb[0..@as(usize, @intCast(rn))]);
+            if (!pr.ok or pr.seq != 6 or pr.stage != SEG_TRANSLATED) { bad = bad + 1; sr_say("FAIL d1 state\n"); }
+        }
+    }
+    const d2 : u8 = ts_deliver(SR_HOME, pb[0..320], 82, 6, 7, "day", "sun", "ru", so[0], so[0..1]);
+    if (d2 != TSV_OK) { bad = bad + 1; sr_say("FAIL d2 code\n"); }
+    const nl4 : u64 = sr_log_lines(pb[0..320]);
+    if (nl4 != 4) { bad = bad + 1; sr_say("FAIL d2 lines\n"); }
+    const d3 : u8 = ts_deliver(SR_HOME, pb[0..320], 83, 6, 8, "day", "", "ru", so[0], so[0..1]);
+    if (d3 != TSV_REFUSED) { bad = bad + 1; sr_say("FAIL d3 code\n"); }
+    pn = ts_path(SR_HOME, TS_STATE, pb[0..320]);
+    pb[pn] = 0;
+    fd = sys_open_ro(pb[0..pn], 0);
+    if (fd < 0) { bad = bad + 1; sr_say("FAIL d3 open\n"); }
+    else {
+        const rn : i64 = sys_read(fd, rb[0..128], 128);
+        const sc : i32 = sys_close(fd);
+        if (rn <= 0) { bad = bad + 1; sr_say("FAIL d3 read\n"); }
+        else {
+            const pr : TsRead = ts_parse(rb[0..@as(usize, @intCast(rn))]);
+            if (!pr.ok or pr.seq != 7 or pr.stage != SEG_TRANSLATED) { bad = bad + 1; sr_say("FAIL d3 state\n"); }
+        }
+    }
+
+    // 4. the clear really clears the state file. The gate runs FIRST: a failed
+    // run leaves its files on disk as evidence instead of cleaning them away.
+    if (bad != 0) { sys_exit(1); }
+    ts_clear(SR_HOME, pb[0..320]);
+    pn = ts_path(SR_HOME, TS_STATE, pb[0..320]);
+    pb[pn] = 0;
+    if (sys_open_ro(pb[0..pn], 0) >= 0) { sys_exit(1); }
+    sys_exit(0);
+}
+
+// A t27b test object runs no extern body, so the smoke above is proved by being RUN
+// (t27b build + ld, like plist_main); what a test proves here is the shape it obeys.
+
+test the_smoke_home_is_a_repo_target_dir {
+    assert_eq(@as(u64, SR_HOME.len), 20);
+    assert_eq(@as(u64, @intCast(SR_HOME[0])), 116);
+    assert_eq(@as(u64, @intCast(SR_HOME[6])), 47);
+    assert_eq(@as(u64, @intCast(SR_HOME[7])), 116);
+}
+
+test the_smoke_walks_the_stages_upward_only {
+    assert SEG_PARTIAL == 1 and SEG_TRANSLATED == 3 and SEG_SPOKEN == 4;
+    assert SEG_PARTIAL < SEG_TRANSLATED and SEG_TRANSLATED < SEG_SPOKEN;
+}
+
+// Reaches the pure path builder from a test on purpose: t27b lowers a fn nothing
+// analyzed reaches through an inline chain as a Stub (brk #0xa), which turned the
+// smoke's first ts_clear into an instant trap. A test that calls ts_path (pure)
+// pulls ts_path and its put_bytes into the analyzed set, so the real bodies lower.
+test the_smoke_paths_round_trip_through_ts_path {
+    var pb : [64]u8 = undefined;
+    const sn : usize = ts_path(SR_HOME, TS_STATE, pb[0..64]);
+    assert sn == 44;
+    assert_eq(@as(u64, @intCast(pb[0])), 116);
+    assert_eq(@as(u64, @intCast(pb[sn - 5])), 115);
+    var qb : [64]u8 = undefined;
+    const ln : usize = ts_path(SR_HOME, TS_LOG, qb[0..64]);
+    assert ln == 42;
+    assert_eq(@as(u64, @intCast(qb[ln - 1])), 103);
+}

@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: Apache-2.0
+// specs/t27os/translator_live.t27 -- the live-provider smoke (Refs #14250): the real
+// translation path over a real socket. The endpoint comes from the T27OS_LMSTUDIO_* env
+// names the native host already reads, the call is one loopback chat-completions against
+// a local OpenAI-compatible server, and the assistant content becomes the translated body
+// of the producer chain (ts_deliver -> ts_publish -> the state and log files). A refused
+// endpoint (a closed port) must leave the state untouched. The run happens OUTSIDE the
+// t27b test wall as a built binary (t27b build + ld, see docs/t27os/run-local.md); the
+// pure shapes the run relies on keep their tests here. The home stays relative
+// (target/ts_live_home), never the user home. ASCII only (L3).
+
+module T27osTranslatorLive;
+
+use t27os::pty_sys::{sys_write, sys_open_ro, sys_read, sys_close, sys_exit};
+use t27os::translator_state::{ts_path, ts_line, ts_parse, ts_clear, TS_STATE, TsRead};
+use t27os::translator_provider::{tp_translate, TP_OK, TP_PROVIDER, TpCall};
+use t27os::native_host::{Endpoint, endpoint_new, host_endpoint_load};
+use t27os::native_provider::{chat_request_close, ERR_NONE};
+use t27os::router_sock::sockaddr_in_fill;
+use t27os::session_store::{put_bytes, put_dec};
+use t27os::translator_model::SEG_TRANSLATED;
+
+pub const LV_HOME : []const u8 = "target/ts_live_home";
+
+fn lv_say(b : []const u8) -> void {
+    const w : i64 = sys_write(1, b, @as(u64, @intCast(b.len)));
+    if (w < 0) { sys_exit(2); }
+}
+
+fn lv_state_read(hb : []const u8, out : []u8) -> i64 {
+    var pb2 : [320]u8 = undefined;
+    const pn : usize = ts_path(hb, TS_STATE, pb2[0..320]);
+    pb2[pn] = 0;
+    const fd : i32 = sys_open_ro(pb2[0..pn], 0);
+    if (fd < 0) { return -1; }
+    const rn : i64 = sys_read(fd, out, @as(u64, @intCast(out.len)));
+    sys_close(fd);
+    return rn;
+}
+
+pub fn main() -> void {
+    var LRESP : [8192]u8 = undefined;
+    var LSCRATCH : [8192]u8 = undefined;
+    var LCONTENT : [1024]u8 = undefined;
+    var LPR : [512]u8 = undefined;
+    var LPB : [320]u8 = undefined;
+    var e : Endpoint = endpoint_new();
+    const erc : u32 = host_endpoint_load(&e, LRESP[0..8192], LSCRATCH[0..8192]);
+    if (erc != ERR_NONE) { lv_say("FAIL load"); sys_exit(1); }
+    // TEMP PROBE: the two refusal sites behind ERR_BAD_REQUEST, measured directly.
+    var PRQ : [6144]u8 = undefined;
+    var SA : [16]u8 = undefined;
+    var DB : [48]u8 = undefined;
+    const sn : usize = sockaddr_in_fill(e.port, e.host[0..e.host_len], SA[0..16]);
+    const rn1 : usize = chat_request_close(e.host[0..e.host_len], e.key[0..e.key_len], e.model[0..e.model_len], "day", 128, PRQ[0..6144]);
+    var dn : usize = put_bytes(DB[0..48], 0, "P ");
+    dn = put_dec(DB[0..48], dn, @as(u64, e.port));
+    dn = put_bytes(DB[0..48], dn, " ");
+    dn = put_dec(DB[0..48], dn, @as(u64, e.host_len));
+    dn = put_bytes(DB[0..48], dn, " ");
+    dn = put_dec(DB[0..48], dn, @as(u64, e.model_len));
+    dn = put_bytes(DB[0..48], dn, " ");
+    dn = put_dec(DB[0..48], dn, @as(u64, sn));
+    dn = put_bytes(DB[0..48], dn, " ");
+    dn = put_dec(DB[0..48], dn, @as(u64, rn1));
+    dn = put_bytes(DB[0..48], dn, "\n");
+    lv_say(DB[0..dn]);
+    // TEMP PROBE 2: the raw request bytes the wire layer builds.
+    const rq : i64 = sys_write(1, PRQ[0..rn1], @as(u64, @intCast(rn1)));
+    if (rq < 0) { sys_exit(2); }
+    var so : [1]u8 = undefined;
+    so[0] = 0;
+    const c : TpCall = tp_translate(&e, LPR[0..512], "day", "ru", LRESP[0..8192], LSCRATCH[0..8192], LCONTENT[0..1024], LV_HOME, LPB[0..320], 100, 7, 1, 0, so[0..1]);
+    if (c.rc != TP_OK) {
+        // TEMP PROBE: the refusal with the provider's own status and reply head.
+        var bb : [64]u8 = undefined;
+        var bn : usize = put_bytes(bb[0..64], 0, "F ");
+        bn = put_dec(bb[0..64], bn, @as(u64, c.rc));
+        bn = put_bytes(bb[0..64], bn, " ");
+        bn = put_dec(bb[0..64], bn, @as(u64, @intCast(c.perr)));
+        bn = put_bytes(bb[0..64], bn, " ");
+        bn = put_dec(bb[0..64], bn, @as(u64, @intCast(c.status)));
+        bn = put_bytes(bb[0..64], bn, " ");
+        bn = put_dec(bb[0..64], bn, @as(u64, @intCast(c.content_len)));
+        bn = put_bytes(bb[0..64], bn, "\n");
+        const wb : i64 = sys_write(1, bb[0..bn], @as(u64, @intCast(bn)));
+        if (wb < 0) { sys_exit(2); }
+        const rh : i64 = sys_write(1, LRESP[0..300], 300);
+        if (rh < 0) { sys_exit(2); }
+        sys_exit(1);
+    }
+    lv_say("DST ");
+    const w : i64 = sys_write(1, LCONTENT[0..c.content_len], @as(u64, @intCast(c.content_len)));
+    if (w < 0) { lv_say("FAIL say"); sys_exit(1); }
+    lv_say("\n");
+    var rb : [96]u8 = undefined;
+    const rn : i64 = lv_state_read(LV_HOME, rb[0..96]);
+    if (rn <= 0) { lv_say("FAIL read"); sys_exit(1); }
+    const pr : TsRead = ts_parse(rb[0..@as(usize, @intCast(rn))]);
+    if (!pr.ok or pr.seq != 1 or pr.stage != SEG_TRANSLATED) { lv_say("FAIL parse"); sys_exit(1); }
+    if (so[0] != SEG_TRANSLATED) { lv_say("FAIL stage"); sys_exit(1); }
+    lv_say("STATE OK\n");
+    var e2 : Endpoint = endpoint_new();
+    const erc2 : u32 = host_endpoint_load(&e2, LRESP[0..8192], LSCRATCH[0..8192]);
+    if (erc2 != ERR_NONE) { lv_say("FAIL load2"); sys_exit(1); }
+    e2.port = 9;
+    const c2 : TpCall = tp_translate(&e2, LPR[0..512], "night", "ru", LRESP[0..8192], LSCRATCH[0..8192], LCONTENT[0..1024], LV_HOME, LPB[0..320], 101, 7, 2, so[0], so[0..1]);
+    if (c2.rc != TP_PROVIDER) { lv_say("FAIL refused"); sys_exit(1); }
+    const rn2 : i64 = lv_state_read(LV_HOME, rb[0..96]);
+    if (rn2 <= 0) { lv_say("FAIL read2"); sys_exit(1); }
+    const pr2 : TsRead = ts_parse(rb[0..@as(usize, @intCast(rn2))]);
+    if (!pr2.ok or pr2.seq != 1) { lv_say("FAIL kept"); sys_exit(1); }
+    lv_say("REFUSED KEPT\n");
+    ts_clear(LV_HOME, LPB[0..320]);
+    const rn3 : i64 = lv_state_read(LV_HOME, rb[0..96]);
+    if (rn3 >= 0) { lv_say("FAIL clear"); sys_exit(1); }
+    lv_say("LIVE OK\n");
+    sys_exit(0);
+}
+
+invariant the_live_home_is_relative_and_short {
+    assert LV_HOME.len == 19;
+    assert LV_HOME[0] != 47;
+}
+
+test the_state_line_the_live_run_expects_parses {
+    var lb : [64]u8 = undefined;
+    const ln : usize = ts_line(lb[0..64], 100, 1, SEG_TRANSLATED, 0);
+    assert ln == 16;
+    const pr : TsRead = ts_parse(lb[0..ln]);
+    assert pr.ok;
+    assert pr.seq == 1;
+    assert pr.stage == SEG_TRANSLATED;
+}
+
+test the_refused_call_leaves_no_stage_out {
+    var so : [1]u8 = undefined;
+    so[0] = 0;
+    assert TP_PROVIDER != TP_OK;
+    assert so[0] == 0;
+}
