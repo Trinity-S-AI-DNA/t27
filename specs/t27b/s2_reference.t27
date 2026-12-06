@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: Apache-2.0
+// specs/t27b/s2_reference.t27 -- S2 reference interpreter of the M5 events door.
+//
+// A second, independent reading of the trace-door semantics, written in t27
+// only: one rule per transition -- the verdict is true exactly when the event
+// is in the grammar allowlist, the guard passed, the action passed, a
+// measurement reached the door, and the measurement is within the spec's
+// bound. The compiler's m5_decide answers the same question; the differential
+// (docs/reports/s2-differential/) runs both over the shared case table below
+// and demands agreement -- a divergence is a bug, never a "fix the number"
+// case. Tamper rows show why the hash layer exists: one byte moves while the
+// verdict stands still, and only trace_sha256 sees it.
+// Refs #8951.
+
+module T27bS2Reference;
+
+// Grammar contract: the compiler's event allowlist. An event outside it is a
+// parse error at the compiler and a refusal here -- never runtime silence.
+pub const EVENT_COUNT : usize = 6;
+pub const EVENTS : [6]str = ["load", "console", "network_fail", "dom_mutation", "dialog", "navigation"];
+
+// The door, written independently: no side effects, no fallback.
+pub fn ref_decide(guard_passed : bool, action_passed : bool, measured_ms : usize, bound_ms : usize) -> bool {
+    return guard_passed && action_passed && measured_ms > 0 && measured_ms <= bound_ms;
+}
+
+// One whole transition through the grammar and the door.
+pub fn ref_transition(event : []const u8, guard_passed : bool, action_passed : bool, measured_ms : usize, bound_ms : usize) -> bool {
+    if (!event_is_known(event)) {
+        return false;
+    }
+    return ref_decide(guard_passed, action_passed, measured_ms, bound_ms);
+}
+
+pub fn event_is_known(name : []const u8) -> bool {
+    var i : usize = 0;
+    var known : bool = false;
+    while (i < EVENT_COUNT) {
+        if (same_text(name, EVENTS[i])) {
+            known = true;
+        }
+        i += 1;
+    }
+    return known;
+}
+
+// The shared case table: both engines answer these ten rows.
+// Rows 0-3 positive and boundary; 4-6 negative (unmet guard, unmet action,
+// unsatisfiable bound); 7 a second allowlisted event; 8 the tamper row
+// (same verdict as row 0, one byte apart); 9 an event outside the allowlist.
+pub const CASE_COUNT : usize = 10;
+pub const CASE_NAMES : [10]str = [
+    "measured_within", "boundary_equal", "boundary_over", "zero_measurement",
+    "guard_unmet", "action_unmet", "zero_bound", "slow_console",
+    "tamper_same_verdict", "unknown_event",
+];
+pub const CASE_EVENTS : [10]str = [
+    "load", "load", "load", "load",
+    "load", "load", "load", "console",
+    "load", "typo_event",
+];
+pub const CASE_GUARDS : [10]bool = [true, true, true, true, false, true, true, true, true, true];
+pub const CASE_ACTIONS : [10]bool = [true, true, true, true, true, false, true, true, true, true];
+pub const CASE_MEASURED : [10]usize = [421, 1000, 1001, 0, 421, 421, 421, 500, 422, 421];
+pub const CASE_BOUNDS : [10]usize = [1000, 1000, 1000, 1000, 1000, 1000, 0, 500, 1000, 1000];
+pub const CASE_EXPECT : [10]bool = [true, true, false, false, false, false, false, true, true, false];
+
+// Trace bytes: rows 0 and 8 agree on the verdict but differ by one byte --
+// the integrity layer (specs/t27b/trace_contract.t27) catches what the verdict
+// layer cannot see.
+pub const GOLDEN_TRACE_LINE : str = "{\"event\":\"load\",\"guard_passed\":true,\"action_passed\":true,\"measured_ms\":421,\"bound_ms\":1000,\"verdict\":true}";
+pub const TAMPERED_TRACE_LINE : str = "{\"event\":\"load\",\"guard_passed\":true,\"action_passed\":true,\"measured_ms\":422,\"bound_ms\":1000,\"verdict\":true}";
+
+fn same_text(a: []const u8, b: []const u8) -> bool {
+    if (a.len != b.len) {
+        return false;
+    }
+    var i : usize = 0;
+    while (i < a.len) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn bytes_differ(a: []const u8, b: []const u8) -> bool {
+    if (a.len != b.len) {
+        return true;
+    }
+    var i : usize = 0;
+    while (i < a.len) {
+        if (a[i] != b[i]) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+// 4. Tests -- the reference answers every row, the grammar is pinned, and the
+// tamper pair separates the verdict layer from the byte layer.
+test the_reference_door_decides_every_case {
+    var i : usize = 0;
+    while (i < CASE_COUNT) {
+        assert(ref_transition(CASE_EVENTS[i], CASE_GUARDS[i], CASE_ACTIONS[i], CASE_MEASURED[i], CASE_BOUNDS[i]) == CASE_EXPECT[i]);
+        i += 1;
+    }
+}
+
+test boundary_rows_are_exact {
+    assert(ref_decide(true, true, 421, 1000));
+    assert(ref_decide(true, true, 1000, 1000));
+    assert(!ref_decide(true, true, 1001, 1000));
+    assert(!ref_decide(true, true, 0, 1000));
+    assert(!ref_decide(true, true, 421, 0));
+    assert(!ref_decide(false, true, 421, 1000));
+    assert(!ref_decide(true, false, 421, 1000));
+}
+
+test the_event_allowlist_is_pinned {
+    assert(EVENT_COUNT == 6);
+    assert(event_is_known("load"));
+    assert(event_is_known("console"));
+    assert(event_is_known("network_fail"));
+    assert(event_is_known("dom_mutation"));
+    assert(event_is_known("dialog"));
+    assert(event_is_known("navigation"));
+    assert(!event_is_known("typo_event"));
+    assert(same_text(CASE_EVENTS[9], "typo_event"));
+}
+
+test tamper_moves_bytes_but_not_the_verdict {
+    assert(bytes_differ(GOLDEN_TRACE_LINE, TAMPERED_TRACE_LINE));
+    assert(!bytes_differ(GOLDEN_TRACE_LINE, GOLDEN_TRACE_LINE));
+    assert(ref_transition("load", true, true, 421, 1000));
+    assert(ref_transition("load", true, true, 422, 1000));
+    assert(same_text(CASE_NAMES[0], "measured_within"));
+    assert(same_text(CASE_NAMES[8], "tamper_same_verdict"));
+}
+
+test the_case_table_is_complete {
+    assert(CASE_COUNT == 10);
+    assert(same_text(CASE_NAMES[9], "unknown_event"));
+    var i : usize = 0;
+    var refusals : usize = 0;
+    while (i < CASE_COUNT) {
+        if (!CASE_EXPECT[i]) {
+            refusals += 1;
+        }
+        i += 1;
+    }
+    assert(refusals == 6);
+}
