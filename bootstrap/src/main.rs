@@ -2074,6 +2074,16 @@ enum Commands {
         path: Option<String>,
     },
 
+    /// M5: typecheck events + facts -> TRACE/RESULT
+    #[command(name = "trace")]
+    Trace {
+        spec: String,
+        #[arg(long)]
+        facts: Option<String>,
+        #[arg(long, default_value = "m5-evidence")]
+        out: String,
+    },
+
     /// Assemble TRI-27 text, one instruction per line, to 32-bit words (specs/isa/t27a.t27)
     #[command(name = "asm")]
     Asm {
@@ -7614,6 +7624,30 @@ fn board_profile(name: &str) -> anyhow::Result<BoardProfile> {
 /// `fpga-flash` before Wave 549. It exists now, so the ceremony can actually be
 /// performed instead of hand-editing the seal.
 ///
+/// M5 first consumer: typecheck gate (G1) + facts -> TRACE/RESULT via the door.
+fn run_trace(spec_path: &str, facts_path: Option<&str>, out_dir: &str) -> anyhow::Result<()> {
+    let source = fs::read_to_string(spec_path)?;
+    let ast = compiler::Compiler::parse_ast(&source).map_err(|e| anyhow::anyhow!("Parse error: {e}"))?;
+    let tc = compiler::typecheck_ast(&ast);
+    if !tc.ok { for e in &tc.errors { eprintln!("TYPE ERROR: {e}"); } anyhow::bail!("Typecheck failed with {} errors", tc.error_count); }
+    let mut facts = std::collections::HashMap::new();
+    if let Some(f) = facts_path {
+        for line in fs::read_to_string(f)?.lines().filter(|l| !l.trim().is_empty()) {
+            let v: serde_json::Value = serde_json::from_str(line.trim()).with_context(|| format!("{f}: bad JSON"))?;
+            let ev = v.get("event").and_then(|x| x.as_str()).ok_or_else(|| anyhow::anyhow!("{f}: missing event"))?.to_string();
+            facts.insert(ev, (v.get("guard_passed").and_then(|x| x.as_bool()).unwrap_or(false), v.get("action_passed").and_then(|x| x.as_bool()).unwrap_or(false), v.get("measured_ms").and_then(|x| x.as_u64()).unwrap_or(0)));
+        }
+    }
+    let out = Path::new(out_dir);
+    fs::create_dir_all(out)?;
+    let vs = compiler::m5_gen_trace(&ast, &facts, &out.join("TRACE.jsonl")).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let all = vs.iter().all(|(_, v)| *v);
+    fs::write(out.join("RESULT.json"), serde_json::to_string_pretty(&serde_json::json!({"spec": spec_path, "spec_sha256": sha256_hex(source.as_bytes()), "facts_file": facts_path, "transitions": vs.len(), "all_pass": all, "verdicts": vs.iter().map(|(e, v)| serde_json::json!({"event": e, "verdict": v})).collect::<Vec<_>>()}))?)?;
+    for (e, v) in &vs { println!("{e} verdict={v}"); }
+    anyhow::ensure!(all, "M5 trace: {} of {} transitions failed their door", vs.iter().filter(|(_, v)| !v).count(), vs.len());
+    Ok(())
+}
+
 /// Prints `<64-hex-sha256> <repo-relative-path>`, which is the operational line
 /// `bootstrap/stage0/FROZEN_HASH` expects.
 fn run_frozen_digest(path: Option<&str>) -> anyhow::Result<()> {
@@ -11875,6 +11909,9 @@ async fn main() -> anyhow::Result<()> {
          Commands::FrozenDigest { path } => {
              run_frozen_digest(path.as_deref())?;
          }
+         Commands::Trace { spec, facts, out } => {
+             run_trace(&spec, facts.as_deref(), &out)?;
+         }
          Commands::Asm { input } => {
              run_asm(input.as_deref())?;
          }
@@ -12325,6 +12362,9 @@ fn main() -> anyhow::Result<()> {
          }
          Commands::FrozenDigest { path } => {
              run_frozen_digest(path.as_deref())?;
+         }
+         Commands::Trace { spec, facts, out } => {
+             run_trace(&spec, facts.as_deref(), &out)?;
          }
          Commands::Asm { input } => {
              run_asm(input.as_deref())?;
