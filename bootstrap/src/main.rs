@@ -2074,6 +2074,50 @@ enum Commands {
         path: Option<String>,
     },
 
+    /// M5: typecheck a spec's events block, apply testbench facts, emit TRACE.jsonl + RESULT.json
+    /// the artifacts match byte for byte.
+    EcsmGenTrace {
+        /// The .t27 spec carrying the `machine` block
+        input: String,
+
+        /// Output directory for the generated artifacts
+        #[arg(long, default_value = "evidence/kv_control_ecsm")]
+        out_dir: String,
+    },
+
+    /// ECSM decide() door: judge observed facts against the spec and the plan.
+    /// Fail-closed -- an exceeded bound, a wrong landed state, a count
+    /// mismatch, reordered facts, plan drift or an end in a non-terminal
+    /// state all REJECT with exit code 2.
+    EcsmDecide {
+        /// The .t27 spec carrying the `machine` block
+        input: String,
+
+        /// Observed facts JSONL from the runner
+        /// ({"event_index":N,"state":S,"measured_ms":M})
+        #[arg(long)]
+        observed: String,
+
+        /// Directory holding TRACE.jsonl; receives DECIDED.jsonl + DECISION.json
+        #[arg(long, default_value = "evidence/kv_control_ecsm")]
+        out_dir: String,
+    },
+    #[command(name = "trace")]
+    Trace {
+        /// The .t27 spec with the events block
+        spec: String,
+
+        /// Facts file from the Icarus testbench: one JSON object per line,
+        /// {"event":"load","guard_passed":true,"action_passed":true,"within_ms":120}.
+        /// A declared transition absent from facts is fail-closed.
+        #[arg(long)]
+        facts: Option<String>,
+
+        /// Output directory (default: m5-evidence)
+        #[arg(long, default_value = "m5-evidence")]
+        out: String,
+    },
+
     /// Assemble TRI-27 text, one instruction per line, to 32-bit words (specs/isa/t27a.t27)
     #[command(name = "asm")]
     Asm {
@@ -7614,6 +7658,198 @@ fn board_profile(name: &str) -> anyhow::Result<BoardProfile> {
 /// `fpga-flash` before Wave 549. It exists now, so the ceremony can actually be
 /// performed instead of hand-editing the seal.
 ///
+/// M5 first consumer (G2/G3). Reads a spec with an events block, gates on
+/// typecheck (G1), applies Icarus-testbench facts, and writes TRACE.jsonl
+/// (one line per transition) plus RESULT.json (SHA256 spec + verdict log) to
+/// the output directory. A declared transition with no measured fact is
+
+fn run_ecsm_gen_trace(input_path: &str, out_dir: &str) -> anyhow::Result<()> {
+    let src = std::fs::read_to_string(input_path)
+        .map_err(|e| anyhow::anyhow!("read {}: {e}", input_path))?;
+    let out = std::path::Path::new(out_dir);
+    let (trace_sha, result_sha) = crate::compiler::ecsm_gen_trace(&src, out)
+        .map_err(|e| anyhow::anyhow!("ecsm gen-trace: {e}"))?;
+    println!("artifacts written to {}:", out.display());
+    println!("  TRACE.jsonl     the plan (bound_ms bare numbers)");
+    println!("  bounds.mem      hex bounds for the Icarus testbench");
+    println!("  stimulus.mem    hex {{target<<8 | guard_mask}} per transition");
+    println!("  ecsm_consts.vh  STATE_W / N_TRANS / S_INITIAL");
+    println!("  ecsm_dut.vh     generated DUT instantiation for the generic tb");
+    println!("  RESULT.json     trace_sha256 + result_sha256");
+    println!("trace_sha256  {}", trace_sha);
+    println!("result_sha256 {}", result_sha);
+    Ok(())
+}
+fn run_ecsm_decide(input_path: &str, observed_path: &str, out_dir: &str) -> anyhow::Result<()> {
+    let src = std::fs::read_to_string(input_path)
+        .map_err(|e| anyhow::anyhow!("read {}: {e}", input_path))?;
+    let plan_path = std::path::Path::new(out_dir).join("TRACE.jsonl");
+    let plan = std::fs::read_to_string(&plan_path).map_err(|e| {
+        anyhow::anyhow!(
+            "read {}: {e} (run `t27c ecsm-gen-trace` first)",
+            plan_path.display()
+        )
+    })?;
+    let obs_text = std::fs::read_to_string(observed_path)
+        .map_err(|e| anyhow::anyhow!("read {}: {e}", observed_path))?;
+    let mut obs: Vec<crate::compiler::EcsmObservation> = Vec::new();
+    for l in obs_text.lines().filter(|l| !l.trim().is_empty()) {
+        let v: serde_json::Value = serde_json::from_str(l)
+            .map_err(|e| anyhow::anyhow!("{}: not JSON: {e}", observed_path))?;
+        let index = v
+            .get("event_index")
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| anyhow::anyhow!("{}: line missing numeric `event_index`", observed_path))?
+            as usize;
+        let state_index = v
+            .get("state")
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| anyhow::anyhow!("{}: line missing numeric `state`", observed_path))?
+            as usize;
+        let measured_ms = v
+            .get("measured_ms")
+            .and_then(|x| x.as_u64())
+            .ok_or_else(|| anyhow::anyhow!("{}: line missing numeric `measured_ms`", observed_path))?;
+        obs.push(crate::compiler::EcsmObservation {
+            index,
+            state_index,
+            measured_ms,
+        });
+    }
+    let decision = crate::compiler::ecsm_decide(&src, plan.as_bytes(), &obs)
+        .map_err(|e| anyhow::anyhow!("ecsm decide: {e}"))?;
+
+    // Evidence artifacts (byte-deterministic: no timestamps).
+    let out = std::path::Path::new(out_dir);
+    if !decision.lines.is_empty() {
+        let mut decided = String::new();
+        for l in &decision.lines {
+            decided.push_str(&crate::compiler::ecsm_decided_line_json(
+                &l.t,
+                l.measured_ms,
+                &l.verdict,
+            ));
+            decided.push('\n');
+        }
+        std::fs::write(out.join("DECIDED.jsonl"), &decided)
+            .map_err(|e| anyhow::anyhow!("write DECIDED.jsonl: {e}"))?;
+    }
+    let decision_json = serde_json::json!({
+        "overall": decision.overall,
+        "reason": decision.reason,
+        "lines": decision.lines.len(),
+    });
+    std::fs::write(
+        out.join("DECISION.json"),
+        serde_json::to_string_pretty(&decision_json).unwrap(),
+    )
+    .map_err(|e| anyhow::anyhow!("write DECISION.json: {e}"))?;
+
+    println!("ECSM decide() -- {}", decision.overall);
+    for l in &decision.lines {
+        println!(
+            "  [{}] {}::{}  measured {} ms / bound {} ms",
+            l.verdict, l.t.state, l.t.event, l.measured_ms, l.t.bound_ms
+        );
+    }
+    if let Some(reason) = &decision.reason {
+        println!("REASON: {}", reason);
+    }
+    println!("decided trace: {}", out.join("DECIDED.jsonl").display());
+    println!("decision:      {}", out.join("DECISION.json").display());
+    if decision.overall != "PASS" {
+        // Fail-closed: the door's refusal is a distinct, deterministic exit code.
+        std::process::exit(2);
+    }
+    Ok(())
+}
+/// fail-closed inside `m5_gen_trace` -- nothing silently passes.
+fn run_trace(spec_path: &str, facts_path: Option<&str>, out_dir: &str) -> anyhow::Result<()> {
+    let source = fs::read_to_string(spec_path)
+        .with_context(|| format!("reading spec {}", spec_path))?;
+    let ast = compiler::Compiler::parse_ast(&source)
+        .map_err(|e| anyhow::anyhow!("Parse error: {}", e))?;
+
+    // G1: the events contracts ride the regular typecheck result.
+    let tc = compiler::typecheck_ast(&ast);
+    if !tc.ok {
+        for e in &tc.errors {
+            eprintln!("TYPE ERROR: {}", e);
+        }
+        anyhow::bail!("Typecheck failed with {} errors", tc.error_count);
+    }
+
+    // Facts from the testbench: JSONL, one object per line. Unknown keys are
+    // ignored; a line that does not parse is an error, never a skipped fact.
+    let mut facts: std::collections::HashMap<String, (bool, bool, u64)> =
+        std::collections::HashMap::new();
+    if let Some(facts_path) = facts_path {
+        let text = fs::read_to_string(facts_path)
+            .with_context(|| format!("reading facts {}", facts_path))?;
+        for (i, line) in text.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_str(line)
+                .with_context(|| format!("{} line {}: not JSON", facts_path, i + 1))?;
+            let event = v
+                .get("event")
+                .and_then(|x| x.as_str())
+                .ok_or_else(|| anyhow::anyhow!("{} line {}: missing \"event\"", facts_path, i + 1))?
+                .to_string();
+            let g = v.get("guard_passed").and_then(|x| x.as_bool()).unwrap_or(false);
+            let a = v.get("action_passed").and_then(|x| x.as_bool()).unwrap_or(false);
+            let ms = v.get("measured_ms").and_then(|x| x.as_u64()).unwrap_or(0);
+            facts.insert(event, (g, a, ms));
+        }
+    }
+
+    let out = Path::new(out_dir);
+    fs::create_dir_all(out)?;
+    let trace_path = out.join("TRACE.jsonl");
+    let verdicts = compiler::m5_gen_trace(&ast, &facts, &trace_path)
+        .map_err(|e| anyhow::anyhow!("writing {}: {}", trace_path.display(), e))?;
+
+    // M4+S5: the seal -- read the trace back from disk and bind its bytes.
+    let trace_bytes = fs::read(&trace_path)
+        .with_context(|| format!("reading back {}", trace_path.display()))?;
+    let seal = compiler::m5_seal_compute(source.as_bytes(), &trace_bytes);
+    let spec_sha = seal.spec_sha256.clone();
+    let all_pass = verdicts.iter().all(|(_, v)| *v);
+    let mut result = serde_json::Map::new();
+    result.insert("spec".into(), serde_json::json!(spec_path));
+    result.insert("spec_sha256".into(), serde_json::json!(spec_sha));
+    result.insert("trace_sha256".into(), serde_json::json!(seal.trace_sha256));
+    result.insert("result_sha256".into(), serde_json::json!(seal.result_sha256));
+    result.insert("facts_file".into(), serde_json::json!(facts_path));
+    result.insert("transitions".into(), serde_json::json!(verdicts.len()));
+    result.insert(
+        "verdicts".into(),
+        serde_json::json!(
+            verdicts
+                .iter()
+                .map(|(e, v)| serde_json::json!({"event": e, "verdict": v}))
+                .collect::<Vec<_>>()
+        ),
+    );
+    result.insert("all_pass".into(), serde_json::json!(all_pass));
+    let result_path = out.join("RESULT.json");
+    fs::write(&result_path, serde_json::to_string_pretty(&serde_json::Value::Object(result))?)?;
+
+    for (event, verdict) in &verdicts {
+        println!("{} verdict={}", event, verdict);
+    }
+    println!("TRACE: {}", trace_path.display());
+    println!("RESULT: {}", result_path.display());
+    println!("SEAL: result_sha256={}", seal.result_sha256);
+    if !all_pass {
+        anyhow::bail!("M5 trace: {} of {} transitions failed their door", 
+            verdicts.iter().filter(|(_, v)| !v).count(), verdicts.len());
+    }
+    Ok(())
+}
+
 /// Prints `<64-hex-sha256> <repo-relative-path>`, which is the operational line
 /// `bootstrap/stage0/FROZEN_HASH` expects.
 fn run_frozen_digest(path: Option<&str>) -> anyhow::Result<()> {
@@ -11875,6 +12111,13 @@ async fn main() -> anyhow::Result<()> {
          Commands::FrozenDigest { path } => {
              run_frozen_digest(path.as_deref())?;
          }
+         Commands::EcsmGenTrace { input, out_dir } => run_ecsm_gen_trace(&input, &out_dir)?,
+        Commands::EcsmDecide { input, observed, out_dir } => {
+            run_ecsm_decide(&input, &observed, &out_dir)?
+        }
+        Commands::Trace { spec, facts, out } => {
+             run_trace(&spec, facts.as_deref(), &out)?;
+         }
          Commands::Asm { input } => {
              run_asm(input.as_deref())?;
          }
@@ -12325,6 +12568,13 @@ fn main() -> anyhow::Result<()> {
          }
          Commands::FrozenDigest { path } => {
              run_frozen_digest(path.as_deref())?;
+         }
+         Commands::EcsmGenTrace { input, out_dir } => run_ecsm_gen_trace(&input, &out_dir)?,
+        Commands::EcsmDecide { input, observed, out_dir } => {
+            run_ecsm_decide(&input, &observed, &out_dir)?
+        }
+        Commands::Trace { spec, facts, out } => {
+             run_trace(&spec, facts.as_deref(), &out)?;
          }
          Commands::Asm { input } => {
              run_asm(input.as_deref())?;
