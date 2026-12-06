@@ -8304,7 +8304,7 @@ impl Codegen {
     /// next defect hides, because a shim added to the emitter `t27c gen` uses
     /// leaves `compile_project_file` emitting the old, broken prelude. One
     /// emitter, two call sites.
-    fn write_zig_test_prelude(&mut self) {
+    fn write_zig_test_prelude(&mut self, spec_declares_assert_eq: bool) {
         self.write_line("const std = @import(\"std\");");
         // W599: a failing assertion must report the VALUES it saw, not only
         // that it failed. This is a fn rather than an inline block because
@@ -8337,9 +8337,19 @@ impl Codegen {
         //
         // Faithful, not a stub: a shim that compared nothing would clear the
         // gate while writing a lie into every test the corpus ships.
-        self.write_line("fn assert_eq(a: anytype, b: anytype) void {");
-        self.write_line("    if (a != b) __t27_assert_fail(\"\\n  {any}\\n  != {any}\\n\", .{ a, b });");
-        self.write_line("}");
+        // W6xx: when the spec itself declares `assert_eq` -- exactly the
+        // opt-in the #14002 counting build requires -- the shim is a
+        // DUPLICATE struct member. A Zig file is a struct, and AstGen rejects
+        // a repeated member before Sema runs, so every spec that opted in has
+        // been BLOCKED since the shim landed: the counting gate refused files
+        // without the helper and the plain build refused files with it. Skip
+        // exactly the shim; `__t27_assert_fail` stays, because the spec's own
+        // helper calls it.
+        if !spec_declares_assert_eq {
+            self.write_line("fn assert_eq(a: anytype, b: anytype) void {");
+            self.write_line("    if (a != b) __t27_assert_fail(\"\\n  {any}\\n  != {any}\\n\", .{ a, b });");
+            self.write_line("}");
+        }
         self.write_line("");
     }
 
@@ -8441,8 +8451,18 @@ impl Codegen {
             .children
             .iter()
             .any(|d| d.kind == NodeKind::TestBlock || d.kind == NodeKind::InvariantBlock);
-        if has_tests {
-            self.write_zig_test_prelude();
+        // W6xx: does the spec declare its own `assert_eq`? Top level only,
+        // matching how `declared_fns` is collected. Passed to the shared
+        // prelude so it skips the shim instead of emitting a duplicate. The
+        // helper body calls `__t27_assert_fail`, which AstGen resolves
+        // file-wide, so a helper-bearing spec needs the prelude even with no
+        // test block -- the W601 rule, one step further.
+        let spec_declares_assert_eq = ast
+            .children
+            .iter()
+            .any(|d| d.kind == NodeKind::FnDecl && d.name.as_str() == "assert_eq");
+        if has_tests || spec_declares_assert_eq {
+            self.write_zig_test_prelude(spec_declares_assert_eq);
         }
 
         // Emit @import for UseDecl nodes first -- but only when the module body
@@ -8548,8 +8568,18 @@ impl Codegen {
             .children
             .iter()
             .any(|d| d.kind == NodeKind::TestBlock || d.kind == NodeKind::InvariantBlock);
-        if has_tests {
-            self.write_zig_test_prelude();
+        // W6xx: does the spec declare its own `assert_eq`? Top level only,
+        // matching how `declared_fns` is collected. Passed to the shared
+        // prelude so it skips the shim instead of emitting a duplicate. The
+        // helper body calls `__t27_assert_fail`, which AstGen resolves
+        // file-wide, so a helper-bearing spec needs the prelude even with no
+        // test block -- the W601 rule, one step further.
+        let spec_declares_assert_eq = ast
+            .children
+            .iter()
+            .any(|d| d.kind == NodeKind::FnDecl && d.name.as_str() == "assert_eq");
+        if has_tests || spec_declares_assert_eq {
+            self.write_zig_test_prelude(spec_declares_assert_eq);
         }
 
         // Emit @import for UseDecl nodes with resolved paths
