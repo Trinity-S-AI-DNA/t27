@@ -1,0 +1,433 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/t27os/translator_state.t27 -- the state-file contract of the Live Translator
+; (issue #14253, epic #14250). One file, one line, one reader:
+; --
+; THE LAW. The translator service publishes its live stage to
+; <home>/.t27os/translator/state as exactly one line:
+;     TRANS <tick> <seq> <stage> <err>
+; and appends one line per stage change to <home>/.t27os/translator/log:
+;     TLOG <seq> <stage> <err>
+; The window polls the state file about once per second, parses the first line, gates
+; the stage to the SEG_* range, and shows it (dc[D_TRANS]); anything unparsable, short
+; or out of range means show nothing. The file is written by the service alone and read
+; by the window alone, so neither guesses: a missing or malformed line is a published
+; "nothing to show", never a stale claim from an earlier run.
+; --
+; THE PARSE SIDE. ts_parse reads leading-decimal fields left to right with the flat
+; four-slot array idiom (no pointers into struct fields, no repeated fixed-array
+; re-borrow: the t27b lowerer segfaults on those). An empty or foreign line, a missing
+; field, a non-digit field, an overlong number, or a stage beyond SEG_SPOKEN is refused
+; with ok=false and stage 0. Stage 0 itself is a legal published state: it says the
+; translator has nothing on screen right now.
+; --
+; Purity: the byte format (ts_path, ts_line, ts_log_line, ts_dec, ts_parse, ts_stage,
+; ts_hidden) is a pure function of its arguments. The three service-side fns at the end
+; (ts_write, ts_append, ts_clear) are the only file IO in this spec and are exactly the
+; law above put on disk: creat+write+close for the state line, open(append)+write+close
+; for the log, unlink for the clear; the window owns the reads. ASCII only (L3).
+; phi^2 + 1/phi^2 = 3 | TRINITY
+
+module T27osTranslatorState;
+
+use t27os::translator_model::{SEG_FINAL, SEG_SPOKEN};
+use t27os::session_store::put_bytes;
+use t27os::session_store::put_dec;
+
+/// Where the live state lives under the home directory, and the two file names.
+pub const TS_DIR : []const u8 = "/.t27os/translator/";
+pub const TS_STATE : []const u8 = "state";
+pub const TS_LOG : []const u8 = "log";
+
+/// The two parents above the files, for the mkdir chain (no trailing slash: mkdir(2)).
+pub const TS_OS_DIR : []const u8 = "/.t27os";
+pub const TS_DIR_PARENT : []const u8 = "/.t27os/translator";
+
+/// Darwin open(2) flags for the append open of the log: O_WRONLY 1, O_APPEND 0x8,
+/// O_NOFOLLOW 0x100 — 265. NO O_CREAT: open is variadic and with O_CREAT Darwin
+/// arm64 libc reads the file mode FROM THE CALLER'S STACK (libsystem_kernel
+/// _open: ldr w22, [x29, #0x10]), a word t27b never writes (it passes register
+/// args only), so a create-carrying open lands a garbage mode (measured: 0o110,
+/// 0o004). The log is created by the creat fallback in ts_append instead; creat
+/// is not variadic and takes its mode in a register (measured: 0644).
+pub const TS_APPEND_FLAGS : i32 = 265;
+/// creat(2) mode 0644 for the state line (truncate-write), mkdir(2) mode 0755.
+pub const TS_FILE_MODE : u32 = 420;
+pub const TS_DIR_MODE : u32 = 493;
+
+/// The magic prefix of a state line, with its trailing space.
+pub const TS_MAGIC : []const u8 = "TRANS ";
+
+/// Accept, or refuse with the reason named. Refused means show nothing.
+pub const TS_OK : u8 = 0;
+pub const TS_SHORT : u8 = 1;
+pub const TS_FOREIGN : u8 = 2;
+pub const TS_NONDIGIT : u8 = 3;
+pub const TS_OVERLONG : u8 = 4;
+pub const TS_RANGE : u8 = 5;
+
+/// The sentinel dec_field returns past the end of the buffer when a field is bad.
+const TS_NOPARSE : usize = 1048576;
+
+/// One parsed state line: the fields of "TRANS <tick> <seq> <stage> <err>".
+pub struct TsRead {
+    ok : bool,
+    code : u8,
+    stage : u8,
+    seq : u32,
+    err : u8,
+    tick : u64,
+}
+
+/// A refused read always says show nothing.
+pub fn ts_hidden(r : TsRead) -> u8 {
+    if (r.ok) { return r.stage; }
+    return 0;
+}
+
+/// Builds <home>/.t27os/translator/<name> into pb; returns the byte length.
+pub fn ts_path(hb : []const u8, name : []const u8, pb : []u8) -> usize {
+    var n : usize = put_bytes(pb, 0, hb);
+    n = put_bytes(pb, n, TS_DIR);
+    n = put_bytes(pb, n, name);
+    return n;
+}
+
+/// Writes one state line "TRANS <tick> <seq> <stage> <err>\n" into out; returns the
+/// byte length. The caller owns a buffer of at least 128 bytes.
+pub fn ts_line(out : []u8, tick : u64, seq : u32, stage : u8, err : u8) -> usize {
+    var n : usize = put_bytes(out, 0, TS_MAGIC);
+    n = put_dec(out, n, tick);
+    out[n] = ' ';
+    n = put_dec(out, n + 1, @as(u64, seq));
+    out[n] = ' ';
+    n = put_dec(out, n + 1, @as(u64, stage));
+    out[n] = ' ';
+    n = put_dec(out, n + 1, @as(u64, err));
+    out[n] = '\n';
+    return n + 1;
+}
+
+/// Writes one log line "TLOG <seq> <stage> <err>\n" into out; returns the byte length.
+pub fn ts_log_line(out : []u8, seq : u32, stage : u8, err : u8) -> usize {
+    var n : usize = put_bytes(out, 0, "TLOG ");
+    n = put_dec(out, n, @as(u64, seq));
+    out[n] = ' ';
+    n = put_dec(out, n + 1, @as(u64, stage));
+    out[n] = ' ';
+    n = put_dec(out, n + 1, @as(u64, err));
+    out[n] = '\n';
+    return n + 1;
+}
+
+/// Reads one leading-decimal field into dst[0]; returns the index after the digits, or
+/// TS_NOPARSE when there is no digit at i or the run runs past 18 digits.
+fn ts_dec(buf : []const u8, i : usize, dst : []u64) -> usize {
+    if (i >= buf.len) { return TS_NOPARSE; }
+    var v : u64 = 0;
+    var k : usize = 0;
+    var j : usize = i;
+    while (j < buf.len and buf[j] >= '0' and buf[j] <= '9') {
+        v = v * 10 + @as(u64, buf[j] - '0');
+        k = k + 1;
+        j = j + 1;
+        if (k > 18) { return TS_NOPARSE; }
+    }
+    if (k == 0) { return TS_NOPARSE; }
+    dst[0] = v;
+    return j;
+}
+
+/// Parses the first line of a state-file buffer. Returns ok=false with the refusal code
+/// and stage 0 for anything the window must not show.
+pub fn ts_parse(buf : []const u8) -> TsRead {
+    var r : TsRead = TsRead { ok: false, code: TS_OK, stage: 0, seq: 0, err: 0, tick: 0 };
+    if (buf.len < TS_MAGIC.len + 1) { r.code = TS_SHORT; return r; }
+    var i : usize = 0;
+    while (i < TS_MAGIC.len) {
+        if (buf[i] != TS_MAGIC[i]) { r.code = TS_FOREIGN; return r; }
+        i = i + 1;
+    }
+    var f : [4]u64 = undefined;
+    i = ts_dec(buf, i, f[0..1]);
+    if (i == TS_NOPARSE) { r.code = TS_NONDIGIT; return r; }
+    if (i >= buf.len or buf[i] != ' ') { r.code = TS_SHORT; return r; }
+    i = ts_dec(buf, i + 1, f[1..2]);
+    if (i == TS_NOPARSE) { r.code = TS_NONDIGIT; return r; }
+    if (i >= buf.len or buf[i] != ' ') { r.code = TS_SHORT; return r; }
+    i = ts_dec(buf, i + 1, f[2..3]);
+    if (i == TS_NOPARSE) { r.code = TS_NONDIGIT; return r; }
+    if (i >= buf.len or buf[i] != ' ') { r.code = TS_SHORT; return r; }
+    i = ts_dec(buf, i + 1, f[3..4]);
+    if (i == TS_NOPARSE) { r.code = TS_NONDIGIT; return r; }
+    if (i < buf.len and buf[i] != '\n') { r.code = TS_SHORT; return r; }
+    if (f[2] > @as(u64, SEG_SPOKEN)) { r.code = TS_RANGE; return r; }
+    r.ok = true;
+    r.tick = f[0];
+    r.seq = @as(u32, @intCast(f[1]));
+    r.stage = @as(u8, @intCast(f[2]));
+    r.err = @as(u8, @intCast(f[3]));
+    return r;
+}
+
+/// The one-liner the window calls: stage to show, 0 when nothing may be shown.
+pub fn ts_stage(buf : []const u8) -> u8 {
+    return ts_hidden(ts_parse(buf));
+}
+
+/// The service side. Creates the dir chain and publishes the state line by
+/// creat(0644)+write+close (truncate-write: a missing or malformed line can never be a
+/// stale claim). pb (>= 320 bytes) carries the path; returns true when the whole line
+/// was written.
+///
+/// Host bindings live IN this spec on purpose: a t27b test object links in-spec
+/// @extern bodies but refuses to run a cross-module imported one ("import X run
+/// outside an object"), so the service fns bind their own syscalls here with the same
+/// shapes as specs/t27os/pty_sys.t27 (precedent: godmode_host.t27 binds gh_fa_open).
+// open(2) is variadic: with O_CREAT, Darwin arm64 libc reads the file mode from
+// the caller's stack frame (libsystem_kernel _open does ldr w22, [x29, #0x10]),
+// not from a register — and t27b passes its declared t27 arguments in registers
+// only, one per argument. A create-carrying open therefore lands a garbage mode
+// (the smoke measured 0o110 then 0o004 on two binaries), while a plain open
+// without O_CREAT never touches the stack slot (probed: every 2-arg open worked).
+// ts_append opens O_APPEND without O_CREAT and falls back to tsx_creat, whose
+// mode IS a register argument and lands as given (the state file is 0644).
+fn tsx_open(path : []const u8, flags : i32, mode : u32) -> i32 { return @extern("open"); }
+fn tsx_read(fd : i32, b : []u8, n : u64) -> i64 { return @extern("read"); }
+fn tsx_write(fd : i32, b : []const u8, n : u64) -> i64 { return @extern("write"); }
+fn tsx_close(fd : i32) -> i32 { return @extern("close"); }
+fn tsx_creat(path : []const u8, mode : u32) -> i32 { return @extern("creat"); }
+fn tsx_unlink(path : []const u8) -> i32 { return @extern("unlink"); }
+fn tsx_mkdir(path : []const u8, mode : u32) -> i32 { return @extern("mkdir"); }
+
+/// libc wants a NUL-terminated C string: t27b does not add one at an extern call
+/// (string literals carry their NUL; a computed slice does not), so the writer puts
+/// the 0 itself and hands over the slice that ends at it (the idiom of glass_window
+/// bridge paths: pb[pn] = 0).
+fn ts_cpath(pb : []u8, n : usize) -> usize {
+    pb[n] = 0;
+    return n + 1;
+}
+
+pub fn ts_write(hb : []const u8, tick : u64, seq : u32, stage : u8, err : u8, pb : []u8) -> bool {
+    // mkdir each level down; mkdir(2) answers EEXIST for the levels already there,
+    // and the codes are captured only because an ignored value (`expr;`) in a fn no
+    // test reaches lowers to a Stub trap (t27b TrapKind::Stub, brk #0xa).
+    var hn : usize = ts_cpath(pb, put_bytes(pb, 0, hb));
+    const im1 : i32 = tsx_mkdir(pb[0..hn], TS_DIR_MODE);
+    var dn : usize = put_bytes(pb, 0, hb);
+    dn = put_bytes(pb, dn, TS_OS_DIR);
+    const im2 : i32 = tsx_mkdir(pb[0..ts_cpath(pb, dn)], TS_DIR_MODE);
+    dn = put_bytes(pb, 0, hb);
+    dn = put_bytes(pb, dn, TS_DIR_PARENT);
+    const im3 : i32 = tsx_mkdir(pb[0..ts_cpath(pb, dn)], TS_DIR_MODE);
+    const pn : usize = ts_cpath(pb, ts_path(hb, TS_STATE, pb));
+    const fd : i32 = tsx_creat(pb[0..pn], TS_FILE_MODE);
+    if (fd < 0) { return false; }
+    var lb : [64]u8 = undefined;
+    const ln : usize = ts_line(lb[0..64], tick, seq, stage, err);
+    const w : i64 = tsx_write(fd, lb[0..ln], @as(u64, ln));
+    const ic : i32 = tsx_close(fd);
+    return w == @as(i64, @intCast(ln)) and ic == 0;
+}
+
+/// Appends one log line "TLOG <seq> <stage> <err>\n" by open(append)+write+close,
+/// with a creat(0644) fallback when the log does not exist yet (open carries no
+/// O_CREAT: see TS_APPEND_FLAGS); returns true when the whole line was written.
+pub fn ts_append(hb : []const u8, seq : u32, stage : u8, err : u8, pb : []u8) -> bool {
+    const pn : usize = ts_cpath(pb, ts_path(hb, TS_LOG, pb));
+    var fd : i32 = tsx_open(pb[0..pn], TS_APPEND_FLAGS, TS_FILE_MODE);
+    if (fd < 0) { fd = tsx_creat(pb[0..pn], TS_FILE_MODE); }
+    if (fd < 0) { return false; }
+    var lb : [64]u8 = undefined;
+    const ln : usize = ts_log_line(lb[0..64], seq, stage, err);
+    const w : i64 = tsx_write(fd, lb[0..ln], @as(u64, ln));
+    const ic : i32 = tsx_close(fd);
+    return w == @as(i64, @intCast(ln)) and ic == 0;
+}
+
+/// The one producer entry the translator service calls on every segment
+/// advance (T3, issue #14253): the state line is written every time (the
+/// window polls it), the TLOG line only when the stage moved away from
+/// `prev`, the stage the service last published. True when every write
+/// this call owed actually landed.
+pub fn ts_publish(hb : []const u8, pb : []u8, tick : u64, seq : u32, stage : u8, prev : u8, err : u8) -> bool {
+    const ok : bool = ts_write(hb, tick, seq, stage, err, pb);
+    if (stage == prev) { return ok; }
+    return ts_append(hb, seq, stage, err, pb) and ok;
+}
+
+/// Removes both files (the dir stays); for a service reset and for the tests.
+pub fn ts_clear(hb : []const u8, pb : []u8) -> void {
+    var pn : usize = ts_cpath(pb, ts_path(hb, TS_STATE, pb));
+    const iu1 : i32 = tsx_unlink(pb[0..pn]);
+    pn = ts_cpath(pb, ts_path(hb, TS_LOG, pb));
+    const iu2 : i32 = tsx_unlink(pb[0..pn]);
+}
+
+invariant stage_zero_hides_the_card
+    assert ts_hidden(TsRead { ok: false, code: TS_FOREIGN, stage: 3, seq: 0, err: 0, tick: 0 }) == 0
+
+invariant refusal_codes_are_named_and_nonzero
+    assert TS_OK == 0 and TS_SHORT > 0 and TS_FOREIGN > 0 and TS_NONDIGIT > 0 and TS_OVERLONG > 0 and TS_RANGE > 0
+
+// ---- tests ----
+
+test the_path_is_home_plus_the_translator_dir {
+    assert_eq(@as(u64, TS_DIR.len), 19);
+    assert_eq(TS_DIR[0], '/');
+    assert_eq(TS_DIR[18], '/');
+    assert_eq(@as(u64, TS_STATE.len), 5);
+    assert_eq(@as(u64, TS_LOG.len), 3);
+    assert_eq(@as(u64, TS_MAGIC.len), 6);
+    var pb : [128]u8 = undefined;
+    const n : usize = ts_path("/u/m", TS_STATE, pb[0..128]);
+    assert_eq(n, 28);
+    assert_eq(pb[4], TS_DIR[0]);
+    assert_eq(pb[5], '.');
+    assert_eq(pb[11], '/');
+    assert_eq(pb[22], '/');
+    assert_eq(pb[23], 's');
+    assert_eq(pb[27], 'e');
+}
+
+test a_state_line_is_magic_then_four_decimal_fields {
+    var b : [128]u8 = undefined;
+    const n : usize = ts_line(b[0..128], 5, 7, 3, 0);
+    assert_eq(n, 14);
+    assert_eq(b[0], 'T');
+    assert_eq(b[5], ' ');
+    assert_eq(b[6], '5');
+    assert_eq(b[7], ' ');
+    assert_eq(b[8], '7');
+    assert_eq(b[9], ' ');
+    assert_eq(b[10], '3');
+    assert_eq(b[11], ' ');
+    assert_eq(b[12], '0');
+    assert_eq(b[13], '\n');
+}
+
+test a_log_line_is_tlog_then_three_decimal_fields {
+    var b : [128]u8 = undefined;
+    const n : usize = ts_log_line(b[0..128], 7, 3, 0);
+    assert_eq(n, 11);
+    assert_eq(b[0], 'T');
+    assert_eq(b[1], 'L');
+    assert_eq(b[4], ' ');
+    assert_eq(b[5], '7');
+    assert_eq(b[7], '3');
+    assert_eq(b[9], '0');
+    assert_eq(b[10], '\n');
+}
+
+test a_written_state_line_parses_back_whole {
+    var b : [128]u8 = undefined;
+    const n : usize = ts_line(b[0..128], 5, 7, 3, 0);
+    const r : TsRead = ts_parse(b[0..n]);
+    assert(r.ok);
+    assert_eq(@as(u64, r.tick), 5);
+    assert_eq(@as(u64, r.seq), 7);
+    assert_eq(@as(u64, r.stage), 3);
+    assert_eq(@as(u64, r.err), 0);
+    assert_eq(@as(u64, ts_stage(b[0..n])), 3);
+}
+
+test empty_foreign_and_short_lines_are_refused {
+    var b : [128]u8 = undefined;
+    const r0 : TsRead = ts_parse(b[0..0]);
+    assert(!r0.ok);
+    assert_eq(@as(u64, r0.code), @as(u64, TS_SHORT));
+    assert_eq(ts_stage(b[0..0]), 0);
+    const hello : []const u8 = "hello";
+    const r1 : TsRead = ts_parse(hello);
+    assert(!r1.ok);
+    assert_eq(@as(u64, r1.code), @as(u64, TS_SHORT));
+    const foreign : []const u8 = "HELLO WORLD 1 2 3";
+    const r4 : TsRead = ts_parse(foreign);
+    assert(!r4.ok);
+    assert_eq(@as(u64, r4.code), @as(u64, TS_FOREIGN));
+    const half : []const u8 = "TRANS 5 7";
+    const r2 : TsRead = ts_parse(half);
+    assert(!r2.ok);
+    assert_eq(@as(u64, r2.code), @as(u64, TS_SHORT));
+    const alpha : []const u8 = "TRANS a b c d";
+    const r3 : TsRead = ts_parse(alpha);
+    assert(!r3.ok);
+    assert_eq(@as(u64, r3.code), @as(u64, TS_NONDIGIT));
+}
+
+test a_stage_past_spoken_is_out_of_range_and_hidden {
+    var b : [128]u8 = undefined;
+    const n : usize = ts_line(b[0..128], 1, 2, @as(u8, @intCast(@as(u64, SEG_SPOKEN) + 1)), 0);
+    const r : TsRead = ts_parse(b[0..n]);
+    assert(!r.ok);
+    assert_eq(@as(u64, r.code), @as(u64, TS_RANGE));
+    assert_eq(ts_stage(b[0..n]), 0);
+}
+
+test stage_zero_is_a_legal_published_hidden_state {
+    var b : [128]u8 = undefined;
+    const n : usize = ts_line(b[0..128], 9, 4, 0, 0);
+    const r : TsRead = ts_parse(b[0..n]);
+    assert(r.ok);
+    assert_eq(@as(u64, r.stage), 0);
+    assert_eq(ts_stage(b[0..n]), 0);
+}
+
+test the_top_stage_still_shows {
+    var b : [128]u8 = undefined;
+    const n : usize = ts_line(b[0..128], 3, 6, SEG_SPOKEN, 0);
+    const r : TsRead = ts_parse(b[0..n]);
+    assert(r.ok);
+    assert_eq(@as(u64, r.stage), @as(u64, SEG_SPOKEN));
+    assert_eq(ts_stage(b[0..n]), @as(u8, @intCast(@as(u64, SEG_SPOKEN))));
+}
+
+// ---- the writer contract, proved without touching the filesystem ----
+// The real filesystem execution of this contract lives in specs/t27os/translator_run.t27,
+// built as a program (t27b build + ld, like plist_main) and run against the real files
+// under <repo>/target/. A t27b test object links no extern body ("import X run outside
+// an object"), so a write/read round trip cannot be executed from a test here; what a
+// test can prove is the contract the writer obeys: the flags it opens with, the bytes
+// it writes, and the bytes the window reads back.
+
+test the_writer_flags_say_exactly_what_they_do {
+    // TS_APPEND_FLAGS 265 = O_WRONLY 1 | O_APPEND 8 | O_NOFOLLOW 256. The O_CREAT
+    // bit is ABSENT on purpose: open is variadic and a create-carrying open reads
+    // its mode from the caller's stack under t27b (see TS_APPEND_FLAGS), so the
+    // log is created by the creat fallback instead.
+    const af : u32 = @as(u32, @intCast(TS_APPEND_FLAGS));
+    assert af == 1 + 8 + 256;
+    // negative controls: with O_CREAT (the old 777), no O_NOFOLLOW (9), and the
+    // append-only law: O_TRUNC 1024 must never be in the log open.
+    assert af != 1 + 8 + 256 + 512;
+    assert af != 1 + 8;
+    assert af != 1 + 8 + 256 + 1024;
+    assert af % 2 == 1;
+    assert @as(u64, @intCast(TS_FILE_MODE)) == 420;
+    assert @as(u64, @intCast(TS_DIR_MODE)) == 493;
+}
+
+test the_writer_publishes_exactly_the_bytes_the_window_parses {
+    var lb : [64]u8 = undefined;
+    const ln : usize = ts_line(lb[0..64], 77, 3, SEG_FINAL, 0);
+    const r : TsRead = ts_parse(lb[0..ln]);
+    assert(r.ok);
+    assert_eq(@as(u64, r.tick), 77);
+    assert_eq(@as(u64, r.seq), 3);
+    assert_eq(@as(u64, r.stage), @as(u64, SEG_FINAL));
+    // the window's door: ts_stage is the stage to show, 0 when there is nothing to show.
+    assert_eq(ts_stage(lb[0..ln]), @as(u8, @intCast(@as(u64, SEG_FINAL))));
+    var gb : [64]u8 = undefined;
+    const gn : usize = ts_log_line(gb[0..64], 3, SEG_FINAL, 0);
+    assert(gn > 0);
+    assert_eq(@as(u64, @intCast(gb[gn - 1])), 10);
+}
+
+test the_cpath_puts_a_nul_after_the_path {
+    // the libc law behind the smoke: a path handed to creat/open/mkdir/unlink
+    // must end in a NUL, and the slice handed over must include it.
+    var pb : [64]u8 = undefined;
+    const pn : usize = ts_cpath(pb[0..64], ts_path("/u/m", "state", pb[0..64]));
+    assert_eq(@as(u64, @intCast(pn)), 29);
+    assert_eq(@as(u64, @intCast(pb[pn - 1])), 0);
+}

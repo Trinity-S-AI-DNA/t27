@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: Apache-2.0
+// specs/t27os/translator_provider.t27 -- the live-translator provider leg (Refs #14250):
+// one real chat-completions call on the loopback provider the native host already serves
+// (specs/t27os/native_host.t27: host_chat), its assistant content becoming the translated
+// body of the producer chain (specs/t27os/translator_service.t27: ts_deliver -> ts_publish
+// -> the state and log files). This spec owns the prompt, the refusal map and the walk;
+// the socket belongs to host_exchange and the reply decode to parse_reply and
+// provider::call::reply_content. The loopback-only law stands (endpoint_is_loopback): a
+// non-loopback endpoint is refused by the endpoint load before any byte is sent, and the
+// key, when one is set, never leaves the request bytes host_chat zeroes afterwards.
+// ASCII only (L3).
+
+module T27osTranslatorProvider;
+
+use t27os::session_store::put_bytes;
+use t27os::editors::same_bytes;
+use t27os::native_host::{Endpoint, host_chat};
+use t27os::native_provider::{ReplyInfo, ERR_NONE};
+use t27os::translator_service::{ts_deliver, TSV_REFUSED, TSV_IO};
+
+// provider-leg codes: distinct from each other and from the producer chain's TSV_* codes;
+// TP_OK is 0 exactly as TSV_OK is (the caller tests rc != TP_OK)
+pub const TP_OK : u8 = 0;
+pub const TP_PROVIDER : u8 = 1;  // the provider answered with an error class
+pub const TP_EMPTY : u8 = 2;     // the provider returned no assistant content
+pub const TP_REFUSED : u8 = 3;   // the producer chain refused the delivery
+pub const TP_IO : u8 = 4;        // the state write failed
+
+/// The prompt law: the target language first, the source last, the answer bare.
+pub fn tp_prompt(src : []const u8, lang : []const u8, out : []u8) -> usize {
+    var n : usize = 0;
+    n = put_bytes(out, n, "Translate to ");
+    n = put_bytes(out, n, lang);
+    n = put_bytes(out, n, ". Answer with the translation only, no quotes: ");
+    n = put_bytes(out, n, src);
+    return n;
+}
+
+/// The refusal map from the reply facts to a provider-leg code.
+pub fn tp_map(perr : u32, content_len : usize) -> u8 {
+    if (perr != ERR_NONE) { return TP_PROVIDER; }
+    if (content_len == 0) { return TP_EMPTY; }
+    return TP_OK;
+}
+
+/// What one translation produced: the leg code, the assistant length, the wire facts.
+pub struct TpCall { rc : u8, content_len : usize, status : u32, perr : u32 }
+
+/// One real translation: prompt, call, decode, publish. `e` must already be loaded
+/// (host_endpoint_load); the loopback law is enforced there, before any byte is sent.
+/// The translated body goes through the producer chain, so the stage the window polls
+/// (SEG_TRANSLATED) and the TLOG line come out of ts_deliver, not from this spec.
+pub fn tp_translate(e : *Endpoint, pr : []u8, src : []const u8, lang : []const u8,
+                    resp : []u8, scratch : []u8, content : []u8,
+                    hb : []const u8, pb : []u8, tick : u64, seg_id : u64, seq : u32,
+                    prev : u8, stage_out : []u8) -> TpCall {
+    var out : TpCall;
+    out.rc = TP_PROVIDER;
+    out.content_len = 0;
+    out.status = 0;
+    out.perr = ERR_NONE;
+    const pn : usize = tp_prompt(src, lang, pr);
+    const info : ReplyInfo = host_chat(e, pr[0..pn], 128, 60000, "", resp, scratch, content);
+    out.status = info.status;
+    out.perr = info.err;
+    const rc : u8 = tp_map(info.err, info.content_len);
+    if (rc != TP_OK) {
+        out.rc = rc;
+        return out;
+    }
+    out.content_len = info.content_len;
+    const drc : u8 = ts_deliver(hb, pb, tick, seg_id, seq, src, content[0..info.content_len], lang, prev, stage_out);
+    if (drc == TSV_REFUSED) { out.rc = TP_REFUSED; return out; }
+    if (drc == TSV_IO) { out.rc = TP_IO; return out; }
+    out.rc = TP_OK;
+    return out;
+}
+
+invariant the_provider_leg_codes_are_distinct {
+    assert TP_PROVIDER != TP_EMPTY;
+    assert TP_PROVIDER != TP_REFUSED;
+    assert TP_PROVIDER != TP_IO;
+    assert TP_EMPTY != TP_REFUSED;
+    assert TP_EMPTY != TP_IO;
+    assert TP_REFUSED != TP_IO;
+    assert TP_OK == 0;
+}
+
+test the_prompt_names_the_language_then_the_source {
+    var pr : [128]u8 = undefined;
+    const n : usize = tp_prompt("day", "ru", pr[0..128]);
+    assert n == 65;
+    assert same_bytes(pr[0..13], "Translate to ");
+    assert same_bytes(pr[13..15], "ru");
+    assert same_bytes(pr[62..65], "day");
+}
+
+test the_refusal_map_walks_provider_then_empty {
+    assert tp_map(ERR_NONE, 0) == TP_EMPTY;
+    assert tp_map(1, 5) == TP_PROVIDER;
+    assert tp_map(ERR_NONE, 5) == TP_OK;
+}

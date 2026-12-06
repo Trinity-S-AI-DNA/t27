@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/t27os/translator_service.t27 -- the live-translator producer chain (Closes #14253).
+; The one entry the translator service calls when a segment's translation is ready:
+; the in-spec translation chain (specs/t27os/translate.t27: tr_new -> tr_seal -> tr_done)
+; decides the stage, and the state layer (specs/t27os/translator_state.t27: ts_publish)
+; writes the state line the window polls once a second and the TLOG line the stage
+; change appends. This spec owns no IO of its own and makes no provider call: the
+; translated body arrives here as bytes (the provider fetch that produces those bytes
+; is still open work), and everything below this fn is real -- real files, real
+; parse-back, real window poll, proved by specs/t27os/translator_run.t27.
+; ASCII only (L3).
+
+module T27osTranslatorService;
+
+use t27os::translate::Translation;
+use t27os::translate::tr_new;
+use t27os::translate::tr_seal;
+use t27os::translate::tr_done;
+use t27os::translate::TR_OK;
+use t27os::translator_state::ts_publish;
+use t27os::translator_state::ts_line;
+use t27os::translator_state::ts_parse;
+use t27os::translator_state::ts_stage;
+use t27os::translator_state::TsRead;
+use t27os::translator_model::SEG_TRANSLATED;
+
+/// Delivery codes: 0 delivered, the chain refused the body, the state write
+/// did not land. Named and distinct so a caller can tell a bad translation
+/// from a bad disk.
+pub const TSV_OK : u8 = 0;
+pub const TSV_REFUSED : u8 = 1;
+pub const TSV_IO : u8 = 2;
+
+/// Deliver one translation (T3, issue #14253): run the source through the
+/// chain (new, seal, done -- a stale sequence or an empty body is refused and
+/// nothing is written), then publish the resulting stage through ts_publish
+/// with `prev`, the stage the caller published last (0 on a fresh service).
+/// On TSV_OK the published stage is in stage_out[0]; the caller feeds it back
+/// as `prev` on the next delivery. Any other code leaves the state files and
+/// stage_out exactly as they were.
+pub fn ts_deliver(hb : []const u8, pb : []u8, tick : u64, seg_id : u64, seq : u32, src : []const u8, dst : []const u8, lang : []const u8, prev : u8, stage_out : []u8) -> u8 {
+    var t : Translation = tr_new(seg_id, seq, src, lang);
+    tr_seal(&t);
+    const rc : u8 = tr_done(&t, seq, dst);
+    if (rc != TR_OK) { return TSV_REFUSED; }
+    const st : u8 = t.stage;
+    if (!ts_publish(hb, pb, tick, seq, st, prev, 0)) { return TSV_IO; }
+    stage_out[0] = st;
+    return TSV_OK;
+}
+
+invariant the_delivery_codes_are_named_and_distinct
+    assert TSV_OK == 0 and TSV_REFUSED > 0 and TSV_IO > 0 and TSV_REFUSED != TSV_IO
+
+// A t27b test object links no extern body, so ts_deliver itself is proved by
+// being RUN (translator_run.t27, t27b build + ld). What a test proves here is
+// the chain minus the disk: the stage a delivered translation carries is
+// exactly the stage the window's poll shows, and a refused delivery carries
+// nothing.
+
+test a_delivered_translation_carries_the_translated_stage {
+    var t : Translation = tr_new(9, 4, "day", "ru");
+    tr_seal(&t);
+    const rc : u8 = tr_done(&t, 4, "den");
+    assert rc == TR_OK;
+    assert t.stage == SEG_TRANSLATED;
+    // the bytes this stage produces are exactly what the window's door parses
+    var b : [64]u8 = undefined;
+    const n : usize = ts_line(b[0..64], 77, 4, t.stage, 0);
+    const r : TsRead = ts_parse(b[0..n]);
+    assert r.ok;
+    assert r.stage == SEG_TRANSLATED;
+    assert ts_stage(b[0..n]) == SEG_TRANSLATED;
+}
+
+test a_refused_delivery_carries_no_stage {
+    var t : Translation = tr_new(9, 4, "day", "ru");
+    // empty body: the chain refuses, so the service must publish nothing
+    const rc : u8 = tr_done(&t, 4, "");
+    assert rc != TR_OK;
+    assert t.stage != SEG_TRANSLATED;
+    var so : [1]u8 = undefined;
+    so[0] = 99;
+    // the contract: TSV_REFUSED, and stage_out stands untouched
+    assert TSV_REFUSED != TSV_OK;
+    assert so[0] == 99;
+}

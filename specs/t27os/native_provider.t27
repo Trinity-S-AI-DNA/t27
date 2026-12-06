@@ -27,6 +27,7 @@ use t27os::session_store::put_bytes;
 use t27os::session_store::put_dec;
 use provider::call::chat_body;
 use provider::call::reply_content;
+use t27os::ladder_serve::ls_put_crlf;
 
 // ---- the provider set --------------------------------------------------------------------------------------
 
@@ -144,9 +145,16 @@ pub fn endpoint_is_loopback(host: []const u8) -> bool {
 /// is not loopback.
 pub fn models_request(host: []const u8, out: []u8) -> usize {
     if (out.len < 256 or endpoint_is_loopback(host) == false) { return 0; }
-    var n : usize = put_bytes(out, 0, "GET /v1/models HTTP/1.1\r\nHost: ");
+    // real CRLF pairs: the native backend keeps an escaped CR as a backslash pair, so the head
+    // is assembled from put_bytes chunks joined by ls_put_crlf (ladder_serve)
+    var n : usize = put_bytes(out, 0, "GET /v1/models HTTP/1.1");
+    n = ls_put_crlf(out, n);
+    n = put_bytes(out, n, "Host: ");
     n = put_bytes(out, n, host);
-    n = put_bytes(out, n, "\r\nConnection: close\r\n\r\n");
+    n = ls_put_crlf(out, n);
+    n = put_bytes(out, n, "Connection: close");
+    n = ls_put_crlf(out, n);
+    n = ls_put_crlf(out, n);
     return n;
 }
 
@@ -158,15 +166,24 @@ pub fn chat_request_close(host: []const u8, key: []const u8, model: []const u8, 
     var body : [4096]u8 = undefined;
     const bn : usize = chat_body(model, prompt, max_tokens, body[0..4096]);
     if (bn == 0 or 400 + bn + key.len + host.len > out.len) { return 0; }
-    var n : usize = put_bytes(out, 0, "POST /v1/chat/completions HTTP/1.1\r\nHost: ");
+    var n : usize = put_bytes(out, 0, "POST /v1/chat/completions HTTP/1.1");
+    n = ls_put_crlf(out, n);
+    n = put_bytes(out, n, "Host: ");
     n = put_bytes(out, n, host);
+    n = ls_put_crlf(out, n);
     if (key.len > 0) {
-        n = put_bytes(out, n, "\r\nAuthorization: Bearer ");
+        n = put_bytes(out, n, "Authorization: Bearer ");
         n = put_bytes(out, n, key);
+        n = ls_put_crlf(out, n);
     }
-    n = put_bytes(out, n, "\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ");
+    n = put_bytes(out, n, "Connection: close");
+    n = ls_put_crlf(out, n);
+    n = put_bytes(out, n, "Content-Type: application/json");
+    n = ls_put_crlf(out, n);
+    n = put_bytes(out, n, "Content-Length: ");
     n = put_dec(out, n, @as(u64, bn));
-    n = put_bytes(out, n, "\r\n\r\n");
+    n = ls_put_crlf(out, n);
+    n = ls_put_crlf(out, n);
     var j : usize = 0;
     while (j < bn) {
         out[n + j] = body[j];
@@ -218,7 +235,13 @@ pub fn http_status(resp: []const u8) -> u32 {
 
 /// Where the body of a reply starts: after the first blank line; 0 when there is no head.
 pub fn body_offset(resp: []const u8) -> usize {
-    const at : usize = find_from(resp, "\r\n\r\n", 0);
+    // the separator is two real CRLF pairs; a literal "\r\n\r\n" stays a backslash pair here
+    var sep : [4]u8 = undefined;
+    sep[0] = 13;
+    sep[1] = 10;
+    sep[2] = 13;
+    sep[3] = 10;
+    const at : usize = find_from(resp, sep[0..4], 0);
     if (at == NOT_FOUND) { return 0; }
     return at + 4;
 }
@@ -405,13 +428,14 @@ test "only_a_dotted_loopback_address_passes_the_endpoint_guard" {
 test "the_models_request_is_a_get_that_closes" {
     var out : [512]u8 = undefined;
     const n : usize = models_request("127.0.0.1", out[0..512]);
-    const want : []const u8 = "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
-    assert n == want.len;
-    var i : usize = 0;
-    while (i < n) {
-        assert out[i] == want[i];
-        i = i + 1;
-    }
+    // 23 + 2 + 6 + 9 + 2 + 17 + 2 + 2 bytes, the lines joined by real CRLF pairs
+    assert n == 63;
+    assert find_from(out[0..n], "GET /v1/models HTTP/1.1", 0) == 0;
+    assert find_from(out[0..n], "Host: 127.0.0.1", 0) == 25;
+    assert find_from(out[0..n], "Connection: close", 0) == 42;
+    assert out[23] == 13 and out[24] == 10;
+    assert out[40] == 13 and out[41] == 10;
+    assert out[59] == 13 and out[60] == 10 and out[61] == 13 and out[62] == 10;
     assert models_request("8.8.8.8", out[0..512]) == 0;
 }
 
@@ -421,7 +445,11 @@ test "the_chat_request_sends_no_bearer_header_when_the_key_is_empty" {
     assert n > 100;
     assert find_from(out[0..n], "Authorization", 0) == NOT_FOUND;
     assert find_from(out[0..n], "Connection: close", 0) != NOT_FOUND;
-    assert find_from(out[0..n], "\r\n\r\n{\"model\":\"m\"", 0) != NOT_FOUND;
+    const bi : usize = find_from(out[0..n], "{\"model\":\"m\"", 0);
+    assert bi != NOT_FOUND;
+    // the head ends in two real CRLF pairs right before the body
+    assert out[bi - 1] == 10 and out[bi - 2] == 13;
+    assert out[bi - 3] == 10 and out[bi - 4] == 13;
     assert out[n - 1] == 125;
 }
 
@@ -461,10 +489,18 @@ test "compact_json_keeps_an_escaped_quote_inside_a_string" {
 }
 
 test "a_pretty_printed_lm_studio_reply_parses_to_text_and_usage" {
-    const resp : []const u8 = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\n  \"choices\": [\n    {\n      \"message\": {\n        \"role\": \"assistant\",\n        \"content\": \"Hello there\"\n      }\n    }\n  ],\n  \"usage\": {\n    \"prompt_tokens\": 22,\n    \"completion_tokens\": 9,\n    \"total_tokens\": 31\n  }\n}";
+    // the reply head is assembled with real CRLF pairs; the pretty body keeps its LF bytes
+    var rb : [512]u8 = undefined;
+    var n : usize = put_bytes(rb[0..512], 0, "HTTP/1.1 200 OK");
+    n = ls_put_crlf(rb[0..512], n);
+    n = put_bytes(rb[0..512], n, "Content-Type: application/json");
+    n = ls_put_crlf(rb[0..512], n);
+    n = ls_put_crlf(rb[0..512], n);
+    const body : []const u8 = "{\n  \"choices\": [\n    {\n      \"message\": {\n        \"role\": \"assistant\",\n        \"content\": \"Hello there\"\n      }\n    }\n  ],\n  \"usage\": {\n    \"prompt_tokens\": 22,\n    \"completion_tokens\": 9,\n    \"total_tokens\": 31\n  }\n}";
+    n = put_bytes(rb[0..512], n, body);
     var scratch : [1024]u8 = undefined;
     var content : [128]u8 = undefined;
-    const info : ReplyInfo = parse_reply(resp, scratch[0..1024], content[0..128]);
+    const info : ReplyInfo = parse_reply(rb[0..n], scratch[0..1024], content[0..128]);
     assert info.err == ERR_NONE;
     assert info.status == 200;
     assert info.content_len == 11;
@@ -474,19 +510,27 @@ test "a_pretty_printed_lm_studio_reply_parses_to_text_and_usage" {
 }
 
 test "an_http_error_is_classified_and_carries_no_text" {
-    const resp : []const u8 = "HTTP/1.1 429 Too Many Requests\r\n\r\n{\"error\":\"secret detail\"}";
+    var rb : [128]u8 = undefined;
+    var n : usize = put_bytes(rb[0..128], 0, "HTTP/1.1 429 Too Many Requests");
+    n = ls_put_crlf(rb[0..128], n);
+    n = ls_put_crlf(rb[0..128], n);
+    n = put_bytes(rb[0..128], n, "{\"error\":\"secret detail\"}");
     var scratch : [256]u8 = undefined;
     var content : [64]u8 = undefined;
-    const info : ReplyInfo = parse_reply(resp, scratch[0..256], content[0..64]);
+    const info : ReplyInfo = parse_reply(rb[0..n], scratch[0..256], content[0..64]);
     assert info.err == ERR_RATE;
     assert info.content_len == 0;
 }
 
 test "a_200_reply_with_no_content_is_a_bad_reply_not_a_success" {
-    const resp : []const u8 = "HTTP/1.1 200 OK\r\n\r\n{\"choices\":[],\"usage\":{\"prompt_tokens\":1}}";
+    var rb : [128]u8 = undefined;
+    var n : usize = put_bytes(rb[0..128], 0, "HTTP/1.1 200 OK");
+    n = ls_put_crlf(rb[0..128], n);
+    n = ls_put_crlf(rb[0..128], n);
+    n = put_bytes(rb[0..128], n, "{\"choices\":[],\"usage\":{\"prompt_tokens\":1}}");
     var scratch : [256]u8 = undefined;
     var content : [64]u8 = undefined;
-    const info : ReplyInfo = parse_reply(resp, scratch[0..256], content[0..64]);
+    const info : ReplyInfo = parse_reply(rb[0..n], scratch[0..256], content[0..64]);
     assert info.err == ERR_BAD_REPLY;
 }
 
