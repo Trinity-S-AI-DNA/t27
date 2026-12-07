@@ -1,0 +1,248 @@
+// SPDX-License-Identifier: Apache-2.0
+// t27/specs/igla/golden_filter.t27
+//
+// IGLA CODER golden-example filter (the "check" and "pack" stages of the
+// user-data training pipeline: only clean, successful, consented examples
+// are packed into the training corpus).
+//
+// An example is golden iff:
+//   task_resolved == true AND complained == false AND consent_active == true.
+// consent_active is the field produced by
+// specs/igla/consent.t27::consent_active (cited, never copied); scrubbed
+// is the text produced by specs/igla/pii_scrub.t27::scrub (cited, never
+// copied).
+//
+// Non-golden examples never reach golden_corpus. A golden_corpus entry
+// carries only the scrubbed text plus the three quality marks - never the
+// raw input: GoldenEntry has no raw field, and admit() copies only
+// e.scrubbed and the marks, so a PII leak in e.raw cannot enter the
+// corpus through the entry.
+
+module igla-golden-filter;
+use base::types;
+
+pub const CORPUS_MAX : usize = 64;
+
+/// One candidate example arriving at the filter. raw is the untouched
+/// input text; scrubbed is the washed text (pii_scrub.t27::scrub).
+pub const Example = struct {
+    task_resolved : bool,
+    complained : bool,
+    consent_active : bool,
+    scrubbed : string,
+    raw : string,
+};
+
+/// One packed golden_corpus entry: scrubbed text plus quality marks only.
+/// Deliberately has no raw field.
+pub const GoldenEntry = struct {
+    scrubbed : string,
+    quality_task_resolved : bool,
+    quality_not_complained : bool,
+    quality_consent_active : bool,
+};
+
+var corpus_buf : [CORPUS_MAX]GoldenEntry = undefined;
+var corpus_len : usize = 0;
+
+/// is_golden(e) -> bool
+/// Golden iff the task was resolved, the user did not complain, and the
+/// user's consent was active at pack time.
+pub fn is_golden(e : Example) -> bool {
+    return e.task_resolved && !e.complained && e.consent_active;
+}
+
+/// corpus_size() -> usize
+/// Number of entries currently packed into golden_corpus.
+pub fn corpus_size() -> usize {
+    return corpus_len;
+}
+
+/// corpus_reset() -> void
+/// Empties golden_corpus (used by tests; a real run packs once).
+pub fn corpus_reset() -> void {
+    corpus_len = 0;
+}
+
+/// corpus_entry(i) -> GoldenEntry
+/// The i-th packed entry.
+pub fn corpus_entry(i : usize) -> GoldenEntry {
+    return corpus_buf[i];
+}
+
+/// admit(e) -> bool
+/// True iff e is golden and was packed into golden_corpus. Non-golden
+/// examples never reach golden_corpus. The stored entry copies only
+/// e.scrubbed and the quality marks; e.raw is not stored.
+pub fn admit(e : Example) -> bool {
+    if (!is_golden(e)) { return false; }
+    if (corpus_len >= CORPUS_MAX) { return false; }
+    corpus_buf[corpus_len] = GoldenEntry {
+        scrubbed: e.scrubbed,
+        quality_task_resolved: e.task_resolved,
+        quality_not_complained: !e.complained,
+        quality_consent_active: e.consent_active,
+    };
+    corpus_len = corpus_len + 1;
+    return true;
+}
+
+/// has_char(s, c) -> bool
+/// Whether byte c occurs in s (test helper; '@' is byte 64).
+fn has_char(s : string, c : u8) -> bool {
+    var i : usize = 0;
+    while (i < s.len) {
+        if (s[i] == c) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+test golden_example_admitted {
+    corpus_reset();
+    let e = Example {
+        task_resolved: true,
+        complained: false,
+        consent_active: true,
+        scrubbed: "clean pair",
+        raw: "raw text",
+    };
+    assert_eq(is_golden(e), true);
+    assert_eq(admit(e), true);
+    assert_eq(corpus_size(), 1);
+}
+
+test complained_example_not_golden {
+    corpus_reset();
+    let e = Example {
+        task_resolved: true,
+        complained: true,
+        consent_active: true,
+        scrubbed: "s",
+        raw: "r",
+    };
+    assert_eq(is_golden(e), false);
+    assert_eq(admit(e), false);
+    assert_eq(corpus_size(), 0);
+}
+
+test unresolved_example_not_golden {
+    corpus_reset();
+    let e = Example {
+        task_resolved: false,
+        complained: false,
+        consent_active: true,
+        scrubbed: "s",
+        raw: "r",
+    };
+    assert_eq(is_golden(e), false);
+    assert_eq(admit(e), false);
+    assert_eq(corpus_size(), 0);
+}
+
+test consent_missing_not_golden {
+    corpus_reset();
+    let e = Example {
+        task_resolved: true,
+        complained: false,
+        consent_active: false,
+        scrubbed: "s",
+        raw: "r",
+    };
+    assert_eq(is_golden(e), false);
+    assert_eq(admit(e), false);
+    assert_eq(corpus_size(), 0);
+}
+
+test non_golden_never_enters_corpus {
+    corpus_reset();
+    let bad_one = Example {
+        task_resolved: true,
+        complained: true,
+        consent_active: true,
+        scrubbed: "s1",
+        raw: "r1",
+    };
+    let bad_two = Example {
+        task_resolved: false,
+        complained: false,
+        consent_active: true,
+        scrubbed: "s2",
+        raw: "r2",
+    };
+    let bad_three = Example {
+        task_resolved: true,
+        complained: false,
+        consent_active: false,
+        scrubbed: "s3",
+        raw: "r3",
+    };
+    let a1 = admit(bad_one);
+    let a2 = admit(bad_two);
+    let a3 = admit(bad_three);
+    assert_eq(a1, false);
+    assert_eq(a2, false);
+    assert_eq(a3, false);
+    assert_eq(corpus_size(), 0);
+}
+
+test entry_carries_scrubbed_not_raw {
+    corpus_reset();
+    let e = Example {
+        task_resolved: true,
+        complained: false,
+        consent_active: true,
+        scrubbed: "clean pair",
+        raw: "raw mail bob@corp.io text",
+    };
+    assert_eq(admit(e), true);
+    let g = corpus_entry(0);
+    assert_eq(g.scrubbed.len == 10, true);
+    assert_eq(has_char(g.scrubbed, 64), false);
+}
+
+test quality_marks_match_example {
+    corpus_reset();
+    let e = Example {
+        task_resolved: true,
+        complained: false,
+        consent_active: true,
+        scrubbed: "s",
+        raw: "r",
+    };
+    assert_eq(admit(e), true);
+    let g = corpus_entry(0);
+    assert_eq(g.quality_task_resolved, true);
+    assert_eq(g.quality_not_complained, true);
+    assert_eq(g.quality_consent_active, true);
+}
+
+test corpus_capacity_guard {
+    corpus_reset();
+    var i : usize = 0;
+    var all_in : bool = true;
+    while (i < CORPUS_MAX) {
+        let e = Example {
+            task_resolved: true,
+            complained: false,
+            consent_active: true,
+            scrubbed: "s",
+            raw: "r",
+        };
+        if (!admit(e)) { all_in = false; }
+        i = i + 1;
+    }
+    assert_eq(all_in, true);
+    assert_eq(corpus_size(), CORPUS_MAX);
+    let over = Example {
+        task_resolved: true,
+        complained: false,
+        consent_active: true,
+        scrubbed: "s",
+        raw: "r",
+    };
+    assert_eq(admit(over), false);
+    assert_eq(corpus_size(), CORPUS_MAX);
+}
+
+endmodule
