@@ -1,0 +1,244 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/t27os/translator_text.t27 -- the reply-text extractor of the Live Translator
+; provider leg (issue #14253, epic #14250).
+; --
+; parse_reply reads the OpenAI chat-completions shape: the assistant text sits in the
+; string field "content". The Anthropic shape names the text "text" inside content
+; blocks, so a healthy Anthropic answer reaches parse_reply, finds no "content":"
+; string, and comes back ERR_BAD_REPLY -- the provider leg refuses a translation the
+; endpoint actually delivered. This spec reads BOTH dialects out of one reply, in
+; order, so the translated bytes reach tr_done whichever shape the endpoint speaks.
+; Loopback law holds: pure bytes, no socket, no file, no clock, no provider call.
+; --
+
+module T27osTranslatorText;
+
+use t27os::native_provider::{body_offset, compact_json, find_from, NOT_FOUND};
+use t27os::editors::same_bytes;
+use t27os::ladder_serve::ls_put_crlf;
+
+pub const TTX_OK : u8 = 0;        // text extracted; `n` bytes sit in out
+pub const TTX_NO_TEXT : u8 = 1;   // a healthy body, but no "text"/"content" string field
+pub const TTX_NO_BODY : u8 = 2;   // no HTTP body separator, or nothing compacted
+
+/// What one reply yields: the refusal code and the byte length written to out.
+pub struct TtxText { rc : u8, n : usize }
+
+/// What one escaped JSON string contributed: the bytes written so far and the scan
+/// position just past the string's closing quote.
+struct TtxStr { w : usize, end : usize }
+
+/// The escaped-string reader: from `at`, decode until the closing quote. The escapes
+/// the providers use are decoded (quote, backslash, newline, tab); an unknown escape
+/// keeps the raw second byte. Never writes past `out`; stops at the closing quote.
+fn ttx_str(src : []const u8, at : usize, out : []u8, w0 : usize) -> TtxStr {
+    var w : usize = w0;
+    var i : usize = at;
+    while (i < src.len) {
+        const b : u8 = src[i];
+        if (b == 34) { return TtxStr { w : w, end : i + 1 }; }
+        if (b == 92 and i + 1 < src.len) {
+            const e : u8 = src[i + 1];
+            var d : u8 = e;
+            if (e == 110) { d = 10; }
+            if (e == 116) { d = 9; }
+            if (w < out.len) { out[w] = d; w = w + 1; }
+            i = i + 2;
+            continue;
+        }
+        if (w < out.len) { out[w] = b; w = w + 1; }
+        i = i + 1;
+    }
+    return TtxStr { w : w, end : src.len };
+}
+
+/// Does the tag sit at `at`?
+fn ttx_is_tag(src : []const u8, at : usize, tag : []const u8) -> bool {
+    if (at + tag.len > src.len) { return false; }
+    var k : usize = 0;
+    while (k < tag.len) {
+        if (src[at + k] != tag[k]) { return false; }
+        k = k + 1;
+    }
+    return true;
+}
+
+/// Every assistant string of one compacted body, concatenated in order: the
+/// OpenAI "content" fields and the Anthropic "text" fields, decoded. The scan
+/// resumes past each value's closing quote, so text that quotes a field name
+/// cannot inject a second hit.
+pub fn ttx_fields(c : []const u8, out : []u8) -> usize {
+    var w : usize = 0;
+    var i : usize = 0;
+    while (i < c.len) {
+        if (ttx_is_tag(c, i, "\"content\":\"")) {
+            const s : TtxStr = ttx_str(c, i + 11, out, w);
+            w = s.w;
+            i = s.end;
+            continue;
+        }
+        if (ttx_is_tag(c, i, "\"text\":\"")) {
+            const s : TtxStr = ttx_str(c, i + 8, out, w);
+            w = s.w;
+            i = s.end;
+            continue;
+        }
+        i = i + 1;
+    }
+    return w;
+}
+
+/// One full HTTP reply to translated bytes: the body is found, compacted, and every
+/// assistant string is read out in order. `scratch` must be at least as long as the
+/// reply body (parse_reply's own law). TTX_NO_BODY means no body separator or
+/// nothing compacted; TTX_NO_TEXT means a healthy body with no answer text in it.
+pub fn tr_reply_text(resp : []const u8, scratch : []u8, out : []u8) -> TtxText {
+    var t : TtxText = TtxText { rc : TTX_NO_BODY, n : 0 };
+    const bo : usize = body_offset(resp);
+    if (bo == 0) { return t; }
+    const cn : usize = compact_json(resp[bo..resp.len], scratch);
+    if (cn == 0) { return t; }
+    t.n = ttx_fields(scratch[0..cn], out);
+    if (t.n == 0) { t.rc = TTX_NO_TEXT; return t; }
+    t.rc = TTX_OK;
+    return t;
+}
+
+invariant the_text_refusals_are_named_and_distinct {
+    assert TTX_OK == 0;
+    assert TTX_NO_TEXT != TTX_OK;
+    assert TTX_NO_BODY != TTX_OK;
+    assert TTX_NO_TEXT != TTX_NO_BODY;
+}
+
+test the_openai_shape_is_read {
+    var resp : [160]u8 = undefined;
+    var n : usize = put_bytes(resp[0..], 0, "HTTP/1.1 200 OK");
+    n = ls_put_crlf(resp[0..], n);
+    n = ls_put_crlf(resp[0..], n);
+    n = put_bytes(resp[0..], n, "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"bonjour le monde\"},\"finish_reason\":\"stop\"}]}");
+    var scratch : [160]u8 = undefined;
+    var out : [64]u8 = undefined;
+    const t : TtxText = tr_reply_text(resp[0..n], scratch[0..], out[0..]);
+    assert t.rc == TTX_OK;
+    assert t.n == 16;
+    assert same_bytes(out[0..t.n], "bonjour le monde");
+}
+
+test the_anthropic_shape_is_read {
+    var resp : [160]u8 = undefined;
+    var n : usize = put_bytes(resp[0..], 0, "HTTP/1.1 200 OK");
+    n = ls_put_crlf(resp[0..], n);
+    n = ls_put_crlf(resp[0..], n);
+    n = put_bytes(resp[0..], n, "{\"content\":[{\"type\":\"text\",\"text\":\"bonjour\"}],\"stop_reason\":\"end_turn\"}");
+    var scratch : [160]u8 = undefined;
+    var out : [64]u8 = undefined;
+    const t : TtxText = tr_reply_text(resp[0..n], scratch[0..], out[0..]);
+    assert t.rc == TTX_OK;
+    assert t.n == 7;
+    assert same_bytes(out[0..t.n], "bonjour");
+}
+
+test the_anthropic_blocks_concat_in_order {
+    var resp : [200]u8 = undefined;
+    var n : usize = put_bytes(resp[0..], 0, "HTTP/1.1 200 OK");
+    n = ls_put_crlf(resp[0..], n);
+    n = ls_put_crlf(resp[0..], n);
+    n = put_bytes(resp[0..], n, "{\"content\":[{\"type\":\"text\",\"text\":\"bon\"},{\"type\":\"text\",\"text\":\"jour\"}]}");
+    var scratch : [200]u8 = undefined;
+    var out : [64]u8 = undefined;
+    const t : TtxText = tr_reply_text(resp[0..n], scratch[0..], out[0..]);
+    assert t.rc == TTX_OK;
+    assert t.n == 7;
+    assert same_bytes(out[0..t.n], "bonjour");
+}
+
+test the_escapes_are_decoded {
+    // body field bytes: a SPACE quote q quote SPACE b backslash c backslash n d;
+    // an unknown escape keeps only its second byte, so backslash-c reads as plain c
+    var resp : [160]u8 = undefined;
+    var n : usize = put_bytes(resp[0..], 0, "HTTP/1.1 200 OK");
+    n = ls_put_crlf(resp[0..], n);
+    n = ls_put_crlf(resp[0..], n);
+    n = put_bytes(resp[0..], n, "{\"content\":[{\"type\":\"text\",\"text\":\"a ");
+    resp[n] = 92; n = n + 1;
+    resp[n] = 34; n = n + 1;
+    n = put_bytes(resp[0..], n, "q");
+    resp[n] = 92; n = n + 1;
+    resp[n] = 34; n = n + 1;
+    n = put_bytes(resp[0..], n, " b");
+    resp[n] = 92; n = n + 1;
+    n = put_bytes(resp[0..], n, "c");
+    resp[n] = 92; n = n + 1;
+    resp[n] = 110; n = n + 1;
+    n = put_bytes(resp[0..], n, "d\"}]}");
+    var scratch : [160]u8 = undefined;
+    var out : [64]u8 = undefined;
+    const t : TtxText = tr_reply_text(resp[0..n], scratch[0..], out[0..]);
+    assert t.rc == TTX_OK;
+    assert t.n == 10;
+    assert out[0] == 97;
+    assert out[1] == 32;
+    assert out[2] == 34;
+    assert out[3] == 113;
+    assert out[4] == 34;
+    assert out[5] == 32;
+    assert out[6] == 98;
+    assert out[7] == 99;
+    assert out[8] == 10;
+    assert out[9] == 100;
+}
+
+test a_quoted_field_name_in_text_cannot_inject {
+    // a fake "text":" inside the value must not split the field; the escaped
+    // quotes decode as plain quote bytes and the value stays one field
+    var resp : [160]u8 = undefined;
+    var n : usize = put_bytes(resp[0..], 0, "HTTP/1.1 200 OK");
+    n = ls_put_crlf(resp[0..], n);
+    n = ls_put_crlf(resp[0..], n);
+    n = put_bytes(resp[0..], n, "{\"content\":[{\"type\":\"text\",\"text\":\"say \\\"text\\\" once\"}]}");
+    var scratch : [160]u8 = undefined;
+    var out : [64]u8 = undefined;
+    const t : TtxText = tr_reply_text(resp[0..n], scratch[0..], out[0..]);
+    assert t.rc == TTX_OK;
+    assert t.n == 15;
+    assert same_bytes(out[0..t.n], "say \"text\" once");
+}
+
+test a_body_without_text_is_named {
+    // a healthy 200 body that names no text field is refused as TTX_NO_TEXT
+    var resp : [160]u8 = undefined;
+    var n : usize = put_bytes(resp[0..], 0, "HTTP/1.1 200 OK");
+    n = ls_put_crlf(resp[0..], n);
+    n = ls_put_crlf(resp[0..], n);
+    n = put_bytes(resp[0..], n, "{\"usage\":{\"total_tokens\":5}}");
+    var scratch : [160]u8 = undefined;
+    var out : [64]u8 = undefined;
+    const t : TtxText = tr_reply_text(resp[0..n], scratch[0..], out[0..]);
+    assert t.rc == TTX_NO_TEXT;
+    assert t.n == 0;
+}
+
+test a_reply_without_a_body_is_named {
+    // a head with no blank-line separator carries no body, so the reply is refused
+    var resp : [160]u8 = undefined;
+    var n : usize = put_bytes(resp[0..], 0, "HTTP/1.1 500 Broken");
+    n = ls_put_crlf(resp[0..], n);
+    n = put_bytes(resp[0..], n, "{\"content\":\"x\"}");
+    var scratch : [160]u8 = undefined;
+    var out : [64]u8 = undefined;
+    const t : TtxText = tr_reply_text(resp[0..n], scratch[0..], out[0..]);
+    assert t.rc == TTX_NO_BODY;
+    assert t.n == 0;
+}
+
+test the_scanner_helpers_still_answer {
+    // the byte-level scanners the extractor sits on keep their contracts
+    assert find_from("{\"a\":1}", "\"a\"", 0) == 1;
+    assert find_from("abc", "z", 0) == NOT_FOUND;
+    var b : [16]u8 = undefined;
+    const n : usize = put_bytes(b[0..], 0, "\"text\":\"hi\"");
+    assert ttx_is_tag(b[0..n], 0, "\"text\":\"") == true;
+    assert ttx_is_tag(b[0..n], 0, "\"body\":\"") == false;
+    assert ttx_is_tag(b[0..2], 0, "\"text\":\"") == false;
+}
