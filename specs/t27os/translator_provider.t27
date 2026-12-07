@@ -15,7 +15,8 @@ module T27osTranslatorProvider;
 use t27os::session_store::put_bytes;
 use t27os::editors::same_bytes;
 use t27os::native_host::{Endpoint, host_chat};
-use t27os::native_provider::{ReplyInfo, ERR_NONE};
+use t27os::native_provider::{ReplyInfo, ERR_NONE, ERR_BAD_REPLY};
+use t27os::translator_text::{tr_reply_text, TTX_OK, TtxText};
 use t27os::translator_service::{ts_deliver, TSV_REFUSED, TSV_IO};
 
 // provider-leg codes: distinct from each other and from the producer chain's TSV_* codes;
@@ -43,6 +44,13 @@ pub fn tp_map(perr : u32, content_len : usize) -> u8 {
     return TP_OK;
 }
 
+/// Whether the dual-dialect rescue counts: the shared scanner refused a healthy
+/// reply (ERR_BAD_REPLY) and the in-lane reader actually found assistant text.
+pub fn tp_rescued(perr : u32, alt_rc : u8) -> bool {
+    if (perr != ERR_BAD_REPLY) { return false; }
+    return alt_rc == TTX_OK;
+}
+
 /// What one translation produced: the leg code, the assistant length, the wire facts.
 pub struct TpCall { rc : u8, content_len : usize, status : u32, perr : u32 }
 
@@ -63,6 +71,16 @@ pub fn tp_translate(e : *Endpoint, pr : []u8, src : []const u8, lang : []const u
     const info : ReplyInfo = host_chat(e, pr[0..pn], 128, 60000, "", resp, scratch, content);
     out.status = info.status;
     out.perr = info.err;
+    if (info.err == ERR_BAD_REPLY) {
+        // the shared scanner reads only the OpenAI dialect; the Anthropic one names
+        // the text "text", so re-read the whole reply with the in-lane reader before
+        // the refusal stands
+        const alt : TtxText = tr_reply_text(resp[0..], scratch, content);
+        if (tp_rescued(info.err, alt.rc)) {
+            info.err = ERR_NONE;
+            info.content_len = alt.n;
+        }
+    }
     const rc : u8 = tp_map(info.err, info.content_len);
     if (rc != TP_OK) {
         out.rc = rc;
@@ -99,4 +117,14 @@ test the_refusal_map_walks_provider_then_empty {
     assert tp_map(ERR_NONE, 0) == TP_EMPTY;
     assert tp_map(1, 5) == TP_PROVIDER;
     assert tp_map(ERR_NONE, 5) == TP_OK;
+}
+
+test the_rescue_counts_only_text_the_reader_found {
+    // the Anthropic dialect rides in as ERR_BAD_REPLY; the rescue stands only when
+    // the in-lane reader answers TTX_OK, so an empty answer never becomes a success
+    assert tp_rescued(ERR_BAD_REPLY, TTX_OK) == true;
+    assert tp_rescued(ERR_BAD_REPLY, 1) == false;
+    assert tp_rescued(ERR_BAD_REPLY, 2) == false;
+    assert tp_rescued(ERR_NONE, TTX_OK) == false;
+    assert tp_rescued(1, TTX_OK) == false;
 }
