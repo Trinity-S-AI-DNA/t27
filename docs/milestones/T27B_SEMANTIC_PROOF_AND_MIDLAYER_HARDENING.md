@@ -194,7 +194,8 @@ chain canonical, ECSM artifacts re-land onto master, `ecsm-machine-m1` stays as
 history only; DECISION_2 = M4+S5 hash contract first, then S2 interpreter, then
 M1 `chimera_engine`, then the master-health batch. Phase 1 ran under
 `GO_PHASE_1_SEMANTIC_CORE` (autonomy: proactive-local-reversible; stop at owner
-review). Branch `dsh-92a735b8-3e6e`, 26 commits ahead of master, nothing pushed.
+review). Branch `dsh-92a735b8-3e6e`, 26 commits ahead of master at the Phase-1
+stop and 34 after the M5 host wiring recorded in §7.4; nothing pushed.
 
 ### 7.1 Landed work (each commit small, hooks green, report line per commit)
 
@@ -230,7 +231,8 @@ review). Branch `dsh-92a735b8-3e6e`, 26 commits ahead of master, nothing pushed.
   `specs/port/bootstrap/src/chimera_engine.t27`, `specs/tri/t27b/ast_walk.t27`;
   registry 113 -> 118 paths, C twin regenerated from
   `specs/policy/vf_write_gate.t27` each time, `vf_guard` 19/19 after every
-  registration).
+  registration). The sixth registration
+  (`specs/t27b/m5_bound_binding.t27`, 118 -> 119 paths) is in §7.4.
 
 ### 7.2 Measured weak points added to the Phase-3 registry (repro-level facts)
 
@@ -244,7 +246,11 @@ review). Branch `dsh-92a735b8-3e6e`, 26 commits ahead of master, nothing pushed.
    master) rejects the grammar — the local compiler is authoritative.
 4. The write-gate registry keeps three parallel arrays plus `GD_PATH_COUNT`
    and per-layer count asserts; every new path must update all of them (five
-   registrations exercised the procedure).
+   registrations exercised the procedure). The registry lives in
+   `specs/t27f/vf_guard.t27` (`GD_PATHS`, `GD_PATH_LAYER`, `GD_PATH_LENS`);
+   the C twin `gen/c/policy/vf_write_gate.c` is generated from
+   `specs/policy/vf_write_gate.t27` and inlines the imported registry, so a
+   registration changes two files: the spec and the regenerated C.
 5. `t27c gen` (Zig backend) vs `t27c gen-rust` (Rust twins) vs `t27c gen-c`
    (C twins, generate `gen/c/policy/vf_write_gate.c` only from
    `specs/policy/vf_write_gate.t27`) — mis-routing produces large dialect
@@ -258,7 +264,7 @@ review). Branch `dsh-92a735b8-3e6e`, 26 commits ahead of master, nothing pushed.
 
 ### 7.3 Open for owner review (Phase-1 stop)
 
-- Review package: `git diff master..dsh-92a735b8-3e6e` (26 commits), evidence
+- Review package: `git diff master..dsh-92a735b8-3e6e` (34 commits), evidence
   directories `docs/reports/{s2-differential,m1-chimera-port,m5-trace-evidence}`,
   risk list in §7.2.
 - Master-health batch: **blocked by disk** — 3 GiB free at measurement time
@@ -268,3 +274,60 @@ review). Branch `dsh-92a735b8-3e6e`, 26 commits ahead of master, nothing pushed.
   trace field set (`event, guard_passed, action_passed, measured_ms, bound_ms,
   verdict`) vs the ECSM set (`machine, state, event, guard, action, deadline,
   target`) stays an explicit alignment decision for that lane.
+
+### 7.4 M5 host wiring record (2026-12-08; the door decision moved into a spec)
+
+The M5 gap from §4 ("decide() bound to a real spec bound") is now closed on the
+host side: the decision is a `.t27` spec, the host only mounts the generated
+twin and calls it. Four commits, each small, hooks green, nothing pushed.
+
+| Commit | Files | What it does |
+|---|---|---|
+| `1cfd1a871` | `specs/t27b/m5_bound_binding.t27` (new, 166 lines) | the door decision as a spec: `bound_is_usable`, `decide_bound`, `outcome_passed`, `outcome_refused`, the 9-row decision table, 9 tests |
+| `41c8d7930` | `specs/t27f/vf_guard.t27`, `gen/c/policy/vf_write_gate.c` | write-gate registration (118 -> 119 paths, `GL_MEANING` layer, path length 31) |
+| `d099db5a2` | `gen/rust/t27b/m5_bound_binding.rs` (new, 136 lines) | the Rust twin (`OUTCOME_PASS/FAIL/REFUSE = 1/2/3`) |
+| `3eb5cc061` | `bootstrap/src/compiler.rs` (+56/-82), `bootstrap/gen/rust/t27b/m5_bound_binding.rs` (new, 136 lines), `bootstrap/stage0/FROZEN_HASH` (1/1) | the host wiring: the twin mounted, every decision routed through it |
+
+What the host does now (`bootstrap/src/compiler.rs`):
+
+- `m5_decide_outcome(guard_passed, action_passed, measured_ms, bound_ms) ->
+  usize` returns PASS (1), FAIL (2) or REFUSE (3). REFUSE is fail-closed
+  (`verdict:false`) and still distinguishable in the host API; `m5_decide`
+  keeps the old bool shape on top of it.
+- The hand-written 77-line test module is gone (a 21-line host module takes
+  its place); the 9 spec tests live in the generated twin.
+- The 6-field TRACE line (`event, guard_passed, action_passed, measured_ms,
+  bound_ms, verdict`) and the 8-field RESULT.json are unchanged, so
+  `specs/t27b/trace_contract.t27` still holds. A missing or unparsable spec
+  bound is documented as REFUSE, not as "no bound".
+
+Measurements (command -> result, all on branch `dsh-92a735b8-3e6e` at
+`3eb5cc061`):
+
+| Command | Result |
+|---|---|
+| `t27b test specs/t27b/m5_bound_binding.t27` | `T27bM5BoundBinding: 9 passed, 0 failed, 9 total` |
+| `t27c test specs/t27b/m5_bound_binding.t27` | `All 9 tests passed.` |
+| `t27b test specs/t27f/vf_guard.t27` | `t27f_vf_guard: 19 passed, 0 failed, 19 total` |
+| `t27b test specs/t27b/s2_reference.t27` | `T27bS2Reference: 5 passed, 0 failed, 5 total` |
+| `cargo build --release -p t27c` | EXIT=0 (pre-existing warnings only) |
+| `t27c frozen-digest` | `708a75f9c84dab91048c8dae9f429085e3ae57c8203bd6dc84d5be23c255f3da bootstrap/src/compiler.rs` (equals FROZEN_HASH) |
+| `cargo test -p t27c` | `1804 passed; 2 failed; 2 ignored` - both failures reproduce at baseline and are not introduced here: `codegen_python::tests::parity_with_gen_js` and `test_report::tests::an_empty_test_is_a_vacuous_pass_and_a_checked_test_is_not` |
+| `cmp` of `t27c gen-rust specs/t27b/m5_bound_binding.t27` against both twins | byte-identical (md5 `b1f0d18bcc16a12c0829c75b72387ae6` for `gen/rust/t27b/m5_bound_binding.rs` and `bootstrap/gen/rust/t27b/m5_bound_binding.rs`) |
+| `t27c trace ... --out docs/reports/m5-trace-evidence` | regenerated bytes identical to the committed evidence (`git diff -- docs/reports/m5-trace-evidence` empty); exit codes 0 (normal), 0 (tampered), 1 (no facts, stderr `M5 trace: 2 of 2 transitions failed their door`) |
+| the 8 committed S2 differential cases re-run with the new binary | exit codes 0,0,1,1,1,1,0,0 exactly as recorded (`git diff --stat docs/reports/s2-differential` empty; case-06 was never committed) |
+| external oracle (`shasum -a 256`) over the M5 RESULT.json | 3/3 agreement: spec `732dd251...`, trace `9a5cf18a...`, result binding `cef6818e...` |
+
+Owner-gated landing facts (not fixed on purpose):
+
+- The branch's foreign-line delta against master (`git diff --numstat
+  1df5fbebf..HEAD`) is still over the `own_language.t27` per-file cap of 40
+  added hand lines: `bootstrap/src/compiler.rs` +510/-0, `bootstrap/src/main.rs`
+  +174/-0, `bootstrap/src/codegen_js.rs` +154/-1, `bootstrap/src/chimera_engine.rs`
+  +10/-2. The M5 wiring commit itself moves the other way (compiler.rs +56/-82,
+  FROZEN_HASH +1/-1; the 136-line twin is generated under `bootstrap/gen/` and
+  is not counted), and the pre-commit own-language hook passed on the staged
+  diff of every commit above. Landing as one branch still needs an
+  owner-approved foreign waiver or a `.t27`-only re-land; this is recorded
+  here rather than worked around.
+- Push, PR and merge stay owner-gated. Nothing was pushed from this lane.
