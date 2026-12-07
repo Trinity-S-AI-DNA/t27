@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: Apache-2.0
+// specs/t27b/m5_bound_binding.t27 -- M5 bound binding: the door is called only
+// with a spec-sourced bound.
+//
+// The M5 door (bootstrap/src/compiler.rs, m5_decide) answers a verdict for one
+// transition. Before this spec the bound was a plain argument: any caller could
+// hand the door a number that no spec ever declared, and the door could not
+// tell a bound from a guess. Here the bound arrives together with the fact
+// that it came from the spec (has_bound), and the door has a third answer
+// besides pass and fail: REFUSE.
+//
+// Three outcomes, in this order:
+//   OUTCOME_REFUSE -- no spec-sourced bound (missing, or a bound of zero):
+//                     the decision is not made. A refusal is neither a pass
+//                     nor a failure; the host must say which it was.
+//   OUTCOME_FAIL   -- the bound is real and the transition did not satisfy it:
+//                     unmet guard, unmet action, no measurement, or a
+//                     measurement over the bound.
+//   OUTCOME_PASS   -- the bound is real and the transition satisfied it.
+//
+// The host (m5_gen_trace) reads `within <ms>` out of the spec rule, so the
+// bound is spec-sourced by construction; the refusal path is what the host
+// takes when the rule carries no usable bound. #14128 consumes this contract:
+// hook_decide is allowed to call the door only with a spec-sourced bound.
+//
+// Refs #8951, see #14128.
+
+module T27bM5BoundBinding;
+
+// Outcome codes. Pinned by test the_outcome_codes_are_pinned.
+pub const OUTCOME_PASS : usize = 1;
+pub const OUTCOME_FAIL : usize = 2;
+pub const OUTCOME_REFUSE : usize = 3;
+pub const OUTCOME_COUNT : usize = 3;
+
+// The bound is usable only when the spec supplied one and it is positive.
+pub fn bound_is_usable(has_bound : bool, spec_bound_ms : usize) -> bool {
+    if (!has_bound) {
+        return false;
+    }
+    return spec_bound_ms > 0;
+}
+
+// The door with its binding: the bound travels together with the fact that it
+// came from the spec. No bound means no decision.
+pub fn decide_bound(has_bound : bool, spec_bound_ms : usize, guard_passed : bool, action_passed : bool, measured_ms : usize) -> usize {
+    if (!bound_is_usable(has_bound, spec_bound_ms)) {
+        return OUTCOME_REFUSE;
+    }
+    if (!guard_passed) {
+        return OUTCOME_FAIL;
+    }
+    if (!action_passed) {
+        return OUTCOME_FAIL;
+    }
+    if (measured_ms == 0) {
+        return OUTCOME_FAIL;
+    }
+    if (measured_ms > spec_bound_ms) {
+        return OUTCOME_FAIL;
+    }
+    return OUTCOME_PASS;
+}
+
+// Only the pass outcome is a pass. A refusal is never a pass.
+pub fn outcome_passed(outcome : usize) -> bool {
+    return outcome == OUTCOME_PASS;
+}
+
+// A refusal is its own answer, distinguishable from a failure.
+pub fn outcome_refused(outcome : usize) -> bool {
+    return outcome == OUTCOME_REFUSE;
+}
+
+// The case table both engines answer: nine rows, one per outcome shape.
+// Rows 0-1 positive and boundary, row 2 over the bound, row 3 no measurement,
+// rows 4-5 unmet guard and unmet action, row 6 no bound at all, row 7 a bound
+// of zero, row 8 a refused decision that must never read as a pass.
+pub const ROW_COUNT : usize = 9;
+pub const ROW_NAMES : [9]str = [
+    "within_bound", "boundary_equal", "over_bound", "no_measurement",
+    "guard_unmet", "action_unmet", "no_bound", "zero_bound", "refuse_not_pass",
+];
+pub const ROW_HAS_BOUND : [9]bool = [true, true, true, true, true, true, false, true, false];
+pub const ROW_BOUNDS : [9]usize = [1000, 1000, 1000, 1000, 1000, 1000, 1000, 0, 1000];
+pub const ROW_GUARDS : [9]bool = [true, true, true, true, false, true, true, true, true];
+pub const ROW_ACTIONS : [9]bool = [true, true, true, true, true, false, true, true, true];
+pub const ROW_MEASURED : [9]usize = [421, 1000, 1001, 0, 421, 421, 421, 421, 421];
+pub const ROW_OUTCOMES : [9]usize = [1, 1, 2, 2, 2, 2, 3, 3, 3];
+
+// The outcome codes and the table are pinned: 1 pass, 2 fail, 3 refuse.
+test the_outcome_codes_are_pinned {
+    assert(OUTCOME_PASS == 1);
+    assert(OUTCOME_FAIL == 2);
+    assert(OUTCOME_REFUSE == 3);
+    assert(OUTCOME_COUNT == 3);
+    assert(ROW_COUNT == 9);
+}
+
+// Every row answers exactly one of the three outcomes.
+test every_row_answers_one_of_three_outcomes {
+    var i : usize = 0;
+    while (i < ROW_COUNT) {
+        var outcome : usize = decide_bound(ROW_HAS_BOUND[i], ROW_BOUNDS[i], ROW_GUARDS[i], ROW_ACTIONS[i], ROW_MEASURED[i]);
+        assert(outcome == ROW_OUTCOMES[i]);
+        assert(outcome >= OUTCOME_PASS);
+        assert(outcome <= OUTCOME_REFUSE);
+        i += 1;
+    }
+}
+
+// A measured transition inside the spec bound passes.
+test a_measured_transition_within_the_spec_bound_passes {
+    assert(decide_bound(true, 1000, true, true, 421) == OUTCOME_PASS);
+    assert(outcome_passed(decide_bound(true, 1000, true, true, 421)));
+    assert(!outcome_refused(decide_bound(true, 1000, true, true, 421)));
+}
+
+// The bound is the last passing measurement.
+test the_boundary_is_the_last_passing_measurement {
+    assert(decide_bound(true, 1000, true, true, 1000) == OUTCOME_PASS);
+    assert(decide_bound(true, 1000, true, true, 1001) == OUTCOME_FAIL);
+}
+
+// An unmet guard or an unmet action fails against a real bound; it is a
+// failure, not a refusal.
+test an_unmet_guard_or_action_fails_without_refusing {
+    assert(decide_bound(true, 1000, false, true, 421) == OUTCOME_FAIL);
+    assert(decide_bound(true, 1000, true, false, 421) == OUTCOME_FAIL);
+    assert(!outcome_refused(decide_bound(true, 1000, false, true, 421)));
+    assert(!outcome_refused(decide_bound(true, 1000, true, false, 421)));
+}
+
+// A measurement that never reached the door fails against a real bound.
+test no_measurement_is_a_failure_not_a_refusal {
+    assert(decide_bound(true, 1000, true, true, 0) == OUTCOME_FAIL);
+    assert(!outcome_refused(decide_bound(true, 1000, true, true, 0)));
+}
+
+// The negative case of this spec: a decision without a spec-sourced bound
+// refuses. It never passes, and it never hides as a plain failure.
+test a_decision_without_a_spec_bound_refuses_and_never_passes {
+    assert(decide_bound(false, 1000, true, true, 421) == OUTCOME_REFUSE);
+    assert(!outcome_passed(decide_bound(false, 1000, true, true, 421)));
+    assert(outcome_refused(decide_bound(false, 1000, true, true, 421)));
+}
+
+// A bound of zero is not a usable bound: it refuses as well.
+test a_zero_bound_refuses_and_never_passes {
+    assert(decide_bound(true, 0, true, true, 421) == OUTCOME_REFUSE);
+    assert(!outcome_passed(decide_bound(true, 0, true, true, 421)));
+    assert(!bound_is_usable(true, 0));
+    assert(!bound_is_usable(false, 1000));
+    assert(bound_is_usable(true, 1));
+}
+
+// A refusal is a third answer, not a failure in disguise.
+test a_refusal_is_distinct_from_a_failure {
+    var refused : usize = decide_bound(false, 1000, true, true, 421);
+    var failed : usize = decide_bound(true, 1000, false, true, 421);
+    assert(refused != failed);
+    assert(outcome_refused(refused));
+    assert(!outcome_refused(failed));
+    assert(!outcome_passed(refused));
+    assert(!outcome_passed(failed));
+}
