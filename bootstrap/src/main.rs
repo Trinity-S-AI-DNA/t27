@@ -41,6 +41,8 @@ mod math_compare;
 mod math_bayes;
 mod notebook;
 mod chimera_engine;
+#[path = "../gen/rust/bootstrap/src/chimera_engine_port.rs"]
+mod chimera_engine_port;
 mod sensitivity;
 mod runtime;
 mod neural;

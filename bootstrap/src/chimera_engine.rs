@@ -2,6 +2,8 @@
 
 use std::collections::HashMap;
 
+use crate::chimera_engine_port;
+
 pub enum ChimeraOp {
     Mul,
     Div,
@@ -77,9 +79,15 @@ pub fn chimera_search(
                     };
 
                     if error_pct < threshold {
-                        let status = if error_pct < 0.1 {
+                        // M1 twin-mount: the status doors are the ported spec
+                        // (specs/port/bootstrap/src/chimera_engine.t27). Error
+                        // in basis points (1% = 100 bp), truncated toward zero
+                        // -- floor keeps exact boundary parity with the Rust
+                        // 0.1%/5.0% comparisons.
+                        let error_bp = (error_pct * 100.0) as usize;
+                        let status = if chimera_engine_port::status_is_approx(error_bp) {
                             "APPROX"
-                        } else if error_pct < 5.0 {
+                        } else if chimera_engine_port::status_is_candidate(error_bp) {
                             "CANDIDATE"
                         } else {
                             "FOUND"
