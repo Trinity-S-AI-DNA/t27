@@ -16,7 +16,8 @@ use t27os::session_store::put_bytes;
 use t27os::editors::same_bytes;
 use t27os::native_host::{Endpoint, host_chat};
 use t27os::native_provider::{ReplyInfo, ERR_NONE, ERR_BAD_REPLY};
-use t27os::translator_text::{tr_reply_text, TTX_OK, TtxText};
+use t27os::ladder_serve::ls_put_crlf;
+use t27os::translator_text::{tr_reply_text, TTX_OK, TTX_NO_TEXT, TtxText};
 use t27os::translator_service::{ts_deliver, TSV_REFUSED, TSV_IO};
 
 // provider-leg codes: distinct from each other and from the producer chain's TSV_* codes;
@@ -127,4 +128,46 @@ test the_rescue_counts_only_text_the_reader_found {
     assert tp_rescued(ERR_BAD_REPLY, 2) == false;
     assert tp_rescued(ERR_NONE, TTX_OK) == false;
     assert tp_rescued(1, TTX_OK) == false;
+}
+
+// The Anthropic rescue path, proven on fixture bytes: a test block cannot open a
+// socket, so the reply is built in memory (status line, blank line, body) and handed
+// straight to the in-lane reader tr_reply_text. The Anthropic dialect carries the
+// answer in "text" inside a content_block_delta, not in "content", so only the
+// in-lane reader can find it -- this is the reader plus the rescue predicate on
+// bytes, not a full tp_translate end-to-end run.
+
+test the_anthropic_rescue_finds_text_in_content_block_delta {
+    // fixture: Anthropic-shaped reply with text inside content_block_delta
+    var resp : [256]u8 = undefined;
+    var n : usize = put_bytes(resp[0..], 0, "HTTP/1.1 200 OK");
+    n = ls_put_crlf(resp[0..], n);
+    n = ls_put_crlf(resp[0..], n);
+    // Anthropic-shaped body: {"type":"content_block_delta","delta":{"type":"text_delta","text":"bonjour"}}
+    n = put_bytes(resp[0..], n, "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"bonjour\"}}");
+    var scratch : [256]u8 = undefined;
+    var content : [256]u8 = undefined;
+    const alt : TtxText = tr_reply_text(resp[0..n], scratch[0..], content[0..]);
+    // the in-lane reader should find "bonjour" (7 bytes) from the Anthropic shape
+    assert alt.rc == TTX_OK;
+    assert alt.n == 7;
+    // verify the content buffer holds the found text
+    assert same_bytes(content[0..alt.n], "bonjour");
+    // the rescue should succeed
+    assert tp_rescued(ERR_BAD_REPLY, alt.rc) == true;
+}
+
+test the_rescue_stays_closed_when_the_reader_finds_no_text {
+    // fixture: a 200 reply whose body carries no text field at all (an error body)
+    var resp2 : [256]u8 = undefined;
+    var n2 : usize = put_bytes(resp2[0..], 0, "HTTP/1.1 200 OK");
+    n2 = ls_put_crlf(resp2[0..], n2);
+    n2 = ls_put_crlf(resp2[0..], n2);
+    n2 = put_bytes(resp2[0..], n2, "{\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}");
+    var scratch2 : [256]u8 = undefined;
+    var content2 : [64]u8 = undefined;
+    const miss : TtxText = tr_reply_text(resp2[0..n2], scratch2[0..], content2[0..]);
+    // the reader finds nothing, so the rescue must stay closed
+    assert miss.rc == TTX_NO_TEXT;
+    assert tp_rescued(ERR_BAD_REPLY, miss.rc) == false;
 }
