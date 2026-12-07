@@ -49,6 +49,10 @@ mod hir_cost_models;
 #[path = "../gen/rust/compiler/verilog_bram_shape.rs"]
 #[allow(dead_code, unused_parens, unused_mut, unused_assignments, unused_variables, non_snake_case, clippy::all)]
 mod verilog_bram_shape;
+// specs/t27b/m5_bound_binding.t27 (#14128), lowered by `t27c gen-rust`; never hand-edit it.
+#[path = "../gen/rust/t27b/m5_bound_binding.rs"]
+#[allow(dead_code, unused_parens, unused_mut, unused_assignments, unused_variables, non_snake_case, non_upper_case_globals, clippy::all)]
+mod m5_bound_binding;
 
 // ============================================================================
 // AST Node Types (from parser.t27)
@@ -46830,96 +46834,54 @@ fn m5_typecheck_events(ast: &Node, result: &mut TypeCheckResult, fns: &[String])
     }
 }
 
-// M5: decide() door - pure verdict function for one transition.
+// M5: decide() door - the spec-owned bound binding.
 //
-// The only place guard and action outcomes, the measured time, and the spec
-// bound are combined into a verdict. No side effects, no fallback:
-//   * an unmet guard or action fails the transition;
-//   * measured_ms = 0 means "no measurement reached the door" -- unsatisfiable,
-//     fail-closed, never true;
-//   * measured_ms must be within the spec's bound_ms (measured <= bound);
-//   * bound_ms = 0 is an unsatisfiable bound (the spec promised no time).
-// Callers must supply measured facts and the spec bound; decide() invents
-// nothing.
+// The rule lives in specs/t27b/m5_bound_binding.t27; this host only supplies
+// the measured facts and the bound the spec declared. Three outcomes:
+//   * PASS   - guard, action and measurement all satisfied the spec bound;
+//   * FAIL   - the transition was measured and missed the door;
+//   * REFUSE - there is no usable spec bound, so no verdict can be claimed.
+// REFUSE is fail-closed (never a pass) and stays distinguishable from FAIL.
+pub fn m5_decide_outcome(guard_passed: bool, action_passed: bool, measured_ms: u64, bound_ms: u64) -> usize {
+    // A measurement or a bound that does not fit the spec word width would be
+    // narrowed by the cast below; refuse instead of narrowing a miss.
+    if measured_ms > usize::MAX as u64 || bound_ms > usize::MAX as u64 {
+        return m5_bound_binding::OUTCOME_REFUSE;
+    }
+    m5_bound_binding::decide_bound(
+        bound_ms > 0,
+        bound_ms as usize,
+        guard_passed,
+        action_passed,
+        measured_ms as usize,
+    )
+}
+
+// The boolean door the trace writes. REFUSE and FAIL are both false.
 fn m5_decide(guard_passed: bool, action_passed: bool, measured_ms: u64, bound_ms: u64) -> bool {
-    guard_passed && action_passed && measured_ms > 0 && measured_ms <= bound_ms
+    m5_bound_binding::outcome_passed(m5_decide_outcome(guard_passed, action_passed, measured_ms, bound_ms))
 }
 
 #[cfg(test)]
 mod m5_decide_tests {
-    use super::m5_decide;
+    use super::m5_bound_binding::{OUTCOME_FAIL, OUTCOME_PASS, OUTCOME_REFUSE};
+    use super::{m5_decide, m5_decide_outcome};
 
+    // The spec owns the rule; the host keeps the three outcomes apart.
     #[test]
-    fn all_facts_within_bound_passes() {
-        assert!(m5_decide(true, true, 87, 120));
+    fn the_three_outcomes_are_distinguishable() {
+        assert!(m5_decide_outcome(true, true, 87, 120) == OUTCOME_PASS);
+        assert!(m5_decide_outcome(true, false, 87, 120) == OUTCOME_FAIL);
+        assert!(m5_decide_outcome(true, true, 87, 0) == OUTCOME_REFUSE);
     }
 
+    // On a 64-bit host the ceiling is representable, so measured == bound ==
+    // u64::MAX is the last passing point and a smaller bound is a miss.
+    #[cfg(target_pointer_width = "64")]
     #[test]
-    fn unmet_guard_fails() {
-        assert!(!m5_decide(false, true, 87, 120));
-    }
-
-    #[test]
-    fn unmet_action_fails() {
-        assert!(!m5_decide(true, false, 87, 120));
-    }
-
-    #[test]
-    fn both_unmet_fail() {
-        assert!(!m5_decide(false, false, 87, 120));
-    }
-
-    // Boundary: measured_ms = 0 is unsatisfiable -- a transition with no
-    // measurement cannot have completed. Fail-closed, never true.
-    #[test]
-    fn zero_measured_fails_even_when_facts_met() {
-        assert!(!m5_decide(true, true, 0, 120));
-    }
-
-    // Boundary: measured == bound is the last passing point.
-    #[test]
-    fn measured_equals_bound_passes() {
-        assert!(m5_decide(true, true, 120, 120));
-    }
-
-    // Boundary: measured = bound + 1 must fail -- the bound is inclusive.
-    #[test]
-    fn measured_exceeding_bound_fails() {
-        assert!(!m5_decide(true, true, 121, 120));
-    }
-
-    // Boundary: a bound of 0 promises no time; nothing can be within it.
-    #[test]
-    fn zero_bound_fails_even_at_zero_measured() {
-        assert!(!m5_decide(true, true, 0, 0));
-        assert!(!m5_decide(true, true, 1, 0));
-    }
-
-    // Boundary: u64::MAX measured time against a real bound is a miss, not an
-    // overflow into a pass.
-    #[test]
-    fn max_measured_against_small_bound_fails() {
-        assert!(!m5_decide(true, true, u64::MAX, 120));
-    }
-
-    // The only shape u64::MAX passes: bound also at the ceiling.
-    #[test]
-    fn max_measured_max_bound_with_facts_met_passes() {
+    fn the_u64_ceiling_is_not_narrowed_into_a_pass() {
         assert!(m5_decide(true, true, u64::MAX, u64::MAX));
-    }
-
-    #[test]
-    fn max_bound_without_facts_fails() {
-        assert!(!m5_decide(true, false, u64::MAX, u64::MAX));
-        assert!(!m5_decide(false, true, u64::MAX, u64::MAX));
-    }
-
-    // Smallest satisfying pair is measured = bound = 1.
-    #[test]
-    fn one_ms_is_smallest_passing_pair() {
-        assert!(m5_decide(true, true, 1, 1));
-        assert!(!m5_decide(true, true, 1, 0));
-        assert!(!m5_decide(true, true, 0, 1));
+        assert!(!m5_decide(true, true, u64::MAX, 120));
     }
 }
 
@@ -46928,12 +46890,17 @@ mod m5_decide_tests {
 // For every event rule in the spec's EventsBlock this emits exactly one line
 // to TRACE.jsonl:
 //   {"event": "...", "guard_passed": bool, "action_passed": bool,
-//    "within_ms": u64, "verdict": bool}
+//    "measured_ms": u64, "bound_ms": u64, "verdict": bool}
 //
 // Facts come from the caller (the measured results of running the guard and
 // the action, and the measured elapsed time). A transition with no measured
-// facts is fail-closed: guard_passed=false, action_passed=false, within_ms=0,
-// verdict=false. Nothing is invented, nothing silently passes.
+// facts is fail-closed: guard_passed=false, action_passed=false,
+// measured_ms=0, verdict=false. Nothing is invented, nothing silently passes.
+//
+// The verdict comes from the spec-owned binding
+// (specs/t27b/m5_bound_binding.t27): a transition with no usable spec bound
+// is REFUSE, which is fail-closed here (verdict=false) and stays
+// distinguishable from FAIL through m5_decide_outcome.
 //
 // Returns one (event, verdict) pair per transition written, in spec order.
 pub fn m5_gen_trace(
@@ -46964,7 +46931,14 @@ pub fn m5_gen_trace(
             // fail-closes on non-positive/non-integer bounds, so an unparsable
             // value here is defensive only and yields an unsatisfiable bound.
             let bound_ms = rule.value.parse::<u64>().unwrap_or(0);
-            let verdict = m5_decide(guard_passed, action_passed, measured_ms, bound_ms);
+            // The spec-owned binding decides; REFUSE (no usable bound) is
+            // fail-closed and never a pass.
+            let verdict = m5_bound_binding::outcome_passed(m5_decide_outcome(
+                guard_passed,
+                action_passed,
+                measured_ms,
+                bound_ms,
+            ));
             verdicts.push((rule.name.clone(), verdict));
             lines.push(format!(
                 "{{\"event\":\"{}\",\"guard_passed\":{},\"action_passed\":{},\"measured_ms\":{},\"bound_ms\":{},\"verdict\":{}}}",
