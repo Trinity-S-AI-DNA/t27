@@ -1808,9 +1808,9 @@ impl<'a> Gen<'a> {
         for &(v, _) in vals.iter().rev() {
             self.release(v);
         }
-        match (self.prog.funcs[func as usize].name.starts_with('@'), self.style) { // a call to an import: its `bl` is a data ref with bit 31 set, which only macho.t27 resolves (#8946)
+        match (self.prog.funcs[func as usize].name.starts_with('@'), self.style) { // a call to an import: its `bl` is a data ref with bit 31 set, resolved by the ELF writer (#8947)
             (true, TrapStyle::Brk) => self.data_refs.push((self.code.len(), 1 << 31 | func)),
-            (true, TrapStyle::Elf) => self.fail(format!("call to the import `{}` outside a Mach-O object", &self.prog.funcs[func as usize].name[1..])),
+            (true, TrapStyle::Elf) => self.data_refs.push((self.code.len(), 1 << 31 | func)),
             _ => self.calls.push((self.code.len(), func)), // the JIT runs an import as its empty body, which traps: eval refuses the call
         }
         self.emit(a64::bl(0));
