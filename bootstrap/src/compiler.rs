@@ -11317,13 +11317,10 @@ impl Codegen {
                     self.write(".{}");
                     return;
                 }
-                if let Some((val, count)) = txt.rsplit_once(';') {
+                if let Some((val, _count)) = txt.rsplit_once(';') {
                     // #6451/#13591: @splat the value; `.{ X }` unwraps via specs/compiler/splat_scalar.t27; an EMPTY element text (the parser strips `""`) is the empty string (#13625).
                     let tv = val.trim(); let sn = splat_scalar::splat_scalar_len(tv.as_bytes()); let n = if sn == 0 { tv.len() } else { rust_num_suffix::rust_num_suffix_len(unsafe { &splat_scalar::ss_out[..sn] }) };
                     self.write(&format!("@splat({})", String::from_utf8_lossy(if sn == 0 { if tv.is_empty() { b"\"\"" } else { tv.as_bytes() } } else { unsafe { &rust_num_suffix::ns_out[..n] } })));
-                    self.write(" ** (");
-                    self.write(count.trim());
-                    self.write(")");
                 } else {
                     // Split on TOP-LEVEL commas only -- elements may be calls with their own commas.
                     let mut elems: Vec<String> = Vec::new();
