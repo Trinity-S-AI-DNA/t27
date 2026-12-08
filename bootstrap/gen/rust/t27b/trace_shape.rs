@@ -98,3 +98,10 @@ pub fn test_same_text_needs_equal_length_and_content() {
     assert!(!(same_text(b"a", b"ab")));
     assert!(!(same_text(b"ab", b"a")));
 }
+
+#[test]
+pub fn invariant_field_counts_are_pinned_inv() {
+    assert!((TRACE_FIELD_COUNT == 6));
+    assert!((RESULT_FIELD_COUNT == 8));
+}
+
