@@ -1677,8 +1677,10 @@ fn cmd_serve(addr: &str) -> Result<()> {
 /// The preflight runner (#11783): the nine local gates of specs/t27os/labs.t27 once, one line per gate, the summary line printed, the run's worst verdict returned and `wg` set to the gate a refusal names. `tri preflight` and the push path (tri land step 28) share it: one table, one runner, no push-only gate; every rule is specs/tri/preflight/preflight.t27.
 fn pf_run(wg: &mut u8) -> u8 {
     let (mut worst, mut line) = (pf::PF_OK, vec![0u8; 64]);
+    // The lane's own binary: gate commands use ${TRI:-tri}, so `tri preflight` runs the tri it was built from, not whatever a stale install left on PATH (#14002).
+    let tri = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
     for i in 0..pf::GATE_COUNT {
-        let x = match Command::new("sh").arg("-c").arg(pf::pf_command(i)).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn() { Ok(mut c) => { let dl = std::time::Instant::now() + std::time::Duration::from_secs(pf::pf_timeout(i) as u64); loop { match c.try_wait() { Ok(Some(s)) => break s.code().unwrap_or(255) as u8, Ok(None) if std::time::Instant::now() >= dl => { let _ = c.kill(); let _ = c.wait(); break 255; } Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)), Err(_) => break 255 } } } Err(_) => 255 };
+        let x = match Command::new("sh").arg("-c").arg(pf::pf_command(i)).env("TRI", &tri).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn() { Ok(mut c) => { let dl = std::time::Instant::now() + std::time::Duration::from_secs(pf::pf_timeout(i) as u64); loop { match c.try_wait() { Ok(Some(s)) => break s.code().unwrap_or(255) as u8, Ok(None) if std::time::Instant::now() >= dl => { let _ = c.kill(); let _ = c.wait(); break 255; } Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)), Err(_) => break 255 } } } Err(_) => 255 };
         let n = pf::pf_line(&mut line, 64, i, x);
         println!("{}", String::from_utf8_lossy(&line[..n]));
         if pf::pf_refuses(pf::pf_classify(x)) { if pf::pf_worse(worst, pf::pf_classify(x)) != worst { *wg = i; } eprintln!("  red gate: {} | inspect: {}", pf::pf_name(i), pf::pf_command(i)); }

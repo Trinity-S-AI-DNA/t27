@@ -279,7 +279,7 @@ pub fn put_str(dst: &mut [u8], cap: usize, w: usize, s: &'static str, s_len: usi
     return (w + s_len);
 }
 
-pub const GATE_COMMANDS: [&'static str; 9] = ["python3 tools/check_verilog_widths.py --require", "tri types ratchet", "tri types classified", "python3 tools/check_seal_coverage.py", "python3 tools/check_seal_currency.py", "python3 tools/check_ring_spec_drift.py", "python3 tools/check_assertionless_spec_tests.py", "python3 tools/check_documented_commands_exist.py", "python3 tools/verify_emit_bitexact.py --require"];
+pub const GATE_COMMANDS: [&'static str; 9] = ["python3 tools/check_verilog_widths.py --require", "${TRI:-tri} types ratchet", "${TRI:-tri} types classified", "python3 tools/check_seal_coverage.py", "python3 tools/check_seal_currency.py", "python3 tools/check_ring_spec_drift.py", "python3 tools/check_assertionless_spec_tests.py", "python3 tools/check_documented_commands_exist.py", "python3 tools/verify_emit_bitexact.py --require"];
 
 pub const GATE_COUNT: u8 = 9;
 
