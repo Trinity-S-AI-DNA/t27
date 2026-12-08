@@ -222,8 +222,8 @@ export var __t27_asserts: u64 = 0;
 export var __t27_ctverified: u64 = 0;
 inline fn __t27_tally(__t27_args: anytype) void {
     const __t27_folded = comptime __t27_blk: {
-        for (@typeInfo(@TypeOf(__t27_args)).@"struct".fields) |__t27_f| {
-            if (!__t27_f.is_comptime) break :__t27_blk false;
+        for (@typeInfo(@TypeOf(__t27_args)).@"struct".field_attrs) |__t27_f| {
+            if (!__t27_f.@"comptime") break :__t27_blk false;
         }
         break :__t27_blk true;
     };
@@ -556,15 +556,17 @@ fn run_limited(spec: &Path, specs_root: &Path, limit: Duration) -> Report {
     // the counter cannot rewrite is measured exactly as before, uncounted --
     // and a spec that does not compile at all is BLOCKED with the plain
     // build's own error, the text the lab and t27b compare against.
-    // Use the raw source (original .t27) to determine if assert_eq is present,
-    // not the generated Zig code, because generated code may contain assert_eq
-    // from infrastructure that shouldn't be counted.
-    let has_assert_eq_in_source = raw.contains("fn assert_eq(a: anytype, b: anytype) void {");
+    // The compiler emits the `fn assert_eq(a: anytype, b: anytype) void {`
+    // prelude into every generated Zig file (compiler.rs), so a spec that
+    // merely CALLS the builtin assert_eq carries it in the generated code,
+    // not in its raw source. Key the counting decision on the generated
+    // code (what instrument() actually rewrites), not the raw .t27 text,
+    // so builtin-assert_eq specs get real vacuous counts (#6509 follow-up).
+    let has_assert_eq_in_generated = code.contains(ASSERT_EQ_PLAIN);
     let (counting, uncounted) = match instrument(&code) {
         Some(counted) => {
-            if !has_assert_eq_in_source {
-                // Generated code has assert_eq but source doesn't; fall back to plain build
-                (false, Some("counting build: assert_eq not in source .t27 spec".to_string()))
+            if !has_assert_eq_in_generated {
+                (false, Some("the prelude `assert_eq` is not in the shape the counter rewrites".to_string()))
             } else {
                 match build(&dir, &counted, &counting_runner(), &bin) {
                     Ok(()) => (true, None),
@@ -572,21 +574,7 @@ fn run_limited(spec: &Path, specs_root: &Path, limit: Duration) -> Report {
                 }
             }
         }
-        None => {
-            if !has_assert_eq_in_source {
-                // Source doesn't have assert_eq; use plain build
-                (
-                    false,
-                    Some("the prelude `assert_eq` is not in the shape the counter rewrites".to_string()),
-                )
-            } else {
-                // This shouldn't happen normally, but handle gracefully
-                (
-                    false,
-                    Some("the prelude `assert_eq` is not in the shape the counter rewrites".to_string()),
-                )
-            }
-        }
+        None => (false, Some("the prelude `assert_eq` is not in the shape the counter rewrites".to_string())),
     };
     if !counting {
         if let Err(why) = build(&dir, &code, RUNNER, &bin) {
