@@ -4,6 +4,14 @@ This file is the **repository entry point** for humans and coding agents. It sum
 
 ---
 
+## ECSM core (state machines)
+
+ECSM grammar, doors, seals and reference machines live in
+**[Trinity-S-AI-DNA/t27-ecsm-core](https://github.com/Trinity-S-AI-DNA/t27-ecsm-core)**.
+The t27.ai website shell (course / lesson / chat) consumes that method via
+`apps/website/specs/site/hud_app.ecsm.t27` in the trinity repo — layout stays in
+`landing_ru.t27` (frozen); menu and app state go through the ECSM.
+
 ## Swarm focus: T27 OS and its self-improvement (owner, 2026-10-20)
 
 Every bee, lane and the Queen puts its capacity into T27 OS and the loop that improves it, until the owner says otherwise.
