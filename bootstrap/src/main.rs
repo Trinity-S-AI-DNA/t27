@@ -54,6 +54,10 @@ mod ternary;
 #[path = "../gen/rust/isa/t27a.rs"]
 #[allow(dead_code, unused_parens, unused_mut, unused_assignments, unused_variables, non_snake_case, non_upper_case_globals, clippy::all)]
 mod t27a;
+// specs/t27b/trace_shape.t27 (#14128), lowered by `t27c gen-rust`; never hand-edit it.
+#[path = "../gen/rust/t27b/trace_shape.rs"]
+#[allow(dead_code, unused_parens, unused_mut, unused_assignments, unused_variables, non_snake_case, non_upper_case_globals, clippy::all)]
+mod trace_shape;
 // specs/verified/signed_receipt.t27 (R3-1, #7332), lowered by `t27c gen-rust`:
 // the receipt constants and decisions service.rs calls. Never hand-edit;
 // bootstrap/tests/signed_receipt_reader.rs fails when the copy drifts.
@@ -7673,12 +7677,13 @@ fn run_trace(spec_path: &str, facts_path: Option<&str>, out_dir: &str) -> anyhow
     let result_sha = result_binding_hex(&spec_sha, &trace_sha)?;
     let all_pass = verdicts.iter().all(|(_, v)| *v);
     let mut result = serde_json::Map::new();
-    result.insert("spec".into(), serde_json::json!(spec_path));
-    result.insert("spec_sha256".into(), serde_json::json!(spec_sha));
-    result.insert("facts_file".into(), serde_json::json!(facts_path));
-    result.insert("transitions".into(), serde_json::json!(verdicts.len()));
+    // Use trace_shape twin for RESULT field names (specs/t27b/trace_shape.t27)
+    result.insert(trace_shape::result_field_at(0).into(), serde_json::json!(spec_path));
+    result.insert(trace_shape::result_field_at(1).into(), serde_json::json!(spec_sha));
+    result.insert(trace_shape::result_field_at(2).into(), serde_json::json!(facts_path));
+    result.insert(trace_shape::result_field_at(3).into(), serde_json::json!(verdicts.len()));
     result.insert(
-        "verdicts".into(),
+        trace_shape::result_field_at(4).into(),
         serde_json::json!(
             verdicts
                 .iter()
@@ -7686,9 +7691,9 @@ fn run_trace(spec_path: &str, facts_path: Option<&str>, out_dir: &str) -> anyhow
                 .collect::<Vec<_>>()
         ),
     );
-    result.insert("all_pass".into(), serde_json::json!(all_pass));
-    result.insert("trace_sha256".into(), serde_json::json!(trace_sha));
-    result.insert("result_sha256".into(), serde_json::json!(result_sha));
+    result.insert(trace_shape::result_field_at(5).into(), serde_json::json!(all_pass));
+    result.insert(trace_shape::result_field_at(6).into(), serde_json::json!(trace_sha));
+    result.insert(trace_shape::result_field_at(7).into(), serde_json::json!(result_sha));
     let result_path = out.join("RESULT.json");
     fs::write(&result_path, serde_json::to_string_pretty(&serde_json::Value::Object(result))?)?;
 

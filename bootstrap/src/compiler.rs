@@ -53,6 +53,10 @@ mod verilog_bram_shape;
 #[path = "../gen/rust/t27b/m5_bound_binding.rs"]
 #[allow(dead_code, unused_parens, unused_mut, unused_assignments, unused_variables, non_snake_case, non_upper_case_globals, clippy::all)]
 mod m5_bound_binding;
+// specs/t27b/trace_shape.t27 (#14128), lowered by `t27c gen-rust`; never hand-edit it.
+#[path = "../gen/rust/t27b/trace_shape.rs"]
+#[allow(dead_code, unused_parens, unused_mut, unused_assignments, unused_variables, non_snake_case, non_upper_case_globals, clippy::all)]
+mod trace_shape;
 
 // ============================================================================
 // AST Node Types (from parser.t27)
@@ -46940,10 +46944,18 @@ pub fn m5_gen_trace(
                 bound_ms,
             ));
             verdicts.push((rule.name.clone(), verdict));
-            lines.push(format!(
-                "{{\"event\":\"{}\",\"guard_passed\":{},\"action_passed\":{},\"measured_ms\":{},\"bound_ms\":{},\"verdict\":{}}}",
-                rule.name, guard_passed, action_passed, measured_ms, bound_ms, verdict
-            ));
+            // Build the TRACE line using the trace_shape twin (specs/t27b/trace_shape.t27)
+            let ev = &rule.name;
+            let line = format!(
+                "{{\"{}\":\"{}\",\"{}\":{},\"{}\":{},\"{}\":{},\"{}\":{},\"{}\":{}}}",
+                trace_shape::trace_field_at(0), ev,
+                trace_shape::trace_field_at(1), guard_passed,
+                trace_shape::trace_field_at(2), action_passed,
+                trace_shape::trace_field_at(3), measured_ms,
+                trace_shape::trace_field_at(4), bound_ms,
+                trace_shape::trace_field_at(5), verdict
+            );
+            lines.push(line);
         }
     }
 
