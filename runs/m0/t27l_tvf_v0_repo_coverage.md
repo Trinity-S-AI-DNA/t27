@@ -316,3 +316,13 @@ Keywords: remotion ffmpeg ffprobe webcodecs videotoolbox nvenc screencast reel t
 - Git state: `git -C ~/<repo> status --porcelain | wc -l`, `symbolic-ref --short HEAD`, `rev-parse --short HEAD` per local repo.
 - w3070 (read-only): `ls ~/repos` → only `t27.git` (bare, branches incl. 402-failover-fix, automation/*, blog/*, claude/*); `ls ~/t27-work` → disk-guard.log, igla-v0, lamb-regression, lane_specs.tgz, sweep.log.
 - Worktree of this scan: `~/t27/.agents/worktrees/dsh-0681887b-e2a2` @ 6a6bc3fc4, clean worktree state (`## dsh-0681887b-e2a2`); ~/t27 main checkout left untouched on vf-p0-ci-fix (dirty). No push/PR/merge/branch-switch performed anywhere.
+
+## REFRESH_2026-12-03
+
+- Command: `gh repo list Trinity-S-AI-DNA --limit 100 --json name,visibility,pushedAt --jq '.[] | [.name,.visibility,.pushedAt[0:10]] | @tsv'` → **30 repos** (was 28). Same for `gHashTag --limit 500` → **226** (was 220). Raw lists: `build/video-t27/org_1203.tsv`, `user_1203.tsv` (tab-separated name, visibility, pushedAt date).
+- Totals: 30 + 226 = **256 entries**; name overlap between the accounts is still exactly one repo (`givel-leadbot`) ⇒ 255 distinct repos. **No repo was deleted** since 2026-11-24 (diff shows additions only).
+- Org additions (2): `t27b-browser-agent` PUBLIC pushed 2026-12-02; `givelphuket-site` PRIVATE pushed 2026-11-26.
+- User additions (6): `t27-doom`, `orca-t27-transfer`, `wife-hub` (all PRIVATE, pushed 2026-11-29); `playstation-usb-fpga-ml` PUBLIC 2026-11-28; `t27-agents-harness` PRIVATE 2026-11-27; `t27-gateway-panel` PUBLIC 2026-11-26.
+- Relevance note for the TVF lane: the new org repo `t27b-browser-agent` is, by name, a browser-target t27b agent and was pushed the same day the TVF wasm adapter was built (2026-12-02). No local checkout exists, so it stays **uninspected — COVERAGE GAP**; flagged to the owner as possibly related to TVF browser playback. The other seven additions look unrelated to video by name; all eight stay uninspected (read-only list scan, no content fetched).
+- Coverage-gap arithmetic unchanged: 224+8 = **232 of 256 entries uninspected**; the 24 inspected local checkouts are unchanged.
+- This refresh is a list scan only (name, visibility, pushed date); it did not grep any new repo's content.
