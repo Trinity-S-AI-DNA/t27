@@ -11461,11 +11461,37 @@ impl Codegen {
                     } else {
                         let target_bits = int_type_names::zig_uint_bits(target.as_bytes());
                         let src_bits = self.zig_expr_uint_bits(&node.children[0]);
-                        let narrowing = match (src_bits, target_bits) {
-                            (Some(s), Some(t)) => s > t,
-                            _ => false,
+                        // Equal-width unsigned->signed (`u8 as i8`) is a
+                        // two's-complement reinterpretation, not a value
+                        // conversion: `@intCast` runtime-panics for values
+                        // above the signed max (e.g. `abyte(255)`), while
+                        // `@bitCast` IS the `as` semantics the corpus relies
+                        // on (same bit width, reinterpreted sign).
+                        let target_signed_width = if let Some(rest) = target.strip_prefix('i') {
+                            if rest == "size" {
+                                Some(64u32)
+                            } else {
+                                rest.parse::<u32>().ok().filter(|w| (1..=64).contains(w))
+                            }
+                        } else {
+                            None
                         };
-                        if narrowing { "@truncate" } else { "@intCast" }
+                        let builtin = if let (Some(s), Some(t)) = (src_bits, target_signed_width) {
+                            if s == t {
+                                "@bitCast"
+                            } else if s > t {
+                                "@truncate"
+                            } else {
+                                "@intCast"
+                            }
+                        } else {
+                            let narrowing = match (src_bits, target_bits) {
+                                (Some(s), Some(t)) => s > t,
+                                _ => false,
+                            };
+                            if narrowing { "@truncate" } else { "@intCast" }
+                        };
+                        builtin
                     };
                     self.write(&format!("@as({}, {}(", target, builtin));
                     self.gen_expr(&node.children[0]);
