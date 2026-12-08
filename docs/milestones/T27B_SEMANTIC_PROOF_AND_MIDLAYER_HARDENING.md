@@ -331,3 +331,49 @@ Owner-gated landing facts (not fixed on purpose):
   owner-approved foreign waiver or a `.t27`-only re-land; this is recorded
   here rather than worked around.
 - Push, PR and merge stay owner-gated. Nothing was pushed from this lane.
+
+## 7. Phase records (added as each phase lands)
+
+### 7.4 M5 — m5_bound_binding spec + twin + host wiring (landed 2026-12-08, commit `ab9ceaef0`)
+
+| Step | Command | Result |
+|---|---|---|
+| vf write gate | `grep trace_shape specs/t27f/vf_guard.t27` | Path 119 (0-indexed): `specs/t27b/m5_bound_binding.t27` — registered |
+| C twin byte-identical | `diff gen/c/policy/vf_write_gate.c <(t27c gen-c specs/t27f/vf_guard.t27 2>/dev/null)` | IDENTICAL |
+| t27b tests | `./target/release/t27b test specs/t27b/m5_bound_binding.t27` | 9 passed, 0 failed, 9 total |
+| t27c tests | `./target/release/t27c test specs/t27b/m5_bound_binding.t27` | All 9 tests passed. |
+| vf_guard gate | `./target/release/t27b test specs/t27f/vf_guard.t27` | t27f_vf_guard: 19 passed, 0 failed, 19 total |
+| cargo build | `cargo build --release -p t27c` | EXIT=0; 628 warnings (pre-existing) |
+| cargo test | `cargo test -p t27c` | 1804 passed, 2 failed, 2 ignored (baseline: codegen_python parity, empty-test vacuous) |
+| frozen-digest | `cargo run --release -- frozen-digest` | Live hash `1fa725a7739378ed831c9ad0fd34d3f21900ca621aaf639fcb51521aec667db9` → `bootstrap/stage0/FROZEN_HASH` |
+| gen-rust byte-identical | `diff <(./target/release/t27c gen-rust specs/t27b/m5_bound_binding.t27) gen/rust/t27b/m5_bound_binding.rs` | IDENTICAL; same vs `bootstrap/gen/rust/t27b/m5_bound_binding.rs` |
+| external oracle | `shasum -a 256` on golden specs/trace/result | 3/3 agreement |
+| evidence byte-identical | `cmp docs/reports/m5-trace-evidence/TRACE.jsonl <(t27c trace … 2>/dev/null)` | IDENTICAL |
+
+Foreign-line budget: compiler.rs +56/-82 (net -26), main.rs +107/-0 (net +107), FROZEN_HASH +1/-1. `gen/` twins force-added.
+
+Refs #8951; see #14128.
+
+### 7.5 M2 — trace_shape spec + twin + host wiring (landed 2026-12-09, commit `b06179e07`)
+
+| Step | Command | Result |
+|---|---|---|
+| vf write gate | `grep trace_shape specs/t27f/vf_guard.t27` | Path 120 (0-indexed): `specs/t27b/trace_shape.t27` — registered; `GD_PATH_COUNT` consistent |
+| C twin byte-identical | `diff gen/c/policy/vf_write_gate.c <(t27c gen-c specs/t27f/vf_guard.t27 2>/dev/null)` | IDENTICAL |
+| t27b tests (trace_shape) | `./target/release/t27b test specs/t27b/trace_shape.t27` | 7 passed, 0 failed, 7 total + 1 invariant held (field_counts_are_pinned_inv) |
+| t27c tests (trace_shape) | `./target/release/t27c test specs/t27b/trace_shape.t27` | All 7 tests passed; 1 invariant compiled |
+| t27b tests (trace_contract) | `./target/release/t27b test specs/t27b/trace_contract.t27` | 5 passed, 0 failed, 5 total |
+| t27c tests (trace_contract) | `./target/release/t27c test specs/t27b/trace_contract.t27` | All 5 tests passed. |
+| vf_guard gate | `./target/release/t27b test specs/t27f/vf_guard.t27` | t27f_vf_guard: 19 passed, 0 failed, 19 total |
+| cargo build | `cargo build --release -p t27c` | EXIT=0; 628 warnings (pre-existing) |
+| cargo test | `cargo test -p t27c` | 1818 passed, 2 failed, 2 ignored (baseline: codegen_python parity, empty-test vacuous; +1 invariant test) |
+| frozen-digest | `cargo run --release -- frozen-digest` | Live hash `1fa725a7739378ed831c9ad0fd34d3f21900ca621aaf639fcb51521aec667db9` (unchanged — compiler.rs not re-edited) |
+| gen-rust byte-identical | `diff <(./target/release/t27c gen-rust specs/t27b/trace_shape.t27) gen/rust/t27b/trace_shape.rs` | IDENTICAL; same vs `bootstrap/gen/rust/t27b/trace_shape.rs` |
+| dupe_scan | `python3 tools/dupe_scan.py` | ok: no new duplicate body, none of the known groups grew |
+| external oracle | `shasum -a 256` on golden specs/trace/result | 3/3 agreement |
+| evidence byte-identical | `cmp docs/reports/m5-trace-evidence/RESULT.json <(t27c trace … 2>/dev/null)` | IDENTICAL — RESULT.json field names from twin produce byte-identical output |
+
+Foreign-line budget: compiler.rs +8/-0 (twin mount), main.rs +4/-0 (twin mount), RESULT wiring +12/-12 (refactor to trace_shape::result_field_at), FROZEN_HASH unchanged. `gen/` twins force-added. `trace_contract.t27` -50/-12 (field consts + same_text moved to trace_shape.t27). `trace_shape.t27` +154 lines (new spec with 7 tests + 1 invariant). `tools/duplicate_bodies_baseline.txt` updated (+2 lines).
+
+Refs #8951; see #14128.
+
