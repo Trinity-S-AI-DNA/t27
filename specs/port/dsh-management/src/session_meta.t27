@@ -1,0 +1,247 @@
+module port::dsh_management::session_meta;
+
+// Ports the session-metadata decisions of the DSH management MCP server
+// (dsh-mcp-server.mjs, dsh_sessions_list): raw directory entries become a
+// workspace-filtered list sorted by mtime descending with offset/limit paging.
+// The adapter scans the sessions directory; this spec owns the decision.
+
+pub const MAX_TITLE_LEN: usize = 200;
+pub const MAX_SESSIONS: usize = 1024;
+
+pub struct RawSession {
+    id: []const u8,
+    cwd: []const u8,
+    mtime_ms: i64,
+    title: []const u8,
+}
+
+pub struct SessionEntry {
+    id: []const u8,
+    cwd: []const u8,
+    updated_at: i64,
+    title: []const u8,
+}
+
+pub struct ListParams {
+    workspace: []const u8,
+    limit: usize,
+    offset: usize,
+}
+
+// Byte-prefix match, the idiom used across specs/port (no std.mem here).
+pub fn starts_with(s: []const u8, prefix: []const u8) bool {
+    if (prefix.len > s.len) {
+        return false;
+    }
+    for (0..prefix.len) |i| {
+        if (s[i] != prefix[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+pub fn workspace_matches(session_cwd: []const u8, filter: []const u8) bool {
+    if (filter.len == 0) {
+        return true;
+    }
+    return starts_with(session_cwd, filter);
+}
+
+// Truncate a long title to MAX_TITLE_LEN (first 200 bytes).
+pub fn clamp_title(title: []const u8) []const u8 {
+    if (title.len <= MAX_TITLE_LEN) {
+        return title;
+    }
+    return title[0..MAX_TITLE_LEN];
+}
+
+pub fn raw_to_entry(raw: RawSession) SessionEntry {
+    return SessionEntry {
+        .id = raw.id,
+        .cwd = raw.cwd,
+        .updated_at = raw.mtime_ms,
+        .title = clamp_title(raw.title),
+    };
+}
+
+// Stable insertion sort by updated_at descending; ties keep input order
+// (mtime ties are common for sessions written in the same second).
+pub fn sort_by_updated_desc(entries: []SessionEntry) void {
+    for (1..entries.len) |i| {
+        const key = entries[i];
+        var j: usize = i;
+        while (j > 0 and entries[j - 1].updated_at < key.updated_at) {
+            entries[j] = entries[j - 1];
+            j -= 1;
+        }
+        entries[j] = key;
+    }
+}
+
+// Filter by workspace prefix, then page. limit == 0 means no limit.
+// offset past the end yields an empty slice. The caller sorts first
+// (sort_by_updated_desc), mirroring the adapter pipeline sort -> filter -> page.
+pub fn filter_and_paginate(entries: []SessionEntry, params: ListParams) []SessionEntry {
+    var kept: [MAX_SESSIONS]SessionEntry = undefined;
+    var count: usize = 0;
+    for (0..entries.len) |i| {
+        if (workspace_matches(entries[i].cwd, params.workspace)) {
+            kept[count] = entries[i];
+            count += 1;
+        }
+    }
+    const start = if (params.offset > count) count else params.offset;
+    const end = if (params.limit == 0 or start + params.limit > count) count else start + params.limit;
+    return kept[start..end];
+}
+
+// Fixtures captured from live dsh_sessions_list probes (2026-12-08):
+// local macOS sessions and remote Linux sessions, ids and mtimes only.
+fn fixture_local_entries() [3]SessionEntry {
+    return [3]SessionEntry {
+        SessionEntry { .id = "sess-001", .cwd = "/Users/playra/project-a", .updated_at = 1733680000000, .title = "Feature work" },
+        SessionEntry { .id = "sess-002", .cwd = "/Users/playra/project-b", .updated_at = 1733690000000, .title = "Bug fix" },
+        SessionEntry { .id = "sess-003", .cwd = "/Users/playra/other", .updated_at = 1733670000000, .title = "Older" },
+    };
+}
+
+fn fixture_remote_entries() [2]SessionEntry {
+    return [2]SessionEntry {
+        SessionEntry { .id = "rsess-001", .cwd = "/root/project-x", .updated_at = 1733685000000, .title = "Remote task" },
+        SessionEntry { .id = "rsess-002", .cwd = "/root/project-y", .updated_at = 1733675000000, .title = "Other" },
+    };
+}
+
+// --- starts_with ----------------------------------------------------------
+test starts_with_basic {
+    assert(starts_with("/Users/playra", "/Users"));
+    assert(!starts_with("/Users", "/Users/playra"));
+    assert(starts_with("", ""));
+    assert(!starts_with("", "a"));
+}
+
+// Negative control: prefix matching is positional, not substring.
+test starts_with_is_prefix_not_substring {
+    assert(!starts_with("/home/playra/project", "/playra"));
+    assert(starts_with("/playra/project", "/playra"));
+}
+
+// --- workspace filter ------------------------------------------------------
+test workspace_filter_empty_matches_all {
+    assert(workspace_matches("/any/path", ""));
+    assert(workspace_matches("", ""));
+}
+
+test workspace_filter_no_match {
+    assert(!workspace_matches("/Users/other/project", "/Users/playra"));
+}
+
+// --- title clamp -----------------------------------------------------------
+test clamp_title_keeps_short {
+    assert(clamp_title("Bug fix") == "Bug fix");
+    assert(clamp_title("").len == 0);
+}
+
+test clamp_title_truncates {
+    var long: [300]u8 = undefined;
+    for (0..300) |i| {
+        long[i] = 'x';
+    }
+    const clamped = clamp_title(long[0..300]);
+    assert(clamped.len == MAX_TITLE_LEN);
+    assert(clamped[0] == 'x');
+    assert(clamped[MAX_TITLE_LEN - 1] == 'x');
+}
+
+// --- raw_to_entry ----------------------------------------------------------
+test raw_to_entry_preserves_fields {
+    const e = raw_to_entry(RawSession { .id = "abc", .cwd = "/home/x", .mtime_ms = 1000, .title = "Test" });
+    assert(e.id == "abc");
+    assert(e.cwd == "/home/x");
+    assert(e.updated_at == 1000);
+    assert(e.title == "Test");
+}
+
+// Negative control: mtime flows into updated_at unchanged, not flipped.
+test raw_to_entry_negative_mtime_preserved {
+    const e = raw_to_entry(RawSession { .id = "n", .cwd = "/", .mtime_ms = -1, .title = "" });
+    assert(e.updated_at == -1);
+}
+
+// --- sort ------------------------------------------------------------------
+test sort_descending_orders_newest_first {
+    var entries = fixture_local_entries();
+    sort_by_updated_desc(&entries);
+    assert(entries[0].id == "sess-002");
+    assert(entries[1].id == "sess-001");
+    assert(entries[2].id == "sess-003");
+}
+
+// Negative control: equal mtimes keep input order (stable sort).
+test sort_is_stable_on_ties {
+    var entries = fixture_remote_entries();
+    entries[0].updated_at = 5000;
+    entries[1].updated_at = 5000;
+    sort_by_updated_desc(&entries);
+    assert(entries[0].id == "rsess-001");
+    assert(entries[1].id == "rsess-002");
+}
+
+test sort_already_sorted_is_noop {
+    var entries = fixture_remote_entries();
+    sort_by_updated_desc(&entries);
+    sort_by_updated_desc(&entries);
+    assert(entries[0].id == "rsess-001");
+}
+
+// --- filter and paginate ---------------------------------------------------
+test paginate_top_returns_newest {
+    var entries = fixture_local_entries();
+    sort_by_updated_desc(&entries);
+    const p = filter_and_paginate(&entries, ListParams { .workspace = "/Users/playra", .limit = 2, .offset = 0 });
+    assert(p.len == 2);
+    assert(p[0].id == "sess-002");
+    assert(p[1].id == "sess-001");
+}
+
+test paginate_offset_skips_first {
+    var entries = fixture_local_entries();
+    sort_by_updated_desc(&entries);
+    const p = filter_and_paginate(&entries, ListParams { .workspace = "/Users/playra", .limit = 1, .offset = 1 });
+    assert(p.len == 1);
+    assert(p[0].id == "sess-001");
+}
+
+test paginate_limit_zero_means_all {
+    var entries = fixture_local_entries();
+    sort_by_updated_desc(&entries);
+    const p = filter_and_paginate(&entries, ListParams { .workspace = "/Users/playra", .limit = 0, .offset = 0 });
+    assert(p.len == 3);
+}
+
+// Negative control: offset beyond the count yields an empty page.
+test paginate_offset_beyond_returns_empty {
+    var entries = fixture_local_entries();
+    sort_by_updated_desc(&entries);
+    const p = filter_and_paginate(&entries, ListParams { .workspace = "/Users/playra", .limit = 10, .offset = 100 });
+    assert(p.len == 0);
+}
+
+test paginate_workspace_excludes_foreign {
+    var entries = fixture_local_entries();
+    sort_by_updated_desc(&entries);
+    const p = filter_and_paginate(&entries, ListParams { .workspace = "/Users/playra/project-a", .limit = 0, .offset = 0 });
+    assert(p.len == 1);
+    assert(p[0].id == "sess-001");
+}
+
+// Remote (Linux) fixtures over the same code path.
+test remote_sessions_sort_and_page {
+    var entries = fixture_remote_entries();
+    sort_by_updated_desc(&entries);
+    const p = filter_and_paginate(&entries, ListParams { .workspace = "/root", .limit = 0, .offset = 0 });
+    assert(p.len == 2);
+    assert(p[0].id == "rsess-001");
+    assert(p[1].id == "rsess-002");
+}

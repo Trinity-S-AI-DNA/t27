@@ -1,0 +1,162 @@
+module port::dsh_management::status_decision;
+
+// Ports the status decision of the DSH management MCP server
+// (dsh-mcp-server.mjs): from the raw probe outputs of the platform service
+// manager and the local HTTP probe, decide the management status object.
+// The adapter measures; this spec decides.
+
+pub enum Platform {
+    macos,
+    linux,
+}
+
+// Raw probe inputs, one per platform.
+// linux:  `systemctl is-active` output; macos: label found by launchctl print.
+pub struct ServiceProbe {
+    platform: Platform,
+    active_line: []const u8,
+    pid_found: bool,
+    pid: u32,
+}
+
+pub struct HttpProbe {
+    // the server answers the local port at all (any code, incl. 401)
+    reachable: bool,
+}
+
+// The status object the MCP tool returns.
+pub struct StatusVerdict {
+    running: bool,
+    http_reachable: bool,
+    pid: u32,
+    service_label: []const u8,
+}
+
+// The systemd/launchd unit the server manages.
+pub fn service_label_for(platform: Platform) []const u8 {
+    if (platform == Platform.linux) {
+        return "dsh.service";
+    }
+    return "com.t27os.dsh-web";
+}
+
+// `systemctl is-active` prints exactly `active` when the unit runs.
+fn linux_active(active_line: []const u8) bool {
+    return active_line == "active";
+}
+
+// `launchctl print` answers the label line when the job is loaded.
+fn macos_active(active_line: []const u8) bool {
+    return active_line != "";
+}
+
+pub fn status_verdict(svc: ServiceProbe, http: HttpProbe) StatusVerdict {
+    const running = if (svc.platform == Platform.linux)
+        linux_active(svc.active_line)
+    else
+        macos_active(svc.active_line);
+    return StatusVerdict {
+        .running = running,
+        .http_reachable = http.reachable and running,
+        .pid = if (running and svc.pid_found) svc.pid else 0,
+        .service_label = service_label_for(svc.platform),
+    };
+}
+
+// The MCP answer line the adapter serializes back.
+pub fn status_summary(s: StatusVerdict) []const u8 {
+    if (s.running and s.http_reachable) {
+        return "running";
+    }
+    if (s.running) {
+        return "running-http-down";
+    }
+    return "stopped";
+}
+
+// --- fixtures recorded from the live probes (2026-12-08, both hosts) ------
+
+// Local mac: launchctl finds com.t27os.dsh-web, pid 6497, port 3081 answers.
+fn fixture_local_mac() ServiceProbe {
+    return ServiceProbe {
+        .platform = Platform.macos,
+        .active_line = "com.t27os.dsh-web = { pid = 6497 }",
+        .pid_found = true,
+        .pid = 6497,
+    };
+}
+
+// Remote linux: systemctl prints active, pid 2009159, curl answers 401.
+fn fixture_remote_linux() ServiceProbe {
+    return ServiceProbe {
+        .platform = Platform.linux,
+        .active_line = "active",
+        .pid_found = true,
+        .pid = 2009159,
+    };
+}
+
+// --- tests: live fixtures -------------------------------------------------
+test status_local_mac_running {
+    const v = status_verdict(fixture_local_mac(), HttpProbe { .reachable = true });
+    assert(v.running == true);
+    assert(v.http_reachable == true);
+    assert(v.pid == 6497);
+    assert(v.service_label == "com.t27os.dsh-web");
+    assert(status_summary(v) == "running");
+}
+
+test status_remote_linux_running {
+    const v = status_verdict(fixture_remote_linux(), HttpProbe { .reachable = true });
+    assert(v.running == true);
+    assert(v.http_reachable == true);
+    assert(v.pid == 2009159);
+    assert(v.service_label == "dsh.service");
+    assert(status_summary(v) == "running");
+}
+
+// --- tests: failure modes --------------------------------------------------
+test status_linux_stopped {
+    const v = status_verdict(
+        ServiceProbe { .platform = Platform.linux, .active_line = "inactive", .pid_found = false, .pid = 0 },
+        HttpProbe { .reachable = false },
+    );
+    assert(v.running == false);
+    assert(v.http_reachable == false);
+    assert(v.pid == 0);
+    assert(status_summary(v) == "stopped");
+}
+
+// negative control: process up but port refused -> not a full "running".
+test status_running_http_down {
+    const v = status_verdict(
+        ServiceProbe { .platform = Platform.macos, .active_line = "pid = 99", .pid_found = true, .pid = 99 },
+        HttpProbe { .reachable = false },
+    );
+    assert(v.running == true);
+    assert(v.http_reachable == false);
+    assert(status_summary(v) == "running-http-down");
+}
+
+// negative control: port open but unit dead -> http_reachable stays false,
+// because the probe only counts when the service runs (guard against a
+// foreign process squatting on the port).
+test status_http_up_service_down {
+    const v = status_verdict(
+        ServiceProbe { .platform = Platform.linux, .active_line = "failed", .pid_found = false, .pid = 0 },
+        HttpProbe { .reachable = true },
+    );
+    assert(v.running == false);
+    assert(v.http_reachable == false);
+    assert(status_summary(v) == "stopped");
+}
+
+// pid reported by the manager but the unit is not active: pid suppressed.
+test status_pid_suppressed_when_stopped {
+    const v = status_verdict(
+        ServiceProbe { .platform = Platform.linux, .active_line = "inactive", .pid_found = true, .pid = 4242 },
+        HttpProbe { .reachable = false },
+    );
+    assert(v.running == false);
+    assert(v.pid == 0);
+}

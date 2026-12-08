@@ -1,0 +1,171 @@
+module port::dsh_management::dispatch;
+
+// Ports the tool-dispatch decisions of the DSH management MCP server
+// (dsh-mcp-server.mjs): the registry of 9 tools, required-argument checks,
+// and the argument caps enforced by the server.
+
+pub const TOOL_COUNT: usize = 9;
+
+// One tool in the registry. required_args names, comma-free, checked by the
+// adapter against the params object it parsed.
+pub struct ToolDef {
+    name: []const u8,
+    min_args: usize,
+    // does the tool require an explicit user confirmation?
+    needs_confirm: bool,
+}
+
+pub fn tool_table() [TOOL_COUNT]ToolDef {
+    return [TOOL_COUNT]ToolDef {
+        ToolDef { .name = "dsh_status", .min_args = 0, .needs_confirm = false },
+        ToolDef { .name = "dsh_sessions_list", .min_args = 0, .needs_confirm = false },
+        ToolDef { .name = "dsh_profile_get", .min_args = 0, .needs_confirm = false },
+        ToolDef { .name = "dsh_profile_set", .min_args = 1, .needs_confirm = false },
+        ToolDef { .name = "dsh_plugin_list", .min_args = 0, .needs_confirm = false },
+        ToolDef { .name = "dsh_service_restart", .min_args = 0, .needs_confirm = true },
+        ToolDef { .name = "dsh_run_task", .min_args = 1, .needs_confirm = false },
+        ToolDef { .name = "dsh_mcp_add", .min_args = 1, .needs_confirm = false },
+        ToolDef { .name = "dsh_mcp_disable", .min_args = 1, .needs_confirm = false },
+    };
+}
+
+// Dispatch outcome for one tools/call.
+pub struct DispatchVerdict {
+    known_tool: bool,
+    enough_args: bool,
+    confirm_ok: bool,
+}
+
+pub fn find_tool(name: []const u8) ?ToolDef {
+    const table = tool_table();
+    for (table) |t| {
+        if (t.name == name) {
+            return t;
+        }
+    }
+    return null;
+}
+
+pub fn dispatch_verdict(name: []const u8, arg_count: usize, confirm: bool) DispatchVerdict {
+    const found = find_tool(name);
+    if (found == null) {
+        return DispatchVerdict {
+            .known_tool = false,
+            .enough_args = false,
+            .confirm_ok = false,
+        };
+    }
+    const t = found.?;
+    return DispatchVerdict {
+        .known_tool = true,
+        .enough_args = arg_count >= t.min_args,
+        .confirm_ok = (!t.needs_confirm) or confirm,
+    };
+}
+
+// Caps enforced by the JS server.
+pub const MAX_RUN_TASK_TIMEOUT_S: i64 = 120;
+pub const DEFAULT_RUN_TASK_TIMEOUT_S: i64 = 60;
+pub const MAX_LIST_LIMIT: usize = 500;
+
+// Clamp the run_task timeout to the server cap.
+pub fn clamp_timeout(requested: i64) i64 {
+    if (requested <= 0) {
+        return DEFAULT_RUN_TASK_TIMEOUT_S;
+    }
+    if (requested > MAX_RUN_TASK_TIMEOUT_S) {
+        return MAX_RUN_TASK_TIMEOUT_S;
+    }
+    return requested;
+}
+
+// Clamp a list limit to the server cap; 0 means "server default".
+pub fn clamp_limit(requested: usize) usize {
+    if (requested == 0) {
+        return 0;
+    }
+    if (requested > MAX_LIST_LIMIT) {
+        return MAX_LIST_LIMIT;
+    }
+    return requested;
+}
+
+// A run_task without a task text is refused before any process starts.
+pub fn run_task_accepts(task_text: []const u8) bool {
+    return task_text != "";
+}
+
+// --- tests: table -------------------------------------------------------
+test table_has_nine_tools {
+    const table = tool_table();
+    assert(table.len == TOOL_COUNT);
+}
+
+test table_restart_requires_confirm {
+    const t = find_tool("dsh_service_restart").?;
+    assert(t.needs_confirm == true);
+    assert(t.min_args == 0);
+}
+
+test table_status_has_no_args {
+    const t = find_tool("dsh_status").?;
+    assert(t.min_args == 0);
+    assert(t.needs_confirm == false);
+}
+
+// --- tests: dispatch ----------------------------------------------------
+test dispatch_unknown_tool {
+    const v = dispatch_verdict("no_such_tool", 0, false);
+    assert(v.known_tool == false);
+    assert(v.enough_args == false);
+}
+
+test dispatch_ok_with_args {
+    const v = dispatch_verdict("dsh_run_task", 1, false);
+    assert(v.known_tool == true);
+    assert(v.enough_args == true);
+    assert(v.confirm_ok == true);
+}
+
+test dispatch_missing_required_arg {
+    const v = dispatch_verdict("dsh_profile_set", 0, false);
+    assert(v.known_tool == true);
+    assert(v.enough_args == false);
+}
+
+// --- negative control: restart without confirm fails the gate ------------
+test dispatch_restart_without_confirm {
+    const v = dispatch_verdict("dsh_service_restart", 0, false);
+    assert(v.known_tool == true);
+    assert(v.enough_args == true);
+    assert(v.confirm_ok == false);
+}
+
+test dispatch_restart_with_confirm {
+    const v = dispatch_verdict("dsh_service_restart", 0, true);
+    assert(v.confirm_ok == true);
+}
+
+// --- tests: caps --------------------------------------------------------
+test timeout_defaults_when_zero {
+    assert(clamp_timeout(0) == 60);
+    assert(clamp_timeout(-5) == 60);
+}
+
+test timeout_capped_at_120 {
+    assert(clamp_timeout(120) == 120);
+    assert(clamp_timeout(500) == 120);
+    assert(clamp_timeout(90) == 90);
+}
+
+test limit_capped_at_500 {
+    assert(clamp_limit(0) == 0);
+    assert(clamp_limit(100) == 100);
+    assert(clamp_limit(1000) == 500);
+}
+
+// --- negative control: empty task refused --------------------------------
+test run_task_rejects_empty {
+    assert(run_task_accepts("") == false);
+    assert(run_task_accepts("list sessions") == true);
+}
