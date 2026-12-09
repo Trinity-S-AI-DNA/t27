@@ -537,6 +537,11 @@ fixes and final review never go to a small model; an output that fails validatio
 The rule (cost score, prompt and response caching, routing, budget, anomalies, the T27L cost event) lives in
 `specs/claw/cost_policy.t27`; Claude tiers stay `specs/claw/model_route.t27`. A Cursor session follows `specs/claw/cursor_route.t27`. Read them; do not restate them.
 
+**Agent fleet behaviour (V3, 2026-12-09):** every T27OS agent/lane/subagent loads
+skill `t27os-economy-work-mode` (UNIVERSAL AGENT PROMPT V3: economy + evidence +
+retro/memory/anti-drift). Compact contract: `references/universal_agent_v3-contract.md (skill; promote to specs when gate allows)`.
+Paste `work-cheap` into every brief.
+
 ## trigit is the standard: our own git (owner rules, 2026-10-20; standard 2026-10-22)
 
 Owner, 2026-10-22: trigit is the standard, and the swarm uses it to go faster.
