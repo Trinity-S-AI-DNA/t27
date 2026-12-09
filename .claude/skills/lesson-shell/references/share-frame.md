@@ -42,6 +42,8 @@ Intent prefixes live in `lesson_shell.t27` as `SHARE_NET_X`, `SHARE_NET_TG`, `SH
 
 `qa/proofs/<lesson>-share-<WxH>.png` for 390×844, 768×1024, 1440×900, 1920×1080. Whole scene visible; nothing under Z-rail; no page scroll.
 
+Batch rollout: shared shell + HUD stamp `v=shell2` covers every lesson that imports `lesson-shell.js`. Spot-prove gold `nn-relu` plus one other course; do not require a full 162-frame pass before ship.
+
 ## Build
 
 Edit specs only. Emit `public`/`dist`. Fail build if `72vh` in dist. Preview `/health` returns build hash.

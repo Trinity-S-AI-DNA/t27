@@ -16,9 +16,13 @@ Canonical skill + rule live in **trinity**:
 
 ## Non-negotiables
 
-- Owner GO 2026-12-09: former right-menu actions live in the header (`.hudmeta`); chat is the floating face (`.chat-float`, `avDrift`) with no side chrome. Left courses (all N) and bottom Z stay. Do not rebuild the square `.side` column.
+- Owner 2026-12-09: the former right-rail actions (GitHub, Telegram, X, spec, counters, EN) **live in the header** (`.hudmeta`). Do not restore `<nav class="side">` for them. Commit `83efe4fe8` duplicated them; that restore was wrong.
+- The header main menu (`.top .rail`, Courses … Map) and the left course list stay. Never shrink the rail so the chips eat it.
 - **NEVER truncate** the left course list; **NEVER** move `.chat` onto the left rail (`grid-area:2/1`)
-- Open chat is the drawer at `grid-area:2/3/3/4`. Not a FAB sheet over Ask/Send.
+- Chat is the floating face (`.chat-float`) plus a compact fixed glass card: `right:16px`, `border-radius:16px`, not flush 0. Not a right-rail tile.
+- CHAT DESIGN FROZEN 2026-12-09 — do not restyle composer/host card without owner; white btn + black petal logo; oval form; right:16px; no ЗАКРЫТЬ; no .side. Skill `course-chat`.
+- FACE LOCK 2026-12-10 — portrait stays `ghashtag-avatar.jpg`. Human **144022504** `@t27_dev`. Bot **8527452024** `@t27ai_bot` is not the face. Desk float 75px, phone 62px.
+- Chat face stays the approved `ghashtag-avatar.jpg` (`CHAT_AVATAR`). Already approved. Do not replace it. Super-admin human is Telegram 144022504 (@t27_dev). Bot @t27ai_bot is 8527452024 (not a human, not super-admin). The face is the owner continuation. Voice: `specs/automation/owner_voice_reel.t27` (Qwen3-TTS 1.7B clone). Full table in skill `course-chat`.
 - **NEVER remove or hide** courses for mobile — overflow/scroll only
 - New features = separate components, not landing HTML surgery
 - Before editing trinity landing HUD: diff course-count vs `origin/main`; refuse if count drops
