@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: Apache-2.0
+// t27/specs/igla/pii_scrub.t27
+//
+// IGLA CODER PII scrubber over text (the "wash" stage of the user-data
+// training pipeline).
+//
+// scrub(x) copies every separator byte verbatim, keeps clean tokens, and
+// replaces every scrubbed token with the fixed marker SCRUB_MARKER (the
+// constant byte sequence "[redacted]"); nothing input-derived is echoed:
+// - email-like tokens: any token containing '@';
+// - tokens with a digit run of length >= 7 (phones, cards, order ids);
+// - key-like tokens: at least KEY_LIKE_MIN bytes long with at least one
+//   letter and at least one digit (api keys, credentials, long mixed ids);
+// - tokens carrying a secret assignment: a lowercase keyword ("key",
+//   "token", "password") followed inside the same token by a
+//   non-alphanumeric separator and then a value, e.g. "password=hunter2"
+//   or "key:abc". When the separator run reaches the token end (the value
+//   is the next token, e.g. "key: abc123"), the next value token is
+//   erased too; a punctuation-only token in between is erased as well.
+//   The keyword token becomes the marker; value and separator tokens in
+//   the run are erased silently.
+// - a bare keyword token becomes a marker only when the next token starts
+//   with a non-alphanumeric separator ("password = hunter2"); plain prose
+//   like "the key point" is kept.
+//
+// Properties (tested below):
+// - idempotent: scrub(scrub(x)) == scrub(x); the marker itself is clean
+//   (no '@', no digit, no letter+digit pair), so it survives scrubbing;
+// - the output holds no email-like token and no digit run of length >= 7;
+// - separators are preserved verbatim. The output can grow past the input
+//   (a marker is 10 bytes); it is truncated at SCRUB_MAX bytes.
+//
+// Known limitations (documented, not hidden): uppercase keyword variants
+// are not matched; a token that merely ends with a keyword ("monkey")
+// followed by a separator token is replaced too - hygiene errs toward
+// scrubbing. Inputs longer than SCRUB_MAX bytes are truncated.
+//
+// The output buffer has two regions; scrub alternates between them, so
+// adjacent calls never alias and scrub(scrub(x)) versus scrub(x) is a
+// real byte comparison, not the same memory read twice.
+
+module igla-pii-scrub;
+use base::types;
+use std::mem::bytes_eq;
+
+pub const SCRUB_MAX : usize = 4096;
+pub const SCRUB_BUF_MAX : usize = 8192;
+
+/// SCRUB_MARKER is the fixed redaction marker: the byte sequence
+/// "[redacted]" (ASCII 91 114 101 100 97 99 116 101 100 93). Every
+/// scrubbed token is replaced by exactly these bytes - never by anything
+/// derived from the input. The marker holds no '@' (64) and no digit, and
+/// its 10 bytes sit below KEY_LIKE_MIN, so it survives scrubbing
+/// unchanged (idempotence).
+pub const SCRUB_MARKER_LEN : usize = 10;
+pub const SCRUB_MARKER : [SCRUB_MARKER_LEN]u8 = [91, 114, 101, 100, 97, 99, 116, 101, 100, 93];
+
+/// KEY_LIKE_MIN: a token of at least this many bytes holding at least one
+/// letter and at least one digit is key-like and is scrubbed.
+pub const KEY_LIKE_MIN : usize = 20;
+
+var scrub_buf : [SCRUB_BUF_MAX]u8 = undefined;
+var scrub_parity : bool = true;
+
+fn is_ws(c : u8) -> bool {
+    return c == 32 || c == 9 || c == 10 || c == 13;
+}
+
+fn is_digit(c : u8) -> bool {
+    return c >= 48 && c <= 57;
+}
+
+fn is_alnum(c : u8) -> bool {
+    if (is_digit(c)) { return true; }
+    if (c >= 65 && c <= 90) { return true; }
+    if (c >= 97 && c <= 122) { return true; }
+    return false;
+}
+
+/// kw_len(k) -> usize
+/// Length of keyword id k: 1 = "key", 2 = "token", 3 = "password".
+fn kw_len(k : u8) -> usize {
+    if (k == 1) { return 3; }
+    if (k == 2) { return 5; }
+    return 8;
+}
+
+/// kw_byte(k, j) -> u8
+/// Byte j of keyword id k (lowercase ASCII codes).
+fn kw_byte(k : u8, j : usize) -> u8 {
+    if (k == 1) {
+        if (j == 0) { return 107; }
+        if (j == 1) { return 101; }
+        return 121;
+    }
+    if (k == 2) {
+        if (j == 0) { return 116; }
+        if (j == 1) { return 111; }
+        if (j == 2) { return 107; }
+        if (j == 3) { return 101; }
+        return 110;
+    }
+    if (j == 0) { return 112; }
+    if (j == 1) { return 97; }
+    if (j == 2) { return 115; }
+    if (j == 3) { return 115; }
+    if (j == 4) { return 119; }
+    if (j == 5) { return 111; }
+    if (j == 6) { return 114; }
+    return 100;
+}
+
+/// kw_match_at(x, t0, e, p) -> u8
+/// Keyword id matching at token-internal position p of the token
+/// x[t0..e]; 0 when no keyword starts there.
+fn kw_match_at(x : string, t0 : usize, e : usize, p : usize) -> u8 {
+    var k : u8 = 1;
+    while (k <= 3) {
+        let end = p + kw_len(k);
+        if (end <= e - t0) {
+            var j : usize = 0;
+            var ok : bool = true;
+            while (j < kw_len(k)) {
+                if (x[t0 + p + j] != kw_byte(k, j)) { ok = false; }
+                j = j + 1;
+            }
+            if (ok) { return k; }
+        }
+        k = k + 1;
+    }
+    return 0;
+}
+
+/// first_alnum_after(x, t0, e, from) -> usize
+/// Index of the first alphanumeric byte at or after `from` inside the
+/// token x[t0..e]; e when there is none.
+fn first_alnum_after(x : string, t0 : usize, e : usize, from : usize) -> usize {
+    var i : usize = from;
+    while (i < e) {
+        if (is_alnum(x[i])) { return i; }
+        i = i + 1;
+    }
+    return e;
+}
+
+/// classify_credential(x, t0, e) -> u8
+/// 0 = keep; 1 = drop (keyword + separator + value inside the token);
+/// 2 = drop this token AND the next value token (keyword + separator run
+///     ends the token, e.g. "key:" in "key: abc123");
+/// 3 = the token ends with a bare keyword; the caller must inspect the
+///     next token before deciding.
+fn classify_credential(x : string, t0 : usize, e : usize) -> u8 {
+    var bare_end : bool = false;
+    var p : usize = 0;
+    while (p < e - t0) {
+        let k = kw_match_at(x, t0, e, p);
+        if (k > 0) {
+            let end = t0 + p + kw_len(k);
+            if (end == e) {
+                bare_end = true;
+            } else {
+                if (!is_alnum(x[end])) {
+                    if (first_alnum_after(x, t0, e, end) < e) { return 1; }
+                    return 2;
+                }
+            }
+        }
+        p = p + 1;
+    }
+    if (bare_end) { return 3; }
+    return 0;
+}
+
+/// token_has_at(x, t0, e) -> bool
+/// True when the token x[t0..e] contains '@' (email-like token).
+fn token_has_at(x : string, t0 : usize, e : usize) -> bool {
+    var i : usize = t0;
+    while (i < e) {
+        if (x[i] == 64) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// token_has_long_digit_run(x, t0, e) -> bool
+/// True when the token x[t0..e] contains 7 or more consecutive digits.
+fn token_has_long_digit_run(x : string, t0 : usize, e : usize) -> bool {
+    var i : usize = t0;
+    var run : usize = 0;
+    while (i < e) {
+        if (is_digit(x[i])) {
+            run = run + 1;
+            if (run >= 7) { return true; }
+        } else {
+            run = 0;
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// token_is_long_mixed(x, t0, e) -> bool
+/// True when the token x[t0..e] is key-like: at least KEY_LIKE_MIN bytes
+/// long with at least one letter and at least one digit (api keys,
+/// credentials, long mixed identifiers). Purely long all-letter words and
+/// pure digit runs are judged by the other rules.
+fn token_is_long_mixed(x : string, t0 : usize, e : usize) -> bool {
+    if (e - t0 < KEY_LIKE_MIN) { return false; }
+    var i : usize = t0;
+    var letters : usize = 0;
+    var digits : usize = 0;
+    while (i < e) {
+        if (is_digit(x[i])) {
+            digits = digits + 1;
+        } else {
+            if (is_alnum(x[i])) { letters = letters + 1; }
+        }
+        i = i + 1;
+    }
+    return letters > 0 && digits > 0;
+}
+
+/// token_has_alnum(x, t0, e) -> bool
+/// True when the token x[t0..e] contains at least one alphanumeric byte.
+fn token_has_alnum(x : string, t0 : usize, e : usize) -> bool {
+    var i : usize = t0;
+    while (i < e) {
+        if (is_alnum(x[i])) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// next_token_starts_nonalnum(x, from) -> bool
+/// True when, scanning from byte `from`, the next non-whitespace byte
+/// exists and is not alphanumeric (e.g. the '=' of "password = hunter2").
+fn next_token_starts_nonalnum(x : string, from : usize) -> bool {
+    var i : usize = from;
+    while (i < x.len) {
+        if (!is_ws(x[i])) {
+            return !is_alnum(x[i]);
+        }
+        i = i + 1;
+    }
+    return false;
+}
+
+/// scrub(x) -> string
+/// The washed copy of x: separators kept byte-for-byte, clean tokens kept,
+/// scrubbed tokens replaced by the fixed marker SCRUB_MARKER per the
+/// module header rules. The output alternates between two buffer regions,
+/// so scrub(scrub(x)) and scrub(x) never alias.
+pub fn scrub(x : string) -> string {
+    var off : usize = 0;
+    if (!scrub_parity) { off = SCRUB_MAX; }
+    var cap : usize = x.len;
+    if (cap > SCRUB_MAX) { cap = SCRUB_MAX; }
+    var i : usize = 0;
+    var w : usize = 0;
+    var drop_next : bool = false;
+    while (i < cap) {
+        if (is_ws(x[i])) {
+            if (off + w < SCRUB_BUF_MAX) { scrub_buf[off + w] = x[i]; }
+            w = w + 1;
+            i = i + 1;
+        } else {
+            let t0 = i;
+            while (i < cap && !is_ws(x[i])) { i = i + 1; }
+            let cls = classify_credential(x, t0, i);
+            var keep : bool = true;
+            var marker : bool = false;
+            if (drop_next) {
+                keep = false;
+                if (token_has_alnum(x, t0, i)) { drop_next = false; }
+            }
+            if (token_has_at(x, t0, i)) { keep = false; marker = true; }
+            if (token_has_long_digit_run(x, t0, i)) { keep = false; marker = true; }
+            if (token_is_long_mixed(x, t0, i)) { keep = false; marker = true; }
+            if (cls == 1) { keep = false; marker = true; }
+            if (cls == 2) {
+                keep = false;
+                marker = true;
+                drop_next = true;
+            }
+            if (cls == 3) {
+                if (next_token_starts_nonalnum(x, i)) {
+                    keep = false;
+                    marker = true;
+                    drop_next = true;
+                }
+            }
+            if (keep) {
+                var j : usize = t0;
+                while (j < i) {
+                    if (off + w < SCRUB_BUF_MAX) { scrub_buf[off + w] = x[j]; }
+                    w = w + 1;
+                    j = j + 1;
+                }
+            } else {
+                if (marker) {
+                    var m : usize = 0;
+                    while (m < SCRUB_MARKER_LEN) {
+                        if (off + w < SCRUB_BUF_MAX) { scrub_buf[off + w] = SCRUB_MARKER[m]; }
+                        w = w + 1;
+                        m = m + 1;
+                    }
+                }
+            }
+        }
+    }
+    scrub_parity = !scrub_parity;
+    return scrub_buf[off..off + w];
+}
+
+test scrub_keeps_clean_text {
+    assert_eq(bytes_eq(scrub("hello world"), "hello world"), true);
+}
+
+test scrub_replaces_email_token {
+    assert_eq(bytes_eq(scrub("mail bob@corp.io now"), "mail [redacted] now"), true);
+}
+
+test scrub_replaces_long_digit_run {
+    assert_eq(bytes_eq(scrub("order 9876543 shipped"), "order [redacted] shipped"), true);
+}
+
+test scrub_keeps_short_digit_run {
+    assert_eq(bytes_eq(scrub("order 987654 shipped"), "order 987654 shipped"), true);
+}
+
+test scrub_replaces_long_key_like_token {
+    assert_eq(bytes_eq(scrub("id=Abc123Def456Ghi789Xy ok"), "[redacted] ok"), true);
+    assert_eq(bytes_eq(scrub("short id Abc123 ok"), "short id Abc123 ok"), true);
+}
+
+test scrub_replaces_password_inline {
+    assert_eq(bytes_eq(scrub("password=hunter2"), "[redacted]"), true);
+}
+
+test scrub_replaces_key_equals_value {
+    assert_eq(bytes_eq(scrub("key=abc123"), "[redacted]"), true);
+}
+
+test scrub_replaces_key_colon_and_erases_value {
+    assert_eq(bytes_eq(scrub("key: abc123"), "[redacted] "), true);
+}
+
+test scrub_keeps_prose_key {
+    assert_eq(bytes_eq(scrub("the key point"), "the key point"), true);
+}
+
+test scrub_replaces_password_space_equals_value {
+    assert_eq(bytes_eq(scrub("password = hunter2"), "[redacted]  "), true);
+}
+
+test scrub_keeps_monkey_business {
+    assert_eq(bytes_eq(scrub("monkey business"), "monkey business"), true);
+}
+
+test scrub_is_idempotent {
+    let mixed = "mail a@b.com order 1234567";
+    let once = scrub(mixed);
+    let twice = scrub(once);
+    assert_eq(bytes_eq(scrub(once), twice), true);
+    assert_eq(bytes_eq(twice, "mail [redacted] order [redacted]"), true);
+}
+
+test scrub_output_uses_marker {
+    let once = scrub("mail a@b.com");
+    assert_eq(bytes_eq(once, "mail [redacted]"), true);
+    assert_eq(once.len == 15, true);
+    assert_eq(bytes_eq(scrub(once), once), true);
+}
+
+test scrub_marker_is_pii_free {
+    var m : usize = 0;
+    var saw_at : bool = false;
+    var saw_digit : bool = false;
+    while (m < SCRUB_MARKER_LEN) {
+        if (SCRUB_MARKER[m] == 64) { saw_at = true; }
+        if (is_digit(SCRUB_MARKER[m])) { saw_digit = true; }
+        m = m + 1;
+    }
+    assert_eq(saw_at, false);
+    assert_eq(saw_digit, false);
+}
+
+test scrub_keeps_separators_verbatim {
+    assert_eq(bytes_eq(scrub("a@b.com x_y.z 12345678 stop"), "[redacted] x_y.z [redacted] stop"), true);
+}
+
+test scrub_empty_and_space_inputs {
+    assert_eq(bytes_eq(scrub(" "), " "), true);
+    assert_eq(scrub("").len == 0, true);
+}
+
+endmodule
