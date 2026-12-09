@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: Apache-2.0
+// t27/specs/igla/golden_filter.t27
+//
+// IGLA CODER golden-example filter (the "check" and "pack" stages of the
+// user-data training pipeline: only clean, successful, consented examples
+// are packed into the training corpus).
+//
+// An example is golden iff:
+//   resolved == true AND NOT complained AND consented == true.
+// consent_active is imported from specs/igla/consent.t27::consent_active; scrubbed
+// is the text produced by specs/igla/pii_scrub.t27::scrub (cited, never
+// copied).
+//
+// Non-golden examples never reach golden_corpus. A golden_corpus entry
+// carries only the scrubbed text plus the three quality marks - never the
+// raw input: the corpus physically cannot carry raw text, there is no
+// channel for it. admit() copies only scrubbed's bytes into corpus_text.
+//
+module igla-golden-filter;
+use base::types;
+use igla::consent::consent_active;
+use igla::consent::default_user;
+use igla::consent::set_opt_out;
+use igla::consent::grant_opt_in;
+
+pub const CORPUS_MAX : usize = 64;
+pub const CORPUS_TEXT_MAX : usize = 16384;
+
+// Primitive element types only - these accept `= undefined`.
+var corpus_resolved : [CORPUS_MAX]bool = undefined;
+var corpus_complained : [CORPUS_MAX]bool = undefined;
+var corpus_consent : [CORPUS_MAX]bool = undefined;
+var corpus_off : [CORPUS_MAX]usize = undefined;
+var corpus_len : [CORPUS_MAX]usize = undefined;
+var corpus_text : [CORPUS_TEXT_MAX]u8 = undefined;
+var corpus_text_used : usize = 0;
+var corpus_count : usize = 0;
+
+// is_golden(resolved, complained, consented) -> bool
+// Golden iff the task was resolved, the user did not complain, and
+// consent was active at pack time.
+pub fn is_golden(resolved : bool, complained : bool, consented : bool) -> bool {
+    return resolved && !complained && consented;
+}
+
+// corpus_size() -> usize
+// Number of entries currently packed into golden_corpus.
+pub fn corpus_size() -> usize { return corpus_count; }
+
+// corpus_reset() -> void
+// Empties golden_corpus (used by tests; a real run packs once).
+pub fn corpus_reset() -> void { corpus_count = 0; }
+
+// corpus_entry_resolved(i : usize) -> bool
+// The resolved mark of the i-th packed entry.
+pub fn corpus_entry_resolved(i : usize) -> bool { return corpus_resolved[i]; }
+
+// corpus_entry_complained(i : usize) -> bool
+// The complained mark of the i-th packed entry.
+pub fn corpus_entry_complained(i : usize) -> bool { return corpus_complained[i]; }
+
+// corpus_entry_consent(i : usize) -> bool
+// The consent mark of the i-th packed entry.
+pub fn corpus_entry_consent(i : usize) -> bool { return corpus_consent[i]; }
+
+// corpus_entry_len(i : usize) -> usize
+// The length of the i-th packed entry's scrubbed text.
+pub fn corpus_entry_len(i : usize) -> usize { return corpus_len[i]; }
+
+// corpus_entry_scrubbed(i : usize) -> string
+// A string slice over a global u8 buffer. This is the house idiom - see
+// specs/igla/pii_scrub.t27:323 `return scrub_buf[off..off + w];`.
+pub fn corpus_entry_scrubbed(i : usize) -> string {
+    return corpus_text[corpus_off[i]..corpus_off[i] + corpus_len[i]];
+}
+
+// admit(resolved, complained, consented, scrubbed) -> bool
+// false unless is_golden; false when the corpus is full; otherwise copies
+// scrubbed's bytes into corpus_text, stores the three marks, advances.
+pub fn admit(resolved : bool, complained : bool, consented : bool, scrubbed : string) -> bool {
+    if (!is_golden(resolved, complained, consented)) { return false; }
+    if (corpus_count >= CORPUS_MAX) { return false; }
+    let start : usize = corpus_text_used;
+    var n : usize = 0;
+    while (n < scrubbed.len) {
+        if (corpus_text_used < CORPUS_TEXT_MAX) { corpus_text[corpus_text_used] = scrubbed[n]; }
+        corpus_text_used = corpus_text_used + 1;
+        n = n + 1;
+    }
+    corpus_off[corpus_count] = start;
+    corpus_len[corpus_count] = n;
+    corpus_resolved[corpus_count] = resolved;
+    corpus_complained[corpus_count] = complained;
+    corpus_consent[corpus_count] = consented;
+    corpus_count = corpus_count + 1;
+    return true;
+}
+
+// has_char(s, c) -> bool
+// Whether byte c occurs in s (test helper; '@' is byte 64).
+fn has_char(s : string, c : u8) -> bool {
+    var i : usize = 0;
+    while (i < s.len) {
+        if (s[i] == c) { return true; }
+        i = i + 1;
+    }
+    return false;
+}
+
+// str_eq(a, b) -> bool
+// Whether two strings are equal byte for byte (test helper).
+fn str_eq(a : string, b : string) -> bool {
+    if (a.len != b.len) { return false; }
+    var i : usize = 0;
+    while (i < a.len) {
+        if (a[i] != b[i]) { return false; }
+        i = i + 1;
+    }
+    return true;
+}
+
+test golden_example_admitted {
+    corpus_reset();
+    assert_eq(is_golden(true, false, true), true);
+    assert_eq(admit(true, false, true, "clean pair"), true);
+    assert_eq(corpus_size(), 1);
+}
+
+test complained_example_not_golden {
+    corpus_reset();
+    assert_eq(is_golden(true, true, true), false);
+    assert_eq(admit(true, true, true, "s"), false);
+    assert_eq(corpus_size(), 0);
+}
+
+test unresolved_example_not_golden {
+    corpus_reset();
+    assert_eq(is_golden(false, false, true), false);
+    assert_eq(admit(false, false, true, "s"), false);
+    assert_eq(corpus_size(), 0);
+}
+
+test consent_missing_not_golden {
+    corpus_reset();
+    assert_eq(is_golden(true, false, false), false);
+    assert_eq(admit(true, false, false, "s"), false);
+    assert_eq(corpus_size(), 0);
+}
+
+test non_golden_never_enters_corpus {
+    corpus_reset();
+    let a1 = admit(true, true, true, "s1");
+    let a2 = admit(false, false, true, "s2");
+    let a3 = admit(true, false, false, "s3");
+    assert_eq(a1, false);
+    assert_eq(a2, false);
+    assert_eq(a3, false);
+    assert_eq(corpus_size(), 0);
+}
+
+test quality_marks_match_example {
+    corpus_reset();
+    assert_eq(admit(true, false, true, "s"), true);
+    assert_eq(corpus_entry_resolved(0), true);
+    assert_eq(corpus_entry_complained(0), false);
+    assert_eq(corpus_entry_consent(0), true);
+}
+
+test corpus_capacity_guard {
+    corpus_reset();
+    var i : usize = 0;
+    var all_in : bool = true;
+    while (i < CORPUS_MAX) {
+        if (!admit(true, false, true, "s")) { all_in = false; }
+        i = i + 1;
+    }
+    assert_eq(all_in, true);
+    assert_eq(corpus_size(), CORPUS_MAX);
+    assert_eq(admit(true, false, true, "s"), false);
+    assert_eq(corpus_size(), CORPUS_MAX);
+}
+
+test entry_carries_scrubbed_not_raw {
+    corpus_reset();
+    assert_eq(admit(true, false, true, "clean pair"), true);
+    assert_eq(corpus_entry_len(0) == 10, true);
+    assert_eq(str_eq(corpus_entry_scrubbed(0), "clean pair"), true);
+    assert_eq(has_char(corpus_entry_scrubbed(0), 64), false);
+}
+
+test consent_flow_default_yes_opt_out_opt_in {
+    corpus_reset();
+
+    // Default: consent is active, so the example is admitted.
+    let u = default_user();
+    assert_eq(consent_active(u), true);
+    assert_eq(admit(true, false, consent_active(u), "clean pair"), true);
+    assert_eq(corpus_size(), 1);
+
+    // After opt-out: consent is not active, so the example is refused
+    // and the corpus does not grow.
+    let out = set_opt_out(u, true);
+    assert_eq(consent_active(out), false);
+    assert_eq(admit(true, false, consent_active(out), "clean pair"), false);
+    assert_eq(corpus_size(), 1);
+
+    // After opt-in: consent is active again, so the example is admitted.
+    let back = grant_opt_in(out);
+    assert_eq(consent_active(back), true);
+    assert_eq(admit(true, false, consent_active(back), "clean pair"), true);
+    assert_eq(corpus_size(), 2);
+}
+
+test scrubbed_text_is_byte_exact {
+    corpus_reset();
+    let test_str = "this is a longer test string with @ signs";
+    assert_eq(admit(true, false, true, test_str), true);
+    assert_eq(corpus_entry_len(0) == test_str.len, true);
+    assert_eq(str_eq(corpus_entry_scrubbed(0), test_str), true);
+}
+
+endmodule
