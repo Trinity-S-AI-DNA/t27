@@ -16,10 +16,9 @@ Canonical skill + rule live in **trinity**:
 
 ## Non-negotiables
 
-- Classic 4-sided HUD: left courses (all N) + right `.side` square tiles + bottom Z + top Y — **keep all four**
-- **NEVER delete** right `.side` tiles (ЧАТ/GitHub/Telegram/X/СПЕКА/counters); header-only rewrite was refused by owner 2026-12-09
-- Zero-g chat is `@keyframes avDrift` on the side chat avatar only; click opens `#chatbox`. Do not replace `.side` with `.hudmeta` or `.chat-float`
+- Owner GO 2026-12-09: former right-menu actions live in the header (`.hudmeta`); chat is the floating face (`.chat-float`, `avDrift`) with no side chrome. Left courses (all N) and bottom Z stay. Do not rebuild the square `.side` column.
 - **NEVER truncate** the left course list; **NEVER** move `.chat` onto the left rail (`grid-area:2/1`)
+- Open chat is the drawer at `grid-area:2/3/3/4`. Not a FAB sheet over Ask/Send.
 - **NEVER remove or hide** courses for mobile — overflow/scroll only
 - New features = separate components, not landing HTML surgery
 - Before editing trinity landing HUD: diff course-count vs `origin/main`; refuse if count drops
