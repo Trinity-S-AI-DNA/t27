@@ -23,7 +23,7 @@ inside the lane, and the prompt to paste into a brief.
 
 **Fleet contract (V3):** every T27OS agent/lane also loads
 `t27os-economy-work-mode` (UNIVERSAL AGENT PROMPT V3: economy + evidence +
-retro/memory/anti-drift). Spec: `references/universal_agent_v3-contract.md (skill; promote to specs when gate allows)`.
+retro/memory/anti-drift). Contract: skill `t27os-economy-work-mode` / `references/universal_agent_v3-contract.md`.
 
 ## The prompt (paste it at the top of every brief, unchanged)
 

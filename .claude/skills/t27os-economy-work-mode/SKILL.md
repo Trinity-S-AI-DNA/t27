@@ -30,7 +30,7 @@ Security gates before dangerous actions (order): `safe_execution_gate` → `secr
 
 Law pointers (do not duplicate numbers): `specs/claw/cost_policy.t27`,
 `specs/claw/model_route.t27`, `specs/claw/cursor_route.t27`, `specs/t27os/t27l.t27`,
-`references/universal_agent_v3-contract.md (skill; promote to specs when gate allows)` (compact contract tests).
+`references/universal_agent_v3-contract.md` (promote to specs/ when VF gate allows).
 
 Templates in this skill: `references/retro.md`, `references/memory.md`,
 `references/long-term-objective.md`, `references/t27l-record.json`.

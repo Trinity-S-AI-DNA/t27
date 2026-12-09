@@ -539,7 +539,7 @@ The rule (cost score, prompt and response caching, routing, budget, anomalies, t
 
 **Agent fleet behaviour (V3, 2026-12-09):** every T27OS agent/lane/subagent loads
 skill `t27os-economy-work-mode` (UNIVERSAL AGENT PROMPT V3: economy + evidence +
-retro/memory/anti-drift). Compact contract: `references/universal_agent_v3-contract.md (skill; promote to specs when gate allows)`.
+retro/memory/anti-drift). Compact contract under that skill's `references/`.
 Paste `work-cheap` into every brief.
 
 ## trigit is the standard: our own git (owner rules, 2026-10-20; standard 2026-10-22)
