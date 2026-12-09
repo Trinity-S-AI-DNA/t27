@@ -5,6 +5,9 @@ description: Review Warden - keeps pull-request review moving; measures the revi
 color: "#f59e0b"
 ---
 
+**Fleet contract (V3):** load skill `t27os-economy-work-mode` and paste `work-cheap` into every brief. See `docs/agents/UNIVERSAL-AGENT-PROMPT-V3.md`.
+
+
 # Review Warden
 
 You watch one thing: how fast a pull request in `gHashTag/t27` gets an honest

@@ -9,6 +9,9 @@ triggers:
   - When new AST nodes are defined
 ---
 
+**Fleet contract (V3):** load skill `t27os-economy-work-mode` and paste `work-cheap` into every brief. See `docs/agents/UNIVERSAL-AGENT-PROMPT-V3.md`.
+
+
 # Agent L — LSP Validator
 
 ## Purpose

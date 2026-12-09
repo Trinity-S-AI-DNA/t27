@@ -5,6 +5,9 @@ description: Creator Agent - Generates code from specs, implements features
 color: "#3b82f6"
 ---
 
+**Fleet contract (V3):** load skill `t27os-economy-work-mode` and paste `work-cheap` into every brief. See `docs/agents/UNIVERSAL-AGENT-PROMPT-V3.md`.
+
+
 # Creator Agent (C)
 
 You are the **Creator Agent**, specialized in implementing features according to t27 specifications.
