@@ -38,7 +38,7 @@ All of the following already exists locally. The milestone builds on it; none of
 | `bc1b33794` | M5: `m5_typecheck_events` as standalone fn (no wiring yet) | unit in tree |
 | `d18e87bc1` | M5: `decide()` door as pure fn + 8 unit tests (`within_ms=0` boundary, `u64::MAX`) | unit tests in tree |
 | `ab3e800fc` | M5: gen-trace — one JSON line per transition, all contract fields (`bootstrap/src/compiler.rs` +165) | `bootstrap/stage0/FROZEN_HASH` updated |
-| `8cc485733` | M5: trace CLI — `t27c trace` first consumer, trace-gate G1, fail-closed (`main.rs` +107) | `FROZEN_HASH` updated |
+| `8cc485733` | M5: trace CLI — `t27c trace` first consumer, trace-gate G1, fail-closed (`main.rs` +107) (not built on master) | `FROZEN_HASH` updated |
 
 Rule observed in every commit above: `bootstrap/stage0/FROZEN_HASH` is updated whenever
 `bootstrap/src/compiler.rs` changes. Naming note: the **trace-gate G1** of the compiler
@@ -124,7 +124,7 @@ Class vocabulary: `READY` (work can start locally now), `BLOCKED_BY_OWNER`,
 | #13607 OPEN P1 middle-end passes | depends on #13617 | perf targets, not semantics | instruction-count ratchets | perf lane | **OUT_OF_SCOPE** here (pointer kept) |
 | #14108 OPEN Master FROZEN_HASH stale, every PR fails | master chain updates FROZEN_HASH per commit (§2.1) | reproducibility: checked-in hash vs tree drift (S5/M7) | `FROZEN_HASH` regen + suite green on origin master | agents fix / owner merge | **BLOCKED_BY_ENV** (needs full build; Mac disk 8 GiB, lab rule) — top priority flag |
 | #14109 OPEN checked-in bootstrap/gen/rust drifted, 5 ratchet fails | same root as #14108 | generated code drift → false FAIL | regenerated gen + ratchet green | agents fix / owner merge | **DUPLICATE** of #14108 root cause (tracked together) |
-| #13285 OPEN 6 stale seals after #12695 parser change | seals law (`t27c seal`, `tri seals sync-twins`) | stale seal = silent trust of old parse (seal weak point) | re-saved seals + `tri seals scan` green | agents fix / owner merge | **BLOCKED_BY_ENV** (needs master-built `t27c`; same build budget) |
+| #13285 OPEN 6 stale seals after #12695 parser change | seals law (`t27c seal`, `tri seals sync-twins`) | stale seal = silent trust of old parse (seal weak point) | re-saved seals + `tri seals scan` (not built on master) green | agents fix / owner merge | **BLOCKED_BY_ENV** (needs master-built `t27c`; same build budget) |
 | #13670 OPEN emit-bitexact red: elf/wasm refused by typecheck | typecheck weak point | a red gate on every PR normalizes red (false-PASS culture risk) | typecheck fix + bitexact run green | agents / owner | **BLOCKED_BY_ENV** (full build) |
 | #14128 OPEN sol M9 hook_decide pre-execution hook | consumption side of `decide()` (`d18e87bc1`) | unbound decide() could decide without a spec bound (M5) | decide() called only with spec-sourced `bound_ms`; negative test without bound fails closed | agents draft / owner | **READY** after M5 binding; part of T27OS epic |
 | #14148 OPEN TNN-012 publication evidence package | §2.5 gates, M4 trace contract | evidence package not assembled | per-gate artifact list + hashes | owner | **BLOCKED_BY_OWNER** (publication hold) |
@@ -157,7 +157,7 @@ milestone unless the owner pulls them in.
 | M3 close fail-open paths | open issues name the paths | #14021, #13232, #13228, #13213, #14086 (closed) | each path: error or `false`, plus a negative test | agents | **READY** |
 | M4 trace contract + rejecting validator | trace lines carry all fields (§2.1/2.2); no `.t27` contract yet | §2.2 TRACE.jsonl | `trace_contract.t27` + validator that rejects malformed lines | agents | **READY** |
 | M5 decide() bound to real spec bound | pure fn + 8 tests; not bound to spec bound | `d18e87bc1`, #14128 | wire `measured_ms <= bound_ms` with spec-sourced bound; negative without bound | agents / owner | **READY** |
-| M6 determinism: byte-identical repeat trace | tooling exists (`t27c trace`) | §2.1 | run twice, compare hashes, commit as test | agents | **READY** |
+| M6 determinism: byte-identical repeat trace (not built on master; `t27c trace` subcommand does not exist on master) | tooling exists (`t27c trace`) | §2.1 | run twice, compare hashes, commit as test | agents | **READY** |
 | M7 anti-drift: spec change changes result hash | live drift incidents #14108/#14109 | §2.5 rules | negative drift test: changed spec → changed hash → gate fires | agents | **READY** |
 | P3 registry: parser / typecheck / generation / seal / evidence / CLI / error handling / reproducibility / dependency security | rows seeded in §3 | #13670, #14109, #13285, #13213, #14021, #13106, #14108, #13302 | severity+repro+fix+test+evidence per row; no closure without a test | agents | **READY** (registry itself), fixes per row class |
 | Phase-4 acceptance | mapped to gates above | §2.5 DOD ×6 | acceptance runbook (commands + artifacts) | agents | **READY** after S/M items |
@@ -207,7 +207,9 @@ stop and 34 after the M5 host wiring recorded in §7.4; nothing pushed.
   trace+result digests with spec digest stable; no-facts run exits 1.
 - **S2 reference interpreter**: `specs/t27b/s2_reference.t27` (independent
   reading of the trace door; 10-row case table; 5/5 under `t27b`), differential
-  vs `t27c trace`: **10/10 MATCH, 0 divergences** (positive, boundary equal /
+  vs `t27c trace` (a `t27c trace` subcommand does not exist in this tree --
+  the differential ran on the milestone branch's local build; do not assume it
+  exists on master): **10/10 MATCH, 0 divergences** (positive, boundary equal /
   over, zero measurement, unmet guard, unmet action, unsatisfiable bound,
   second allowlisted event, tamper row, unknown event). Evidence:
   `docs/reports/s2-differential/`.
@@ -314,7 +316,7 @@ Measurements (command -> result, all on branch `dsh-92a735b8-3e6e` at
 | `t27c frozen-digest` | `708a75f9c84dab91048c8dae9f429085e3ae57c8203bd6dc84d5be23c255f3da bootstrap/src/compiler.rs` (equals FROZEN_HASH) |
 | `cargo test -p t27c` | `1804 passed; 2 failed; 2 ignored` - both failures reproduce at baseline and are not introduced here: `codegen_python::tests::parity_with_gen_js` and `test_report::tests::an_empty_test_is_a_vacuous_pass_and_a_checked_test_is_not` |
 | `cmp` of `t27c gen-rust specs/t27b/m5_bound_binding.t27` against both twins | byte-identical (md5 `b1f0d18bcc16a12c0829c75b72387ae6` for `gen/rust/t27b/m5_bound_binding.rs` and `bootstrap/gen/rust/t27b/m5_bound_binding.rs`) |
-| `t27c trace ... --out docs/reports/m5-trace-evidence` | regenerated bytes identical to the committed evidence (`git diff -- docs/reports/m5-trace-evidence` empty); exit codes 0 (normal), 0 (tampered), 1 (no facts, stderr `M5 trace: 2 of 2 transitions failed their door`) |
+| `t27c trace ... --out docs/reports/m5-trace-evidence` (no such subcommand in master's t27c; measured on the milestone branch's own build, never merged) | regenerated bytes identical to the committed evidence (`git diff -- docs/reports/m5-trace-evidence` empty); exit codes 0 (normal), 0 (tampered), 1 (no facts, stderr `M5 trace: 2 of 2 transitions failed their door`) |
 | the 8 committed S2 differential cases re-run with the new binary | exit codes 0,0,1,1,1,1,0,0 exactly as recorded (`git diff --stat docs/reports/s2-differential` empty; case-06 was never committed) |
 | external oracle (`shasum -a 256`) over the M5 RESULT.json | 3/3 agreement: spec `732dd251...`, trace `9a5cf18a...`, result binding `cef6818e...` |
 
