@@ -17,6 +17,9 @@ Owner lock-in 2026-12-09: **nn-relu looks good -- copy the pattern, do not reinv
 Every tab is widgets from `.t27`. Shell law is shared; lesson content is per-widget.
 Use this skill to economically bring **other** lessons up to the same bar.
 
+Fleet contract: skill **`t27os-economy-work-mode`** (V3) + paste `work-cheap` on every brief.
+Screenshot / T27L / no silent scope expansion apply here too.
+
 ## Read first (SSOT -- do not duplicate numbers here)
 
 | Role | Path (trinity `apps/website/`) |
