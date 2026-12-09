@@ -74,7 +74,7 @@ Shared chrome is one emit. Course lessons that already import `lesson-shell` pic
 
 ## Layout law (summary -- values live in lesson_shell.t27)
 
-- **Tabs:** Triptych | Lesson | Spec. Default open = Triptych when parts exist.
+- **Tabs:** Triptych | Lesson | Spec, plus **Tutorial** only when the lesson sets both `SAY_TUTORIAL_VIDEO_16X9` and `SAY_TUTORIAL_VIDEO_9X16`. English id `Tutorial`; RU label in `i18n/widgets.ru.json` (`Урок-фильм`). Gold `nn-relu` ships `/media/lesson-film/nn-relu/tutorial-16x9` and `tutorial-9x16` (webm, mp4 twin, poster). Chapters are Triptych then Lesson then Spec, once in 16:9 and once in 9:16. The shell picks from the viewport (9:16 on a tall phone) and the bar still offers both. Opening the tab autoplays; reduced motion shows the poster and does not play. Other lessons stay three tabs until a later batch. Do not render 162 films in one pass.
 - **Desk / square / landscape:** horizontal row of three 1:1 cells; fill useful width; `GAP_PX = 8`.
 - **Phone stack:** only when `width <= NARROW (640)` AND `height/width >= PORTRAIT_MIN (1.25)`.
 - **Fit-no-scroll:** cell = min(width budget, height budget); embed `.ls` fills pane height.
