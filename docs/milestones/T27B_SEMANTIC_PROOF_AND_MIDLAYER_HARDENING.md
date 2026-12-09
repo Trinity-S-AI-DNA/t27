@@ -414,5 +414,15 @@ re-derive `GD_PATH_COUNT` and the three `GD_*` tables in lockstep, regenerate
 `gen/c/policy/vf_write_gate.c` via `t27c gen-c` (never hand-edit `gen/`), re-run
 `t27b test specs/t27f/vf_guard.t27`, re-seal.
 
-Refs #8951; see #14128.
+Follow-up evidence filed 2026-12-09: the emit-bitexact red on this PR
+(`FAIL: 76 spec(s) newly do not generate with any backend`, run 48224130974) is
+master-tree ledger drift, owned by #14393 -- none of the 76 paths is touched by
+this diff, and the PR's own ledger shrink (the repaired cap_test line removed)
+cleared the separate "now generate" class in CI. The Zig `**` array-repeat
+emitter defect behind the wasm seal refusal (`specs/tri/t27b/wasm.t27:1503`
+lowers to `@splat(VT_I32) ** MAX_DESC_PARAMS`, rejected by the CI-pinned Zig
+0.16.0 and by local 0.17.1 alike) is documented on #14155; `t27c seal --force`
+was not used.
+
+Refs #8951; see #14128, see #14393, see #14155.
 
