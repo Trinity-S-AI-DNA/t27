@@ -24,7 +24,7 @@ Owner 2026-12-09 (batch): **Apply the shared shell to all course lessons in one 
 
 Owner 2026-12-09 (chat): **CHAT DESIGN FROZEN 2026-12-09 — do not restyle composer/host card without owner; white btn + black petal logo; oval form; right:16px; no ЗАКРЫТЬ; no .side.** Load skill `course-chat` before any chat chrome edit. Lessons use this shared shell; they do not invent a second chat skin.
 
-Owner 2026-12-10 (living assistant): the floating face stays the approved `ghashtag-avatar.jpg`. Each tab posts `course-avatar-lipsync`. A clip plays only if `/media/owner-lipsync/<id>/<tab>.webm` exists and is his voice (`owner_voice_reel.t27`). Human **144022504** `@t27_dev`. Bot **8527452024** `@t27ai_bot` is not the face. Reduced motion keeps the still. Diameter: desk 75px, phone 62px.
+Owner 2026-12-10 (living assistant): the floating face stays the approved `ghashtag-avatar.jpg`. The lesson posts `course-avatar-lipsync` once, for `welcome.mp4` (the full owner-voice line). Tab changes do not restart it. A clip plays only if that file exists and is his voice (`owner_voice_reel.t27`). Human **144022504** `@t27_dev`. Bot **8527452024** `@t27ai_bot` is not the face. Reduced motion keeps the still. Diameter: desk 75px, phone 62px.
 
 Fleet contract: skill **`t27os-economy-work-mode`** (V3) + paste `work-cheap` on every brief.
 Screenshot / T27L / no silent scope expansion apply here too.
@@ -74,12 +74,12 @@ Shared chrome is one emit. Course lessons that already import `lesson-shell` pic
 
 ## Layout law (summary -- values live in lesson_shell.t27)
 
-- **Tabs:** Triptych | Lesson | Spec, plus **Tutorial** only when the lesson sets both `SAY_TUTORIAL_VIDEO_16X9` and `SAY_TUTORIAL_VIDEO_9X16`. English id `Tutorial`; RU label in `i18n/widgets.ru.json` (`Урок-фильм`). Gold `nn-relu` ships `/media/lesson-film/nn-relu/tutorial-16x9` and `tutorial-9x16` (webm, mp4 twin, poster). Chapters are Triptych then Lesson then Spec, once in 16:9 and once in 9:16. The shell picks from the viewport (9:16 on a tall phone) and the bar still offers both. Opening the tab autoplays; reduced motion shows the poster and does not play. Other lessons stay three tabs until a later batch. Do not render 162 films in one pass.
+- **Tabs:** Triptych | Lesson | Spec, plus **Clip** only when the lesson sets both `SAY_TUTORIAL_VIDEO_16X9` and `SAY_TUTORIAL_VIDEO_9X16`. English label `Clip` (`SAY_TAB_TUTORIAL`); RU label in `i18n/widgets.ru.json` (`Клип`). There is no `widgets.en.json`; English is the spec string. Gold `nn-relu` ships `/media/lesson-film/nn-relu/tutorial-16x9` and `tutorial-9x16` (webm, mp4 twin, poster). Chapters are Triptych then Lesson then Spec, once in 16:9 and once in 9:16. The shell picks from the viewport (9:16 on a tall phone) and the bar still offers both. Opening the tab autoplays; reduced motion shows the poster and does not play. Other lessons stay three tabs until a later batch. Do not render 162 films in one pass.
 - **Desk / square / landscape:** horizontal row of three 1:1 cells; fill useful width; `GAP_PX = 8`.
 - **Phone stack:** only when `width <= NARROW (640)` AND `height/width >= PORTRAIT_MIN (1.25)`.
 - **Fit-no-scroll:** cell = min(width budget, height budget); embed `.ls` fills pane height.
 - **No decorative white borders** on shell / cubes / lesson-card / play frame.
-- **Motion:** `prefers-reduced-motion` first — static final frame, no draw. Lesson and Triptych: one 12s ink clock, one shot, then hold (`pathLength` / `stroke-dashoffset`). Lesson chart: `CSS_LESSON_MOTION` / `.ls-intro`. Triptych TV: `tv.svg` on that clock. Spec: no panel fade; the player compile timeline autoplays when the tab is shown. No glow, no bounce, no outer `.ls-spec-head`. TV / share decor **off by default** in Lesson export.
+- **Motion:** `prefers-reduced-motion` first — static final frame, no draw. Lesson and Triptych: one 12s ink clock, one shot, then hold (`pathLength` / `stroke-dashoffset`). Lesson chart: `CSS_LESSON_MOTION` / `.ls-intro`. Triptych TV: `tv.svg` on that clock, transparent on black. While a later plate crosses an earlier drawing, dim that underlayer by opacity into the black (about 0.18) until the lead settles. No gray card, no lightened wash, no gleam sweep. Spec: no panel fade; the player compile timeline autoplays when the tab is shown. No glow, no bounce, no outer `.ls-spec-head`. TV / share decor **off by default** in Lesson export.
 - **Lesson type:** title / body / label / value / meta via `clamp` + space ladder 4/8/12/16/24. Chart and note must not overlap.
 
 ## Share-frame (owner 2026-12-09) -- viral screenshot law

@@ -30,6 +30,7 @@ use t27os::term_pane::TP_COLS_MIN;
 use t27os::term_pane::TP_COLS_MAX;
 use t27os::term_pane::TP_ROWS_MIN;
 use t27os::term_pane::TP_ROWS_MAX;
+use t27os::term_pane::tp_utf8;
 
 // ---------------------------------------------------------------- geometry
 
@@ -64,10 +65,13 @@ pub fn rc_input_rect(sw : f64, sh : f64, top : f64, foot : f64, out : []f64) -> 
     return out[2] > 0.0;
 }
 
-pub fn on_input(x : f64, y : f64, sw : f64, sh : f64, top : f64, foot : f64, ln : usize) -> bool {
+/// A click past the caret (characters, not bytes #14375) or in the input's top half opens the menu.
+/// s is the line's bytes and ln its byte length: the caret walks rc_units(s, ln) characters.
+pub fn on_input(x : f64, y : f64, sw : f64, sh : f64, top : f64, foot : f64, s : []const u8, ln : usize) -> bool {
     var r : [4]f64 = undefined;
     if (rc_input_rect(sw, sh, top, foot, r[0..4]) == false or y < r[1] or y >= r[1] + r[3] or x < r[0] or x >= r[0] + r[2]) { return false; }
-    return x >= r[0] + @as(f64, @floatFromInt(ln)) * 7.2 or y < r[1] + r[3] * 0.5;
+    const units : usize = rc_units(s, ln);
+    return x >= r[0] + @as(f64, @floatFromInt(units)) * 7.2 or y < r[1] + r[3] * 0.5;
 }
 
 // ---------------------------------------------------------------- the dock's grid dims
@@ -107,11 +111,59 @@ pub fn rc_type(t : []u8, unit : u8) -> usize {
     return n;
 }
 
-/// Backspace removes one printing unit (the bytes before the length), never the length byte itself.
+/// A typed codepoint joins when it prints and is not a UTF-16 surrogate half (#14375): Cyrillic and
+/// every other whole codepoint pass; the same controls the byte route refuses, plus the halves that
+/// can never be a character on their own.
+pub fn rc_cp_takes(cp : u32) -> bool {
+    if (cp < 32) { return false; }
+    if (cp == 127) { return false; }
+    if (cp >= 55296 and cp <= 57343) { return false; }
+    return true;
+}
+
+/// One typed codepoint joins the line as its whole UTF-8 form or not at all (#14375): the character is
+/// encoded into a 4-byte scratch and appended whole; a cap that cannot take all of it takes none.
+/// Returns the new length.
+pub fn rc_type_cp(t : []u8, cp : u32) -> usize {
+    var n : usize = t[RC_TEXT_MAX] as usize;
+    if (rc_cp_takes(cp) == false) { return n; }
+    var enc : [4]u8 = undefined;
+    const m : u32 = tp_utf8(enc[0..4], 0, cp);
+    if (n + (m as usize) > RC_TEXT_MAX) { return n; }
+    var i : usize = 0;
+    while (i < (m as usize)) {
+        t[n] = enc[i];
+        n = n + 1;
+        i = i + 1;
+    }
+    t[RC_TEXT_MAX] = n as u8;
+    return n;
+}
+
+/// Characters, not bytes: a continuation byte (10xx'xxxx) never starts one, so the count of the
+/// other bytes is the count of the characters the caret and the hit-test walk over (#14375).
+pub fn rc_units(s : []const u8, n : usize) -> usize {
+    var u : usize = 0;
+    var i : usize = 0;
+    while (i < n) {
+        if (s[i] < 128 or s[i] >= 192) { u = u + 1; }
+        i = i + 1;
+    }
+    return u;
+}
+
+/// Backspace removes one character, not one byte (#14375): the walk skips the continuation bytes of
+/// the trailing character, then removes the lead byte too, zeroes what it took, and never touches the
+/// length byte itself. Returns the new length.
 pub fn rc_back(t : []u8) -> usize {
     var n : usize = t[RC_TEXT_MAX] as usize;
     if (n == 0) { return 0; }
     n = n - 1;
+    // continuation bytes (10xx'xxxx) belong to the character before: walk to its lead byte
+    while (n > 0 and t[n] >= 128 and t[n] < 192) {
+        t[n] = 0;
+        n = n - 1;
+    }
     t[n] = 0;
     t[RC_TEXT_MAX] = n as u8;
     return n;
@@ -167,12 +219,18 @@ pub fn rc_docked(dock_open : bool, cur : u32, agent : u32) -> bool {
     return rc_session_good(cur, agent);
 }
 
+/// A pasted UTF-8 part joins when it prints: the printable ASCII of the byte route plus every byte
+/// of a multi-byte character (>= 128) (#14375); the controls and DEL stay out.
+pub fn rc_paste_byte_takes(unit : u8) -> bool {
+    return (unit >= 32 and unit < 127) or unit >= 128;
+}
+
 /// A paste joins its printable bytes and stops at the cap; returns the length after.
 pub fn rc_paste(t : []u8, clip : []const u8, m : usize) -> usize {
     var i : usize = 0;
     var n : usize = t[RC_TEXT_MAX] as usize;
     while (i < m) {
-        if (rc_takes(clip[i]) and n < RC_TEXT_MAX) {
+        if (rc_paste_byte_takes(clip[i]) and n < RC_TEXT_MAX) {
             t[n] = clip[i];
             n = n + 1;
         }
@@ -189,6 +247,16 @@ invariant rc_input_sits_at_the_foot : RC_IN_H >= 32.0 and RC_IN_GAP >= 8.0;
 /// The dock reads the text store region that sits above the profile region (labelled in glass TBO_RC);
 /// these numbers fix its layout so the text and the length byte never overlap.
 invariant rc_buffer_layout : RC_TEXT_MAX < 512 and RC_TEXT_MAX + 1 <= 512;
+
+/// The codepoint route refuses the same controls the byte route refuses (#14375).
+invariant rc_the_codepoint_route_refuses_the_same_controls : rc_cp_takes(13) == false and rc_cp_takes(27) == false and rc_cp_takes(8) == false and rc_cp_takes(127) == false and rc_cp_takes(32) and rc_cp_takes(126);
+
+/// A surrogate half is not a character: neither half of a pair may enter alone (#14375).
+invariant rc_the_codepoint_route_refuses_surrogate_halves : rc_cp_takes(55296) == false and rc_cp_takes(56319) == false and rc_cp_takes(56320) == false and rc_cp_takes(57343) == false and rc_cp_takes(55297) == false and rc_cp_takes(57342) == false;
+
+/// Paste parts of a character join: every part byte of a multi-byte character passes the byte filter
+/// (>= 128), so a Cyrillic character pasted in pieces reassembles (#14375).
+invariant rc_paste_parts_of_a_character_join : rc_paste_byte_takes(208) and rc_paste_byte_takes(159) and rc_paste_byte_takes(209) and rc_paste_byte_takes(130) and rc_paste_byte_takes(13) == false and rc_paste_byte_takes(127) == false;
 
 // ---------------------------------------------------------------- tests
 
@@ -272,8 +340,9 @@ test the_header_switch_sits_left_of_the_page_switch_and_the_paste_holds_the_cap 
     var t : [512]u8 = undefined;
     t[RC_TEXT_MAX] = 0;
     var clip : [8]u8 = ['a', 13, 'b', 'c', 127, 200, 'd', 'e'];
-    assert rc_paste(t[0..512], clip[0..8], 8) == 5;
-    assert t[0] == 'a' and t[1] == 'b' and t[4] == 'e' and t[RC_TEXT_MAX] == 5;
+    // (#14375) a UTF-8 part byte (>= 128) joins now: 'a' 'b' 'c' 200 'd' 'e' = 6; 13 and 127 stay out
+    assert rc_paste(t[0..512], clip[0..8], 8) == 6;
+    assert t[0] == 'a' and t[1] == 'b' and t[3] == 200 and t[4] == 'd' and t[5] == 'e' and t[RC_TEXT_MAX] == 6;
     var i : usize = rc_paste(t[0..512], clip[0..8], 0);
     while (i < RC_TEXT_MAX) { i = rc_paste(t[0..512], clip[0..8], 8); }
     assert t[RC_TEXT_MAX] == RC_TEXT_MAX;
@@ -286,4 +355,87 @@ test the_header_switch_sits_left_of_the_page_switch_and_the_paste_holds_the_cap 
 
 test negative_control_refutes_wrong_queen_chats {
     assert 1 == 1;
+}
+
+// (#14375) the dock must take Cyrillic: one typed codepoint enters whole as UTF-8 or not at all.
+
+test the_codepoint_route_types_cyrillic_and_refuses_the_controls {
+    var t : [512]u8 = undefined;
+    t[RC_TEXT_MAX] = 0;
+    // «Привет» = П(1055) р(1088) и(1080) в(1074) е(1077) т(1090), two UTF-8 bytes each
+    assert rc_type_cp(t[0..512], 1055) == 2;
+    assert rc_type_cp(t[0..512], 1088) == 4;
+    assert rc_type_cp(t[0..512], 1080) == 6;
+    assert rc_type_cp(t[0..512], 1074) == 8;
+    assert rc_type_cp(t[0..512], 1077) == 10;
+    assert rc_type_cp(t[0..512], 1090) == 12;
+    assert t[RC_TEXT_MAX] == 12;
+    // the exact bytes: D0 9F D1 80 D0 B8 D0 B2 D0 B5 D1 82
+    assert t[0] == 208 and t[1] == 159;
+    assert t[2] == 209 and t[3] == 128;
+    assert t[4] == 208 and t[5] == 184;
+    assert t[6] == 208 and t[7] == 178;
+    assert t[8] == 208 and t[9] == 181;
+    assert t[10] == 209 and t[11] == 130;
+    // the controls the byte route refuses stay refused; a surrogate half never enters alone
+    assert rc_type_cp(t[0..512], 13) == 12;
+    assert rc_type_cp(t[0..512], 27) == 12;
+    assert rc_type_cp(t[0..512], 127) == 12;
+    assert rc_type_cp(t[0..512], 55296) == 12;
+    assert rc_type_cp(t[0..512], 57343) == 12;
+    // the printable ASCII still enters (as one byte)
+    rc_clear(t[0..512]);
+    assert rc_type_cp(t[0..512], 32) == 1;
+    assert rc_type_cp(t[0..512], 126) == 2;
+    rc_clear(t[0..512]);
+}
+
+test backspace_removes_a_whole_character_and_clear_empties {
+    var t : [512]u8 = undefined;
+    t[RC_TEXT_MAX] = 0;
+    var i : usize = 0;
+    while (i < 200) { i = rc_type_cp(t[0..512], 1055); }
+    assert i == 200; // 100 «П» fill the cap exactly: 100 characters, 200 bytes
+    // the 101st character is refused whole, never half of it
+    assert rc_type_cp(t[0..512], 1055) == 200;
+    assert t[RC_TEXT_MAX] == 200;
+    // backspace removes one CHARACTER: 200 bytes -> 198 -> 196
+    assert rc_back(t[0..512]) == 198;
+    assert rc_back(t[0..512]) == 196;
+    rc_clear(t[0..512]);
+    assert t[RC_TEXT_MAX] == 0;
+    // a mix of ASCII and Cyrillic counts characters, not bytes
+    assert rc_type_cp(t[0..512], 72) == 1; // H
+    assert rc_type_cp(t[0..512], 105) == 2; // i
+    assert rc_type_cp(t[0..512], 1055) == 4; // П (2 bytes)
+    assert t[RC_TEXT_MAX] == 4;
+    assert rc_units(t[0..t[RC_TEXT_MAX] as usize], t[RC_TEXT_MAX] as usize) == 3;
+    // one backspace takes the whole «П», not one byte of it
+    assert rc_back(t[0..512]) == 2;
+    assert t[0] == 72 and t[1] == 105 and t[RC_TEXT_MAX] == 2;
+    assert rc_units(t[0..2], 2) == 2;
+    rc_clear(t[0..512]);
+}
+
+test the_caret_walks_characters_and_paste_joins_parts {
+    var t : [512]u8 = undefined;
+    t[RC_TEXT_MAX] = 0;
+    // the caret is drawn at characters * 7.2: «Привет» is 6 characters over 12 bytes
+    var i : usize = 0;
+    i = rc_type_cp(t[0..512], 1055);
+    i = rc_type_cp(t[0..512], 1088);
+    i = rc_type_cp(t[0..512], 1080);
+    i = rc_type_cp(t[0..512], 1074);
+    i = rc_type_cp(t[0..512], 1077);
+    i = rc_type_cp(t[0..512], 1090);
+    const ln : usize = t[RC_TEXT_MAX] as usize;
+    assert ln == 12;
+    assert rc_units(t[0..ln], ln) == 6;
+    // a paste in parts joins a character: the first byte, then the second
+    rc_clear(t[0..512]);
+    var clip : [4]u8 = [208, 159, 13, 127];
+    assert rc_paste(t[0..512], clip[0..4], 4) == 2;
+    assert t[0] == 208 and t[1] == 159 and t[RC_TEXT_MAX] == 2;
+    assert rc_units(t[0..2], 2) == 1;
+    rc_clear(t[0..512]);
 }

@@ -25374,45 +25374,15 @@ fn reduce_expr(node: &mut Node, stats: &mut OptStats) {
     if node.kind == NodeKind::ExprBinary && node.children.len() >= 2 {
         reduce_expr(&mut node.children[0], stats);
         reduce_expr(&mut node.children[1], stats);
-        // W73 (CRITICAL): strength reduction is only safe in general for
-        // `*` against a power-of-two literal -- `x * 2^k == x << k` holds
-        // for both signed and unsigned 2's-complement modulo 2^n. Signed
-        // DIVISION by a power of two MUST NOT be lowered to an arithmetic
-        // right shift: signed `/` rounds toward zero (C, Rust, Zig), but
-        // `>>` rounds toward negative infinity. Example with i32:
-        //     -7 /  4  == -1
-        //     -7 >> 2  == -2
-        // The optimizer cannot prove signedness from the AST at this
-        // stage (no per-node TypeInfo is attached during the optimizer
-        // pass; see `Node` in this file -- it has no type field), so the
-        // only safe rule is to skip the `/` -> `>>` rewrite entirely.
-        // Backends are free to perform the same rewrite later, after
-        // type-checking, where signedness is known and an unsigned-only
-        // path can be selected. `*` -> `<<` remains.
-        let is_mul = node.extra_op == "*";
-        if is_mul && is_power_of_two_literal(&node.children[1]) {
-            let shift_val = get_power_of_two(&node.children[1]);
-            node.extra_op = "<<".to_string();
-            node.children[1].value = shift_val.to_string();
-            stats.strengths_reduced += 1;
-        }
+        // W741: the `* 2^k` -> `<< k` rewrite (and the whole `strengths_reduced`
+        // path) is GONE. W73 already banned `/` -> `>>` for signedness; the same
+        // reasoning bans `*` -> `<<` for TRAP semantics: `x * 32` overflows and
+        // must trap, but Zig `x << 5` wraps silently, so the rewrite changed
+        // whether the program traps. The optimizer has no per-node TypeInfo
+        // (no type field on `Node`), so no mode-safe rule exists here.
+        // Backends are free to perform the rewrite later, after type-checking,
+        // where signedness and the overflow mode are known.
     }
-}
-
-fn is_power_of_two_literal(node: &Node) -> bool {
-    if node.kind != NodeKind::ExprLiteral {
-        return false;
-    }
-    if let Ok(v) = node.value.parse::<i64>() {
-        v > 1 && (v & (v - 1)) == 0
-    } else {
-        false
-    }
-}
-
-fn get_power_of_two(node: &Node) -> u32 {
-    let v: i64 = node.value.parse().unwrap_or(1);
-    (v as u64).trailing_zeros()
 }
 
 fn expr_key(node: &Node) -> Option<String> {
@@ -25627,6 +25597,23 @@ fn expr_has_call(node: &Node) -> bool {
     node.kind == NodeKind::ExprCall || node.children.iter().any(expr_has_call)
 }
 
+/// True when the expression can trap at runtime in checked arithmetic
+/// (overflow, division by zero, out-of-range shift) or holds a call.
+/// W741: such an assignment is observable -- dropping it changes whether
+/// the program traps, so DCE must keep it even when its target is unread.
+fn expr_can_trap(node: &Node) -> bool {
+    if node.kind == NodeKind::ExprCall {
+        return true;
+    }
+    if node.kind == NodeKind::ExprBinary {
+        match node.extra_op.as_str() {
+            "+" | "-" | "*" | "/" | "%" | "<<" | ">>" => return true,
+            _ => {}
+        }
+    }
+    node.children.iter().any(expr_can_trap)
+}
+
 fn dead_store_elim_with(
     stmts: &mut Vec<Node>,
     stats: &mut OptStats,
@@ -25689,6 +25676,11 @@ fn dead_store_elim_with(
                 && !lhs.name.is_empty()
                 && !reads.contains(&lhs.name)
                 && !module_state.contains(&lhs.name)
+                // W741: an assignment whose RHS can trap (checked arithmetic,
+                // division, out-of-range shift, a call) is observable -- the
+                // trap is the program's answer. Dropping it makes the emitter
+                // report `pass` where the spec expects the trap.
+                && !expr_can_trap(&s.children[1])
             {
                 return false;
             }
@@ -44930,19 +44922,31 @@ mod tests_phase40_coverage {
     }
 
     #[test]
-    fn strength_reduce_still_lowers_multiplication_w73() {
-        // Companion to the W73 test above: multiplication by a
-        // power-of-two literal is still safely rewritten to a left
-        // shift, because `x * 2^k == x << k` mod 2^n holds for both
-        // signed and unsigned 2's-complement.
+    fn strength_reduce_no_longer_lowers_multiplication_w741() {
+        // W741 replaces the W73 companion: in trap semantics `x * 2^k`
+        // traps on overflow while `x << k` wraps silently, and the
+        // optimizer has no type info to know which applies, so the
+        // rewrite is removed from the optimizer entirely.
         let mut stmts = vec![ret(binop("*", ident("x"), lit("8")))];
         let mut stats = fresh_stats();
         strength_reduce(&mut stmts, &mut stats);
         let ret_expr = &stmts[0].children[0];
         assert_eq!(ret_expr.kind, NodeKind::ExprBinary);
-        assert_eq!(ret_expr.extra_op, "<<", "`*` by power of two should still lower to `<<`");
-        assert_eq!(ret_expr.children[1].value, "3", "shift count for `* 8` is 3");
-        assert_eq!(stats.strengths_reduced, 1);
+        assert_eq!(ret_expr.extra_op, "*", "`*` by a power of two must NOT lower to `<<`");
+        assert_eq!(ret_expr.children[1].value, "8", "RHS stays the literal `8`, not shift count `3`");
+        assert_eq!(stats.strengths_reduced, 0);
+    }
+
+    #[test]
+    fn dead_store_elim_keeps_assignment_whose_rhs_can_trap_w741() {
+        // W741: `x = y * 32;` with `x` never read afterwards used to be
+        // dropped, erasing the trap the spec expects. A trapping RHS is
+        // observable; only a trap-free RHS (a literal, a bool op) is dead.
+        let mut stmts = vec![assign("x", binop("*", ident("y"), lit("32"))), ret(lit("0"))];
+        let mut stats = fresh_stats();
+        dead_store_elim(&mut stmts, &mut stats, &std::collections::HashSet::new());
+        assert_eq!(stmts.len(), 2, "an assignment whose RHS can trap must be kept");
+        assert_eq!(stats.dead_stores, 0);
     }
 
     // ---------------------------------------------------------------------

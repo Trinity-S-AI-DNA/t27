@@ -7317,10 +7317,14 @@ impl<'a> Lower<'a> {
         let src = format!("module r {{ const r = {}; }}", text);
         let parsed = crate::compiler::Compiler::parse_ast_strict(&src).ok();
         let mut e = parsed.as_ref().and_then(|a| find_const(a, "r")).cloned();
-        let ok = e.as_ref().is_some_and(|decl| {
-            decl.children.first().is_some_and(|init| {
-                simple_repeat_elem(init) || init.kind == NodeKind::ExprStructLit
-            })
+        let ok = e.as_ref().is_some_and(|init| {
+            // `find_const` returns the init node itself (`const r = <text>`);
+            // the spec classifier (`simple_repeat_elem`) accepts it when it is
+            // one of the shapes the reference pastes unchanged into Zig —
+            // a literal, a name, an enum value, a field access or call over
+            // those, or a `-` of one literal. A struct literal is accepted
+            // separately (`init_repeat` re-lowers each field).
+            simple_repeat_elem(init) || init.kind == NodeKind::ExprStructLit
         });
         let Some(mut e) = e.take().filter(|_| ok) else {
             return self.reject(

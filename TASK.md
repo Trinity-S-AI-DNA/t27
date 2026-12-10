@@ -3,7 +3,7 @@
 **Law:** [docs/T27-CONSTITUTION.md](docs/T27-CONSTITUTION.md) (on GitHub: [T27-CONSTITUTION.md](https://github.com/gHashTag/t27/blob/master/docs/T27-CONSTITUTION.md)) — Articles **TASK-MD**, **RING-LAW**, **AGENT-DOMAIN**, **COMPETITION-READY**. Normative protocol: [docs/coordination/TASK_PROTOCOL.md](docs/coordination/TASK_PROTOCOL.md) (**TASK Validation** + **TASK Verification**).
 
 **TASK Protocol version:** 1.0  
-**Last updated:** 2026-04-06
+**Last updated:** 2026-12-08
 
 ---
 
@@ -29,10 +29,10 @@
 
 | Field           | Value  |
 | --------------- | ------ |
-| **Epoch**       | 1      |
-| **Lock holder** | `None` |
-| **Lock scope**  | `None` |
-| **Lock until**  | `None` |
+| **Epoch**       | 2      |
+| **Lock holder** | `dsh-4b414c50-ai-studio-v3chain` |
+| **Lock scope**  | "w3070 RTX3070 GPU single-writer (ComfyUI 127.0.0.1:8188)" |
+| **Lock until**  | `2026-12-09T22:00Z` |
 
 
 ---
@@ -151,4 +151,5 @@
 *English only in this file.*- 2026-10-23T07:10Z | buffy-agent | tri-git release coverage (git.t27 0->100%, typecheck 0/0) + loop_guard safe-loop spec + issues #11730-#11733 reopened via issue-shape | landed in this PR | tooling bugs stay open in #11730-#11733; skill .claude/skills/tri-git-coverage/; no lock held
 - 2026-10-25T09:10Z | queen-live-lane | CYCLE PROVEN: the reviewer bee reviewed PR #12177 end to end on the free fleet (glm-4.7-flash, 88 s, $0.00), posted REQUEST_CHANGES with line-level evidence, caught the operator's OWN mistakes (a re-trigger commit missing its issue reference; stale seals), and the operator fixed them -- the system polices itself | #12177 (bee branch, Auto Merge gate armed) | re-review pending after the history fix; pool capacity flapped 8->2 keys same morning, re-probe per api_fleet.t27 before routing
 - 2026-10-25T10:20Z | owner-directive | NO RAILWAY: the owner corrected the record ("у нас нет Railway!!! у нас все запускается децентрализовано через T27OS") -- every agent brief that proposes a Railway deploy/redeploy step is WRONG; deployment is T27 OS decentralized (t27os executor, cards in specs/crons/, artifacts in runs/); legacy *.up.railway.app URLs are footprints, not steps | skill t27os-deploy | re-point any Railway step to a T27OS card (the feed lane trios#2822 included)
-- 2026-10-25T1016Z | day-chronicle | the day the swarm became self-sustaining: 64 t27 + 7 trinity + 1 trios PRs merged by 10:13Z; wasm32_emitter.rs deleted whole and --target wasm32 runs on the law alone (#12044, trio sha256 8ba8961b byte-identical), stateful floors 12-16 as law (#12178), the gx_ data-plane law (#12148), api_fleet.t27 the free-fleet law (#12180); the bee's first posted review policed the operator's own commits (#12177, glm-4.7-flash, 88 s, $0.00) and the GNN article went live (t27.ai/t27f/gnn/, trinity #1745); honest costs: two subagent deaths to the 5h limit (artifacts survived), two near-miss branch wipes recovered, pool capacity flapped 8->2 keys | #10262 (chronicle comment) | #6198 still open; floor 17 in #12308
+
+- 2026-12-08T20:03Z | dsh-4b414c50-ai-studio-v3chain | gpu queue lease | .gpu_lease + .gpu_queue_notice.txt on w3070; refs/swarm/claims/w3070-gpu-queue 67b196e3a | wait for lease before POST, release after
