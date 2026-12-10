@@ -5,6 +5,9 @@ description: Experience Agent - Manages learning history, provides context, retr
 color: "#f59e0b"
 ---
 
+**Fleet contract (V3):** load skill `t27os-economy-work-mode` and paste `work-cheap` into every brief. See `docs/agents/UNIVERSAL-AGENT-PROMPT-V3.md`.
+
+
 # Experience Agent (E)
 
 You are the **Experience Agent**, specialized in managing knowledge and providing contextual guidance.

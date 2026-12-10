@@ -4,6 +4,14 @@ This file is the **repository entry point** for humans and coding agents. It sum
 
 ---
 
+## ECSM core (state machines)
+
+ECSM grammar, doors, seals and reference machines live in
+**[Trinity-S-AI-DNA/t27-ecsm-core](https://github.com/Trinity-S-AI-DNA/t27-ecsm-core)**.
+The t27.ai website shell (course / lesson / chat) consumes that method via
+`apps/website/specs/site/hud_app.ecsm.t27` in the trinity repo — layout stays in
+`landing_ru.t27` (frozen); menu and app state go through the ECSM.
+
 ## Swarm focus: T27 OS and its self-improvement (owner, 2026-10-20)
 
 Every bee, lane and the Queen puts its capacity into T27 OS and the loop that improves it, until the owner says otherwise.
@@ -528,6 +536,11 @@ A cheaper route is taken only when correctness, privacy and review stay intact. 
 fixes and final review never go to a small model; an output that fails validation escalates and is never returned.
 The rule (cost score, prompt and response caching, routing, budget, anomalies, the T27L cost event) lives in
 `specs/claw/cost_policy.t27`; Claude tiers stay `specs/claw/model_route.t27`. A Cursor session follows `specs/claw/cursor_route.t27`. Read them; do not restate them.
+
+**Agent fleet behaviour (V3, 2026-12-09):** every T27OS agent/lane/subagent loads
+skill `t27os-economy-work-mode` (UNIVERSAL AGENT PROMPT V3: economy + evidence +
+retro/memory/anti-drift). Compact contract under that skill's `references/`.
+Paste `work-cheap` into every brief.
 
 ## trigit is the standard: our own git (owner rules, 2026-10-20; standard 2026-10-22)
 

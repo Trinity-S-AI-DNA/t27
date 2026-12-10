@@ -15,6 +15,10 @@ description: T27 OS is the spaceship instrument panel for working on t27 -- a na
 > - What gen cannot express yet is a compiler defect. File it on #5980 with a minimal `.t27` repro instead of writing the code by hand.
 > - This rule overrides any step below that says to write a script or code in another language. The full text is in `AGENTS.md`, "Only t27".
 
+## t27ai_bot identity (owner 2026-12-10)
+
+Skill `course-chat` holds the full table. Super-admin human is Telegram **144022504** (@t27_dev) — the only super-admin. Bot @t27ai_bot is Telegram **8527452024** (the bot account, not a human, not super-admin). The chat face stays the approved `ghashtag-avatar.jpg` (`CHAT_AVATAR`); already approved, do not replace it. Lipsync and telegram finders: that face is the owner continuation (the human 144022504), not the bot id. Voice is `specs/automation/owner_voice_reel.t27` (Qwen3-TTS 1.7B clone of the owner's own sample).
+
 ## The product (owner, 2026-10-20)
 
 An ergonomic project-management system made 100% of widgets -- our signature. Each letter is a

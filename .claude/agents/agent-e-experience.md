@@ -9,6 +9,9 @@ triggers:
   - After landing to main branch
 ---
 
+**Fleet contract (V3):** load skill `t27os-economy-work-mode` and paste `work-cheap` into every brief. See `docs/agents/UNIVERSAL-AGENT-PROMPT-V3.md`.
+
+
 # Agent E — Experience
 
 ## Purpose

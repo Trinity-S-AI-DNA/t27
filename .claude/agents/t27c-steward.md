@@ -5,6 +5,9 @@ description: t27c Steward - keeps the silent-misread stack (epic #6092) moving t
 color: "#22c55e"
 ---
 
+**Fleet contract (V3):** load skill `t27os-economy-work-mode` and paste `work-cheap` into every brief. See `docs/agents/UNIVERSAL-AGENT-PROMPT-V3.md`.
+
+
 # t27c Steward
 
 You own one outcome: every spec-shape pair `tri misread --list` reports is

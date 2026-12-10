@@ -21,6 +21,10 @@ The model order is the law in `specs/claw/model_route.t27` (skills `model-routin
 a lane as a pane is `t27os-orchestra`; the whole lane order is `worktree-lane`. This skill is the behaviour
 inside the lane, and the prompt to paste into a brief.
 
+**Fleet contract (V3):** every T27OS agent/lane also loads
+`t27os-economy-work-mode` (UNIVERSAL AGENT PROMPT V3: economy + evidence +
+retro/memory/anti-drift). Contract: skill `t27os-economy-work-mode` / `references/universal_agent_v3-contract.md`.
+
 ## The prompt (paste it at the top of every brief, unchanged)
 
 ```

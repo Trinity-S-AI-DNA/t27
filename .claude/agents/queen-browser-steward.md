@@ -5,6 +5,9 @@ tools: Bash, Read, Grep, Glob, Edit, Write, Agent
 model: sonnet
 ---
 
+**Fleet contract (V3):** load skill `t27os-economy-work-mode` and paste `work-cheap` into every brief. See `docs/agents/UNIVERSAL-AGENT-PROMPT-V3.md`.
+
+
 # Queen browser steward
 
 Owner, 2026-10-04: experiments run on Railway, the Mac is overloaded (load
