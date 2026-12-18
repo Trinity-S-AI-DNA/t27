@@ -211,6 +211,14 @@ var ev_npos : u64 = 0;
 var ev_cfg_pos : u64 = 0;
 ; v2: the KV-cache storage control measured by this run (0 f64 exact, 1 int8, 2 int4)
 var ev_cfg_kvdt : u64 = 0;
+; v2 baseline27=1: after the main measure, score the SAME targets (window starts s, target
+; s+p+1 for p = 27..80) the way v1 sees them -- a native sliding 27-token window ending at s+p.
+; This is the FAIR BASELINE for the longer context (owner, 2026-12-19): v2 wins iff its loss on
+; positions >= 27 is BELOW this number. Also doubles as a regression guard: on a fine-tuned
+; checkpoint it must stay near v1's 2.9997, or the fine-tune hurt the native window.
+var ev_cfg_b27 : u64 = 0;
+var ev_sum_b27 : f64 = 0.0;
+var ev_n_b27 : u64 = 0;
 var ev_sum_pos : [CONTEXT_LEN]f64 = undefined;
 var ev_cnt_pos : [CONTEXT_LEN]u64 = undefined;
 
@@ -259,6 +267,9 @@ fn ev_cfg_reset() -> void {
     ev_cfg_check = 0;
     ev_cfg_pos = 0;
     ev_cfg_kvdt = 0;
+    ev_cfg_b27 = 0;
+    ev_sum_b27 = 0.0;
+    ev_n_b27 = 0;
 }
 
 fn ev_cfg_set(off: usize, len: usize, value: u64) -> void {
@@ -276,6 +287,8 @@ fn ev_cfg_set(off: usize, len: usize, value: u64) -> void {
         if (value <= 2) {
             ev_cfg_kvdt = value;
         }
+    } else if (tr_key_is(off, len, "baseline27")) {
+        ev_cfg_b27 = value;
     }
 }
 
@@ -408,6 +421,42 @@ fn ev_run(tokens: []const u16, count: usize, stride: usize) -> usize {
     return used;
 }
 
+/// The v1 baseline over the SAME windows and targets as ev_run scored: for each window start s
+/// and each position p = 27..CONTEXT_LEN-1, forward the 27 tokens s+p-26 .. s+p at positions
+/// 0..26 (v1's native window; position 26 predicts token s+p+1) and score that target. Runs
+/// AFTER the main pass and overwrites the caches -- each window's main pass rebuilds them, so
+/// nothing else reads them in between. Returns the number of scored targets.
+fn ev_baseline27_run(tokens: []const u16, count: usize, stride: usize) -> u64 {
+    var k : usize = 0;
+    while (k < count) {
+        const s : usize = k * stride;
+        if (s + EV_WINDOW <= tokens.len) {
+            var p : usize = 27;
+            while (p < CONTEXT_LEN) {
+                var j : usize = 0;
+                while (j < 27) {
+                    const tok : usize = @intCast(tokens[s + p - 26 + j]);
+                    hslm_forward(tok, j, &win_logits);
+                    j = j + 1;
+                }
+                const target : usize = @intCast(tokens[s + p + 1]);
+                const ce : f64 = cross_entropy(&win_logits, target);
+                ev_sum_b27 = ev_sum_b27 + ce;
+                ev_n_b27 = ev_n_b27 + 1;
+                p = p + 1;
+            }
+        }
+        k = k + 1;
+    }
+    return ev_n_b27;
+}
+
+/// Test probe: one tiny window through the baseline pass scores 54 targets (p = 27..80)
+fn ev_b27_count() -> u64 {
+    ev_tiny_setup(5);
+    return ev_baseline27_run(valid_tok[0..nvalid], 1, 0);
+}
+
 ; ---------------------------------------------------------------------------------------------
 ; 4. Output, data, main
 ; ---------------------------------------------------------------------------------------------
@@ -446,6 +495,12 @@ fn ev_compose_line(step: u64) -> void {
     ln_f64(exp(ev_mean_full()), 2);
     ln_str(" kv_dtype ");
     ln_u64(ev_cfg_kvdt);
+    if (ev_cfg_b27 != 0) {
+        ln_str(" b27_loss ");
+        ln_f64(ev_sum_b27 / @as(f64, @floatFromInt(ev_n_b27)), 4);
+        ln_str(" b27_positions ");
+        ln_u64(ev_n_b27);
+    }
     if (ev_cfg_pos != 0) {
         var p : usize = 0;
         while (p < CONTEXT_LEN) {
@@ -564,6 +619,13 @@ fn ev_main() -> i32 {
     if (lf != lf or ff != ff) {
         ev_say("eval_hslm: a loss is NaN");
         return EV_RC_NAN;
+    }
+    if (ev_cfg_b27 != 0) {
+        const nb : u64 = ev_baseline27_run(valid_tok[0..nvalid], count, ev_stride_for(count, nvalid));
+        if (nb == 0) {
+            ev_say("eval_hslm: the baseline27 pass scored no targets");
+            return EV_RC_NONE;
+        }
     }
     ev_path(ev_cfg_step);
     ev_compose_line(ev_cfg_step);
@@ -787,6 +849,10 @@ test config_reads_its_four_keys_and_ignores_the_rest
     and   check == 1
     and   other == 7
     and   keep == 0
+
+test the_baseline27_pass_scores_54_targets_per_window
+    given n = ev_b27_count()
+    then  n == 54
 
 test stride_zero_spaces_windows_as_the_trainer_does_and_a_short_stride_is_raised
     given even = ev_stride_with(0, 243, 7689354)
