@@ -313,14 +313,16 @@ fn gen_digest(payload_bytes: []u8) -> u64 {
     return h;
 }
 
-/// FNV-style hash of the parameter bits, for the weights-unchanged receipt
+/// hash of the parameter bits, for the weights-unchanged receipt. The old FNV form
+/// (h = (h ^ (w & 255)) * 1099511628211) OVERFLOWED u64 and only ever ran under -O
+/// ReleaseFast; this mirrors the trainer's digest scheme (mod DIGEST_MOD) instead, so
+/// it runs under overflow-checked builds with no special flag.
 fn gen_params_hash() -> u64 {
-    var h : u64 = 1469598103;
+    var h : u64 = DIGEST_SEED;
     var i : usize = 0;
     while (i < NPARAM) {
-        const w : u64 = @bitCast(params[i]);
-        h = (h ^ (w & 255)) * 1099511628211;
-        h = h ^ (w >> 8);
+        const b : u64 = @bitCast(params[i]);
+        h = (h * 31 + (b % DIGEST_MOD)) % DIGEST_MOD;
         i = i + 1;
     }
     return h;
@@ -553,15 +555,20 @@ fn gen_sample(logits: []f64, rng: *u64) -> u16 {
     return pick;
 }
 
-/// re-encode the last min(len, CONTEXT_LEN) ids from position 0 and return the argmax
-/// of the last position's logits
-fn gen_next_token() -> u16 {
+/// re-encode the last min(len, CONTEXT_LEN) ids from position 0, filling gen_logits.
+/// Called before BOTH the greedy and the sampled pick: the sampled path used to read
+/// logits left over from the previous step.
+fn gen_recompute() void {
     const start : usize = ids_len - (if (ids_len < CONTEXT_LEN) ids_len else CONTEXT_LEN);
     var p : usize = 0;
     while (p < ids_len - start) {
         hslm_forward(@as(usize, ids[start + p]), p, &gen_logits);
         p = p + 1;
     }
+}
+
+fn gen_next_token() -> u16 {
+    gen_recompute();
     return gen_argmax(&gen_logits);
 }
 
@@ -609,6 +616,18 @@ fn gen_out_hex(s: []u8, off: usize, v: u64) -> usize {
     return o;
 }
 
+/// The prompt as LIVE CONTEXT. encode() appends EOS after the prompt, which tells the
+/// model a new document starts -- every prompt then produced the same "Once upon a
+/// time..." opening and the prompt itself was ignored. Stripping that trailing EOS
+/// makes the continuation conditional on the prompt.
+fn gen_prompt_from_bytes(text: []const u8, out: []u16) -> usize {
+    var n : usize = encode(text, out);
+    if (n > 0 and out[n - 1] == EOS_TOKEN) {
+        n = n - 1;
+    }
+    return n;
+}
+
 pub fn main() -> void {
     assert tr_main() == RC_OK;
 }
@@ -646,7 +665,7 @@ fn tr_main() -> i32 {
         ids_len = 1;
         n_prompt = 1;
     } else {
-        n_prompt = encode(prompt_buf[0..prompt_len], &ids);
+        n_prompt = gen_prompt_from_bytes(prompt_buf[0..prompt_len], &ids);
         ids_len = n_prompt;
     }
     if (ids_len == 0) {
@@ -661,6 +680,9 @@ fn tr_main() -> i32 {
     while (generated < cfg_max_new and ids_len < GEN_IDS_MAX) {
         var next : u16 = 0;
         if (cfg_seed != 0) {
+            // fresh logits every step: sampling used to read STALE gen_logits, so no
+            // forward pass ran at all (receipt showed gen_secs_ms 0)
+            gen_recompute();
             if (rng_state == 0) {
                 rng_state = cfg_seed;
             }
@@ -775,6 +797,14 @@ fn gen_round_trip_len() -> usize {
 test tokenizer_encode_decode_round_trips_ascii {
     const n : usize = gen_round_trip_len();
     assert n > 0;
+}
+
+test the_prompt_keeps_live_context_without_eos {
+    var ids_buf : [128]u16 = undefined;
+    const n : usize = gen_prompt_from_bytes("Once upon a time, there was a girl named Lily. Lily", &ids_buf);
+    assert n > 1;
+    assert ids_buf[0] == BOS_TOKEN;
+    assert ids_buf[n - 1] != EOS_TOKEN;
 }
 
 test the_segment_table_totals_the_parameter_vector {
