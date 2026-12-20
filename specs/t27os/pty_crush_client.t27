@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: Apache-2.0
+// specs/t27os/pty_crush_client.t27 -- run Crush inside an existing T27 OS shell pane using the project's
+// own .t27 client library (LIST -> probe panes for a real shell -> KEYS the command -> READ output ->
+// print /tmp/pane_result.txt). No Python, no SPAWN (SPAWN is unstable). Build:
+//   t27b build specs/t27os/pty_crush_client.t27 -o /tmp/pcc.o --macho
+//   ld -arch arm64 -platform_version macos 11.0 $(xcrun --show-sdk-version) -syslibroot $(xcrun --show-sdk-path) \
+//      -e _main -lSystem -o /tmp/pty_crush_client /tmp/pcc.o
+
+module T27osPtyCrushClient;
+
+use t27os::pty_client::client_connect;
+use t27os::pty_client::client_list;
+use t27os::pty_client::client_keys;
+use t27os::pty_client::client_read;
+use t27os::pty_sys::sys_write;
+use t27os::pty_sys::sys_exit;
+use t27os::pty_sys::sys_gettimeofday;
+use t27os::pty_sys::sys_open_ro;
+use t27os::pty_sys::sys_read;
+use t27os::pty_sys::sys_close;
+
+const HDR : usize = 4;
+const RE_DATA : u8 = 130;
+
+fn msleep(ms: u64) {
+    var tv : [16]u8 = undefined;
+    var waited : u64 = 0;
+    var guard : u64 = 0;
+    while (waited < ms and guard < 200000000) : (guard += 1) {
+        _ = sys_gettimeofday(tv[0..16], 0);
+        var sec : u64 = 0; var usec : u64 = 0; var i : usize = 0;
+        while (i < 8) : (i += 1) { sec = sec | (@as(u64, tv[i]) << (8 * i)); }
+        i = 0;
+        while (i < 8) : (i += 1) { usec = usec | (@as(u64, tv[8 + i]) << (8 * i)); }
+        const now : u64 = sec * 1000 + usec / 1000;
+        if (now > waited) { waited = now; }
+        if (now == 0) { waited = 1; }
+    }
+}
+
+fn contains(hay : []const u8, needle : []const u8) bool {
+    if (needle.len == 0 or hay.len < needle.len) return false;
+    var i : usize = 0;
+    while (i + needle.len <= hay.len) : (i += 1) {
+        var j : usize = 0;
+        while (j < needle.len) : (j += 1) { if (hay[i + j] != needle[j]) break; }
+        if (j == needle.len) return true;
+    }
+    return false;
+}
+
+pub fn main() -> void {
+    var out : [4200]u8 = undefined;
+    var panes : [24]u32 = undefined;
+    var npanes : u32 = 0;
+
+    const fd : i32 = client_connect("/Users/playra");
+    if (fd < 0) { sys_write(1, "CONNECT FAILED\n", 15); sys_exit(2); }
+
+    const nlist : usize = client_list(fd, out[0..4200]);
+    if (nlist < HDR or out[0] != 131) { sys_write(1, "LIST FAIL\n", 9); sys_exit(3); }
+    var i : usize = 0;
+    while (i + 4 <= nlist - HDR) : (i += 4) {
+        if (npanes < 24) { panes[npanes] = out[HDR + i]; npanes += 1; }
+    }
+    sys_write(1, "shell panes found\n", 18);
+
+    // Probe each shell pane: KEYS a marker, READ, look for "RC_0" (it executed in a real shell).
+    var shellpane : u32 = 0;
+    var found : bool = false;
+    var p : u32 = 0;
+    while (p < npanes and !found) : (p += 1) {
+        const pane = panes[p];
+        _ = client_attach(fd, @intCast(pane), out[0..4200]);
+        _ = client_keys(fd, @intCast(pane), "echo PROBE_OK; echo RC_$?\n", out[0..4200]);
+        var cursor : u64 = 0;
+        var acc : [512]u8 = undefined;
+        var accn : usize = 0;
+        var r : u32 = 0;
+        while (r < 20) : (r += 1) {
+            msleep(250);
+            const nr : usize = client_read(fd, @intCast(pane), cursor, out[0..4200]);
+            if (nr >= HDR + 8 and out[0] == RE_DATA) {
+                var newc : u64 = 0; var k : usize = 0;
+                while (k < 8) : (k += 1) { newc = newc | (@as(u64, out[4 + k]) << (8 * k)); }
+                const data : []const u8 = out[HDR + 8 .. HDR + nr];
+                var m : usize = 0;
+                while (m < data.len and accn < 512) : (m += 1) { acc[accn] = data[m]; accn += 1; }
+                cursor = newc;
+                if (contains(acc[0..accn], "RC_0")) { found = true; shellpane = pane; break; }
+            } else if (nr > 0 and out[0] != 128) { break; }
+        }
+    }
+
+    if (!found) { sys_write(1, "NO SHELL FOUND\n", 14); sys_exit(5); }
+    sys_write(1, "using shell pane\n", 17);
+
+    // Run Crush in that shell pane.
+    const cmd : []const u8 = "export ZAI_API_KEY=\"$(cat /tmp/zai_key.txt)\"; crush run \"reply OK\" > /tmp/pane_result.txt 2>&1; echo EXIT=$? >> /tmp/pane_result.txt; echo PANE_DONE_4242\n";
+    _ = client_keys(fd, @intCast(shellpane), cmd, out[0..4200]);
+
+    var cursor2 : u64 = 0;
+    var rounds : u32 = 0;
+    var done : bool = false;
+    while (rounds < 100 and !done) : (rounds += 1) {
+        msleep(400);
+        const nr : usize = client_read(fd, @intCast(shellpane), cursor2, out[0..4200]);
+        if (nr >= HDR + 8 and out[0] == RE_DATA) {
+            var newc : u64 = 0; var k : usize = 0;
+            while (k < 8) : (k += 1) { newc = newc | (@as(u64, out[4 + k]) << (8 * k)); }
+            const data : []const u8 = out[HDR + 8 .. HDR + nr];
+            if (data.len > 0) { sys_write(1, data, @as(u64, data.len)); }
+            if (contains(data, "PANE_DONE_4242")) { done = true; }
+            cursor2 = newc;
+        } else if (nr > 0 and out[0] != 128) { break; }
+    }
+    sys_write(1, "\n[client done] ", 14);
+    if (done) { sys_write(1, "PANE_DONE_SEEN\n", 15); } else { sys_write(1, "NO_DONE\n", 9); }
+
+    // Print /tmp/pane_result.txt (the proof: OK + EXIT=0).
+    const rfd : i32 = sys_open_ro("/tmp/pane_result.txt", 0);
+    if (rfd >= 0) {
+        var rbuf : [512]u8 = undefined;
+        var total : usize = 0;
+        while (total < 512) {
+            const n : i64 = sys_read(rfd, rbuf[total..512], @as(u64, 512 - total));
+            if (n <= 0) { break; }
+            total += @as(usize, @intCast(n));
+        }
+        sys_close(rfd);
+        sys_write(1, "=== pane_result.txt ===\n", 22);
+        sys_write(1, rbuf[0..total], @as(u64, total));
+        sys_write(1, "=== end ===\n", 11);
+    } else {
+        sys_write(1, "result file missing\n", 20);
+    }
+    sys_exit(0);
+}
