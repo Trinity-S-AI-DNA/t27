@@ -71,6 +71,32 @@ The seven **Invariant Laws (L1–L8)** are defined in [`docs/T27-CONSTITUTION.md
 
 ---
 
+## 7. Agent isolation and permissions
+
+Standing permissions (no approval needed):
+- Read-only inspection; install into user dirs (no sudo); run/restart own `systemd --user` units;
+  delete regenerable caches; commit to a working branch and open a PR.
+Ask the owner once (never silently):
+- sudo; front proxy (80/443) or DNS; main merge, force-push, release/tag;
+  keys, tokens, age.key; exposing any interface publicly; deleting repos or app data;
+  w3070 and Hermes.
+
+Isolation (fornex, no root):
+- Run untrusted agent code with `systemd-run --user`: InaccessiblePaths for
+  ~/.t27-vault, ~/age-keys, ~/.ssh and CLI token dirs; ReadWritePaths only for the
+  task workdir; PrivateTmp=yes; NoNewPrivileges=yes; MemoryMax and TasksMax set.
+- Prefer a TemporaryFileSystem on $HOME with explicit read-only binds (allowlist).
+- `unshare -U` alone is NOT a sandbox (does not hide files). `ProtectHome=yes` did
+  not block vault reads. bubblewrap needs subuid/subgid (root).
+- Secrets: never inside the sandbox; use a credential proxy. Network: allowlist at
+  firewall level until PrivateNetwork is verified.
+- Every sandbox run writes a log entry under agent-files/state/.
+
+Reporting:
+- No "done" without command output. Unverified = UNKNOWN.
+
+---
+
 **φ² + 1/φ² = 3 | TRINITY**
 
 ---
