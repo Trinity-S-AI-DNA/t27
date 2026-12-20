@@ -344,6 +344,12 @@ section only states the rules.
   the RECENT log on screen.
 - **Two lanes edit `glass_window.t27`.** Merge master before every push to it; reseal
   `specs/t27os/homes.t27` after master moves.
+- **Hexagonal agent logos must NOT render under terminal panel when QUEEN/dashboard open.**
+  Fix: `draw_cards()` guarded by `sst[SST_QDASH] == 0` in `specs/t27os/glass_window.t27`
+  (line ~4304). `draw_cards()` is the only source of hexagonal agent logos.
+- **No questions "хотите ли вы" — decide and act.** Show result, don't ask.
+- **GO rule:** no commit, push, merge, deploy, launch, credential change, or delete outside repo without explicit owner `GO`.
+- **Selective revert:** use `git checkout -- <file>` per file, never `git reset --hard` across whole tree.
 
 ### Hot reload and incremental work: only what changed is redone
 
