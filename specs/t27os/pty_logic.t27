@@ -208,10 +208,17 @@ pub const G_START : usize = 451;
 pub const G_KLOAD : usize = 452;
 /// The model step of every pane (keys.t27 MODEL_STEPS, tier_model_step), one nibble per pane, pane i at
 /// 16^i: 0 = the default model of the pane's profile, 1 = the second model of its tier (gHashTag/t27#11284).
+/// A u64 holds 16 nibbles, so panes 16..31 (MAX_PANES is 32) have no nibble and read the default 0.
 pub const G_MSTEP : usize = 453;
 /// The agent cell + 1 of every pane (0 = unset = Claude Code), one nibble per pane, pane i at 16^i: plan_pane_keys
 /// writes it, so a failover (which is given no agent) walks the chain of the right agent (keys.t27 agent_stored).
+/// A u64 holds 16 nibbles, so panes 16..31 read as unset (Claude Code).
 pub const G_AGENTS : usize = 454;
+/// Panes whose model step and agent cell fit in the nibble-packed words G_MSTEP and G_AGENTS (16 per u64).
+/// MAX_PANES is 32: pane_mstep_get/set and pane_agent_get/set must answer the default for i >= PACKED_PANES
+/// instead of calling pow16(16), which overflows u64 and trapped the server (SIGTRAP, pow16+48) when a
+/// 17th pane took slot 16 and pane_keys_reset -> pane_mstep_set ran.
+pub const PACKED_PANES : usize = 16;
 pub const G_KLAST : usize = 488;
 pub const G_KREST : usize = 576;
 pub const G_PANEK : usize = 664;
@@ -604,11 +611,13 @@ pub fn key_slot(p: u32, k: u32) -> usize {
 }
 
 /// The model step of pane i (0 = the default model of its profile).
-pub fn pane_mstep_get(st: []const u64, i: usize) -> u32 {
+pub fn pane_mstep_get(st : []const u64, i: usize) -> u32 {
+    if (i >= PACKED_PANES) { return 0; }
     return @as(u32, @intCast(st[G_MSTEP] / pow16(@as(u32, @intCast(i))) % 16));
 }
 
 pub fn pane_mstep_set(st: []u64, i: usize, v: u32) -> void {
+    if (i >= PACKED_PANES) { return; }
     const m : u64 = pow16(@as(u32, @intCast(i)));
     st[G_MSTEP] = st[G_MSTEP] - @as(u64, pane_mstep_get(st, i)) * m + @as(u64, v) * m;
 }
@@ -636,7 +645,7 @@ pub fn keys_init(st: []u64) -> void {
         s = s + 1;
     }
     var i : usize = 0;
-    while (i < 16) {
+    while (i < MAX_PANES) {
         pane_keys_reset(st, i);
         i = i + 1;
     }
@@ -729,12 +738,14 @@ pub fn pane_key_set(st: []u64, i: usize, p: u32, v: u32) -> void {
 
 /// The agent cell pane i was last planned for (keys.t27 AG_*); Claude Code when none was.
 pub fn pane_agent_get(st: []const u64, i: usize) -> u32 {
+    if (i >= PACKED_PANES) { return 0; }
     const v : u32 = @as(u32, @intCast(st[G_AGENTS] / pow16(@as(u32, @intCast(i))) % 16));
     if (v == 0) { return 0; }
     return v - 1;
 }
 
 pub fn pane_agent_set(st: []u64, i: usize, a: u32) -> void {
+    if (i >= PACKED_PANES) { return; }
     const m : u64 = pow16(@as(u32, @intCast(i)));
     const old : u64 = st[G_AGENTS] / m % 16;
     st[G_AGENTS] = st[G_AGENTS] - old * m + @as(u64, a + 1) * m;
@@ -1515,8 +1526,8 @@ test the_router_block_sits_above_the_pane_table_and_inside_the_server_table {
 test negative_control_the_old_router_words_fall_inside_the_pane_table {
     // the layout before the move: G_RTL 512, G_RCFD 516, G_RCLEN 524, ST_SIZE 544
     assert router_block_clear(G_PANEK, 512, 516, 524, RT_CONNS, 544) == false;
-    // there pane 11's failover counter was the listen fd word
-    assert G_PANEK + 11 * PK + PK_DONE == 512;
+    // there pane 11's failover counter was the listen fd word (the old G_PANEK was 432: 432 + 11 * 7 + 3 = 512)
+    assert 432 + 11 * PK + PK_DONE == 512;
     // a block that runs one word past the table end is refused too
     assert router_block_clear(G_PANEK, G_RTL, G_RCFD, G_RCLEN, RT_CONNS, G_RCLEN + RT_CONNS - 1) == false;
 }
@@ -2749,4 +2760,54 @@ test an_opencode_pane_runs_on_nvidia_keys_in_turn_a_claude_pane_never_and_a_429_
     // a 429 ends the pane's attempts: no other key, no other provider
     assert plan_failover(st[0..ST_SIZE], 0, FC_RATE_LIMITED, 1001000, why[0..128], wl[0..2]) == FA_GIVE_UP;
     assert t_prof(st[0..ST_SIZE], 0) == PR_NVIDIA;
+}
+
+test pow16_holds_the_small_powers_and_pane_16_is_never_passed_to_it {
+    assert pow16(0) == 1;
+    assert pow16(1) == 16;
+    assert pow16(2) == 256;
+    assert pow16(3) == 4096;
+    assert pow16(4) == 65536;
+    assert pow16(15) == 1152921504606846976;
+    // a 17th pane takes slot 16 (MAX_PANES is 32): reset, model step and agent cell must not call pow16(16)
+    var st : [ST_SIZE]u64 = undefined;
+    t_table(st[0..ST_SIZE]);
+    pane_keys_reset(st[0..ST_SIZE], 16);
+    assert st[G_PANEK + 16 * PK + PK_PROF] == PK_UNSET;
+    pane_mstep_set(st[0..ST_SIZE], 16, 3);
+    assert pane_mstep_get(st[0..ST_SIZE], 16) == 0;
+    pane_mstep_set(st[0..ST_SIZE], 31, 2);
+    assert pane_mstep_get(st[0..ST_SIZE], 31) == 0;
+    pane_agent_set(st[0..ST_SIZE], 16, 3);
+    assert pane_agent_get(st[0..ST_SIZE], 16) == 0;
+    // the nibble of pane 15 is untouched by any of those
+    pane_mstep_set(st[0..ST_SIZE], 15, 1);
+    assert pane_mstep_get(st[0..ST_SIZE], 15) == 1;
+    assert pane_mstep_get(st[0..ST_SIZE], 16) == 0;
+}
+
+test keys_init_resets_every_pane_up_to_max_panes {
+    var st : [ST_SIZE]u64 = undefined;
+    var z : usize = 0;
+    while (z < ST_SIZE) { st[z] = 0; z = z + 1; }
+    // a raw zeroed table: PK_PROF of a pane is 0 (PR_ZAI), not PK_UNSET
+    assert st[G_PANEK + 31 * PK + PK_PROF] == 0;
+    keys_init(st[0..ST_SIZE]);
+    var i : usize = 0;
+    while (i < @as(usize, @intCast(MAX_PANES))) {
+        assert st[G_PANEK + i * PK + PK_PROF] == PK_UNSET;
+        i = i + 1;
+    }
+}
+
+test needs_key_answers_every_agent_index {
+    var i : u32 = 0;
+    while (i < AGENT_COUNT) {
+        assert needs_key(i) == true;
+        i = i + 1;
+    }
+    assert needs_key(SHELL_CELL) == false;
+    assert needs_key(AGENT_COUNT) == false;
+    assert needs_key(AGENT_COUNT + 1) == false;
+    assert needs_key(AGENT_COUNT + 2) == false;
 }
