@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/t27os/boot_loader.t27 -- T27OS ring-based boot loader
+; Implements the ring-based boot process with detailed logging and error handling
+; Owner, 2026-12-21: Based on trios ring structure and Homebrew visible stages
+
+module T27osBootLoader;
+
+// Ring states
+pub const RING_IDLE : u32 = 0;
+pub const RING_RUNNING : u32 = 1;
+pub const RING_SUCCESS : u32 = 2;
+pub const RING_FAILURE : u32 = 3;
+
+// Ring definitions
+pub const RING_NAMES : [8]str = ["config", "environment", "pty-server", "sessions", "agents", "renderer", "grid", "trace"];
+pub const RING_COUNT : u32 = 8;
+
+// Ring status structure
+pub struct RingStatus {
+    name: str,
+    state: u32,
+    message: str,
+    duration_ms: u64,
+    artifacts: [10]str,
+    error: str,
+}
+
+// Boot log entry
+pub struct BootLog {
+    timestamp: u64,
+    ring: u32,
+    stage: str,
+    message: str,
+    success: bool,
+}
+
+/// Ring 00: Configuration validation
+pub fn ring_00_config() -> RingStatus {
+    var status : RingStatus;
+    status.name = "identity";
+    
+    // Start timer
+    const start_time : u64 = get_time_ms();
+    
+    // Validate configuration arrays
+    if (AGENT_NAMES.len != CARD_SLOTS) {
+        status.state = RING_FAILURE;
+        status.message = "config error: name array size mismatch";
+        status.error = "AGENT_NAMES.len != CARD_SLOTS";
+        return status;
+    }
+    
+    if (AGENT_ENABLED.len != CARD_SLOTS) {
+        status.state = RING_FAILURE;
+        status.message = "config error: enabled array size mismatch";
+        status.error = "AGENT_ENABLED.len != CARD_SLOTS";
+        return status;
+    }
+    
+    // Count enabled agents
+    var enabled_count : u32 = 0;
+    var i : u32 = 0;
+    while (i < CARD_SLOTS) {
+        if (AGENT_ENABLED[i] == 1) {
+            enabled_count = enabled_count + 1;
+        }
+        i = i + 1;
+    }
+    
+    // Log success
+    status.state = RING_SUCCESS;
+    status.message = "config ok (names=$ names slots=$ enabled=$)".format(
+        .names=AGENT_NAMES.len, .slots=CARD_SLOTS, .enabled=enabled_count
+    );
+    status.duration_ms = get_time_ms() - start_time;
+    
+    // Save artifacts
+    status.artifacts[0] = "~/.t27os/boot/ring-00.json";
+    write_boot_log_entry(0, "config", status.message, true);
+    
+    return status;
+}
+
+/// Ring 01: Environment setup
+pub fn ring_01_environment() -> RingStatus {
+    var status : RingStatus;
+    status.name = "environment";
+    
+    const start_time : u64 = get_time_ms();
+    
+    // Check PATH and binaries
+    var missing_binaries : [10]str = [];
+    var missing_count : u32 = 0;
+    
+    // Check agent binaries
+    var i : u32 = 0;
+    while (i < CARD_SLOTS) {
+        if (AGENT_ENABLED[i] == 1) {
+            const bin_name : str = AGENT_BINS.split(",")[i];
+            if (!file_exists("/usr/local/bin/" + bin_name) and !file_exists("/opt/t27/bin/" + bin_name)) {
+                if (missing_count < 10) {
+                    missing_binaries[missing_count] = bin_name;
+                    missing_count = missing_count + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    
+    if (missing_count > 0) {
+        status.state = RING_FAILURE;
+        status.message = "PATH error: missing agent binaries";
+        status.error = "Missing binaries: " + missing_binaries.join(",");
+        return status;
+    }
+    
+    // Create directories
+    create_directory("~/.t27os/sessions");
+    create_directory("~/.t27os/boot");
+    
+    status.state = RING_SUCCESS;
+    status.message = "PATH ok, binaries found";
+    status.duration_ms = get_time_ms() - start_time;
+    
+    write_boot_log_entry(1, "environment", status.message, true);
+    
+    return status;
+}
+
+/// Ring 02: PTY server startup
+pub fn ring_02_pty_server() -> RingStatus {
+    var status : RingStatus;
+    status.name = "pty-server";
+    
+    const start_time : u64 = get_time_ms();
+    
+    // Check if t27os-pty exists
+    if (!file_exists("/Users/playra/src/t27/target/t27os/t27os-pty")) {
+        status.state = RING_FAILURE;
+        status.message = "pty error: binary missing";
+        status.error = "t27os-pty not found";
+        return status;
+    }
+    
+    // Try to start PTY server
+    const result : u32 = spawn_process("/Users/playra/src/t27/target/t27os/t27os-pty");
+    if (result != 0) {
+        status.state = RING_FAILURE;
+        status.message = "pty error: spawn failed";
+        status.error = "Process spawn failed with code " + result.to_str();
+        return status;
+    }
+    
+    // Wait for socket creation
+    var wait_count : u32 = 0;
+    while (wait_count < 50) { // 5 second max wait
+        if (file_exists("~/.t27os/pty.sock")) {
+            break;
+        }
+        sleep_ms(100);
+        wait_count = wait_count + 1;
+    }
+    
+    if (!file_exists("~/.t27os/pty.sock")) {
+        status.state = RING_FAILURE;
+        status.message = "socket error: bind failed";
+        status.error = "PTY socket not created";
+        return status;
+    }
+    
+    status.state = RING_SUCCESS;
+    status.message = "listening on pty.sock";
+    status.duration_ms = get_time_ms() - start_time;
+    
+    write_boot_log_entry(2, "pty-server", status.message, true);
+    
+    return status;
+}
+
+/// Ring 03: Session restoration
+pub fn ring_03_sessions() -> RingStatus {
+    var status : RingStatus;
+    status.name = "sessions";
+    
+    const start_time : u64 = get_time_ms();
+    
+    // Scan sessions directory
+    var session_files : [20]str = [];
+    var session_count : u32 = 0;
+    
+    if (directory_exists("~/.t27os/sessions")) {
+        const files : [20]str = list_directory("~/.t27os/sessions");
+        var i : u32 = 0;
+        while (i < files.len and session_count < 20) {
+            if (files[i].ends_with(".rec")) {
+                session_files[session_count] = files[i];
+                session_count = session_count + 1;
+            }
+            i = i + 1;
+        }
+    }
+    
+    status.state = RING_SUCCESS;
+    status.message = "restored " + session_count.to_str();
+    status.duration_ms = get_time_ms() - start_time;
+    
+    write_boot_log_entry(3, "sessions", status.message, true);
+    
+    return status;
+}
+
+/// Ring 04: Agent registry
+pub fn ring_04_agents() -> RingStatus {
+    var status : RingStatus;
+    status.name = "agents";
+    
+    const start_time : u64 = get_time_ms();
+    
+    // Count enabled agents
+    var enabled_count : u32 = 0;
+    var i : u32 = 0;
+    while (i < CARD_SLOTS) {
+        if (AGENT_ENABLED[i] == 1) {
+            enabled_count = enabled_count + 1;
+        }
+        i = i + 1;
+    }
+    
+    status.state = RING_SUCCESS;
+    status.message = enabled_count.to_str() + " enabled";
+    status.duration_ms = get_time_ms() - start_time;
+    
+    write_boot_log_entry(4, "agents", status.message, true);
+    
+    return status;
+}
+
+/// Ring 05: Renderer initialization
+pub fn ring_05_renderer() -> RingStatus {
+    var status : RingStatus;
+    status.name = "renderer";
+    
+    const start_time : u64 = get_time_ms();
+    
+    // Check graphics capabilities
+    if (!graphics_supported()) {
+        status.state = RING_FAILURE;
+        status.message = "error: graphics init failed";
+        status.error = "No graphics support available";
+        return status;
+    }
+    
+    // Load fonts
+    if (!load_system_fonts()) {
+        status.state = RING_FAILURE;
+        status.message = "error: font loading failed";
+        status.error = "Required fonts not available";
+        return status;
+    }
+    
+    status.state = RING_SUCCESS;
+    status.message = "window, fonts";
+    status.duration_ms = get_time_ms() - start_time;
+    
+    write_boot_log_entry(5, "renderer", status.message, true);
+    
+    return status;
+}
+
+/// Ring 06: Grid and sidebar
+pub fn ring_06_grid() -> RingStatus {
+    var status : RingStatus;
+    status.name = "grid";
+    
+    const start_time : u64 = get_time_ms();
+    
+    // Initialize hexagonal grid
+    if (!initialize_grid()) {
+        status.state = RING_FAILURE;
+        status.message = "error: grid init failed";
+        status.error = "Grid layout calculation failed";
+        return status;
+    }
+    
+    // Initialize sidebar
+    if (!initialize_sidebar()) {
+        status.state = RING_FAILURE;
+        status.message = "error: sidebar init failed";
+        status.error = "Sidebar component creation failed";
+        return status;
+    }
+    
+    status.state = RING_SUCCESS;
+    status.message = "grid ready";
+    status.duration_ms = get_time_ms() - start_time;
+    
+    write_boot_log_entry(6, "grid-sidebar", status.message, true);
+    
+    return status;
+}
+
+/// Ring 07: Session trace
+pub fn ring_07_trace() -> RingStatus {
+    var status : RingStatus;
+    status.name = "trace";
+    
+    const start_time : u64 = get_time_ms();
+    
+    // Load history
+    if (!load_session_history()) {
+        status.state = RING_FAILURE;
+        status.message = "error: history load failed";
+        status.error = "Session history corrupted";
+        return status;
+    }
+    
+    // Initialize trace recording
+    if (!initialize_trace_recording()) {
+        status.state = RING_FAILURE;
+        status.message = "error: trace init failed";
+        status.error = "Trace system unavailable";
+        return status;
+    }
+    
+    status.state = RING_SUCCESS;
+    status.message = "history loaded";
+    status.duration_ms = get_time_ms() - start_time;
+    
+    write_boot_log_entry(7, "trace", status.message, true);
+    
+    return status;
+}
+
+/// Boot process entry point
+pub fn boot_system(verbose: bool) -> bool {
+    if (verbose) {
+        print("T27OS Boot Sequence\n");
+        print("====================\n");
+    }
+    
+    // Execute rings in order
+    var rings : [8]fn() -> RingStatus = [
+        ring_00_config,
+        ring_01_environment,
+        ring_02_pty_server,
+        ring_03_sessions,
+        ring_04_agents,
+        ring_05_renderer,
+        ring_06_grid,
+        ring_07_trace
+    ];
+    
+    var i : u32 = 0;
+    while (i < RING_COUNT) {
+        if (verbose) {
+            print("==> Ring " + i.to_str() + " " + RING_NAMES[i] + " ");
+        }
+        
+        const status : RingStatus = rings[i]();
+        
+        if (status.state == RING_SUCCESS) {
+            if (verbose) {
+                print(status.message + "   \x1b[32m✔\x1b[0m\n");
+            }
+            // Update last successful ring
+            update_last_ring(i, status);
+        } else {
+            if (verbose) {
+                print(status.message + "   \x1b[31m✘ FAIL\x1b[0m\n");
+            }
+            // Log failure
+            write_boot_log_entry(i, "error", status.message + ": " + status.error, false);
+            return false;
+        }
+        
+        i = i + 1;
+    }
+    
+    // Application ready
+    if (verbose) {
+        print("==> BR-APP              ready                                    \x1b[32m✔\x1b[0m\n");
+    }
+    
+    write_boot_log_entry(RING_COUNT, "app", "ready", true);
+    return true;
+}
+
+/// Helper function to write boot log entries
+fn write_boot_log_entry(ring: u32, stage: str, message: str, success: bool) {
+    const entry : BootLog;
+    entry.timestamp = get_time_ms();
+    entry.ring = ring;
+    entry.stage = stage;
+    entry.message = message;
+    entry.success = success;
+    
+    // Write to JSON log file
+    const json : str = encode_json(entry);
+    append_to_file("~/.t27os/boot/last.json", json + "\n");
+}
+
+/// Helper function to update last successful ring
+fn update_last_ring(ring: u32, status: RingStatus) {
+    const record : str = "Ring " + ring.to_str() + " completed at " + get_time_ms().to_str();
+    append_to_file("~/.t27os/boot/ring-" + ring.to_str() + ".json", encode_json(status));
+}
+
+// Mock implementations for system functions
+fn get_time_ms() -> u64 {
+    // Implementation would get current time in milliseconds
+    return 0;
+}
+
+fn file_exists(path: str) -> bool {
+    // Implementation would check file existence
+    return true;
+}
+
+fn directory_exists(path: str) -> bool {
+    // Implementation would check directory existence
+    return true;
+}
+
+fn create_directory(path: str) {
+    // Implementation would create directory
+}
+
+fn spawn_process(path: str) -> u32 {
+    // Implementation would spawn process
+    return 0;
+}
+
+fn sleep_ms(ms: u32) {
+    // Implementation would sleep
+}
+
+fn list_directory(path: str) -> [20]str {
+    // Implementation would list directory
+    var result : [20]str = [];
+    return result;
+}
+
+fn graphics_supported() -> bool {
+    // Implementation would check graphics
+    return true;
+}
+
+fn load_system_fonts() -> bool {
+    // Implementation would load fonts
+    return true;
+}
+
+fn initialize_grid() -> bool {
+    // Implementation would initialize grid
+    return true;
+}
+
+fn initialize_sidebar() -> bool {
+    // Implementation would initialize sidebar
+    return true;
+}
+
+fn load_session_history() -> bool {
+    // Implementation would load history
+    return true;
+}
+
+fn initialize_trace_recording() -> bool {
+    // Implementation would initialize trace
+    return true;
+}
+
+fn append_to_file(path: str, content: str) {
+    // Implementation would append to file
+}
+
+fn encode_json(obj: BootLog) -> str {
+    // Implementation would encode JSON
+    return "";
+}
