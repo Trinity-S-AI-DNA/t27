@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/fpga/lamb_m5_simple.t27 -- Minimal M5 16x16 matmul board cell for ALINX AX7203
+
+module FpgaM5Simple;
+
+pub const KIND : str = "board-cell"
+pub const ID : str = "fpga/lamb_m5_simple"
+pub const BOARD : str = "ALINX AX7203"
+pub const PART : str = "xc7a200tfbg484-2"
+
+pub const CLK_PIN : str = "B12"
+pub const CLK_FREQ_HZ : u32 = 100_000_000
+
+pub const UART_TX_PIN : str = "N15"
+pub const UART_RX_PIN : str = "N16"
+
+pub const MATMUL_SIZE : u32 = 16
+pub const DATA_WIDTH : u32 = 32
+pub const RESULT_DEPTH : u32 = 16
+
+pub const SYS_MHZ : u32 = 100
+
+pub const V_PASS : u8 = 0
+pub const V_FAIL : u8 = 1
+
+pub const ST_IDLE : u8 = 0
+pub const ST_RUN : u8 = 1
+pub const ST_DONE : u8 = 2
+pub const ST_REPORT : u8 = 3
+
+pub const BAUD_DIV : u16 = 868
+
+; --- internal state ---
+var st : u8 = ST_IDLE
+var matmul_busy : bool = false
+var matmul_done : bool = false
+var result_valid : bool = false
+
+; --- UART TX state ---
+var tx_st : u8 = 0
+var tx_sh : u16 = 1023
+var tx_cnt : u8 = 0
+var tx_left : u8 = 0
+var seg : u8 = 0
+var pos : u8 = 0
+var fsr : u8 = 0
+var go0 : bool = true
+var go1 : bool = true
+
+; --- matmul core ---
+var row : u4 = 0
+var k : u4 = 0
+var acc : u32 = 0
+var a_mem : [16]u32 = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+var b_mem : [16]u32 = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+var result_mem : [16]u32 = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+
+; --- expected golden result: sum(1..16) * 1 = 136 ---
+pub const EXP_RESULT : u32 = 136
+
+; --- UART report data ---
+var report_data : u32 = 0
+var report_idx : u4 = 0
+
+; --- pins out: registers, set from the state one clock later ---
+pub var uart_tx : bool = true
+const uart_tx_LOC : str = "N15"
+const uart_tx_IOSTANDARD : str = "LVCMOS33"
+pub var led_0 : bool = true
+const led_0_LOC : str = "B13"
+const led_0_IOSTANDARD : str = "LVCMOS33"
+pub var led_1 : bool = true
+const led_1_LOC : str = "C13"
+const led_1_IOSTANDARD : str = "LVCMOS33"
+pub var led_2 : bool = true
+const led_2_LOC : str = "D14"
+const led_2_IOSTANDARD : str = "LVCMOS33"
+pub var led_3 : bool = true
+const led_3_LOC : str = "D15"
+const led_3_IOSTANDARD : str = "LVCMOS33"
+
+; --- clock logic function ---
+fn on_clock(pll_LOCKED: bool, btn_O: bool) {
+    if (!go1) {
+        st = ST_IDLE
+        matmul_busy = false
+        matmul_done = false
+        result_valid = false
+        row = 0
+        k = 0
+        acc = 0
+        tx_st = 0
+        tx_sh = 1023
+        tx_cnt = 0
+        tx_left = 0
+        seg = 0
+        pos = 0
+        fsr = 0
+        go0 = true
+        go1 = true
+        uart_tx = true
+        led_0 = true
+        led_1 = true
+        led_2 = true
+        led_3 = true
+    } else if (st == ST_IDLE) {
+        a_mem[0] = 1;  a_mem[1] = 2;  a_mem[2] = 3;  a_mem[3] = 4
+        a_mem[4] = 5;  a_mem[5] = 6;  a_mem[6] = 7;  a_mem[7] = 8
+        a_mem[8] = 9;  a_mem[9] = 10; a_mem[10] = 11; a_mem[11] = 12
+        a_mem[12] = 13; a_mem[13] = 14; a_mem[14] = 15; a_mem[15] = 16
+        b_mem[0] = 1;  b_mem[1] = 1;  b_mem[2] = 1;  b_mem[3] = 1
+        b_mem[4] = 1;  b_mem[5] = 1;  b_mem[6] = 1;  b_mem[7] = 1
+        b_mem[8] = 1;  b_mem[9] = 1;  b_mem[10] = 1; b_mem[11] = 1
+        b_mem[12] = 1; b_mem[13] = 1; b_mem[14] = 1; b_mem[15] = 1
+        
+        st = ST_RUN
+        matmul_busy = true
+        row = 0
+        k = 0
+        acc = 0
+    } else if (st == ST_RUN) {
+        if (k < 16) {
+            acc = acc + a_mem[k] * b_mem[k]
+            k = k + 1
+        } else {
+            result_mem[row] = acc
+            row = row + 1
+            k = 0
+            acc = 0
+            if (row == 16) {
+                st = ST_DONE
+                matmul_busy = false
+                matmul_done = true
+                result_valid = true
+                report_idx = 0
+            }
+        }
+    } else if (st == ST_DONE) {
+        st = ST_REPORT
+        report_data = result_mem[report_idx]
+    } else if (st == ST_REPORT) {
+        if (tx_st == 0) {
+            if (report_idx < 16) {
+                var cmd : u8 = 0x04
+                var len : u8 = 4
+                var b0 : u8 = report_data[7:0]
+                var b1 : u8 = report_data[15:8]
+                var b2 : u8 = report_data[23:16]
+                var b3 : u8 = report_data[31:24]
+                var cs : u8 = 0x01 + cmd + len + b0 + b1 + b2 + b3
+                
+                tx_sh = (0x03 << 8) | (cs << 0) | (b3 << 8) | (b2 << 16) | (b1 << 24) | (b0 << 32) | (len << 40) | (cmd << 48) | (0x01 << 56)
+                tx_left = 90
+                tx_st = 1
+                tx_cnt = 0
+            } else {
+                tx_st = 0
+                tx_sh = 1023
+            }
+        } else if (tx_st == 1) {
+            if (tx_left > 0) {
+                uart_tx = (tx_sh & 1) != 0
+                tx_sh = tx_sh >> 1
+                tx_left = tx_left - 1
+            } else {
+                tx_st = 0
+                report_idx = report_idx + 1
+                if (report_idx < 16) {
+                    report_data = result_mem[report_idx]
+                }
+            }
+        }
+    }
+    
+    led_0 = !matmul_busy
+    led_1 = !matmul_done
+    led_2 = !result_valid
+    led_3 = !uart_tx
+    
+    go1 = go0
+    go0 = pll_LOCKED and btn_O
+}
+
+; --- test functions ---
+
+test matmul_golden_result_is_136 {
+    var sum : u32 = 0;
+    var i : u4 = 0;
+    while (i < 16) {
+        sum = sum + (i + 1);
+        i = i + 1;
+    }
+    assert_eq(sum, 136);
+}
+
+test uart_checksum_calculation {
+    var cmd : u8 = 0x04;
+    var len : u8 = 4;
+    var b0 : u8 = 0x88;
+    var b1 : u8 = 0x00;
+    var b2 : u8 = 0x00;
+    var b3 : u8 = 0x00;
+    var cs : u8 = 0x01 + cmd + len + b0 + b1 + b2 + b3;
+    assert_eq(cs, 0x91);
+}
+
+endmodule

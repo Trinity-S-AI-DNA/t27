@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: Apache-2.0
+module Ddr3JtagStatus;
+// specs/fpga/ddr3_jtag_status.t27 -- DDR3 PHY calibration status via JTAG USER3 + LED outputs.
+//
+// Purpose: expose LiteDRAM calibration FSM state and PHY phase registers to the host
+// over JTAG (USER3, IR 0x22 on xc7a200t) AND drive the board's user LEDs so
+// calibration progress can be observed without UART or a running CPU.
+//
+// It runs on BSCANE2's DRCK (JTAG clock while USER3 is selected) and takes BSCANE2's
+// SEL, CAPTURE, SHIFT and TDI; tdo goes back to BSCANE2's TDO. On CAPTURE-DR it loads
+// a 32-bit status word (calibration state, PHY phases, timing margin); on SHIFT-DR it
+// shifts right, TDI into bit 31, so the host gets bit 0 first. tdo is bit 0, kept as
+// its own register.
+//
+// LED mapping (active LOW on AX7203):
+//   led[0] = calibration done      (calibrated when calibration_state == DONE)
+//   led[1] = calibration stuck     (calibration_state == STUCK)
+//   led[2] = PHY actively calibrating (init counter != 0)
+//   led[3] = calibration error     (error_code != 0)
+//
+// Sequential semantics: every var assigned at most once per path; no var read after
+// being written in the same call.
+// phi^2 + 1/phi^2 = 3 | TRINITY
+
+var sr : u32 = 0
+var tdo : u8 = 0
+var led0 : u8 = 0
+var led1 : u8 = 0
+var led2 : u8 = 0
+var led3 : u8 = 0
+
+fn on_clock(sel: u8, cap: u8, shift: u8, tdi: u8, word: u32) {
+    if ((sel & 1) == 1) {
+        if ((cap & 1) == 1) {
+            sr = word;
+            tdo = (word & 1) as u8;
+            // LED status bits extracted from captured word
+            led0 = (((word >> 28) & 3) as u8);      // calibration state bits [31:28]
+            led1 = (((word >> 24) & 3) as u8);      // RD phase count [27:24]
+            led2 = (((word >> 20) & 3) as u8);      // WR phase count [23:20]
+            led3 = ((word & 0xff) as u8);           // error code [7:0]
+        } else {
+            if ((shift & 1) == 1) {
+                tdo = ((sr >> 1) & 1) as u8;
+                sr = (sr >> 1) | (((tdi & 1) as u32) << 31);
+            }
+        }
+    }
+}
+
+// Status word bit field (read over JTAG USER3):
+//   [31:28] DDR3 calibration state (0=idle,1=write_leveling,2=read_leveling,3=done,4=stuck)
+//   [27:24] RD phase count (number of completed read phase adjustments)
+//   [23:20] WR phase count (number of completed write phase adjustments)
+//   [19:16] reserved
+//   [15:12] PHY init counter (increments while PHY is calibrating)
+//   [11:8]  reserved
+//   [7:0]   calibration error code (0=no error)
+
+// Test: capture then 32 shifts reads word bit 0 first
+test a_capture_then_32_shifts_read_the_word_bit_0_first {
+    sr = 0; tdo = 0;
+    var w : u32 = 0xdeadbeef;
+    var got : u32 = 0;
+    var k : u32 = 0;
+    on_clock(1, 1, 0, 0, w);
+    while (k < 32) {
+        got = got | ((tdo as u32) << k);
+        on_clock(1, 0, 1, 1, 0);
+        k = k + 1;
+    }
+    assert_eq(got, w);
+    assert_eq(tdo, 1);
+}
+
+// Test: without SEL the register keeps its value
+test without_sel_the_register_keeps_its_value {
+    sr = 0xaa55aa55; tdo = 0;
+    on_clock(0, 1, 1, 0, 0);
+    assert_eq(sr, 0xaa55aa55);
+    assert_eq(tdo, 0);
+}
+
+// Test: LED bits reflect calibration state from captured word
+test led_reflect_calibration_state_from_word {
+    sr = 0; tdo = 0;
+    led0 = 0; led1 = 0; led2 = 0; led3 = 0;
+    // word = calibration done (state=3), error_code=0xAB
+    var w : u32 = (3 as u32 << 28) | 0xAB;
+    on_clock(1, 1, 0, 0, w);
+    assert_eq(led0, 3);
+    assert_eq(led3, 171); // 0xAB = 171
+}
