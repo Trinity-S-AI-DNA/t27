@@ -348,11 +348,31 @@ use t27os::pty_logic::exit_event;
 use t27os::pty_logic::hooked_status;
 use t27os::pty_logic::list_flags;
 use t27os::pty_logic::launch_command;
+use t27os::pty_logic::wants_editor;
 use t27os::pty_logic::editor_spawn_ok;
 use t27os::pty_logic::argv_text;
 use t27os::pty_logic::plist_text;
 use t27os::pty_logic::pane_command_path;
-use t27os::pty_logic::c_path;
+use t27os::pty_logic::pane_path_build;
+use t27os::pty_logic::agents_conf_lookup;
+use t27os::pty_logic::override_first_word;
+use t27os::pty_logic::path_dir_count;
+use t27os::pty_logic::path_dir_at;
+use t27os::pty_logic::missing_agent_text;
+use t27os::pty_logic::DIR_NONE;
+use t27os::pty_logic::O_LOGINPATH;
+use t27os::pty_logic::LOGIN_CAP;
+use t27os::pty_logic::O_ACONF;
+use t27os::pty_logic::ACONF_CAP;
+use t27os::pty_logic::O_MISS;
+use t27os::pty_logic::MISS_CAP;
+use t27os::pane_state::P_NOT_INSTALLED;
+use t27os::agents::AGENT_BINS;
+use t27os::session_store::csv_field;
+use t27os::pty_sys::sys_pipe;
+use t27os::pty_sys::sys_fa_init;
+use t27os::pty_sys::sys_fa_destroy;
+use t27os::pty_sys::sys_fa_dup2;
 
 // ---- the host loop: syscalls and bytes ----
 
@@ -609,9 +629,35 @@ fn launch(st: []u64, mem: []u8, i: usize, plan: u32, spawned: bool) -> bool {
     if (mn > 0) { set_model(mem, i, O_TMP2 + 2048, mn); }
     mem[O_CARRY + i * CARRY_SLOT] = 0;
     const home : []const u8 = home_slice(st, mem);
-    const cn : usize = launch_command(agent, plan, sid_of(st, mem, i), model_of(mem, i), home, cwd_of(st, mem, i), mem[O_TMP1 + 4096 .. O_TMP1 + 8000]);
+    var cn : usize = launch_command(agent, plan, sid_of(st, mem, i), model_of(mem, i), home, cwd_of(st, mem, i), mem[O_TMP1 + 4096 .. O_TMP1 + 8000]);
+    var cmd_at : usize = O_TMP1 + 4096;
+    // RING-00-CONFIG (ONE SHOT 2026-12-28, step 3): an absolute path in ~/.t27os/agents.conf overrides the
+    // binary the PATH lookup finds; the default stays the auto-detection. The override replaces the command's
+    // first word only when that word is the bare bin name of the cell (never an editor or a shell pane).
+    var bin : [32]u8 = undefined;
+    const bn : usize = csv_field(AGENT_BINS, agent, bin[0..32]);
+    var checked : bool = agent < AGENT_COUNT and agent != SHELL_CELL and wants_editor(agent, model_of(mem, i)) == false and bn > 0;
+    if (checked) {
+        var obuf : [256]u8 = undefined;
+        if (agents_conf_lookup(mem[O_ACONF .. O_ACONF + ACONF_CAP], bin[0..bn], obuf[0..256])) {
+            var e : usize = 0;
+            while (e < cn and mem[cmd_at + e] != 32) { e = e + 1; }
+            var q : usize = 0;
+            var same : bool = e == bn;
+            while (q < bn and same) {
+                if (mem[cmd_at + q] != bin[q]) { same = false; }
+                q = q + 1;
+            }
+            if (same) {
+                var bl : usize = 0;
+                while (bl < 256 and obuf[bl] != 0) { bl = bl + 1; }
+                const cn2 : usize = override_first_word(mem[cmd_at .. cmd_at + cn], obuf[0..bl], mem[O_TMP1 + 3400 .. O_TMP1 + 4096]);
+                if (cn2 > 0) { cmd_at = O_TMP1 + 3400; cn = cn2; }
+            }
+        }
+    }
     var f : [4]u64 = undefined;
-    const tn : usize = argv_text(mem[O_TMP1 + 4096 .. O_TMP1 + 4096 + cn], mem[O_TMP1 .. O_TMP1 + 3000], f[0..4]);
+    const tn : usize = argv_text(mem[cmd_at .. cmd_at + cn], mem[O_TMP1 .. O_TMP1 + 3000], f[0..4]);
     const cw : usize = c_path(mem[O_TMP1 + 3000 .. O_TMP1 + 3300], cwd_of(st, mem, i));
     const idn : usize = put_dec(mem[O_TMP1 + 3300 .. O_TMP1 + 3340], 0, @as(u64, i));
     mem[O_TMP1 + 3300 + idn] = 0;
@@ -620,6 +666,90 @@ fn launch(st: []u64, mem: []u8, i: usize, plan: u32, spawned: bool) -> bool {
     argv[1] = sys_addr(mem[O_TMP1 + @as(usize, @intCast(f[0])) .. O_TMP1 + 3000], mem[O_TMP1 .. O_TMP1 + 8], 0);
     argv[2] = sys_addr(mem[O_TMP1 + @as(usize, @intCast(f[1])) .. O_TMP1 + 3000], mem[O_TMP1 .. O_TMP1 + 8], 0);
     argv[3] = 0;
+    // RING-04-AGENTS (ONE SHOT 2026-12-28, step 2): find the binary before starting, so a missing agent
+    // answers in its own pane with what is missing, where was looked and how to fix it -- never the raw
+    // "exec: claude not found" of /bin/sh. The pane takes S_NOT_INSTALLED; starting it again retries.
+    if (checked) {
+        var e2 : usize = 0;
+        while (e2 < cn and mem[cmd_at + e2] != 32) { e2 = e2 + 1; }
+        var exe : [300]u8 = undefined;
+        if (e2 > 0 and e2 < 300) {
+            var q2 : usize = 0;
+            while (q2 < e2) { exe[q2] = mem[cmd_at + q2]; q2 = q2 + 1; }
+            exe[e2] = 0;
+            var found : bool = false;
+            if (exe[0] == 47) {
+                // an absolute path (an agents.conf override): the file itself decides
+                const fd0 : i32 = sys_open_ro(exe[0 .. e2 + 1], 0);
+                if (fd0 >= 0) { found = true; sys_close(fd0); }
+            } else {
+                // the same PATH the child will get: the login probe, the server's own, the known directories
+                const pin : u64 = sys_getenv("PATH");
+                var pn2 : u64 = 0;
+                if (pin != 0) {
+                    pn2 = sys_strlen(pin);
+                    if (pn2 > 1500) { pn2 = 1500; }
+                    sys_peek(mem[O_TMP2 + 1600 .. O_TMP2 + 3100], pin, pn2);
+                }
+                const plp : u64 = sys_getenv("T27OS_LOGIN_PATH");
+                var pln : u64 = 0;
+                if (plp != 0) {
+                    pln = sys_strlen(plp);
+                    if (pln > @as(u64, @intCast(LOGIN_CAP - 1))) { pln = @as(u64, @intCast(LOGIN_CAP - 1)); }
+                    if (pln > 0) { sys_peek(mem[O_TMP2 + 3100 .. O_TMP2 + 5148], plp, pln); }
+                }
+                const ppath : []u8 = mem[O_TMP2 + 5200 .. O_TMP2 + 8192];
+                const ppl : usize = pane_path_build(ppath, home, mem[O_TMP2 + 1600 .. O_TMP2 + 1600 + @as(usize, @intCast(pn2))], mem[O_TMP2 + 3100 .. O_TMP2 + 3100 + @as(usize, @intCast(pln))]);
+                const nd : u32 = path_dir_count(ppath[0 .. ppl]);
+                var k : u32 = 0;
+                var d : [512]u8 = undefined;
+                var cand : [900]u8 = undefined;
+                while (k < nd and found == false) {
+                    const dl : usize = path_dir_at(ppath[0 .. ppl], k, d[0..512]);
+                    if (dl != DIR_NONE and dl + e2 + 2 <= 900) {
+                        var m2 : usize = 0;
+                        while (m2 < dl) { cand[m2] = d[m2]; m2 = m2 + 1; }
+                        cand[m2] = 47;
+                        m2 = m2 + 1;
+                        var m3 : usize = 0;
+                        while (m3 < e2) { cand[m2 + m3] = exe[m3]; m3 = m3 + 1; }
+                        cand[m2 + e2] = 0;
+                        const fd1 : i32 = sys_open_ro(cand[0 .. m2 + e2 + 1], 0);
+                        if (fd1 >= 0) { found = true; sys_close(fd1); }
+                    }
+                    k = k + 1;
+                }
+                if (found == false) {
+                    // the searched directories as a newline list (O_MISS), the message built from it into the
+                    // PATH scratch (no longer needed), then into the pane's scrollback and its state
+                    var dn : usize = 0;
+                    var k2 : u32 = 0;
+                    while (k2 < nd and dn + 64 < MISS_CAP) {
+                        const dl2 : usize = path_dir_at(ppath[0 .. ppl], k2, d[0..512]);
+                        if (dl2 != DIR_NONE and dn + dl2 + 1 < MISS_CAP) {
+                            var m4 : usize = 0;
+                            while (m4 < dl2) { mem[O_MISS + dn + m4] = d[m4]; m4 = m4 + 1; }
+                            dn = dn + dl2;
+                            mem[O_MISS + dn] = 10;
+                            dn = dn + 1;
+                        }
+                        k2 = k2 + 1;
+                    }
+                    // the message is built into the whole PATH scratch (the PATH itself is no longer needed)
+                    const mn2 : usize = missing_agent_text(bin[0..bn], mem[O_MISS .. O_MISS + dn], mem[O_TMP2 + 5200 .. O_TMP2 + 8192]);
+                    if (mn2 > 0) {
+                        st[base + PF_TOTAL] = ring_append(ring_of(mem, i), st[base + PF_TOTAL], mem[O_TMP2 + 5200 .. O_TMP2 + 5200 + mn2], mn2);
+                    }
+                    st[base + PF_STATUS] = @as(u64, pane_step(@as(u32, @intCast(st[base + PF_STATUS])), P_NOT_INSTALLED));
+                    st[base + PF_LIVE] = 0;
+                    say("t27os-server: agent not installed: ");
+                    say(bin[0..bn]);
+                    say("\n");
+                    return false;
+                }
+            }
+        }
+    }
     // the pane's last RESIZE, 80x24 when the window never sent one; no pixel size
     const wsw : u64 = st[G_WINSZ + i / 2];
     const wsh : u32 = @as(u32, @intCast(i % 2));
@@ -664,7 +794,9 @@ fn launch(st: []u64, mem: []u8, i: usize, plan: u32, spawned: bool) -> bool {
 }
 
 /// In the child: PATH starts with <home>/.t27os/bin, where the updater installs the release's t27b, t27c and tri,
-/// so every pane runs the same tools. Add client directories after the inherited PATH.
+/// so every pane runs the same tools. Then the user's login-shell PATH (the start-up probe, exported as
+/// T27OS_LOGIN_PATH): a GUI process does not inherit the shell PATH, and that is why claude and opencode
+/// went missing (ONE SHOT 2026-12-28). Then the server's own PATH and the known client directories.
 fn pane_path_first(st: []const u64, mem: []u8) -> void {
     const p : u64 = sys_getenv("PATH");
     var n : u64 = 0;
@@ -673,9 +805,143 @@ fn pane_path_first(st: []const u64, mem: []u8) -> void {
         if (n > 1500) { n = 1500; }
         sys_peek(mem[O_TMP2 + 4200 .. O_TMP2 + 5700], p, n);
     }
-    const l : usize = pane_command_path(mem[O_TMP2 + 6000 .. O_TMP2 + 9000], home_slice(st, mem), mem[O_TMP2 + 4200 .. O_TMP2 + 4200 + @as(usize, @intCast(n))]);
+    const lp : u64 = sys_getenv("T27OS_LOGIN_PATH");
+    var ln : u64 = 0;
+    if (lp != 0) {
+        ln = sys_strlen(lp);
+        if (ln > @as(u64, @intCast(LOGIN_CAP - 1))) { ln = @as(u64, @intCast(LOGIN_CAP - 1)); }
+        if (ln > 0) {
+            sys_peek(mem[O_TMP2 + 3000 .. O_TMP2 + 3000 + @as(u64, @intCast(LOGIN_CAP - 1))], lp, ln);
+        }
+    }
+    const l : usize = pane_path_build(mem[O_TMP2 + 6000 .. O_TMP2 + 9000], home_slice(st, mem), mem[O_TMP2 + 4200 .. O_TMP2 + 4200 + @as(usize, @intCast(n))], mem[O_TMP2 + 3000 .. O_TMP2 + 3000 + @as(usize, @intCast(ln))]);
     mem[O_TMP2 + 6000 + l] = 0;
     sys_setenv("PATH", mem[O_TMP2 + 6000 .. O_TMP2 + 6000 + l + 1], 1);
+}
+
+/// At start-up (ONE SHOT 2026-12-28, step 1): the user's login-shell PATH, `$SHELL -l -c 'echo $PATH'`.
+/// A window opened from the Dock or Finder does not carry the shell's PATH, so the panes could not find
+/// claude, opencode, codex or gemini even though they are installed ("exec: X not found"). The result
+/// lands in O_LOGINPATH (NUL-terminated) and is exported as T27OS_LOGIN_PATH for the pane children;
+/// pane_path_first puts it into every pane's PATH. Any failure (no SHELL, a hang, a non-zero exit) leaves
+/// it empty and the panes fall back to the server's own PATH plus the known client directories.
+fn probe_login_path(mem: []u8) -> void {
+    mem[O_LOGINPATH] = 0;
+    var sh : [64]u8 = undefined;
+    var sl : usize = 0;
+    const sp : u64 = sys_getenv("SHELL");
+    if (sp != 0) {
+        const l : u64 = sys_strlen(sp);
+        if (l > 0 and l < 60) {
+            sl = @as(usize, @intCast(l));
+            sys_peek(sh[0..64], sp, l);
+        }
+    }
+    if (sl == 0) {
+        const d : str = "/bin/zsh";
+        sl = d.len;
+        var k : usize = 0;
+        while (k < sl) { sh[k] = d[k]; k = k + 1; }
+    }
+    var fds : [2]u32 = undefined;
+    if (sys_pipe(fds) < 0) { return; }
+    var fa : [64]u8 = undefined;
+    if (sys_fa_init(fa[0..64]) != 0) {
+        sys_close(@as(i32, @intCast(fds[0])));
+        sys_close(@as(i32, @intCast(fds[1])));
+        return;
+    }
+    _ = sys_fa_dup2(fa[0..64], @as(i32, @intCast(fds[1])), 1);
+    // argv: <shell> -l -c "echo $PATH"; each word lives at its own offset of one buffer that outlives
+    // the spawn call (one shared buffer would alias every word to the last one written)
+    var w : [32]u8 = undefined;
+    const a0 : u64 = sys_addr(sh[0..sl], sh[0..sl], 0);
+    w[0] = 45;
+    w[1] = 108;
+    const a1 : u64 = sys_addr(w[0..2], w[0..2], 0);
+    w[4] = 45;
+    w[5] = 99;
+    const a2 : u64 = sys_addr(w[4..6], w[4..6], 0);
+    const c : str = "echo $PATH";
+    var j : usize = 0;
+    while (j < c.len) { w[8 + j] = c[j]; j = j + 1; }
+    const a3 : u64 = sys_addr(w[8 .. 8 + c.len], w[8 .. 8 + c.len], 0);
+    var argv : [8]u64 = undefined;
+    argv[0] = a0;
+    argv[1] = a1;
+    argv[2] = a2;
+    argv[3] = a3;
+    argv[4] = 0;
+    var pid : [2]u32 = undefined;
+    const rc : i32 = sys_spawn(pid, sh[0..sl], @as(u64, sys_addr(fa[0..64], fa[0..64], 0)), 0, argv, 0);
+    _ = sys_fa_destroy(fa[0..64]);
+    if (rc != 0) {
+        sys_close(@as(i32, @intCast(fds[0])));
+        sys_close(@as(i32, @intCast(fds[1])));
+        return;
+    }
+    sys_close(@as(i32, @intCast(fds[1])));
+    // read what the shell prints, bounded: poll says when there is something, a slow rc file cannot
+    // hang the start-up (3 s overall), and the process is killed when the read ends first
+    var pfd : [8]u8 = undefined;
+    put_pollfd(pfd[0..8], 0, fds[0]);
+    var n : usize = 0;
+    var waited : i32 = 0;
+    var more : bool = true;
+    while (more and waited < 30) {
+        const r : i32 = sys_poll(pfd[0..8], 1, 100);
+        if (r < 0) { more = false; }
+        else if (r == 0) { waited = waited + 1; }
+        else {
+            const rn : i64 = sys_read(@as(i32, @intCast(fds[0])), mem[O_LOGINPATH + n .. O_LOGINPATH + LOGIN_CAP], @as(u64, LOGIN_CAP - 1 - n));
+            if (rn <= 0) { more = false; }
+            else {
+                n = n + @as(usize, @intCast(rn));
+                if (n >= LOGIN_CAP - 1) { more = false; }
+            }
+        }
+    }
+    mem[O_LOGINPATH + n] = 0;
+    while (n > 0 and (mem[O_LOGINPATH + n - 1] == 10 or mem[O_LOGINPATH + n - 1] == 13 or mem[O_LOGINPATH + n - 1] == 32)) {
+        n = n - 1;
+        mem[O_LOGINPATH + n] = 0;
+    }
+    var ws2 : [2]u32 = undefined;
+    if (sys_waitpid(@as(i32, @intCast(pid[0])), ws2, 1) == 0) {
+        // the shell is still running (a slow rc file): kill it, the PATH it printed (if any) is kept
+        _ = sys_kill(@as(i32, @intCast(pid[0])), 9);
+        _ = sys_waitpid(@as(i32, @intCast(pid[0])), ws2, 0);
+    }
+    sys_close(@as(i32, @intCast(fds[0])));
+    if (n > 0) {
+        _ = sys_setenv("T27OS_LOGIN_PATH", mem[O_LOGINPATH .. O_LOGINPATH + n + 1], 1);
+        say("t27os-server: login-shell PATH probed\n");
+    } else {
+        say("t27os-server: login-shell PATH probe failed, panes use the server PATH\n");
+    }
+}
+
+/// The agent-path overrides of RING-00-CONFIG: ~/.t27os/agents.conf ("name=/absolute/path" lines) read
+/// once at start-up into O_ACONF (NUL-terminated). An entry replaces the PATH lookup of its agent at
+/// launch; a missing or unreadable file simply leaves O_ACONF empty.
+fn load_agents_conf(st: []const u64, mem: []u8) -> void {
+    mem[O_ACONF] = 0;
+    const home : []const u8 = home_slice(st, mem);
+    if (home.len == 0) { return; }
+    const pn : usize = put_bytes(mem[O_TMP2 + 6000 .. O_TMP2 + 6400], 0, home);
+    const full : usize = put_bytes(mem[O_TMP2 + 6000 .. O_TMP2 + 6400], pn, "/.t27os/agents.conf");
+    mem[O_TMP2 + 6000 + full] = 0;
+    const fd : i32 = sys_open_ro(mem[O_TMP2 + 6000 .. O_TMP2 + 6000 + full + 1], 0);
+    if (fd < 0) { return; }
+    var n : usize = 0;
+    var more : bool = true;
+    while (more and n < ACONF_CAP - 1) {
+        const rn : i64 = sys_read(fd, mem[O_ACONF + n .. O_ACONF + ACONF_CAP], @as(u64, ACONF_CAP - 1 - n));
+        if (rn <= 0) { more = false; }
+        else { n = n + @as(usize, @intCast(rn)); }
+    }
+    mem[O_ACONF + n] = 0;
+    sys_close(fd);
 }
 
 fn reap(st: []u64, mem: []u8, i: usize) -> void {
@@ -2067,6 +2333,10 @@ pub fn main() -> void {
     if (sys_getenv("T27OS_INSTALL") != 0) { run_install(st[0..ST_SIZE], mem[0..MEM_SIZE]); return; }
     const cl : usize = env_text("T27OS_CTL", mem[0..MEM_SIZE], O_MISC + 400);
     if (cl > 0) { run_ctl(st[0..ST_SIZE], mem[0..MEM_SIZE], cl); return; }
+    // ONE SHOT 2026-12-28: the login-shell PATH probe and the agent-path overrides are read once, at
+    // start-up, before the first pane: a GUI-launched server would otherwise never see them
+    probe_login_path(mem[0..MEM_SIZE]);
+    load_agents_conf(st[0..ST_SIZE], mem[0..MEM_SIZE]);
     run_server(st[0..ST_SIZE], mem[0..MEM_SIZE]);
 }
 
@@ -2102,8 +2372,12 @@ test the_arena_regions_do_not_overlap {
     // and the scratch for a chunk's plain text; main() sizes its arrays with these two literals
     assert O_KEYS + @as(usize, PROVIDER_COUNT) * @as(usize, MAX_KEYS) * KEY_CAP <= O_CARRY;
     assert O_CARRY + 16 * CARRY_SLOT <= O_SCAN;
-    assert O_SCAN + SCAN_CAP <= MEM_SIZE;
-    assert MEM_SIZE == 1192136;
+    assert O_SCAN + SCAN_CAP <= O_RTRD;
+    assert O_RTRD + RT_CONNS * RT_CAP <= O_LOGINPATH;
+    assert O_LOGINPATH + LOGIN_CAP <= O_ACONF;
+    assert O_ACONF + ACONF_CAP <= O_MISS;
+    assert O_MISS + MISS_CAP <= MEM_SIZE;
+    assert MEM_SIZE == 1199304;
     assert ST_SIZE == 908;
     // the router block sits above the whole pane-key table, all MAX_PANES of them
     assert G_PANEK + @as(usize, MAX_PANES) * PK <= G_RTL;

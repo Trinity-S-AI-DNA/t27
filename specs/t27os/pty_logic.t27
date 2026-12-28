@@ -307,7 +307,20 @@ pub const SCAN_CAP : usize = 4232;
 /// nothing existing moved.
 pub const O_RTRD : usize = 1175752;
 pub const RT_CAP : usize = 2048;
-pub const MEM_SIZE : usize = 1192136;
+/// The user's login-shell PATH, probed once at server start ($SHELL -l -c 'echo $PATH'), NUL-terminated;
+/// empty when the probe failed. A GUI process (Dock, Finder, launchd) does not inherit the shell PATH --
+/// the "exec: claude not found" failure of 2026-12-28 -- so every pane gets this PATH ahead of the
+/// server's own. The server also exports it as T27OS_LOGIN_PATH for its children.
+pub const O_LOGINPATH : usize = 1192136;
+pub const LOGIN_CAP : usize = 2048;
+/// The text of ~/.t27os/agents.conf ("name=/absolute/path" lines, RING-00-CONFIG), NUL-terminated;
+/// empty when the file does not exist. An entry overrides the PATH lookup of that agent.
+pub const O_ACONF : usize = 1194184;
+pub const ACONF_CAP : usize = 4096;
+/// Scratch for the "agent not installed" message a pane's scrollback receives (RING-04-AGENTS).
+pub const O_MISS : usize = 1198280;
+pub const MISS_CAP : usize = 1024;
+pub const MEM_SIZE : usize = 1199304;
 pub const TICK_MS : i32 = 500;
 pub const SIGHUP_RING : u64 = 65536;
 
@@ -516,25 +529,291 @@ fn append_pane_home_dir(out: []u8, n: usize, home: []const u8, suffix: []const u
     return append_pane_path_dir(out, n, dir[0..d]);
 }
 
-/// Preserve the caller's precedence, then find common GUI-missing client directories.
+/// Append every non-empty directory of a colon-separated list, each at most once.
+fn append_path_list(out: []u8, n: usize, list: []const u8) -> usize {
+    var start : usize = 0;
+    var i : usize = 0;
+    while (i <= list.len) {
+        if (i == list.len or list[i] == 58) {
+            if (i > start) { n = append_pane_path_dir(out, n, list[start..i]); }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+/// The PATH of a pane (owner ONE SHOT 2026-12-28, the "exec: claude not found" failure): <home>/.t27os/bin
+/// first (the release's toolchain), then the user's login-shell PATH (`probed`, the server's start-up probe
+/// -- a GUI process does not inherit the shell PATH), then the PATH the server itself was started with (the
+/// system default when it has none), then the common GUI-missing client directories. Nothing is added twice;
+/// the caller's precedence is preserved. Clipped at out.len; the length written.
 /// Refs https://github.com/dmitrii-f-t27/t27/issues/19.
-pub fn pane_command_path(out: []u8, home: []const u8, path: []const u8) -> usize {
-    var n : usize = path_first(out, home, path);
+pub fn pane_path_build(out: []u8, home: []const u8, path: []const u8, probed: []const u8) -> usize {
+    var n : usize = put_bytes(out, 0, home);
+    n = put_bytes(out, n, "/.t27os/bin");
+    n = append_path_list(out, n, probed);
+    if (path.len == 0) {
+        n = append_path_list(out, n, "/usr/bin:/bin:/usr/sbin:/sbin");
+    } else {
+        n = append_path_list(out, n, path);
+    }
     n = append_pane_home_dir(out, n, home, "/.local/bin");
+    n = append_pane_home_dir(out, n, home, "/.bun/bin");
     n = append_pane_home_dir(out, n, home, "/.npm-global/bin");
     n = append_pane_home_dir(out, n, home, "/.opencode/bin");
     n = append_pane_path_dir(out, n, "/opt/homebrew/bin");
-    return append_pane_path_dir(out, n, "/usr/local/bin");
+    n = append_pane_path_dir(out, n, "/usr/local/bin");
+    return n;
+}
+
+/// The pane PATH without a login-shell probe (the probe is empty): the shape pane_command_path always had.
+pub fn pane_command_path(out: []u8, home: []const u8, path: []const u8) -> usize {
+    return pane_path_build(out, home, path, "");
 }
 
 test gui_pane_paths_find_user_clients_without_reordering_or_duplicating_paths {
-    var out : [256]u8 = undefined;
-    const n : usize = pane_command_path(out[0..256], "/Users/x", "/opt/homebrew/bin:/usr/bin");
-    assert(same_bytes(out[0..n], "/Users/x/.t27os/bin:/opt/homebrew/bin:/usr/bin:/Users/x/.local/bin:/Users/x/.npm-global/bin:/Users/x/.opencode/bin:/usr/local/bin"));
-    const m : usize = pane_command_path(out[0..256], "/Users/x", "");
+    var out : [512]u8 = undefined;
+    const n : usize = pane_command_path(out[0..512], "/Users/x", "/opt/homebrew/bin:/usr/bin");
+    assert(same_bytes(out[0..n], "/Users/x/.t27os/bin:/opt/homebrew/bin:/usr/bin:/Users/x/.local/bin:/Users/x/.bun/bin:/Users/x/.npm-global/bin:/Users/x/.opencode/bin:/usr/local/bin"));
+    const m : usize = pane_command_path(out[0..512], "/Users/x", "");
     assert(pl_count(out[0..m], "/usr/bin:/bin:/usr/sbin:/sbin:/Users/x/.local/bin") == 1);
     const small : usize = pane_command_path(out[0..28], "/Users/x", "/usr/bin");
     assert(same_bytes(out[0..small], "/Users/x/.t27os/bin:/usr/bin"));
+}
+
+/// The login-shell PATH sits between the toolchain and the server's own PATH, and the known client
+/// directories follow; a directory already named is never added twice (ONE SHOT 2026-12-28, step 1).
+test the_probed_login_path_joins_the_pane_path_without_duplicates {
+    var out : [512]u8 = undefined;
+    const n : usize = pane_path_build(out[0..512], "/Users/x", "/usr/bin:/bin", "/Users/x/.local/bin:/Users/x/.bun/bin:/opt/homebrew/bin:/usr/bin");
+    assert(same_bytes(out[0..n], "/Users/x/.t27os/bin:/Users/x/.local/bin:/Users/x/.bun/bin:/opt/homebrew/bin:/usr/bin:/bin:/Users/x/.npm-global/bin:/Users/x/.opencode/bin:/usr/local/bin"));
+    // an empty probe leaves the old shape: toolchain, inherited (or default), known dirs
+    const m : usize = pane_path_build(out[0..512], "/Users/x", "", "");
+    assert(pl_count(out[0..m], "/usr/bin:/bin:/usr/sbin:/sbin") == 1);
+    assert(same_bytes(out[0..m], "/Users/x/.t27os/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Users/x/.local/bin:/Users/x/.bun/bin:/Users/x/.npm-global/bin:/Users/x/.opencode/bin:/opt/homebrew/bin:/usr/local/bin"));
+}
+
+/// The directories of a PATH string, in order; empty segments do not count (the pre-launch check walks them).
+pub const DIR_NONE : usize = 4294967295;
+
+pub fn path_dir_count(path: []const u8) -> u32 {
+    var n : u32 = 0;
+    var start : usize = 0;
+    var i : usize = 0;
+    while (i <= path.len) {
+        if (i == path.len or path[i] == 58) {
+            if (i > start) { n = n + 1; }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+/// The directory of index k into out; DIR_NONE when k is past the end or the directory does not fit.
+pub fn path_dir_at(path: []const u8, k: u32, out: []u8) -> usize {
+    var idx : u32 = 0;
+    var start : usize = 0;
+    var i : usize = 0;
+    while (i <= path.len) {
+        if (i == path.len or path[i] == 58) {
+            if (i > start) {
+                if (idx == k) {
+                    const len : usize = i - start;
+                    if (len > out.len) { return DIR_NONE; }
+                    var m : usize = 0;
+                    while (m < len) { out[m] = path[start + m]; m = m + 1; }
+                    return len;
+                }
+                idx = idx + 1;
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    return DIR_NONE;
+}
+
+test path_directories_walk_in_order_and_stop_at_the_end {
+    var out : [64]u8 = undefined;
+    assert path_dir_count("/a::/b/bin:") == 2;
+    assert path_dir_count("") == 0;
+    assert path_dir_at("/a:/b/bin", 0, out[0..64]) == 2;
+    assert same_bytes(out[0..2], "/a");
+    assert path_dir_at("/a:/b/bin", 1, out[0..64]) == 6;
+    assert same_bytes(out[0..6], "/b/bin");
+    assert path_dir_at("/a:/b/bin", 2, out[0..64]) == DIR_NONE;
+    assert path_dir_at("", 0, out[0..64]) == DIR_NONE;
+    const tiny : usize = path_dir_at("/aaa:/b", 0, out[0..2]);
+    assert tiny == DIR_NONE;
+}
+
+/// The absolute path ~/.t27os/agents.conf (RING-00-CONFIG) names for the agent `name`: a "name=/abs/path"
+/// line, '#' comments and blank lines skipped, spaces around the '=' and the value trimmed. The value must
+/// start with '/' and hold no space, tab or newline -- it travels inside a /bin/sh -c line -- so anything
+/// else reads as absent and the PATH lookup stands. Copies into out with a NUL behind it (out needs one
+/// spare byte); true when a line was used.
+pub fn agents_conf_lookup(conf: []const u8, name: []const u8, out: []u8) -> bool {
+    if (name.len == 0) { return false; }
+    var i : usize = 0;
+    while (i < conf.len) {
+        var j : usize = i;
+        while (j < conf.len and conf[j] != 10) { j = j + 1; }
+        var k : usize = i;
+        while (k < j and (conf[k] == 32 or conf[k] == 9)) { k = k + 1; }
+        var used : bool = false;
+        if (k < j and conf[k] != 35) {
+            var e : usize = k;
+            while (e < j and conf[e] != 61) { e = e + 1; }
+            if (e < j) {
+                var ke : usize = e;
+                while (ke > k and (conf[ke - 1] == 32 or conf[ke - 1] == 9)) { ke = ke - 1; }
+                if (ke - k == name.len) {
+                    var q : usize = 0;
+                    var same : bool = true;
+                    while (q < name.len and same) {
+                        if (conf[k + q] != name[q]) { same = false; }
+                        q = q + 1;
+                    }
+                    if (same) {
+                        var vs : usize = e + 1;
+                        while (vs < j and (conf[vs] == 32 or conf[vs] == 9)) { vs = vs + 1; }
+                        var ve : usize = j;
+                        while (ve > vs and (conf[ve - 1] == 32 or conf[ve - 1] == 9 or conf[ve - 1] == 13)) { ve = ve - 1; }
+                        if (ve > vs and conf[vs] == 47 and ve - vs < out.len) {
+                            var m : usize = 0;
+                            var ok : bool = true;
+                            while (m < ve - vs and ok) {
+                                const c : u8 = conf[vs + m];
+                                if (c == 32 or c == 9 or c == 10) { ok = false; }
+                                else { out[m] = c; m = m + 1; }
+                            }
+                            if (ok) { out[m] = 0; used = true; }
+                        }
+                    }
+                }
+            }
+        }
+        if (used) { return true; }
+        i = j + 1;
+    }
+    return false;
+}
+
+test the_agents_conf_gives_an_agent_an_absolute_path_or_nothing {
+    var out : [128]u8 = undefined;
+    const conf : str = "# comment\n\nclaude=/Users/x/.local/bin/claude\ncodex = /opt/bin/codex \nbad=relative/path\nspaced=/a b\n";
+    assert agents_conf_lookup(conf, "claude", out[0..128]);
+    assert same_bytes(out[0..26], "/Users/x/.local/bin/claude");
+    assert agents_conf_lookup(conf, "codex", out[0..128]);
+    assert same_bytes(out[0..14], "/opt/bin/codex");
+    // a value that is not an absolute path reads as absent: the PATH lookup stands
+    assert agents_conf_lookup(conf, "bad", out[0..128]) == false;
+    assert agents_conf_lookup(conf, "spaced", out[0..128]) == false;
+    assert agents_conf_lookup(conf, "cla", out[0..128]) == false;
+    assert agents_conf_lookup(conf, "missing", out[0..128]) == false;
+    assert agents_conf_lookup(conf, "", out[0..128]) == false;
+    assert agents_conf_lookup("", "claude", out[0..128]) == false;
+}
+
+/// Replace the first word of a command line with the absolute path `bin` (an agents.conf override): `bin`
+/// must start with '/' and hold no space, tab or newline (the line travels through /bin/sh -c). A bin that
+/// is not usable, or a result that does not fit out, leaves the command as it was (copied). Returns the length.
+pub fn override_first_word(cmd: []const u8, bin: []const u8, out: []u8) -> usize {
+    var e : usize = 0;
+    while (e < cmd.len and cmd[e] != 32) { e = e + 1; }
+    var need : usize = bin.len;
+    if (e < cmd.len) { need = bin.len + (cmd.len - e); }
+    var usable : bool = bin.len > 0 and bin[0] == 47 and need <= out.len;
+    var b : usize = 0;
+    while (b < bin.len and usable) {
+        const c : u8 = bin[b];
+        if (c == 32 or c == 9 or c == 10) { usable = false; }
+        b = b + 1;
+    }
+    if (usable == false) {
+        if (cmd.len > out.len) { return 0; }
+        var i : usize = 0;
+        while (i < cmd.len) { out[i] = cmd[i]; i = i + 1; }
+        return cmd.len;
+    }
+    var n : usize = put_bytes(out, 0, bin);
+    if (e < cmd.len) {
+        out[n] = 32;
+        n = n + 1;
+        n = put_bytes(out, n, cmd[e + 1 .. cmd.len]);
+    }
+    return n;
+}
+
+test the_override_replaces_only_the_first_word {
+    var out : [128]u8 = undefined;
+    const cmd : str = "claude --resume abc-1 --model 'opus'";
+    const n : usize = override_first_word(cmd, "/Users/x/.local/bin/claude", out[0..128]);
+    assert same_bytes(out[0..n], "/Users/x/.local/bin/claude --resume abc-1 --model 'opus'");
+    // a bin that is not an absolute path, or holds a space, leaves the command as it was
+    assert override_first_word(cmd, "claude", out[0..128]) == cmd.len;
+    assert same_bytes(out[0..cmd.len], cmd);
+    assert override_first_word(cmd, "/a b", out[0..128]) == cmd.len;
+    // a single-word command
+    const n2 : usize = override_first_word("codex", "/opt/bin/codex", out[0..128]);
+    assert same_bytes(out[0..n2], "/opt/bin/codex");
+    // a result that does not fit but the command does: the command stays, copied
+    const n3 : usize = override_first_word(cmd, "/opt/bin/codex/a/very/long/name", out[0..40]);
+    assert n3 == cmd.len;
+    assert same_bytes(out[0..n3], cmd);
+    // not even the command fits: 0, the caller keeps what it has
+    assert override_first_word(cmd, "/opt/bin/codex", out[0..8]) == 0;
+}
+
+/// The message a pane's scrollback receives when its agent's binary is nowhere to be found (RING-04-AGENTS):
+/// what is missing, where was looked, how an absolute path fixes it (agents.conf), and that starting the
+/// agent again retries ("Check again") -- instead of the raw "exec: claude not found" of /bin/sh. `dirs` is
+/// the newline-separated list of searched directories. Returns the length written (clipped at out.len).
+pub fn missing_agent_text(name: []const u8, dirs: []const u8, out: []u8) -> usize {
+    if (name.len + 64 >= out.len) { return 0; }
+    var n : usize = put_bytes(out, 0, "T27OS: agent \"");
+    n = put_bytes(out, n, name);
+    n = put_bytes(out, n, "\" is not installed.\nLooked in:\n");
+    var start : usize = 0;
+    var i : usize = 0;
+    while (i <= dirs.len) {
+        if (i == dirs.len or dirs[i] == 10) {
+            if (i > start and n + 4 + (i - start) < out.len) {
+                out[n] = 32;
+                out[n + 1] = 32;
+                out[n + 2] = 32;
+                n = n + 3;
+                n = put_bytes(out, n, dirs[start..i]);
+                out[n] = 10;
+                n = n + 1;
+            }
+            start = i + 1;
+        }
+        i = i + 1;
+    }
+    if (n + 60 + 2 * name.len < out.len) {
+        n = put_bytes(out, n, "\nInstall it (see the tool's docs), or name an absolute path in\n~/.t27os/agents.conf:\n  ");
+        n = put_bytes(out, n, name);
+        n = put_bytes(out, n, "=/full/path/to/");
+        n = put_bytes(out, n, name);
+        n = put_bytes(out, n, "\nThen start the agent again to retry (Check again).\n");
+    }
+    return n;
+}
+
+test the_missing_agent_message_names_the_dirs_and_the_fix {
+    var out : [1024]u8 = undefined;
+    const n : usize = missing_agent_text("claude", "/Users/x/.local/bin\n/opt/homebrew/bin", out[0..1024]);
+    assert n > 0 and n < 1024;
+    assert pl_count(out[0..n], "T27OS: agent \"claude\" is not installed.") == 1;
+    assert pl_count(out[0..n], "  /Users/x/.local/bin\n") == 1;
+    assert pl_count(out[0..n], "  /opt/homebrew/bin\n") == 1;
+    assert pl_count(out[0..n], "claude=/full/path/to/claude") == 1;
+    assert pl_count(out[0..n], "Check again") == 1;
+    // a name that does not fit writes nothing rather than a partial line
+    assert missing_agent_text("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "", out[0..64]) == 0;
 }
 
 /// The launchd agent plist that starts this binary at login and restarts it when it dies. launchd gives
