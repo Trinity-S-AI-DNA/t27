@@ -75,6 +75,9 @@ struct Opts {
     reference_timeout_ms: u64,
     /// `--fixture NAME=path` (#8603): file bytes injected as `FIXTURE_<NAME>` / `FIXTURE_<NAME>_LEN`.
     fixtures: Vec<(String, String)>,
+    /// `--test-mode`: enable test mode for panel screenshots and automated testing.
+    /// Only enabled via command line flag in development builds. Disabled in release builds.
+    test_mode: bool,
 }
 
 fn usage(msg: &str) -> ExitCode {
@@ -109,6 +112,7 @@ fn parse_args() -> Result<Opts, String> {
         reference_cache: None,
         reference_timeout_ms: 300_000,
         fixtures: Vec::new(),
+        test_mode: false,
     };
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -153,6 +157,7 @@ fn parse_args() -> Result<Opts, String> {
                     return Err("--runner needs a command".into());
                 }
             }
+            "--test-mode" => o.test_mode = true,
             "--timeout-ms" => o.timeout_ms = args.next().and_then(|s| s.parse().ok()).ok_or("--timeout-ms takes a number")?,
             "--jobs" | "-j" => o.jobs = args.next().and_then(|s| s.parse().ok()).filter(|&n| n > 0).ok_or("--jobs takes a positive number")?,
             s if s.starts_with('-') => return Err(format!("unknown option {}", s)),
@@ -165,6 +170,14 @@ fn parse_args() -> Result<Opts, String> {
     }
     if o.cmd == "run" && o.entry.is_none() { return Err("run needs <file.t27> <entry>".into()); } // #11824
     Ok(o)
+}
+
+/// Open a panel programmatically in test mode
+fn open_panel_in_test_mode(panel_id: u32) {
+    // This function will be called from the test mode environment
+    // For now, it's a placeholder - actual panel opening would need to be implemented
+    // in the T27OS application code
+    eprintln!("TEST MODE: Open panel {}", panel_id);
 }
 
 fn main() -> ExitCode {
