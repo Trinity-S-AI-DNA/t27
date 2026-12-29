@@ -11615,6 +11615,12 @@ pub struct VerilogCodegen {
     // W533: top-level function names -> declared return type string, used to
     // resolve field access on scalar-struct function-call results.
     fn_return_types: std::collections::HashMap<String, String>,
+    // W899: top-level function names -> declared parameter type strings, keyed
+    // by callee name. Used by gen_verilog_call_expr to strip the `&` operator
+    // from arguments whose callee parameter is a pointer-to-array type.
+    // Populated at verilog-gen time from FnDecl.params (line ~14430); ExprCall
+    // nodes never carry `node.params`, so lookup by callee name is required.
+    fn_param_types: std::collections::HashMap<String, Vec<String>>,
     // W545: module-level const/var primitive scalar arrays that are stored as
     // packed vectors (key: name, value: (dims, elem_type)).  These are created
     // when the initializer is a function call returning the array; indexing is
@@ -11709,6 +11715,7 @@ impl VerilogCodegen {
             module_types: std::collections::HashMap::new(),
             param_types: std::collections::HashMap::new(),
             fn_return_types: std::collections::HashMap::new(),
+            fn_param_types: std::collections::HashMap::new(),
             module_packed_primitive_arrays: std::collections::HashMap::new(),
             local_packed_primitive_arrays: std::collections::HashMap::new(),
             emit_test_assertions,
@@ -12488,12 +12495,15 @@ impl VerilogCodegen {
     ) -> u32 {
         let lowerable = |t: &str| Self::is_lowerable_scalar_struct(&Self::base_type_name(t), structs);
         let t = ty.trim();
+        // A `*[N]T` pointer-to-array parameter must look like `[N]T` to
+        // `parse_array_type` so its packed width is computed as an array.
+        let t = t.strip_prefix('*').unwrap_or(t);
         if t.starts_with('(') && t.ends_with(')') && t.contains(',') {
             // Tuple type `(T, U, ...)`: packed width is the sum of element widths.
             let inner = &t[1..t.len() - 1];
             return inner.split(',').map(|e| Self::packed_width_in(e.trim(), structs)).sum();
         }
-        if let Some((dims, elem_type)) = Self::parse_array_type(ty) {
+        if let Some((dims, elem_type)) = Self::parse_array_type(t) {
             if lowerable(&elem_type) {
                 let elem_w = Self::element_width_in(&elem_type, structs) as u32;
                 return dims.iter().fold(elem_w, |acc, d| acc * (*d as u32));
@@ -13300,7 +13310,7 @@ impl VerilogCodegen {
                     Some(t) => t.clone(),
                     None => return false,
                 };
-                let (dims, elem_type) = match Self::parse_array_type(&local_ty) {
+                let (dims, elem_type) = match Self::parse_array_type(local_ty.strip_prefix("*").unwrap_or(&local_ty)) {
                     Some(v) => v,
                     None => return false,
                 };
@@ -13319,7 +13329,7 @@ impl VerilogCodegen {
                     Some(t) => t.clone(),
                     None => return false,
                 };
-                let (dims, elem_type) = match Self::parse_array_type(&ret_ty) {
+                let (dims, elem_type) = match Self::parse_array_type(ret_ty.strip_prefix("*").unwrap_or(&ret_ty)) {
                     Some(v) => v,
                     None => return false,
                 };
@@ -13613,6 +13623,7 @@ impl VerilogCodegen {
             module_types: self.module_types.clone(),
             param_types: self.param_types.clone(),
             fn_return_types: self.fn_return_types.clone(),
+            fn_param_types: self.fn_param_types.clone(),
             module_packed_primitive_arrays: self.module_packed_primitive_arrays.clone(),
             local_packed_primitive_arrays: self.local_packed_primitive_arrays.clone(),
             emit_test_assertions: self.emit_test_assertions,
@@ -13840,6 +13851,7 @@ impl VerilogCodegen {
                     module_types: self.module_types.clone(),
                     param_types: self.param_types.clone(),
                     fn_return_types: self.fn_return_types.clone(),
+                    fn_param_types: self.fn_param_types.clone(),
                     module_packed_primitive_arrays: self.module_packed_primitive_arrays.clone(),
                     local_packed_primitive_arrays: self.local_packed_primitive_arrays.clone(),
                     emit_test_assertions: self.emit_test_assertions,
@@ -14429,6 +14441,13 @@ impl VerilogCodegen {
                 self.fn_return_types
                     .insert(f.name.clone(), f.extra_return_type.clone());
             }
+        }
+
+        // W899: cache top-level function parameter types keyed by callee name,
+        // so gen_verilog_call_expr can look them up — ExprCall nodes never carry node.params.
+        for f in &functions {
+            self.fn_param_types
+                .insert(f.name.clone(), f.params.iter().map(|(_, t)| t.clone()).collect());
         }
 
         // W458: resolve module-level array parameter bindings. For each
@@ -16178,7 +16197,11 @@ impl VerilogCodegen {
         // are bound to a module-level array are not emitted as scalar inputs;
         // the function body references the module array by name directly.
         for (pname, ptype) in &node.params {
-            if Self::parse_array_type(ptype).is_some() {
+            // A `*[N]T` pointer-to-array parameter must look like `[N]T` to
+            // `parse_array_type`, `packed_width`, etc.
+            let ptype_bare = ptype.strip_prefix('*').unwrap_or(ptype);
+            let is_ptr_array = ptype != ptype_bare && Self::parse_array_type(ptype_bare).is_some();
+            if Self::parse_array_type(ptype_bare).is_some() {
                 if self
                     .array_param_bindings
                     .get(&node.name)
@@ -16190,9 +16213,9 @@ impl VerilogCodegen {
             self.write_indent();
             // W655 (T95): a float parameter becomes `real` too, or the
             // argument is narrowed at the boundary and the sign is lost.
-            let p_is_float = Self::type_is_float(ptype);
-            let pw = self.packed_width(ptype);
-            let ps = self.packed_signed(ptype);
+            let p_is_float = Self::type_is_float(ptype_bare);
+            let pw = self.packed_width(ptype_bare);
+            let ps = self.packed_signed(ptype_bare);
             let ps_str = if p_is_float || !ps { "" } else { "signed " };
             let pr_str = if p_is_float {
                 "real ".to_string()
@@ -16205,7 +16228,8 @@ impl VerilogCodegen {
                 }
             };
             let safe_pname = Self::verilog_safe_identifier(pname);
-            self.write_line(&format!("input {}{}{};", ps_str, pr_str, safe_pname));
+            let dir = if is_ptr_array { "inout" } else { "input" };
+            self.write_line(&format!("{} {}{}{};", dir, ps_str, pr_str, safe_pname));
         }
         // Verilog requires a function to have at least one input port. A
         // zero-argument function reads module state and returns a value; give it
@@ -18793,6 +18817,11 @@ impl VerilogCodegen {
                     .cloned()
                     .unwrap_or_default();
                 let mut first = true;
+                let param_types: Vec<String> = self
+                    .fn_param_types
+                    .get(&node.name)
+                    .cloned()
+                    .unwrap_or_default();
                 for (i, arg) in node.children.iter().enumerate() {
                     if skip_indices.contains(&i) {
                         continue;
@@ -18801,7 +18830,20 @@ impl VerilogCodegen {
                         self.write(", ");
                     }
                     first = false;
-                    self.gen_verilog_expr(arg);
+                    
+                    // W899: Strip & operator from arguments when calling functions with inout pointer-array params
+                    if i < param_types.len() 
+                        && arg.kind == NodeKind::ExprUnary 
+                        && arg.extra_op == "&" 
+                        && param_types[i].starts_with('*')
+                        && Self::parse_array_type(param_types[i].strip_prefix('*').unwrap_or(&param_types[i])).is_some()
+                    {
+                        // Strip & operator for inout pointer-array parameters
+                        let arg_without_ampersand = &arg.children[0];
+                        self.gen_verilog_expr(arg_without_ampersand);
+                    } else {
+                        self.gen_verilog_expr(arg);
+                    }
                 }
                 // W530: zero-argument functions are emitted with a dummy `_unused`
                 // input by gen_verilog_fn, so Icarus Verilog needs a placeholder
@@ -41039,6 +41081,31 @@ mod tests_hir_pipeline_parity {
         assert!(
             v.contains("pairs[((idx) * 16 + 0) +: 8]"),
             "expected packed slice for indexed field access, got:\n{}",
+            v
+        );
+    }
+
+    #[test]
+    fn test_verilog_pointer_array_param_struct_field_access_indexed() {
+        // Regression: a `*[N]T` pointer-to-array parameter must be recognized
+        // as an array type so indexed struct field access emits slice syntax
+        // (`arr[((i * 10 + 5) * 64 + 0) +: 32]`) instead of a flattened name
+        // (`arr_f0`) and a scalar declaration (`input [31:0] arr`).
+        let src = r#"module PtrArrayParamTest {
+    pub struct Pt { f0 : i32, f1 : i32 }
+    pub fn write_f0(arr: *[5]Pt, idx: usize) {
+        arr[idx].f0 = 42
+    }
+}"#;
+        let v = Compiler::compile_verilog(src).unwrap();
+        assert!(
+            !v.contains("arr_f0"),
+            "pointer-to-array indexed field must not flatten to arr_f0, got:\n{}",
+            v
+        );
+        assert!(
+            v.contains("arr[((idx) * 64 + 0) +: 32]"),
+            "expected packed slice for pointer-to-array indexed field access, got:\n{}",
             v
         );
     }
