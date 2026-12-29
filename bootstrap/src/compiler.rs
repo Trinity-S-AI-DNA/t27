@@ -10368,6 +10368,15 @@ impl Codegen {
                                 // context; W623 closed two. See T20.
                                 let lty = node.extra_type.clone();
                                 let init = node.children[0].clone();
+                                // A local declared as an array and
+                                // initialized with a repeat (`var buf:
+                                // [70000]u8 = [0] ** 70000`) needs the element
+                                // type for the same reason as the struct field
+                                // above; without it Zig gets `@splat(0) **
+                                // 70000`. Save/restore so nested repeats keep
+                                // their own scope.
+                                let saved_elem_ty = self.current_array_elem_type.clone();
+                                self.current_array_elem_type = Self::array_elem_type(&lty);
                                 if self.gen_len_cast(&init, &lty) {
                                     // The cast fired, so the binding really is
                                     // `lty`. It must NOT carry taint onward.
@@ -10380,8 +10389,13 @@ impl Codegen {
                                     if self.len_tainted_int_expr(&init) {
                                         self.len_locals.insert(node.name.clone());
                                     }
-                                    let own = self.param_renames.remove(&node.name); self.gen_expr(&node.children[0]); if let Some(r) = own { self.param_renames.insert(node.name.clone(), r); } // #8416: an initializer never reads its own local (`const PI = constants::PI;` is the outer PI)
+                                    let own = self.param_renames.remove(&node.name);
+                                    self.gen_expr(&node.children[0]);
+                                    if let Some(r) = own {
+                                        self.param_renames.insert(node.name.clone(), r);
+                                    } // #8416: an initializer never reads its own local (`const PI = constants::PI;` is the outer PI)
                                 }
+                                self.current_array_elem_type = saved_elem_ty;
                             }
                         }
                     } else {
@@ -11070,15 +11084,17 @@ impl Codegen {
                                 } else {
                                     self.write(t);
                                 }
-                                self.write("} ** ");
+                                self.write("}** ");
                                 self.gen_expr_maybe_paren(&node.children[1]);
                                 return;
                             }
                         }
-                        self.write("@splat(");
-                        if a.kind == NodeKind::ExprArrayLiteral && !a.children.is_empty() { let c = &a.children[0]; if c.kind == NodeKind::ExprLiteral && c.extra_kind != "string" && !c.value.is_empty() { let n = rust_num_suffix::rust_num_suffix_len(c.value.as_bytes()); self.write(&String::from_utf8_lossy(unsafe { &rust_num_suffix::ns_out[..n] })); } else { self.gen_expr(c); } } else if a.kind == NodeKind::ExprArrayLiteral && a.children.is_empty() && a.extra_type.is_empty() { let t = a.extra_size.trim(); if t.contains(';') { let v = t.rsplit_once(';').map(|(v, _)| v.trim()).unwrap_or(t); let n = rust_num_suffix::rust_num_suffix_len(v.as_bytes()); self.write(&String::from_utf8_lossy(unsafe { &rust_num_suffix::ns_out[..n] })); } else { self.write(&t); } } else { self.gen_expr_maybe_paren(a); }
-                        self.write(") ** ");
-                        self.gen_expr_maybe_paren(&node.children[1]);
+                        // #13591: Zig has no `@splat(V) ** N` form with a
+                        // known result type; `@splat` alone needs one and the
+                        // repetition operator needs the typed literal. Without
+                        // an element type in hand, refuse with a compile error
+                        // rather than emit Zig that cannot typecheck.
+                        self.write("@compileError(\"array repeat needs a known element type (#13591)\")");
                         return;
                     }
                     let is_str = |n: &Node| {
@@ -11417,14 +11433,27 @@ impl Codegen {
                                 // exercise -- the same population-selection
                                 // trap T16 names. Measured by probe, not by
                                 // reading the corpus. See T20.
+                                //
+                                // A field initializer that is a repeat
+                                // `[0] ** 2048` also needs the element type.
+                                // The struct field's declared type carries it;
+                                // without this the emitter falls back to
+                                // `@splat(0) ** 2048`, which Zig refuses
+                                // because `0` is comptime_int (work_graph.t27,
+                                // new_graph). Save/restore so nested repeats
+                                // keep their own scope.
                                 let fty = self
                                     .struct_field_types
                                     .get(&(node.name.clone(), field.name.clone()))
                                     .cloned()
                                     .unwrap_or_default();
-                                if !self.gen_len_cast(&field.children[0], &fty) {
+                                let saved_elem_ty = self.current_array_elem_type.clone();
+                                self.current_array_elem_type = Self::array_elem_type(&fty);
+                                let cast = self.gen_len_cast(&field.children[0], &fty);
+                                if !cast {
                                     self.gen_expr(&field.children[0]);
                                 }
+                                self.current_array_elem_type = saved_elem_ty;
                             }
                         }
                     }

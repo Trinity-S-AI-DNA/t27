@@ -51,6 +51,21 @@ fn gen_zig(src: &str) -> String {
     String::from_utf8_lossy(&out.stdout).to_string()
 }
 
+fn gen_zig_kept(src: &str) -> (std::path::PathBuf, String) {
+    let (dir, path) = write_spec(src);
+    let out = Command::new(env!("CARGO_BIN_EXE_t27c"))
+        .arg("gen")
+        .arg(&path)
+        .output()
+        .expect("run t27c");
+    assert!(
+        out.status.success(),
+        "t27c gen failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (dir, String::from_utf8_lossy(&out.stdout).to_string())
+}
+
 const SPEC: &str = r#"module streq {
     pub const KIND : str = "automation";
     pub const OTHER : str = "mail";
@@ -216,7 +231,46 @@ fn imported_string_name_does_not_poison_a_numeric_parameter() {
     assert!(o.status.success() && !z.contains("std.mem.eql(u8, ARR[i]") && z.contains("ARR[i] == id"), "D-1:\n{z}");
 }
 #[test]
-fn integer_single_element_repeat_lowers_to_scalar_splat() { // #14110
+fn integer_single_element_repeat_uses_typed_literal() { // #14110
     let z = gen_zig("module s {\n struct P { a: [5]u8 }\n fn f() -> u8 {\n var b : [8]u8 = [0] ** 8;\n var p : P = P { a = [0] ** 5 };\n var x : [4]f64 = [0.0] ** 4;\n return 0;\n }\n}\n");
-    assert!(z.contains("@splat(0)") && z.contains("@splat(0.0)") && !z.contains("@splat(.{ 0"), "{z}");
+    // Zig 0.17.1 rejects `@splat(V) ** N` and the spaced `**` operator. A
+    // typed array literal is the form that compiles.
+    assert!(
+        z.contains("[_]u8{0}** 8")
+            && z.contains("[_]u8{0}** 5")
+            && z.contains("[_]f64{0.0}** 4")
+            && !z.contains("@splat("),
+        "{z}"
+    );
+}
+
+#[test]
+fn array_repeat_in_struct_field_and_local_compiles() { // typed repeat
+    let src = "module rt {\n  pub struct W {\n    node_kind: [2048]u8,\n    node_id: [2048]u64,\n  }\n  pub fn make() -> W {\n    var buf: [70000]u8 = [0] ** 70000;\n    return W { node_kind: [0] ** 2048, node_id: [0] ** 2048 };\n  }\n}\n";
+    let (dir, z) = gen_zig_kept(src);
+    assert!(!z.contains("@splat("), "old splat form still emitted:\n{z}");
+    assert!(!z.contains(" ** "), "spaced repetition operator still emitted:\n{z}");
+    assert!(z.contains("[_]u8{0}** 2048"), "missing typed u8 repeat:\n{z}");
+    assert!(z.contains("[_]u64{0}** 2048"), "missing typed u64 repeat:\n{z}");
+    assert!(z.contains("[_]u8{0}** 70000"), "missing typed u8 local repeat:\n{z}");
+
+    // Compile the generated Zig when zig is available; the text asserts above
+    // would still pass if the operator were valid Zig but semantically wrong.
+    if let Ok(version) = Command::new("zig").arg("--version").output() {
+        if version.status.success() {
+            let zig_path = dir.join("rt.zig");
+            std::fs::write(&zig_path, &z).expect("write generated zig");
+            let out = Command::new("zig")
+                .arg("test")
+                .arg(&zig_path)
+                .output()
+                .expect("run zig test");
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(
+                out.status.success(),
+                "generated Zig does not compile:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 }
