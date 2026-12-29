@@ -15,6 +15,30 @@ Every bee, lane and the Queen puts its capacity into T27 OS and the loop that im
 - **Self-improvement:** every change should leave the system better at improving itself: record what was learned (experience log), and turn a fix that recurs into a rule, a test or a spec.
 - **In this repository:** the law, the specs and the T27 OS app live here; this is where the Queen's gaps are fixed first.
 
+## Source repository preservation (owner rule, 2026-12-18)
+
+The source repository is lost when work lands only in a working tree, a rescue ref or a parked merge.
+`specs/t27os/tool_page_chrome.t27` is the standing example: f0c90d80 cherry-picked the browser lane into
+`glass_window.t27` without the module its `use` closure names, master stayed red for a month
+(`make t27os` Error 2, undeclared fn `chrome_tool_open`), and the file survived only in parked refs
+(`dsh-48991503-41d0`, the translator lane) until it was restored on 2026-12-18. The rules that stop it:
+
+1. **A restored or newly written spec is committed in the session it is found.** A file that exists only in
+   the working tree, a stash or a rescue ref is a lost file with a hash. `git status` clean is saved.
+2. **A cherry-pick or merge that drops a file its `use` closure names is red master.** Restore the file
+   before any other work; sweep every branch tip for it:
+   `git fetch --depth=1 origin 'refs/heads/*:refs/remotes/o/*'` then
+   `git ls-tree -r <ref> --name-only | grep <file>`. The 2026-12-18 sweep found the module in four refs.
+3. **Updating the source repository, in order:** fetch origin first, land local work, batch-push to origin
+   (golden-chain rule), then refresh the full-history clone (`~/golden-chain-igla-task/t27`) with
+   `git fetch origin && git merge --ff-only origin/master`. The shallow `~/src/t27` clone (one commit,
+   `.git/shallow`) cannot answer history questions and is not the record.
+4. **The release repository records the source state.** After a landing, Trinity-S-AI-DNA/t27os gets its
+   receipt or release pinned to the new t27 commit: the manifest's COMMIT names the commit the build came
+   from, so a binary always names its source.
+5. **A fix that lives only in a built binary is not saved:** commit the patch (spec or toolchain glue) in
+   the same session, e.g. a local `cli/t27b` lowering fix travels with the spec it unblocks.
+
 ## 1. Read first (constitutional stack)
 
 | Order | File | Role |

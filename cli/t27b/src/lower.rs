@@ -7317,10 +7317,8 @@ impl<'a> Lower<'a> {
         let src = format!("module r {{ const r = {}; }}", text);
         let parsed = crate::compiler::Compiler::parse_ast_strict(&src).ok();
         let mut e = parsed.as_ref().and_then(|a| find_const(a, "r")).cloned();
-        let ok = e.as_ref().is_some_and(|decl| {
-            decl.children.first().is_some_and(|init| {
-                simple_repeat_elem(init) || init.kind == NodeKind::ExprStructLit
-            })
+        let ok = e.as_ref().is_some_and(|init| {
+            simple_repeat_elem(init) || init.kind == NodeKind::ExprStructLit
         });
         let Some(mut e) = e.take().filter(|_| ok) else {
             return self.reject(
