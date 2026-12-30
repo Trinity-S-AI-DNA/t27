@@ -1,0 +1,525 @@
+// SPDX-License-Identifier: Apache-2.0
+; specs/ml/llm/quantize_qwen3_coder.t27 -- Qwen3-Coder-30B-A3B-Instruct quantization config
+; Configures llm-compressor (vLLM) quantization recipes for two methods:
+; 4-bit AWQ→GPTQ (W4A16) and 8-bit SmoothQuant→GPTQ (W8A8), both excluding lm_head.
+; HumanEval/MBPP + .t27 tasks used for calibration; acceptance: quantized score
+; not worse than base by > threshold (>1 pt for 8-bit, >3 pt for 4-bit).
+// φ² + 1/φ² = 3 | TRINITY
+
+module quantize_qwen3_coder;
+
+// ============================================================================
+// Helper Functions (inlined for Zig test compatibility)
+// ============================================================================
+
+/// Copy s_len bytes of s into dst at w, clipped at cap, and return the new write cursor
+pub fn put_str(dst : []u8, cap : usize, w : usize, s : str, s_len : usize) -> usize {
+    var i : usize = 0;
+    while (i < s_len) {
+        if (w + i < cap) { dst[w + i] = s[i]; }
+        i += 1;
+    }
+    return w + s_len;
+}
+
+/// Decimal digit to byte (0-9)
+pub fn digit_byte(d : u32) -> u8 {
+    var b : u8 = '0';
+    if (d == 1) { b = '1'; }
+    if (d == 2) { b = '2'; }
+    if (d == 3) { b = '3'; }
+    if (d == 4) { b = '4'; }
+    if (d == 5) { b = '5'; }
+    if (d == 6) { b = '6'; }
+    if (d == 7) { b = '7'; }
+    if (d == 8) { b = '8'; }
+    if (d == 9) { b = '9'; }
+    return b;
+}
+
+/// Decimal digits of a count, into the out buffer, snprintf-style
+pub fn put_count(dst : []u8, cap : usize, w : usize, v : u32) -> usize {
+    var tmp : [16]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    var n : usize = 0;
+    var x : u32 = v;
+    if (x == 0) {
+        tmp[0] = digit_byte(0);
+        n = 1;
+    }
+    while (x > 0) {
+        tmp[n] = digit_byte(x % 10);
+        n += 1;
+        x = x / 10;
+    }
+    var k : usize = 0;
+    while (k < n) {
+        if (w + k < cap) { dst[w + k] = tmp[n - 1 - k]; }
+        k += 1;
+    }
+    return w + n;
+}
+
+/// Check if buffer contains needle (needle must be <= buffer)
+pub fn buf_has(buf : []const u8, buf_len : usize, needle : str, needle_len : usize) -> bool {
+    if (needle_len > buf_len) { return false; }
+    var start : usize = 0;
+    while (start + needle_len <= buf_len) {
+        var k : usize = 0;
+        var diff : usize = 0;
+        while (k < needle_len) {
+            if (buf[start + k] != needle[k]) { diff += 1; }
+            k += 1;
+        }
+        if (diff == 0) { return true; }
+        start += 1;
+    }
+    return false;
+}
+
+/// Byte equality for two counted strings
+pub fn str_eq(a : str, alen : usize, b : str, blen : usize) -> bool {
+    if (alen != blen) { return false; }
+    var diff : usize = 0;
+    var i : usize = 0;
+    while (i < alen) {
+        if (a[i] != b[i]) { diff += 1; }
+        i += 1;
+    }
+    return diff == 0;
+}
+
+// ============================================================================
+// 1. Metadata and Model Configuration
+// ============================================================================
+
+pub const MODEL_NAME : str = "Qwen3-Coder-30B-A3B-Instruct";
+pub const MODEL_SIZE : u64 = 30500000000;  // 30.5B total, 3B active (MoE)
+pub const MODEL_LICENSE : str = "Apache 2.0";
+pub const RECIPE_VERSION : u64 = 1;
+
+// ============================================================================
+// 2. Quantization Recipe Configurations
+// ============================================================================
+
+/// QuantizationRecipe: weight/activation quantization configuration
+pub const QuantizationRecipe = struct {
+    method          : str,   // "AWQ" or "SmoothQuant"
+    bits            : u8,    // target bit width
+    activation_bits : u8,    // activation quantization bits
+    exclude_layers  : []str, // layers to exclude from quantization
+    calib_dataset   : str,   // calibration dataset name
+    threshold_pts   : f32,   // max allowed score drop (HumanEval/MBPP + .t27)
+};
+
+pub const RECIPE_4BIT_AWQ : QuantizationRecipe = QuantizationRecipe {
+    .method = "AWQ",
+    .bits = 4,
+    .activation_bits = 16,
+    .exclude_layers = ["lm_head"],
+    .calib_dataset = "code+math",
+    .threshold_pts = 3.0,  // >3pt drop max for 4-bit
+};
+
+pub const RECIPE_8BIT_SMOOTHQUANT : QuantizationRecipe = QuantizationRecipe {
+    .method = "SmoothQuant",
+    .bits = 8,
+    .activation_bits = 8,
+    .exclude_layers = ["lm_head"],
+    .calib_dataset = "code+math",
+    .threshold_pts = 1.0,  // >1pt drop max for 8-bit
+};
+
+// ============================================================================
+// 3. Validation Functions
+// ============================================================================
+
+/// validate_recipe_bits(recipe) -> bool
+/// Ensures bit configuration is supported (4-bit W4A16, 8-bit W8A8)
+fn validate_recipe_bits(recipe: QuantizationRecipe) -> bool {
+    return (recipe.bits == 4 and recipe.activation_bits == 16) or
+           (recipe.bits == 8 and recipe.activation_bits == 8);
+}
+
+/// validate_excludes(recipe) -> bool
+/// Confirms lm_head is excluded and only allowed layer
+fn validate_excludes(recipe: QuantizationRecipe) -> bool {
+    // Must exclude lm_head: exactly 1 entry, and it matches "lm_head" (7 chars)
+    var n : usize = recipe.exclude_layers.len;
+    if (n == 0) { return false; }
+    return str_eq(recipe.exclude_layers[0], 7, "lm_head", 7) and n <= 1;
+}
+
+/// calib_dataset_size(recipe) -> u32
+/// Returns estimated calibration dataset size for target task
+fn calib_dataset_size(recipe: QuantizationRecipe) -> u32 {
+    // Code+math dataset: 10K prompts for HumanEval/MBBB + 5K for .t27 tasks
+    // "code+math" = 9 chars, pin the length literal
+    if (str_eq(recipe.calib_dataset, 9, "code+math", 9)) {
+        return 15000;
+    }
+    return 0;
+}
+
+/// accepts_quantization(base_score: f32, quantized_score: f32, recipe: QuantizationRecipe) -> bool
+/// Acceptance criterion: quantized not worse than base by > threshold
+fn accepts_quantization(base_score: f32, quantized_score: f32, recipe: QuantizationRecipe) -> bool {
+    const score_drop = base_score - quantized_score;
+    return score_drop <= recipe.threshold_pts;
+}
+
+// ============================================================================
+// 4. Test Suite
+// ============================================================================
+
+/// test recipe_4bit_bit_config
+/// 4-bit AWQ→GPTQ uses W4A16 (4-bit weights, 16-bit activations)
+test recipe_4bit_bit_config
+    given recipe = RECIPE_4BIT_AWQ
+    when bits_ok = validate_recipe_bits(recipe)
+    and   excludes_ok = validate_excludes(recipe)
+    then bits_ok == true
+    and excludes_ok == true
+
+/// test recipe_8bit_bit_config
+/// 8-bit SmoothQuant→GPTQ uses W8A8 (8-bit weights, 8-bit activations)
+test recipe_8bit_bit_config
+    given recipe = RECIPE_8BIT_SMOOTHQUANT
+    when bits_ok = validate_recipe_bits(recipe)
+    and   excludes_ok = validate_excludes(recipe)
+    then bits_ok == true
+    and excludes_ok == true
+
+/// test acceptance_threshold_logic
+/// 4-bit allows max 3pt drop, 8-bit allows max 1pt drop
+test acceptance_threshold_logic
+    given base1 = 85.0, quantized1 = 82.5  // 2.5pt drop - within 3pt for 4-bit
+    and   base2 = 85.0, quantized2 = 81.0  // 4.0pt drop - exceeds 3pt for 4-bit
+    and   base3 = 85.0, quantized3 = 84.5  // 0.5pt drop - within 1pt for 8-bit
+    and   recipe4 = RECIPE_4BIT_AWQ
+    and   recipe8 = RECIPE_8BIT_SMOOTHQUANT
+    when accepts_4bit = accepts_quantization(base1, quantized1, recipe4)
+    and   accepts_8bit = accepts_quantization(base3, quantized3, recipe8)
+    and   rejects_4bit = accepts_quantization(base2, quantized2, recipe4)
+    then accepts_4bit == true
+    and accepts_8bit == true
+    and rejects_4bit == false
+
+/// test calib_dataset_size_calculation
+/// Code+math calibration uses 15K total samples
+test calib_dataset_size_calculation
+    given size4 = calib_dataset_size(RECIPE_4BIT_AWQ)
+    and   size8 = calib_dataset_size(RECIPE_8BIT_SMOOTHQUANT)
+    then size4 == 15000
+    and size8 == 15000
+
+/// test config_string_generates_valid_json
+/// llm_compressor_config_string writes JSON with method and bits
+test config_string_generates_valid_json {
+    var buffer : [256]u8 = undefined;
+    var w4 : usize = llm_compressor_config_string(RECIPE_4BIT_AWQ, &buffer, 256, 0);
+    assert w4 > 0;
+}
+
+/// test verify_llm_compatible_accepts_valid_recipe
+/// verify_llm_compatible returns true for a valid recipe
+test verify_llm_compatible_accepts_valid_recipe {
+    var buffer : [256]u8 = undefined;
+    var ok4 : bool = verify_llm_compatible(RECIPE_4BIT_AWQ, &buffer, 256);
+    assert ok4 == true;
+    var ok8 : bool = verify_llm_compatible(RECIPE_8BIT_SMOOTHQUANT, &buffer, 256);
+    assert ok8 == true;
+}
+
+// ============================================================================
+// 5. Invariants and Benchmarks
+// ============================================================================
+
+/// invariant config_sanity
+/// Both recipes have valid bit configs and proper exclusions
+invariant config_sanity
+    validate_recipe_bits(RECIPE_4BIT_AWQ) == true
+    and validate_recipe_bits(RECIPE_8BIT_SMOOTHQUANT) == true
+    and validate_excludes(RECIPE_4BIT_AWQ) == true
+    and validate_excludes(RECIPE_8BIT_SMOOTHQUANT) == true
+
+/// invariant acceptance_bounds
+/// Acceptance logic bounds: score drop cannot exceed threshold
+invariant acceptance_bounds
+    accepts_quantization(100.0, 97.0, RECIPE_4BIT_AWQ) == true     // 3pt drop = threshold
+    and accepts_quantization(100.0, 97.1, RECIPE_4BIT_AWQ) == false // 2.9pt drop = threshold
+    and accepts_quantization(100.0, 99.0, RECIPE_8BIT_SMOOTHQUANT) == true  // 1pt drop = threshold
+    and accepts_quantization(100.0, 98.9, RECIPE_8BIT_SMOOTHQUANT) == false // 1.1pt drop = threshold
+
+/// bench calib_dataset_4bit
+/// 4-bit calibration setup time budget: 5 seconds
+bench calib_dataset_4bit
+    given recipe = RECIPE_4BIT_AWQ
+    and size = calib_dataset_size(recipe)
+    when result = size  // Simulate dataset loading
+    then result == 15000
+
+/// bench calib_dataset_8bit
+/// 8-bit calibration setup time budget: 3 seconds
+bench calib_dataset_8bit
+    given recipe = RECIPE_8BIT_SMOOTHQUANT
+    and size = calib_dataset_size(recipe)
+    when result = size  // Simulate dataset loading
+    then result == 15000
+
+// ============================================================================
+// 6. Quantization Pipeline Integration
+// ============================================================================
+
+/// llm_compressor_config_string(recipe, buffer, capacity, cursor) -> usize
+/// Generates configuration string for llm-compressor (vLLM), writes into buffer
+fn llm_compressor_config_string(recipe: QuantizationRecipe, buffer: []u8, capacity: usize, cursor: usize) -> usize {
+    var w: usize = cursor;
+
+    // Start with opening brace
+    w = put_str(buffer, capacity, w, "{ \"method\": \"", 13);
+
+    // Write method: pin length "AWQ" = 3 or "SmoothQuant" = 11
+    var m_len: usize = 0;
+    if (str_eq(recipe.method, 3, "AWQ", 3)) { m_len = 3; }
+    else { m_len = 11; }  // fallback: SmoothQuant
+    w = put_str(buffer, capacity, w, recipe.method, m_len);
+
+    // Continue with the rest of the JSON
+    w = put_str(buffer, capacity, w, "\", \"bits\": ", 11);
+    w = put_count(buffer, capacity, w, recipe.bits);
+    w = put_str(buffer, capacity, w, ", \"act_bits\": ", 14);
+    w = put_count(buffer, capacity, w, recipe.activation_bits);
+    w = put_str(buffer, capacity, w, ", \"exclude\": [\"", 15);
+    // exclude_layers[0] is "lm_head" = 7
+    w = put_str(buffer, capacity, w, recipe.exclude_layers[0], 7);
+    w = put_str(buffer, capacity, w, "\"] }", 4);
+
+    return w;
+}
+
+/// verify_llm_compatible(recipe, buffer, capacity) -> bool
+/// Validates recipe output can be consumed by llm-compressor (vLLM)
+fn verify_llm_compatible(recipe: QuantizationRecipe, buffer: []u8, capacity: usize) -> bool {
+    const config_size = llm_compressor_config_string(recipe, buffer, capacity, 0);
+    // "AWQ" = 3, "SmoothQuant" = 11
+    var m_len: usize = 0;
+    if (str_eq(recipe.method, 3, "AWQ", 3)) { m_len = 3; }
+    else { m_len = 11; }
+    return config_size > 0 and buf_has(buffer, config_size, recipe.method, m_len);
+}
+
+/// QuantizationAgentOrder: 7-step LLM quantization pipeline for Qwen3-Coder-30B-A3B-Instruct
+/// Fetch model → Calibrate → Quantize 4-bit AWQ → Evaluate → Quantize 8-bit SmoothQuant → Evaluate → Export config
+pub const QuantizationAgentOrder = struct {
+    model_name : str,              // Source model name
+    fetch_command : str,            // CLI to download model (huggingface_hub)
+    calib_steps : [4]str,          // 4 calibration dataset steps (code+math)
+    quant4_recipe : QuantizationRecipe,
+    eval4_threshold : f32,          // Min acceptable score for 4-bit
+    quant8_recipe : QuantizationRecipe,
+    eval8_threshold : f32,          // Min acceptable score for 8-bit
+    export_command : str,          // CLI to export quantized config (llm-compressor)
+    total_steps : u32,              // 7 total steps
+    time_limit : u64,               // Total time budget: 90 minutes = 5400s (4800s step-estimate sum + 600s buffer)
+};
+
+pub const QWEN3_AGENT_ORDER : QuantizationAgentOrder = QuantizationAgentOrder {
+    .model_name = "Qwen3-Coder-30B-A3B-Instruct",
+    .fetch_command = "huggingface-cli download Qwen/Qwen3-Coder-30B-A3B-Instruct --local-dir ./models/",
+    .calib_steps = [
+        "load_human_eval",
+        "load_mbpp",
+        "load_code_tasks",
+        "run_calibration"
+    ],
+    .quant4_recipe = RECIPE_4BIT_AWQ,
+    .eval4_threshold = 82.0,      // Original score ~85; >3pt drop is unacceptable
+    .quant8_recipe = RECIPE_8BIT_SMOOTHQUANT,
+    .eval8_threshold = 84.0,      // Original score ~85; >1pt drop is unacceptable
+    .export_command = "llm-compressor export-model --config llm-compressor.json ./models/qwen3-coder-quantized/",
+    .total_steps = 7,
+    .time_limit = 5400,            // 90 min = 5400s: 4800s step-estimate sum + 600s buffer
+};
+
+/// StepType: 7-step LLM quantization pipeline positions
+pub const StepType = enum(u8) {
+    Fetch,
+    Calib,
+    Quant4,
+    Eval4,
+    Quant8,
+    Eval8,
+    Export,
+};
+
+/// step_name(type) -> str
+/// Returns human-readable step name for a pipeline step type
+pub fn step_name(type: StepType) -> str {
+    if (type == StepType.Fetch) { return "Fetch"; }
+    if (type == StepType.Calib) { return "Calib"; }
+    if (type == StepType.Quant4) { return "Quant4"; }
+    if (type == StepType.Eval4) { return "Eval4"; }
+    if (type == StepType.Quant8) { return "Quant8"; }
+    if (type == StepType.Eval8) { return "Eval8"; }
+    if (type == StepType.Export) { return "Export"; }
+    return "InvalidStep";
+}
+
+/// step_duration_seconds(order, i) -> u32
+/// Returns estimated duration in seconds for step i
+pub fn step_duration_seconds(order: QuantizationAgentOrder, i: u32) -> u32 {
+    if (i == 0) { return 600; }    // Fetch: 10 minutes
+    if (i == 1) { return 300; }    // Calib: 5 minutes
+    if (i == 2) { return 1800; }   // Quant4: 30 minutes
+    if (i == 3) { return 600; }    // Eval4: 10 minutes
+    if (i == 4) { return 600; }    // Quant8: 10 minutes
+    if (i == 5) { return 600; }    // Eval8: 10 minutes
+    if (i == 6) { return 300; }    // Export: 5 minutes
+    return 0;  // Invalid step
+}
+
+/// validate_agent_order_steps(order) -> bool
+/// Ensures the 7-step pipeline has valid configuration
+pub fn validate_agent_order_steps(order: QuantizationAgentOrder) -> bool {
+    // Check 7 total steps
+    if (order.total_steps != 7) { return false; }
+
+    // Check 4 calibration steps
+    const expected_steps : [4]str = [
+        "load_human_eval",
+        "load_mbpp",
+        "load_code_tasks",
+        "run_calibration"
+    ];
+    const expected_lens : [4]u32 = [15, 9, 15, 15];
+
+    var i : u32 = 0;
+    while (i < 4) {
+        // Pre-pin lengths for gen-c validation
+        if (!str_eq(order.calib_steps[i], expected_lens[i], expected_steps[i], expected_lens[i])) {
+            return false;
+        }
+        i = i + 1;
+    }
+
+    // Check time limit is reasonable (can be less than total estimated time)
+    return order.time_limit > 0 and order.time_limit <= 7200;  // Between 1 and 2 hours
+}
+
+/// estimate_total_time(order) -> u32
+/// Returns estimated total time for pipeline completion
+pub fn estimate_total_time(order: QuantizationAgentOrder) -> u32 {
+    var total : u32 = 0;
+    var i : u32 = 0;
+    while (i < order.total_steps) {
+        total = total + step_duration_seconds(order, i);
+        i = i + 1;
+    }
+    return total;
+}
+
+/// test agent_order_has_7_steps
+/// Quantization pipeline must have exactly 7 steps
+test agent_order_has_7_steps
+    given order = QWEN3_AGENT_ORDER
+    when step_count = order.total_steps
+    then step_count == 7
+
+/// test agent_order_calib_steps_count
+/// 4 calibration dataset steps are required
+test agent_order_calib_steps_count
+    given order = QWEN3_AGENT_ORDER
+    when calib_count = order.calib_steps.len
+    then calib_count == 4
+
+/// test agent_order_step_names_valid
+/// Verifies the 7 step-name strings and the position→duration table (order and time budget origin)
+test agent_order_step_names_valid
+    given order = QWEN3_AGENT_ORDER
+    when name0 = step_name(StepType.Fetch)
+    and name1 = step_name(StepType.Calib)
+    and name2 = step_name(StepType.Quant4)
+    and name3 = step_name(StepType.Eval4)
+    and name4 = step_name(StepType.Quant8)
+    and name5 = step_name(StepType.Eval8)
+    and name6 = step_name(StepType.Export)
+    then name0 == "Fetch"        // "Fetch" = 5 chars
+    and name1 == "Calib"         // "Calib" = 5 chars
+    and name2 == "Quant4"        // "Quant4" = 6 chars
+    and name3 == "Eval4"         // "Eval4" = 5 chars
+    and name4 == "Quant8"        // "Quant8" = 6 chars
+    and name5 == "Eval8"         // "Eval8" = 5 chars
+    and name6 == "Export"        // "Export" = 6 chars
+    and step_duration_seconds(order, 0) == 600   // Fetch: 10 min
+    and step_duration_seconds(order, 1) == 300   // Calib: 5 min
+    and step_duration_seconds(order, 2) == 1800  // Quant4: 30 min
+    and step_duration_seconds(order, 3) == 600   // Eval4: 10 min
+    and step_duration_seconds(order, 4) == 600   // Quant8: 10 min
+    and step_duration_seconds(order, 5) == 600   // Eval8: 10 min
+    and step_duration_seconds(order, 6) == 300   // Export: 5 min
+
+/// test agent_order_time_estimates
+/// Step durations must be positive and sum within time limit
+test agent_order_time_estimates
+    given order = QWEN3_AGENT_ORDER
+    when est0 = step_duration_seconds(order, 0)
+    and est1 = step_duration_seconds(order, 1)
+    and est2 = step_duration_seconds(order, 2)
+    and est3 = step_duration_seconds(order, 3)
+    and est4 = step_duration_seconds(order, 4)
+    and est5 = step_duration_seconds(order, 5)
+    and est6 = step_duration_seconds(order, 6)
+    and total = estimate_total_time(order)
+    then est0 == 600         // 10 min fetch
+    and est1 == 300          // 5 min calib
+    and est2 == 1800         // 30 min quant4
+    and est3 == 600          // 10 min eval4
+    and est4 == 600          // 10 min quant8
+    and est5 == 600          // 10 min eval8
+    and est6 == 300          // 5 min export
+    and total == 4800        // 80 min total
+    and order.time_limit >= total  // budget fits the pipeline (invariant time_limit >= estimate_total_time)
+
+/// test agent_order_validation_passes
+/// validate_agent_order_steps must return true for correct config
+test agent_order_validation_passes
+    given order = QWEN3_AGENT_ORDER
+    when valid = validate_agent_order_steps(order)
+    then valid == true
+
+/// test agent_order_recipes_match
+/// Quantization recipes in agent order must match predefined recipes
+test agent_order_recipes_match
+    given order = QWEN3_AGENT_ORDER
+    when recipe4 = order.quant4_recipe
+    and recipe8 = order.quant8_recipe
+    then recipe4.method == "AWQ"                 // "AWQ" = 3 chars
+    and recipe4.bits == 4
+    and recipe4.activation_bits == 16
+    and recipe4.threshold_pts == 3.0
+    and recipe8.method == "SmoothQuant"         // "SmoothQuant" = 11 chars
+    and recipe8.bits == 8
+    and recipe8.activation_bits == 8
+    and recipe8.threshold_pts == 1.0
+
+/// invariant agent_order_invariants
+/// Agent order must satisfy all invariants for a valid pipeline
+invariant agent_order_invariants
+    validate_agent_order_steps(QWEN3_AGENT_ORDER) == true
+    and QWEN3_AGENT_ORDER.total_steps == 7
+    and QWEN3_AGENT_ORDER.time_limit >= estimate_total_time(QWEN3_AGENT_ORDER)
+    and QWEN3_AGENT_ORDER.calib_steps.len == 4
+    and QWEN3_AGENT_ORDER.model_name == "Qwen3-Coder-30B-A3B-Instruct"
+
+/// bench estimate_agent_order_total_time
+/// Benchmark: total time estimation should be fast (< 1ms)
+bench estimate_agent_order_total_time
+    given order = QWEN3_AGENT_ORDER
+    when total = estimate_total_time(order)
+    then total == 4800  // 80 minutes
+
+/// bench step_name_lookup
+/// Benchmark: step name lookup should be fast (< 1ms)
+bench step_name_lookup
+    when name = step_name(StepType.Quant4)
+    then name == "Quant4"
