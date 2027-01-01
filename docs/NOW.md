@@ -1,13 +1,14 @@
 # Current Work — Trinity t27
 
-**Last updated:** 2026-05-23 (L-TRI-3 V2 integrated: prove.rs + Solana Anchor program)
+**Last updated:** 2027-01-01 (L-TRI-3 V2 integrated: prove.rs + Solana Anchor program)
 **Note:** DARPA CLARA PA-25-07-02 submission package migrated to [ghashTag/trinity-clara](https://github.com/gHashTag/trinity-clara)
 
 ---
 
 ## Active Work
 
-**L-TRI-3 Week 2: V2 (SHA256) Integration** — complete
+**agent/20270101/quantize-qwen3-coder-fix: quantize_qwen3_coder.t27 spec fix** — in progress
+- 2027-01-01: **Cherry-pick conflict resolution on `quantize_qwen3_coder.t27`** — merged `moe_calibrate_all_experts` and `calib_samples` fields, `BASE_SCORE` constants, relative `eval*_threshold` expressions, org-prefixed `model_name`, ASCII-only comments (L3 PURITY), 2 new tests (`recipe_moe_calibrate_all_experts`, `calib_samples_value`). Typecheck: 0 errors, 2 warnings. Tests: 18 tests, 3 invariants, 4 benchmarks. Seal saved and verified. Ready for push to remote.
 - 2026-05-23: **prove.rs V2 path integrated** — `ProveRequest.version` field (default 0=V1),
   V2 verification: `derive_phi_challenge_v2` + `verify_phi_response_v2` (SHA256 of 16x16
   GF16 matmul with CHAMPION_WEIGHTS). `verify_ed25519_signature` branches on version
