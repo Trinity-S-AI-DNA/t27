@@ -1,4 +1,7 @@
 import json, sys
+
+dry_run = "--dry-run" in sys.argv
+
 try:
     with open("base_score.json") as f:
         d = json.load(f)
@@ -10,8 +13,16 @@ try:
     assert d.get("version")
     assert d.get("num_examples")
 except Exception as e:
+    if dry_run:
+        print("DRY-RUN OK: would block on base_score.json (" + str(e) + ")")
+        sys.exit(0)
     print("Preflight blocked: base_score.json missing/invalid (" + str(e) + "). Measure BASE_SCORE on target hardware first.")
     sys.exit(1)
+
+if dry_run:
+    print("DRY-RUN OK: base_score.json valid, llmcompressor recipes would run against model Qwen/Qwen3-Coder-30B-A3B-Instruct")
+    sys.exit(0)
+
 BASE_SCORE = float(d["score"])
 from llmcompressor.entrypoints import oneshot
 oneshot(model="Qwen/Qwen3-Coder-30B-A3B-Instruct", recipe="W4A16_AWQ", num_calibration_samples=512, moe_calibrate_all_experts=True, ignore=["lm_head", "re:.*mlp.gate$"])
