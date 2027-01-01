@@ -1,6 +1,6 @@
 # Current Work — Trinity t27
 
-**Last updated:** 2026-05-23 (L-TRI-3 V2 integrated: prove.rs + Solana Anchor program)
+**Last updated:** 2027-01-01 (ExprCast lowering ported to main in all three backends: Zig, C, Rust)
 **Note:** DARPA CLARA PA-25-07-02 submission package migrated to [ghashTag/trinity-clara](https://github.com/gHashTag/trinity-clara)
 
 ---
