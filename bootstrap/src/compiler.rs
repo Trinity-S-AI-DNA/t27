@@ -3649,6 +3649,72 @@ impl VerilogCodegen {
         }
     }
 
+    /// Check that no ExprCast in the AST converts a float to an int.
+    /// Verilog has no well-defined float-to-int conversion; silently emitting
+    /// bit slicing (e.g. `value[7:0]`) produces incorrect hardware.
+    fn check_float_cast_errors(&self, ast: &Node) -> Result<(), String> {
+        for decl in &ast.children {
+            if decl.kind == NodeKind::FnDecl {
+                self.check_fn_casts(decl)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_fn_casts(&self, fn_node: &Node) -> Result<(), String> {
+        let params = &fn_node.params;
+        self.check_cast_errors_recursive(fn_node, params)
+    }
+
+    fn check_cast_errors_recursive(
+        &self,
+        node: &Node,
+        fn_params: &Vec<(String, String)>,
+    ) -> Result<(), String> {
+        if node.kind == NodeKind::ExprCast {
+            if !node.children.is_empty() {
+                let source_type = self.resolve_cast_source_type_verilog(&node.children[0], fn_params);
+                let target_type = &node.extra_type;
+                if !source_type.is_empty()
+                    && self.type_is_float(&source_type)
+                    && self.type_is_int(target_type)
+                {
+                    return Err(format!(
+                        "float cast not supported in Verilog: cannot cast '{}' to '{}'",
+                        source_type, target_type
+                    ));
+                }
+            }
+        }
+        for child in &node.children {
+            self.check_cast_errors_recursive(child, fn_params)?;
+        }
+        Ok(())
+    }
+
+    fn resolve_cast_source_type_verilog(
+        &self,
+        node: &Node,
+        fn_params: &Vec<(String, String)>,
+    ) -> String {
+        match node.kind {
+            NodeKind::ExprIdentifier => {
+                fn_params.iter()
+                    .find(|(name, _)| name == &node.name)
+                    .map(|(_, ty)| ty.clone())
+                    .unwrap_or_default()
+            }
+            NodeKind::ExprLiteral => {
+                if node.value.contains('.') {
+                    "f64".to_string()
+                } else {
+                    "i32".to_string()
+                }
+            }
+            _ => String::new(),
+        }
+    }
+
     fn sanitize_identifier(name: &str) -> String {
         name.replace('-', "_")
             .replace(|c: char| !c.is_alphanumeric() && c != '_', "_")
@@ -3710,7 +3776,10 @@ impl VerilogCodegen {
         }
     }
 
-    pub fn gen_verilog(&mut self, ast: &Node) {
+    pub fn gen_verilog(&mut self, ast: &Node) -> Result<(), String> {
+        // Reject float→int casts before emitting any Verilog.
+        self.check_float_cast_errors(ast)?;
+
         self.module_name = if !ast.name.is_empty() {
             Self::sanitize_identifier(&ast.name)
         } else {
@@ -5820,7 +5889,7 @@ impl Compiler {
         let mut ast = parser.parse()?;
         optimize(&mut ast, &OptConfig::default());
         let mut codegen = VerilogCodegen::new();
-        codegen.gen_verilog(&ast);
+        codegen.gen_verilog(&ast)?;
         Ok(codegen.into_string())
     }
 
