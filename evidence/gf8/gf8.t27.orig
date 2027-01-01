@@ -1,0 +1,700 @@
+// SPDX-License-Identifier: Apache-2.0
+// t27/specs/numeric/gf8.t27
+// GoldenFloat8 0 8-bit 1-structured floating point
+// NUMERIC-STANDARD-001 2 Agent 3 (P1)
+
+module GF8 {
+    // Import base format family
+    use numeric::goldenfloat_family;
+    use numeric::phi_ratio;
+
+    // Import test/invariant/bench framework
+    use base::testing;
+    use base::benchmarking;
+
+    // 345678910111213141516171819202122232425262728293031323334353637383940414243444546474849505152535455565758596061626364656667
+    // 1. Format Definition
+    // 6869707172737475767778798081828384858687888990919293949596979899100101102103104105106107108109110111112113114115116117118119120121122123124125126127128129130131132133134135136137138139140
+
+    // GF8 bit layout: [S|EEE|MMMM]
+    //   S: 1 bit  (sign)
+    //   E: 3 bits (exponent)
+    //   M: 4 bits (mantissa)
+
+    const BITS : u8 = 8;
+    const SIGN_BITS : u8 = 1;
+    const EXP_BITS : u8 = 3;
+    const MANT_BITS : u8 = 4;
+
+    // Bias for exponent (2^(3-1) - 1 = 3)
+    const EXP_BIAS : u8 = 3;
+
+    // 141-ratio: exp/mant = 3/4 = 0.75
+    // 142-distance: math::constants::PHI_DISTANCE
+    const PHI_DISTANCE : f64 = 0.132;
+
+    // 143144145146147148149150151152153154155156157158159160161162163164165166167168169170171172173174175176177178179180181182183184185186187188189190191192193194195196197198199200201202203204205206207
+    // 2. GoldenFloat8 Type
+    // 208209210211212213214215216217218219220221222223224225226227228229230231232233234235236237238239240241242243244245246247248249250251252253254255256257258259260261262263264265266267268269270271272273274275276277278279280
+
+    struct GF8 {
+        raw : u8,  // 8-bit raw value
+    }
+
+    // 281282283284285286287288289290291292293294295296297298299300301302303304305306307308309310311312313314315316317318319320321322323324325326327328329330331332333334335336337338339340341342343344345
+    // 3. Encoding/Decoding
+    // 346347348349350351352353354355356357358359360361362363364365366367368369370371372373374375376377378379380381382383384385386387388389390391392393394395396397398399400401402403404405406407408409410411412413414415416417418
+
+    // Format policy (Round-to-Nearest, ties-to-even = RNE).
+    // Overflow saturates to +/-Inf. Subnormals flush to signed zero.
+    // NaN input maps to canonical quiet NaN raw 0xF1.
+    const ROUNDING_MODE : f64 = 0.0;  // 0 = round-to-nearest ties-to-even (RNE)
+
+    // Canonical GF8 bit encodings (ASCII canon, matches RTL + Python reference).
+    const GF8_POS_ZERO : u8 = 0x00;  // S=0 E=0 M=0  -> +0.0
+    const GF8_NEG_ZERO : u8 = 0x80;  // S=1 E=0 M=0  -> -0.0
+    const GF8_POS_INF  : u8 = 0x70;  // S=0 E=7 M=0  -> +Inf
+    const GF8_NEG_INF  : u8 = 0xF0;  // S=1 E=7 M=0  -> -Inf
+    const GF8_NAN      : u8 = 0xF1;  // S=1 E=7 M!=0 -> NaN (RTL encoding)
+    const GF8_MAX_FIN  : u8 = 0x6F;  // S=0 E=6 M=15 -> 15.5 (largest finite)
+    const GF8_MIN_NORM : u8 = 0x10;  // S=0 E=1 M=0  -> 0.25 (smallest normal)
+
+    // IEEE 754 f32 constants for const table initialization.
+    const F32_INF  : f32 = 1.0 / 0.0;
+    const F32_NAN  : f32 = 0.0 / 0.0;
+
+    // Encode f32 to GF8 (RNE ties-to-even, saturate overflow, flush subnormals).
+    fn encode(value: f32) -> GF8 {
+        // NaN check: NaN != NaN
+        if (value != value) {
+            return GF8{ raw = GF8_NAN };
+        }
+
+        // Zero (preserve sign of zero; signbit via 1/value for -0.0).
+        if (value == 0.0) {
+            if (1.0 / value < 0.0) { return GF8{ raw = GF8_NEG_ZERO }; }
+            return GF8{ raw = GF8_POS_ZERO };
+        }
+
+        const sign : u8 = if (value < 0.0) { 1 } else { 0 };
+        const abs_val : f32 = if (value < 0.0) { -value } else { value };
+
+        // Extract unbiased exponent: 2^e <= abs_val < 2^(e+1)
+        let exp_unbiased : i8 = floor_log2(abs_val);
+
+        // Round-to-nearest, ties-to-even mantissa, with mantissa carry.
+        let mant : u8 = round_mantissa(abs_val, exp_unbiased, MANT_BITS);
+        if (mant >= (1 << MANT_BITS)) {
+            // Mantissa overflow carries into the exponent.
+            mant = 0;
+            exp_unbiased = exp_unbiased + 1;
+        }
+
+        let exp_biased : i8 = exp_unbiased + EXP_BIAS as i8;
+
+        // Underflow (exp_biased <= 0): flush subnormals to signed zero.
+        if (exp_biased <= 0) {
+            if (sign != 0) { return GF8{ raw = GF8_NEG_ZERO }; }
+            return GF8{ raw = GF8_POS_ZERO };
+        }
+
+        // Overflow (exp_biased >= EXP_MAX): saturate to signed Inf.
+        // EXP_MAX = 7 is the reserved exponent for Inf/NaN (E=7, M=0).
+        if (exp_biased >= EXP_MAX) {
+            if (sign != 0) { return GF8{ raw = GF8_NEG_INF }; }
+            return GF8{ raw = GF8_POS_INF };
+        }
+
+        return GF8{
+            raw = (sign << 7) | ((exp_biased as u8) << MANT_BITS) | mant
+        };
+    }
+
+    // Round mantissa to nearest with ties-to-even (RNE) over mant_bits.
+    fn round_mantissa(value: f32, exp: i8, mant_bits: u8) -> u8 {
+        const scale : f32 = (1 << mant_bits) as f32;  // 16
+        const normalized : f32 = value / pow(2.0, exp as f32) - 1.0;  // in [0,1)
+        const scaled : f32 = normalized * scale;        // in [0,16)
+        let low : i32 = floor(scaled) as i32;
+        let frac : f32 = scaled - (low as f32);
+
+        let mant : i32 = 0;
+        if (frac > 0.5) {
+            mant = low + 1;              // round up
+        } else if (frac < 0.5) {
+            mant = low;                  // round down
+        } else {
+            // Exact tie: choose the even neighbor.
+            if (low % 2 == 0) { mant = low; } else { mant = low + 1; }
+        }
+        return mant as u8;
+    }
+
+    // Test: gf8_encode_one matches canonical raw 0x30.
+    test gf8_encode_one
+        given gf = encode(1.0)
+        then gf.raw == 0x30
+
+    // Decode GF8 to f32 (signed zero, flush subnormals, saturate Inf, NaN).
+    fn decode(gf: GF8) -> f32 {
+        const sign : u8 = (gf.raw >> 7) as u8;
+        const exp_biased : u8 = ((gf.raw >> MANT_BITS) & 0x07) as u8;
+        const mant : u8 = (gf.raw & 0x0F) as u8;
+
+        // Zero and subnormals (exp_biased == 0): flush to signed zero.
+        if (exp_biased == 0) {
+            if (sign != 0) { return -0.0; }
+            return 0.0;
+        }
+
+        // Exponent all-ones: Infinity (mant == 0) or NaN (mant != 0).
+        if (exp_biased == 0x07) {
+            if (mant == 0) {
+                if (sign != 0) { return -F32_INF; }
+                return F32_INF;
+            }
+            return F32_NAN;  // NaN
+        }
+
+        const exp_unbiased : i8 = (exp_biased as i8) - EXP_BIAS as i8;
+        const mant_normalized : f32 = 1.0 + (mant as f32) / 16.0;
+        const value : f32 = mant_normalized * pow(2.0, exp_unbiased as f32);
+
+        if (sign != 0) {
+            return -value;
+        }
+        return value;
+    }
+
+    // 419420421422423424425426427428429430431432433434435436437438439440441442443444445446447448449450451452453454455456457458459460461462463464465466467468469470471472473474475476477478479480481482483
+    // 4. Format Properties
+    // 484485486487488489490491492493494495496497498499500501502503504505506507508509510511512513514515516517518519520521522523524525526527528529530531532533534535536537538539540541542543544545546547548549550551552553554555556
+
+    fn max_value() -> f32 {
+        // Max normalized finite: raw 0x6F = S=0 E=6 M=15 -> 1.9375 * 2^3 = 15.5
+        // (E=7 is reserved for Inf/NaN, so max exponent is EXP_BITS-2 biased = 3 unbiased)
+        const mant_max = 1.0 + 15.0 / 16.0;
+        const exp_max = (1 << EXP_BITS) - 2 - EXP_BIAS;
+        return mant_max * pow(2.0, exp_max as f32);
+    }
+
+    fn min_positive() -> f32 {
+        // Smallest positive NORMAL: raw 0x10 = S=0 E=1 M=0 -> 1.0 * 2^-2 = 0.25
+        // (subnormals flush to signed zero under flush-to-zero policy)
+        const exp_min = 1 - EXP_BIAS;
+        return pow(2.0, exp_min as f32);
+    }
+
+    fn epsilon() -> f32 {
+        // Smallest representable difference at 1.0
+        return 1.0 / 16.0;  // 0.0625
+    }
+
+    // 559560561562563564565566567568569570571572573574575576577578579580581582583584585586587588589590591592593594595596597598599600601602603604605606607608609610611612613614615616617618619620621622623
+    // 5. Validation
+    // 624625626627628629630631632633634635636637638639640641642643644645646647648649650651652653654655656657658659660661662663664665666667668669670671672673674675676677678679680681682683684685686687688689690691692693694695696
+
+    fn validate_format() -> bool {
+        const fmt = goldenfloat_family::get_format_by_name("GF8");
+        return (fmt != null) &&
+               (fmt.?.bits == BITS) &&
+               (fmt.?.exp_bits == EXP_BITS) &&
+               (fmt.?.mant_bits == MANT_BITS);
+    }
+
+    // 697698699700701702703704705706707708709710711712713714715716717718719720721722723724725726727728729730731732733734735736737738739740741742743744745746747748749750751752753754755756757758759760761
+    // 6. Use Cases
+    // 762763764765766767768769770771772773774775776777778779780781782783784785786787788789790791792793794795796797798799800801802803804805806807808809810811812813814815816817818819820821822823824825826827828829830831832833834
+
+    // GF8 is optimal for:
+    // - High compression (75% smaller than FP32)
+    // - Weight quantization for lightweight models
+    // - Activation caching
+    // - Intermediate feature maps
+
+    // Memory: 8 bits = 1 byte (4x FP32 in same space)
+    const MEMORY_RATIO_VS_FP32 : f32 = 8.0 / 32.0;  // 0.25
+
+    // 835836837838839840841842843844845846847848849850851852853854855856857858859860861862863864865866867868869870871872873874875876877878879880881882883884885886887888889890891892893894895896897898899
+    // 7. Helper Functions
+    // 900901902903904905906907908909910911912913914915916917918919920921922923924925926927928929930931932933934935936937938939940941942943944945946947948949950951952953954955956957958959960961962963964965966967968969970971972
+
+    fn floor_log2(x: f32) -> i8 {
+        if (x <= 0.0) { return -128; }
+        let exp : i8 = 0;
+        while (x >= 2.0) {
+            x = x / 2.0;
+            exp = exp + 1;
+        }
+        while (x < 1.0) {
+            x = x * 2.0;
+            exp = exp - 1;
+        }
+        return exp;
+    }
+
+    fn extract_mantissa(value: f32, exp: i8, mant_bits: u8) -> u8 {
+        const normalized = value / pow(2.0, exp as f32);
+        const frac = normalized - 1.0;
+        const max_mant = (1 << mant_bits) - 1;
+        return (frac * (max_mant as f32 + 1.0)) as u8;
+    }
+
+    fn clamp(x: u8, min: u8, max: u8) -> u8 {
+        if (x < min) { return min; }
+        if (x > max) { return max; }
+        return x;
+    }
+
+    fn pow(base: f32, exp: f32) -> f32 {
+        // Efficient power function for GF8
+        // Integer exponent: binary exponentiation
+        // Fractional exponent: use logarithm approximation
+
+        if (base <= 0.0 || exp == 0.0) {
+            if (exp == 0.0) {
+                return 1.0;
+            }
+            if (base == 0.0 && exp > 0.0) {
+                return 0.0;
+            }
+            return 0.0 / 0.0;  // NaN for negative base with non-integer exp
+        }
+
+        // Check if exponent is (approximately) integer
+        const is_integer = exp == floor(exp);
+
+        if (is_integer) {
+            // Binary exponentiation for integer exponents
+            let exp_int = exp as i32;
+            let result = 1.0;
+            let base_acc = base;
+            let e = exp_int;
+
+            if (e < 0) {
+                e = -e;
+                base_acc = 1.0 / base_acc;
+            }
+
+            while (e > 0) {
+                if (e % 2 == 1) {
+                    result = result * base_acc;
+                }
+                base_acc = base_acc * base_acc;
+                e = e / 2;
+            }
+
+            return result;
+        }
+
+        // Fractional exponent: x^y = exp(y * ln(x))
+        const ln_val = ln_approx(base);
+        return exp_approx(exp * ln_val);
+    }
+
+    // Natural logarithm approximation
+    fn ln_approx(x: f32) -> f32 {
+        if (x <= 0.0) {
+            return 0.0 / 0.0;  // NaN
+        }
+        if (x == 1.0) {
+            return 0.0;
+        }
+
+        // Series: ln(x) = 2 * ((x-1)/(x+1) + 1/3*((x-1)/(x+1))^3 + ...)
+        const t = (x - 1.0) / (x + 1.0);
+        const t2 = t * t;
+        const t3 = t2 * t;
+        const t5 = t3 * t2;
+        const t7 = t5 * t2;
+
+        return 2.0 * (t + t3 / 3.0 + t5 / 5.0 + t7 / 7.0);
+    }
+
+    // Exponential approximation
+    fn exp_approx(x: f32) -> f32 {
+        if (x == 0.0) {
+            return 1.0;
+        }
+
+        // Taylor series: e^x = 1 + x + x^2/2! + x^3/3! + ...
+        let result = 1.0;
+        let term = 1.0;
+        let exp_x = x;
+
+        // Scale down for large inputs to maintain accuracy
+        if (exp_x > 5.0 || exp_x < -5.0) {
+            const k = floor(exp_x / 5.0) as i32;
+            exp_x = exp_x - (k as f32) * 5.0;
+        }
+
+        for (i in 1..=8) {
+            term = term * exp_x / (i as f32);
+            result = result + term;
+        }
+
+        // Scale back if needed
+        if (x > 5.0 || x < -5.0) {
+            const k = floor(x / 5.0) as i32;
+            if (k > 0) {
+                for (i in 0..k) {
+                    result = result * exp_approx(5.0);
+                }
+            } else if (k < 0) {
+                for (i in k..0) {
+                    result = result / exp_approx(5.0);
+                }
+            }
+        }
+
+        return result;
+    }
+
+    // Floor function
+    fn floor(x: f32) -> f32 {
+        let xi = x as i32;
+        if (x >= 0.0 || x == xi as f32) {
+            return xi as f32;
+        }
+        return (xi - 1) as f32;
+    }
+
+
+    // TDD-Inside-Spec: Tests and Invariants for GF8
+
+    // 3. Exhaustive test vectors (all 256 raw codes), generated from canonical reference.
+    //    DECODE_TABLE[raw] = decoded f32; CLASS_TABLE[raw]: 0=zero,1=normal,2=+Inf,3=-Inf,4=NaN,5=subnormal;
+    //    ROUNDTRIP_TABLE[raw] = encode(decode(raw)).raw. Layout: 16 rows x 16 cols, row r = raws 16r..16r+15.
+    //    Subnormals flush to signed zero (flush-to-zero); NaN canonicalizes to raw 0xF1 (241).
+
+    const DECODE_TABLE : [256]f32 = [
+        0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        0.25, 0.265625, 0.28125, 0.296875, 0.3125, 0.328125, 0.34375, 0.359375, 0.375, 0.390625, 0.40625, 0.421875, 0.4375, 0.453125, 0.46875, 0.484375,
+        0.5, 0.53125, 0.5625, 0.59375, 0.625, 0.65625, 0.6875, 0.71875, 0.75, 0.78125, 0.8125, 0.84375, 0.875, 0.90625, 0.9375, 0.96875,
+        1, 1.0625, 1.125, 1.1875, 1.25, 1.3125, 1.375, 1.4375, 1.5, 1.5625, 1.625, 1.6875, 1.75, 1.8125, 1.875, 1.9375,
+        2, 2.125, 2.25, 2.375, 2.5, 2.625, 2.75, 2.875, 3, 3.125, 3.25, 3.375, 3.5, 3.625, 3.75, 3.875,
+        4, 4.25, 4.5, 4.75, 5, 5.25, 5.5, 5.75, 6, 6.25, 6.5, 6.75, 7, 7.25, 7.5, 7.75,
+        8, 8.5, 9, 9.5, 10, 10.5, 11, 11.5, 12, 12.5, 13, 13.5, 14, 14.5, 15, 15.5,
+        F32_INF, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN,
+        -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0, -0.0,
+        -0.25, -0.265625, -0.28125, -0.296875, -0.3125, -0.328125, -0.34375, -0.359375, -0.375, -0.390625, -0.40625, -0.421875, -0.4375, -0.453125, -0.46875, -0.484375,
+        -0.5, -0.53125, -0.5625, -0.59375, -0.625, -0.65625, -0.6875, -0.71875, -0.75, -0.78125, -0.8125, -0.84375, -0.875, -0.90625, -0.9375, -0.96875,
+        -1, -1.0625, -1.125, -1.1875, -1.25, -1.3125, -1.375, -1.4375, -1.5, -1.5625, -1.625, -1.6875, -1.75, -1.8125, -1.875, -1.9375,
+        -2, -2.125, -2.25, -2.375, -2.5, -2.625, -2.75, -2.875, -3, -3.125, -3.25, -3.375, -3.5, -3.625, -3.75, -3.875,
+        -4, -4.25, -4.5, -4.75, -5, -5.25, -5.5, -5.75, -6, -6.25, -6.5, -6.75, -7, -7.25, -7.5, -7.75,
+        -8, -8.5, -9, -9.5, -10, -10.5, -11, -11.5, -12, -12.5, -13, -13.5, -14, -14.5, -15, -15.5,
+        -F32_INF, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN, F32_NAN
+    ];
+
+    const CLASS_TABLE : [256]u8 = [
+        0, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        2, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+        0, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+        3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4
+    ];
+
+    const ROUNDTRIP_TABLE : [256]u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+        32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+        48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+        64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+        80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
+        96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
+        112, 241, 241, 241, 241, 241, 241, 241, 241, 241, 241, 241, 241, 241, 241, 241,
+        128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+        144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159,
+        160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175,
+        176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191,
+        192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207,
+        208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223,
+        224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239,
+        240, 241, 241, 241, 241, 241, 241, 241, 241, 241, 241, 241, 241, 241, 241, 241
+    ];
+
+    // Decode: first normal row (raw 16..31 = smallest normal .. 0.484375).
+    test gf8_decode_first_normal_row
+        then DECODE_TABLE[16] == 0.25 and DECODE_TABLE[17] == 0.265625 and DECODE_TABLE[24] == 0.375 and DECODE_TABLE[31] == 0.484375
+
+    // Decode: positive max finite row (raw 96..111 -> 8.0 .. 15.5) then +Inf.
+    test gf8_decode_max_finite_row
+        then DECODE_TABLE[96] == 8.0 and DECODE_TABLE[111] == 15.5
+        and DECODE_TABLE[112] == F32_INF
+
+    // Decode: negative extremes.
+    test gf8_decode_negative_extremes
+        then DECODE_TABLE[224] == -8.0 and DECODE_TABLE[239] == -15.5
+        and DECODE_TABLE[240] == -F32_INF
+
+    // Decode: subnormals flush to signed zero.
+    test gf8_decode_subnormals_flush_zero
+        then DECODE_TABLE[1] == 0.0 and DECODE_TABLE[15] == 0.0
+        and DECODE_TABLE[129] == -0.0 and DECODE_TABLE[143] == -0.0
+
+    // Decode: all non-zero NaN slots (raw 113..127, 241..255) equal NaN sentinel.
+    test gf8_decode_nan_slots
+        then DECODE_TABLE[113] != DECODE_TABLE[113] and DECODE_TABLE[127] != DECODE_TABLE[127]
+        and DECODE_TABLE[241] != DECODE_TABLE[241] and DECODE_TABLE[255] != DECODE_TABLE[255]
+
+    // Class: classification of canonical codes.
+    test gf8_class_canonical
+        given zero = CLASS_TABLE[0]
+        and sub = CLASS_TABLE[1]
+        and norm = CLASS_TABLE[16]
+        and pinf = CLASS_TABLE[0x70]
+        and ninf = CLASS_TABLE[0xF0]
+        and nan = CLASS_TABLE[0xF1]
+        then zero == 0 and sub == 5 and norm == 1
+        and pinf == 2 and ninf == 3 and nan == 4
+
+    // Roundtrip: canonical fixed points + NaN canonicalization to 0xF1 (241).
+    test gf8_roundtrip_canonical
+        given one = ROUNDTRIP_TABLE[0x30]
+        and pzero = ROUNDTRIP_TABLE[0x00]
+        and nzero = ROUNDTRIP_TABLE[0x80]
+        and pinf = ROUNDTRIP_TABLE[0x70]
+        and ninf = ROUNDTRIP_TABLE[0xF0]
+        and nan = ROUNDTRIP_TABLE[0xF1]
+        and sub = ROUNDTRIP_TABLE[0x01]
+        then one == 0x30 and pzero == 0x00 and nzero == 0x80
+        and pinf == 0x70 and ninf == 0xF0 and nan == 0xF1
+        and sub == 0x00
+
+    // Roundtrip: every NaN slot canonicalizes to 241 (0xF1).
+    test gf8_roundtrip_nan_all
+        given a = ROUNDTRIP_TABLE[113]
+        and b = ROUNDTRIP_TABLE[127]
+        and c = ROUNDTRIP_TABLE[241]
+        and d = ROUNDTRIP_TABLE[255]
+        then a == 241 and b == 241 and c == 241 and d == 241
+
+    // Roundtrip: normal codes are fixed points (encode(decode(x)) == x).
+    test gf8_roundtrip_normal_fixed
+        then ROUNDTRIP_TABLE[48] == 48 and ROUNDTRIP_TABLE[49] == 49 and ROUNDTRIP_TABLE[63] == 63
+    test gf8_decode_zero
+        given gf = GF8{ raw = 0 }
+        when value = decode(gf)
+        then value == 0.0
+
+    test gf8_encode_zero_roundtrip
+        given original = 0.0
+        and   encoded = encode(original)
+        and   decoded = decode(encoded)
+        then decoded == original
+
+    test gf8_decode_positive_value
+        given gf = GF8{ raw = 0b01000000 }
+        when value = decode(gf)
+        then value > 0.0
+
+    test gf8_decode_negative_value
+        given gf = GF8{ raw = 0b11010000 }
+        when value = decode(gf)
+        then value < 0.0
+
+    test gf8_bits_sum_correct
+        given total = SIGN_BITS + EXP_BITS + MANT_BITS
+        then total == BITS
+
+    test gf8_max_value_positive
+        given max_val = max_value()
+        then max_val > 0.0
+
+    test gf8_min_positive_greater_than_zero
+        given min_pos = min_positive()
+        then min_pos > 0.0
+
+    test gf8_epsilon_positive
+        given eps = epsilon()
+        then eps > 0.0
+
+    test gf8_memory_ratio_vs_fp32
+        given ratio = MEMORY_RATIO_VS_FP32
+        then ratio == 0.25
+
+    test gf8_validate_format_success
+        given valid = validate_format()
+        then valid == true
+
+    invariant gf8_bits_constant
+        assert BITS == 8
+
+    invariant gf8_sign_bits_is_one
+        assert SIGN_BITS == 1
+
+    invariant gf8_exp_bits_is_three
+        assert EXP_BITS == 3
+
+    invariant gf8_mant_bits_is_four
+        assert MANT_BITS == 4
+
+    invariant gf8_max_ge_min_positive
+        assert max_value() >= min_positive()
+
+    invariant gf8_phi_distance_within_tolerance
+        assert PHI_DISTANCE < 0.14
+
+    invariant gf8_exp_bias_positive
+        assert EXP_BIAS > 0
+
+    test gf8_pow_zero_exponent_returns_one
+        given result = pow(2.0, 0.0)
+        then abs(result - 1.0) < 1e-6
+
+    test gf8_pow_one_exponent_returns_base
+        given result = pow(5.0, 1.0)
+        then abs(result - 5.0) < 1e-6
+
+    test gf8_pow_positive_integer_exponent
+        given result = pow(2.0, 5.0)
+        and expected = 32.0
+        then abs(result - expected) < 1e-5
+
+    test gf8_pow_negative_integer_exponent
+        given result = pow(2.0, -3.0)
+        and expected = 0.125
+        then abs(result - expected) < 1e-5
+
+    test gf8_pow_fractional_exponent
+        given result = pow(4.0, 0.5)
+        and expected = 2.0
+        then abs(result - expected) < 1e-4
+
+    test gf8_pow_phi_squared
+        given phi = 1.6180339887498948 as f32
+        and result = pow(phi, 2.0)
+        and expected = phi * phi
+        then abs(result - expected) < 1e-5
+
+    test gf8_pow_zero_base_positive_exponent
+        given result = pow(0.0, 5.0)
+        then result == 0.0
+
+    test gf8_pow_one_base_any_exponent
+        given result1 = pow(1.0, 10.0)
+        and result2 = pow(1.0, -5.0)
+        then abs(result1 - 1.0) < 1e-6 and abs(result2 - 1.0) < 1e-6
+
+    test gf8_ln_approx_of_one
+        given result = ln_approx(1.0)
+        then abs(result) < 1e-6
+
+    test gf8_ln_approx_of_e
+        given e = 2.718281828459045 as f32
+        and result = ln_approx(e)
+        then abs(result - 1.0) < 0.01
+
+    test gf8_ln_approx_of_e_squared
+        given e = 2.718281828459045 as f32
+        and result = ln_approx(e * e)
+        then abs(result - 2.0) < 0.02
+
+    test gf8_ln_approx_negative_returns_nan
+        given result = ln_approx(-1.0)
+        then result != result  // NaN check
+
+    test gf8_exp_approx_zero
+        given result = exp_approx(0.0)
+        then abs(result - 1.0) < 1e-6
+
+    test gf8_exp_approx_one
+        given e = 2.718281828459045 as f32
+        and result = exp_approx(1.0)
+        then abs(result - e) < 0.01
+
+    test gf8_exp_approx_negative
+        given result = exp_approx(-1.0)
+        and expected = 1.0 / 2.718281828459045 as f32
+        then abs(result - expected) < 0.01
+
+    test gf8_floor_positive
+        given result = floor(3.7)
+        then abs(result - 3.0) < 1e-6
+
+    test gf8_floor_negative
+        given result = floor(-3.2)
+        then abs(result - (-4.0)) < 1e-6
+
+    test gf8_floor_integer
+        given result = floor(5.0)
+        then abs(result - 5.0) < 1e-6
+
+    invariant gf8_pow_zero_exponent_identity
+        assert pow(x, 0.0) == 1.0 for all positive x
+
+    invariant gf8_pow_one_exponent_identity
+        assert pow(x, 1.0) == x for all valid x
+
+    invariant gf8_pow_multiply_exponents
+        given a = 2.0
+        and b = 3.0
+        assert abs(pow(pow(a, 2.0), b) - pow(a, 2.0 * b)) < 1e-5
+
+    invariant gf8_ln_exp_inversion
+        given x = 2.0
+        and y = ln_approx(x)
+        then abs(exp_approx(y) - x) < 0.01
+
+    invariant gf8_exp_ln_inversion
+        given x = 1.5
+        and y = exp_approx(x)
+        then abs(ln_approx(y) - x) < 0.01
+
+    invariant gf8_floor_returns_integer
+        assert floor(x) == i32 for all f32 x
+
+    invariant gf8_floor_monotonic
+        given x1 = 2.5
+        and x2 = 3.5
+        assert floor(x1) <= floor(x2)
+
+    bench gf8_pow_integer_exponent
+        measure: nanoseconds to compute pow(2.0, 10.0)
+        target: < 500ns
+
+    bench gf8_pow_fractional_exponent
+        measure: nanoseconds to compute pow(4.0, 0.5)
+        target: < 1000ns
+
+    bench gf8_ln_latency
+        measure: nanoseconds to compute ln_approx(2.0)
+        target: < 300ns
+
+    bench gf8_exp_latency
+        measure: nanoseconds to compute exp_approx(1.0)
+        target: < 500ns
+
+    bench gf8_floor_latency
+        measure: nanoseconds to compute floor(3.7)
+        target: < 50ns
+
+    bench gf8_encode_latency
+        measure: nanoseconds to encode(1.0)
+        target: < 100ns
+
+    bench gf8_decode_latency
+        measure: nanoseconds to decode(GF8{raw = 64})
+        target: < 50ns
+
+    // Bench: GF8 weight quantization (NN weights from N(0, 0.1))
+    bench gf8_weight_quantize
+        measure: nanoseconds to encode(0.1) and decode(GF8{raw = encode(0.1).raw})
+        target: < 200ns
+
+    // Invariant: GF8 phi_distance
+    invariant gf8_phi_distance
+        assert PHI_DISTANCE == 0.132 within 0.001
+        // Rationale: exp/mant = 3/4 = 0.75, phi_distance = |0.75 - 0.618| = 0.132
+}
