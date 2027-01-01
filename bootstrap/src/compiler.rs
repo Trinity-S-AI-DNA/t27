@@ -64,6 +64,7 @@ pub struct Node {
     pub params: Vec<(String, String)>,
     pub line: u32,
     pub children: Vec<Node>,
+    pub software_only: bool,
 }
 
 impl Default for Node {
@@ -83,6 +84,7 @@ impl Default for Node {
             params: Vec::new(),
             line: 0,
             children: Vec::new(),
+            software_only: false,
         }
     }
 }
@@ -104,6 +106,7 @@ impl Node {
             params: Vec::new(),
             line: 0,
             children: Vec::new(),
+            software_only: false,
         }
     }
 
@@ -148,6 +151,7 @@ pub enum TokenKind {
     KwAs,
     KwBreak,
     KwContinue,
+    KwGiven,
 
     // Literals
     Ident,
@@ -338,6 +342,7 @@ impl Lexer {
             "if" => TokenKind::KwIf,
             "else" => TokenKind::KwElse,
             "for" => TokenKind::KwFor,
+            "given" => TokenKind::KwGiven,
             "while" => TokenKind::KwWhile,
             "or" => TokenKind::KwOr,
             "and" => TokenKind::KwAnd,
@@ -888,6 +893,11 @@ impl Parser {
     // a new top-level form, excluding const/var which can appear inside
     // keyword-style test/invariant/bench blocks.
     fn is_top_level_start(&self) -> bool {
+        // `software_only` is an identifier prefix, not a keyword — treat it as
+        // a top-level start so parse_top_level_decl can consume it before `pub`.
+        if matches!(self.current.kind, TokenKind::Ident) && self.current.lexeme == "software_only" {
+            return true;
+        }
         matches!(
             self.current.kind,
             TokenKind::KwPub
@@ -1094,6 +1104,14 @@ impl Parser {
     }
 
     fn parse_top_level_decl(&mut self) -> Result<Node, String> {
+        let mut software_only = false;
+
+        // `software_only pub fn ...` — `software_only` comes before `pub`
+        if self.current.kind == TokenKind::Ident && self.current.lexeme == "software_only" {
+            software_only = true;
+            self.advance(); // consume 'software_only'
+        }
+
         let is_pub = self.current.kind == TokenKind::KwPub;
 
         if is_pub {
@@ -1101,9 +1119,9 @@ impl Parser {
         }
 
         match self.current.kind {
+            TokenKind::KwFn => self.parse_fn_decl(is_pub, software_only),
             TokenKind::KwConst => self.parse_const_decl(is_pub),
             TokenKind::KwVar => self.parse_var_decl(is_pub),
-            TokenKind::KwFn => self.parse_fn_decl(is_pub),
             TokenKind::KwEnum => self.parse_enum_decl(is_pub),
             TokenKind::KwStruct => self.parse_struct_decl(is_pub),
             TokenKind::KwTest => self.parse_test_block(),
@@ -1477,9 +1495,10 @@ impl Parser {
         ty
     }
 
-    fn parse_fn_decl(&mut self, is_pub: bool) -> Result<Node, String> {
+    fn parse_fn_decl(&mut self, is_pub: bool, software_only: bool) -> Result<Node, String> {
         let mut decl = Node::new(NodeKind::FnDecl);
         decl.extra_pub = is_pub;
+        decl.software_only = software_only;
         decl.line = self.current.line as u32;
 
         self.advance(); // consume 'fn'
@@ -1671,8 +1690,11 @@ impl Parser {
 
     /// Parse a single statement inside a function body
     fn parse_body_stmt(&mut self) -> Result<Node, String> {
-        // const / var declaration
-        if self.current.kind == TokenKind::KwConst || self.current.kind == TokenKind::KwVar {
+        // given / const / var declaration
+        if self.current.kind == TokenKind::KwGiven
+            || self.current.kind == TokenKind::KwConst
+            || self.current.kind == TokenKind::KwVar
+        {
             return self.parse_local_decl();
         }
 
@@ -1755,12 +1777,13 @@ impl Parser {
         Ok(stmt)
     }
 
-    /// Parse local const/var declaration
+    /// Parse local const/var/given declaration
     fn parse_local_decl(&mut self) -> Result<Node, String> {
         let mut decl = Node::new(NodeKind::StmtLocal);
         decl.line = self.current.line as u32;
+        // 'given' is always immutable (const); 'var' is mutable; 'const' is immutable
         decl.extra_mutable = self.current.kind == TokenKind::KwVar;
-        self.advance(); // consume const/var
+        self.advance(); // consume given/const/var
 
         // Name
         if self.current.kind == TokenKind::Ident {
@@ -2751,6 +2774,9 @@ impl Parser {
 pub struct Codegen {
     output: String,
     indent: u32,
+    /// Parameter types of the function currently being generated, used to
+    /// resolve source types for ExprCast (Zig needs float-aware builtins).
+    current_fn_params: Option<Vec<(String, String)>>,
 }
 
 impl Codegen {
@@ -2758,6 +2784,7 @@ impl Codegen {
         Self {
             output: String::new(),
             indent: 0,
+            current_fn_params: None,
         }
     }
 
@@ -3015,6 +3042,10 @@ impl Codegen {
 
         self.indent();
 
+        // Track function params so ExprCast can resolve source types
+        let saved_params = self.current_fn_params.take();
+        self.current_fn_params = Some(node.params.clone());
+
         if node.children.is_empty() {
             self.write_indent();
             self.write_line("@compileError(\"not yet implemented\");");
@@ -3026,6 +3057,8 @@ impl Codegen {
 
         self.dedent();
         self.write_line("}");
+
+        self.current_fn_params = saved_params;
     }
 
     fn gen_test_block(&mut self, node: &Node) {
@@ -3491,13 +3524,123 @@ impl Codegen {
                 self.write(" }");
             }
             NodeKind::ExprCast => {
-                // Type cast: (expr as Type)
                 if !node.children.is_empty() {
-                    self.gen_expr(&node.children[0]);
+                    let target = node
+                        .extra_type
+                        .split('[')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+
+                    // Resolve the source type for proper Zig cast builtin selection.
+                    // @intCast is int→int only; float casts need dedicated builtins.
+                    let source_type = Self::resolve_cast_source_type(
+                        &node.children[0],
+                        self.current_fn_params.as_ref(),
+                    );
+
+                    let builtin: String = if source_type.is_empty() {
+                        // No source type info available (local var, struct field,
+                        // call result). Emit a compile error rather than silently
+                        // generating wrong code — @intCast is wrong for float targets.
+                        self.write(&format!(
+                            "@compileError(\"ExprCast: unresolved source type for cast to {}\")",
+                            target
+                        ));
+                        self.gen_expr(&node.children[0]);
+                        self.write(")");
+                        String::new()
+                    } else if Self::type_is_float(&source_type) && Self::type_is_float(&target) {
+                        "@floatCast".to_string()
+                    } else if Self::type_is_float(&source_type) && Self::type_is_int(&target) {
+                        "@intFromFloat".to_string()
+                    } else if Self::type_is_int(&source_type) && Self::type_is_float(&target) {
+                        "@floatFromInt".to_string()
+                    } else if Self::type_is_int(&source_type) && Self::type_is_int(&target) {
+                        // int→int: wrap semantics for all casts (matches spec expectations:
+                        // u8(200)→i8 = -56, i8(-5)→u8 = 251, i32(300)→i8 = 44)
+                        let src_w = Self::type_to_width(&source_type);
+                        let dst_w = Self::type_to_width(&target);
+                        if dst_w < src_w {
+                            "@truncate".to_string()       // narrowing: drop high bits, wraps
+                        } else if dst_w == src_w {
+                            "@bitCast".to_string()        // same width: reinterpret bits, wraps, no panic
+                        } else {
+                            "@intCast".to_string()        // widening: value fits, no panic
+                        }
+                    } else {
+                        // Unknown type combination — fail explicitly.
+                        self.write(&format!(
+                            "@compileError(\"ExprCast: unsupported cast from '{}' to '{}'\")",
+                            source_type, target
+                        ));
+                        self.gen_expr(&node.children[0]);
+                        self.write(")");
+                        String::new()
+                    };
+
+                    if !builtin.is_empty() {
+                        self.write(&format!("@as({}, {}(", target, builtin));
+                        self.gen_expr(&node.children[0]);
+                        self.write("))");
+                    }
                 }
-                self.write(&format!(" as {}", node.extra_type));
             }
             _ => {}
+        }
+    }
+
+    /// True when `ty` is a floating-point type (f32, f64, ...)
+    fn type_is_float(ty: &str) -> bool {
+        ty.starts_with('f')
+    }
+
+    /// True when `ty` is an integer type (i8, i16, u8, u32, ...)
+    fn type_is_int(ty: &str) -> bool {
+        !ty.is_empty() && matches!(ty.as_bytes()[0], b'i' | b'u')
+    }
+
+    /// Bit width of a t27 primitive type
+    fn type_to_width(ty: &str) -> u32 {
+        match ty {
+            "bool" => 1,
+            "u8" | "i8" => 8,
+            "u16" | "i16" => 16,
+            "u32" | "i32" => 32,
+            "u64" | "i64" => 64,
+            "usize" => 32,
+            "f32" => 32,
+            "f64" => 64,
+            _ => 32, // default width
+        }
+    }
+
+    /// Resolve the source type of an ExprCast operand for Zig builtin selection.
+    /// Looks up ExprIdentifier names in the current function's parameters;
+    /// guesses ExprLiteral float vs int from the literal text.
+    fn resolve_cast_source_type(
+        node: &Node,
+        fn_params: Option<&Vec<(String, String)>>,
+    ) -> String {
+        match node.kind {
+            NodeKind::ExprIdentifier => {
+                fn_params.and_then(|params| {
+                    params
+                        .iter()
+                        .find(|(name, _)| name == &node.name)
+                        .map(|(_, ty)| ty.clone())
+                })
+                .unwrap_or_default()
+            }
+            NodeKind::ExprLiteral => {
+                if node.value.contains('.') {
+                    "f64".to_string()
+                } else {
+                    "i32".to_string()
+                }
+            }
+            _ => String::new(),
         }
     }
 }
@@ -3521,6 +3664,83 @@ impl VerilogCodegen {
             module_name: String::new(),
             current_fn_name: String::new(),
         }
+    }
+
+    /// Check that no ExprCast in the AST converts a float to an int.
+    /// Verilog has no well-defined float-to-int conversion; silently emitting
+    /// bit slicing (e.g. `value[7:0]`) produces incorrect hardware.
+    /// software_only functions are skipped — they are intended for C/Rust/Zig backends only.
+    fn check_float_cast_errors(&self, ast: &Node) -> Result<(), String> {
+        for decl in &ast.children {
+            if decl.kind == NodeKind::FnDecl && !decl.software_only {
+                self.check_fn_casts(decl)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn check_fn_casts(&self, fn_node: &Node) -> Result<(), String> {
+        let params = &fn_node.params;
+        self.check_cast_errors_recursive(fn_node, params)
+    }
+
+    fn check_cast_errors_recursive(
+        &self,
+        node: &Node,
+        fn_params: &Vec<(String, String)>,
+    ) -> Result<(), String> {
+        if node.kind == NodeKind::ExprCast {
+            if !node.children.is_empty() {
+                let source_type = self.resolve_cast_source_type_verilog(&node.children[0], fn_params);
+                let target_type = &node.extra_type;
+                if !source_type.is_empty()
+                    && Self::type_is_float(&source_type)
+                    && Self::type_is_int(target_type)
+                {
+                    return Err(format!(
+                        "float cast not supported in Verilog: cannot cast '{}' to '{}'",
+                        source_type, target_type
+                    ));
+                }
+            }
+        }
+        for child in &node.children {
+            self.check_cast_errors_recursive(child, fn_params)?;
+        }
+        Ok(())
+    }
+
+    fn resolve_cast_source_type_verilog(
+        &self,
+        node: &Node,
+        fn_params: &Vec<(String, String)>,
+    ) -> String {
+        match node.kind {
+            NodeKind::ExprIdentifier => {
+                fn_params.iter()
+                    .find(|(name, _)| name == &node.name)
+                    .map(|(_, ty)| ty.clone())
+                    .unwrap_or_default()
+            }
+            NodeKind::ExprLiteral => {
+                if node.value.contains('.') {
+                    "f64".to_string()
+                } else {
+                    "i32".to_string()
+                }
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// True when `ty` is a floating-point type (f32, f64, ...)
+    fn type_is_float(ty: &str) -> bool {
+        ty.starts_with('f')
+    }
+
+    /// True when `ty` is an integer type (i8, i16, u8, u32, ...)
+    fn type_is_int(ty: &str) -> bool {
+        !ty.is_empty() && matches!(ty.as_bytes()[0], b'i' | b'u')
     }
 
     fn sanitize_identifier(name: &str) -> String {
@@ -3584,7 +3804,10 @@ impl VerilogCodegen {
         }
     }
 
-    pub fn gen_verilog(&mut self, ast: &Node) {
+    pub fn gen_verilog(&mut self, ast: &Node) -> Result<(), String> {
+        // Reject float→int casts before emitting any Verilog.
+        self.check_float_cast_errors(ast)?;
+
         self.module_name = if !ast.name.is_empty() {
             Self::sanitize_identifier(&ast.name)
         } else {
@@ -3610,7 +3833,7 @@ impl VerilogCodegen {
         let mut consts: Vec<&Node> = Vec::new();
         let mut enums: Vec<&Node> = Vec::new();
         let mut structs: Vec<&Node> = Vec::new();
-        let mut functions: Vec<&Node> = Vec::new();
+        let mut hw_functions: Vec<&Node> = Vec::new();
         let mut tests: Vec<&Node> = Vec::new();
         let mut invariants: Vec<&Node> = Vec::new();
         let mut benches: Vec<&Node> = Vec::new();
@@ -3620,7 +3843,12 @@ impl VerilogCodegen {
                 NodeKind::ConstDecl => consts.push(decl),
                 NodeKind::EnumDecl => enums.push(decl),
                 NodeKind::StructDecl => structs.push(decl),
-                NodeKind::FnDecl => functions.push(decl),
+                NodeKind::FnDecl => {
+                    if decl.software_only {
+                        continue; // software-only: skipped in Verilog codegen
+                    }
+                    hw_functions.push(decl);
+                }
                 NodeKind::TestBlock => tests.push(decl),
                 NodeKind::InvariantBlock => invariants.push(decl),
                 NodeKind::BenchBlock => benches.push(decl),
@@ -3694,14 +3922,14 @@ impl VerilogCodegen {
         self.write_line("");
 
         // Section: Functions → always blocks or sub-modules
-        if !functions.is_empty() {
+        if !hw_functions.is_empty() {
             self.write_indent();
             self.write_line("// -------------------------------------------------------");
             self.write_indent();
             self.write_line("// Combinational logic (from function declarations)");
             self.write_indent();
             self.write_line("// -------------------------------------------------------");
-            for f in &functions {
+            for f in &hw_functions {
                 self.gen_verilog_fn(f);
             }
         }
@@ -3780,6 +4008,7 @@ impl VerilogCodegen {
         self.write_line("endmodule");
         self.write_line("");
         self.write_line("`default_nettype wire");
+        Ok(())
     }
 
     fn gen_verilog_const(&mut self, node: &Node) {
@@ -5512,6 +5741,19 @@ impl CCodegen {
                     self.gen_c_expr(&node.children[0]);
                 }
             }
+            NodeKind::ExprCast => {
+                if !node.children.is_empty() {
+                    let target = node
+                        .extra_type
+                        .split('[')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    self.write(&format!("(({})(", Self::type_to_c(target)));
+                    self.gen_c_expr(&node.children[0]);
+                    self.write("))");
+                }
+            }
             _ => {
                 self.write(&format!("/* unsupported: {:?} */", node.kind));
             }
@@ -5681,7 +5923,7 @@ impl Compiler {
         let mut ast = parser.parse()?;
         optimize(&mut ast, &OptConfig::default());
         let mut codegen = VerilogCodegen::new();
-        codegen.gen_verilog(&ast);
+        codegen.gen_verilog(&ast)?;
         Ok(codegen.into_string())
     }
 
@@ -7481,6 +7723,24 @@ impl RustCodegen {
                 }
                 s.push('}');
                 s
+            }
+            NodeKind::ExprCast => {
+                if node.children.is_empty() {
+                    "()".to_string()
+                } else {
+                    let operand = Self::expr_to_rust(&node.children[0]);
+                    let target = node
+                        .extra_type
+                        .split('[')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if target.is_empty() {
+                        operand
+                    } else {
+                        format!("({} as {})", operand, target)
+                    }
+                }
             }
             _ => "()".to_string(),
         }
@@ -20999,5 +21259,153 @@ mod tests_phase40_coverage {
         cm.hit("g1");
         cm.hit("g1");
         assert!(cm.is_complete());
+    }
+}
+
+#[cfg(test)]
+mod tests_verilog_float_cast {
+    use super::*;
+
+    #[test]
+    fn test_float_to_int_cast_rejected() {
+        let source = r#"
+module test;
+pub fn cast_f32_to_i8(value: f32) i8 {
+    return value as i8;
+}
+"#;
+        let ast = Compiler::parse_ast(source).expect("failed to parse source");
+        let mut codegen = VerilogCodegen::new();
+        let result = codegen.gen_verilog(&ast);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(err.contains("float cast not supported in Verilog"));
+        assert!(err.contains("cannot cast 'f32' to 'i8'"));
+    }
+
+    #[test]
+    fn test_f64_to_i64_cast_rejected() {
+        let source = r#"
+module test;
+pub fn cast_f64_to_i64(value: f64) i64 {
+    return value as i64;
+}
+"#;
+        let ast = Compiler::parse_ast(source).expect("failed to parse source");
+        let mut codegen = VerilogCodegen::new();
+        let result = codegen.gen_verilog(&ast);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(err.contains("float cast not supported in Verilog"));
+        assert!(err.contains("cannot cast 'f64' to 'i64'"));
+    }
+
+    #[test]
+    fn test_int_to_int_cast_allowed() {
+        let source = r#"
+module test;
+pub fn cast_i32_to_i8(value: i32) i8 {
+    return value as i8;
+}
+"#;
+        let ast = Compiler::parse_ast(source).expect("failed to parse source");
+        let mut codegen = VerilogCodegen::new();
+        let result = codegen.gen_verilog(&ast);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_int_to_float_cast_allowed() {
+        let source = r#"
+module test;
+pub fn cast_i8_to_f32(value: i8) f32 {
+    return value as f32;
+}
+"#;
+        let ast = Compiler::parse_ast(source).expect("failed to parse source");
+        let mut codegen = VerilogCodegen::new();
+        let result = codegen.gen_verilog(&ast);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_uint_to_int_cast_allowed() {
+        let source = r#"
+module test;
+pub fn cast_u8_to_i8(value: u8) i8 {
+    return value as i8;
+}
+"#;
+        let ast = Compiler::parse_ast(source).expect("failed to parse source");
+        let mut codegen = VerilogCodegen::new();
+        let result = codegen.gen_verilog(&ast);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_software_only_float_to_int_cast_skipped() {
+        // software_only functions are skipped in Verilog codegen: float->int cast is allowed.
+        let source = r#"
+module test;
+software_only pub fn cast_f32_to_i8(value: f32) i8 {
+    return value as i8;
+}
+"#;
+        let ast = Compiler::parse_ast(source).expect("failed to parse source");
+        let mut codegen = VerilogCodegen::new();
+        let result = codegen.gen_verilog(&ast);
+        assert!(result.is_ok(), "software_only float->int cast should be skipped, got: {:?}", result.err());
+    }
+
+    #[test]
+    fn test_float_to_int_cast_rejected_without_software_only() {
+        // Without the software_only marker, float->int cast must still be rejected.
+        let source = r#"
+module test;
+pub fn cast_f32_to_i8(value: f32) i8 {
+    return value as i8;
+}
+"#;
+        let ast = Compiler::parse_ast(source).expect("failed to parse source");
+        let mut codegen = VerilogCodegen::new();
+        let result = codegen.gen_verilog(&ast);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(err.contains("float cast not supported in Verilog"));
+    }
+
+    #[test]
+    fn test_software_only_parse_detected_before_pub() {
+        // `software_only pub fn` order: software_only must be detected and stored.
+        let source = r#"
+module test;
+software_only pub fn cast_f32_to_i8(value: f32) i8 {
+    return value as i8;
+}
+"#;
+        let ast = Compiler::parse_ast(source).expect("failed to parse source");
+        let fns: Vec<&Node> = ast.children.iter()
+            .filter(|c| c.kind == NodeKind::FnDecl)
+            .collect();
+        assert_eq!(fns.len(), 1);
+        assert!(fns[0].software_only, "software_only field should be true");
+    }
+
+    #[test]
+    fn test_software_only_parse_not_detected_after_pub() {
+        // `pub software_only fn` order: software_only is NOT a keyword after pub,
+        // so it is not consumed and the field stays false (parse may fail or field stays false).
+        let source = r#"
+module test;
+pub software_only fn cast_f32_to_i8(value: f32) i8 {
+    return value as i8;
+}
+"#;
+        let ast = Compiler::parse_ast(source).expect("failed to parse source");
+        let fns: Vec<&Node> = ast.children.iter()
+            .filter(|c| c.kind == NodeKind::FnDecl)
+            .collect();
+        assert_eq!(fns.len(), 1);
+        assert!(!fns[0].software_only, "software_only after pub should not be detected");
     }
 }
