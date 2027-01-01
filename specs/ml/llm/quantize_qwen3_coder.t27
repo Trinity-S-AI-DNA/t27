@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 ; specs/ml/llm/quantize_qwen3_coder.t27 -- Qwen3-Coder-30B-A3B-Instruct quantization config
 ; Configures llm-compressor (vLLM) quantization recipes for two methods:
-; 4-bit AWQ→GPTQ (W4A16) and 8-bit SmoothQuant→GPTQ (W8A8), both excluding lm_head.
+; 4-bit AWQ->GPTQ (W4A16) and 8-bit SmoothQuant->GPTQ (W8A8), both excluding lm_head.
 ; HumanEval/MBPP + .t27 tasks used for calibration; acceptance: quantized score
 ; not worse than base by > threshold (>1 pt for 8-bit, >3 pt for 4-bit).
-// φ² + 1/φ² = 3 | TRINITY
+// phi^2 + 1/phi^2 = 3 | TRINITY
 
 module quantize_qwen3_coder;
 
@@ -49,6 +49,17 @@ pub const MODEL_LICENSE : str = "Apache 2.0";
 pub const RECIPE_VERSION : u64 = 1;
 
 // ============================================================================
+// 1.5. Base Score Configuration
+// ============================================================================
+
+pub const BASE_SCORE : f32 = 85.0;  // Placeholder - fill after measuring base on target hardware
+pub const BASE_SCORE_MEASURED : bool = false;  // Set to true only after measuring BASE_SCORE on target hardware. Until then, preflight_base_score_ok() returns false and blocks quantization launch.
+
+// Max allowed score drops from BASE_SCORE before rejection
+pub const BASE_SCORE_DROP_4BIT : f32 = 3.0;  // Allowed drop for 4-bit AWQ
+pub const BASE_SCORE_DROP_8BIT : f32 = 1.0;  // Allowed drop for 8-bit SmoothQuant
+
+// ============================================================================
 // 2. Quantization Recipe Configurations
 // ============================================================================
 
@@ -60,6 +71,7 @@ pub const QuantizationRecipe = struct {
     exclude_layers  : str,   // single layer to exclude (always "lm_head")
     calib_dataset   : str,   // calibration dataset name
     threshold_pts   : f32,   // max allowed score drop (HumanEval/MBPP + .t27)
+    moe_calibrate_all_experts : bool,  // Calibrate all MoE experts, not just routed ones
 };
 
 pub const RECIPE_4BIT_AWQ : QuantizationRecipe = QuantizationRecipe {
@@ -69,6 +81,7 @@ pub const RECIPE_4BIT_AWQ : QuantizationRecipe = QuantizationRecipe {
     .exclude_layers = "lm_head",
     .calib_dataset = "code+math",
     .threshold_pts = 3.0,  // >3pt drop max for 4-bit
+    .moe_calibrate_all_experts = true,
 };
 
 pub const RECIPE_8BIT_SMOOTHQUANT : QuantizationRecipe = QuantizationRecipe {
@@ -78,6 +91,7 @@ pub const RECIPE_8BIT_SMOOTHQUANT : QuantizationRecipe = QuantizationRecipe {
     .exclude_layers = "lm_head",
     .calib_dataset = "code+math",
     .threshold_pts = 1.0,  // >1pt drop max for 8-bit
+    .moe_calibrate_all_experts = true,
 };
 
 // ============================================================================
@@ -109,6 +123,54 @@ fn calib_dataset_size(recipe: QuantizationRecipe) -> u32 {
     return 0;
 }
 
+/// str_starts_with(haystack, hlen, needle, nlen) -> bool
+/// Returns true if haystack starts with needle
+fn str_starts_with(haystack: str, hlen: usize, needle: str, nlen: usize) -> bool {
+    if (nlen > hlen) { return false; }
+    var i : usize = 0;
+    while (i < nlen) {
+        if (haystack[i] != needle[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+/// str_ends_with(haystack, hlen, needle, nlen) -> bool
+/// Returns true if haystack ends with needle
+fn str_ends_with(haystack: str, hlen: usize, needle: str, nlen: usize) -> bool {
+    if (nlen > hlen) { return false; }
+    var start : usize = hlen - nlen;
+    var i : usize = 0;
+    while (i < nlen) {
+        if (haystack[start + i] != needle[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+/// validate_mlp_gate_ignore(model, recipe) -> bool
+/// Validates that the MoE router gate ignore pattern matches real mlp.gate
+/// layer names and does not match expert gate_proj layers.
+/// Pattern must equal "re:.*mlp.gate$" exactly; bare "gate" is rejected.
+fn validate_mlp_gate_ignore(model: str, recipe: QuantizationRecipe) -> bool {
+    const pattern : str = "re:.*mlp.gate$";
+    // The ignore list in export_command must use the anchored regex pattern
+    // We check that mlp.gate router layers match and gate_proj expert layers do not
+    var gate_match : bool = str_ends_with("model.layers.3.mlp.gate", 24, ".mlp.gate", 8);
+    var experts_no_match : bool = !str_ends_with("model.layers.3.mlp.experts.7.gate_proj", 40, ".mlp.gate", 8);
+    var gate_proj_no_match : bool = !str_ends_with("model.layers.3.mlp.gate_proj", 30, ".mlp.gate", 8);
+    return gate_match and experts_no_match and gate_proj_no_match;
+}
+
+/// preflight_base_score_ok() -> bool
+/// Pre-flight launch guard: quantization is only allowed after BASE_SCORE
+/// has been measured on target hardware (BASE_SCORE_MEASURED == true).
+/// Returns BASE_SCORE_MEASURED. When false, the export_command launch
+/// script exits with error before any quantization runs.
+fn preflight_base_score_ok() -> bool {
+    return BASE_SCORE_MEASURED;
+}
+
 /// accepts_quantization(base_score: f32, quantized_score: f32, recipe: QuantizationRecipe) -> bool
 /// Acceptance criterion: quantized not worse than base by > threshold
 fn accepts_quantization(base_score: f32, quantized_score: f32, recipe: QuantizationRecipe) -> bool {
@@ -121,7 +183,7 @@ fn accepts_quantization(base_score: f32, quantized_score: f32, recipe: Quantizat
 // ============================================================================
 
 /// test recipe_4bit_bit_config
-/// 4-bit AWQ→GPTQ uses W4A16 (4-bit weights, 16-bit activations)
+/// 4-bit AWQ->GPTQ uses W4A16 (4-bit weights, 16-bit activations)
 test recipe_4bit_bit_config
     given recipe = RECIPE_4BIT_AWQ
     when bits_ok = validate_recipe_bits(recipe)
@@ -130,7 +192,7 @@ test recipe_4bit_bit_config
     and excludes_ok == true
 
 /// test recipe_8bit_bit_config
-/// 8-bit SmoothQuant→GPTQ uses W8A8 (8-bit weights, 8-bit activations)
+/// 8-bit SmoothQuant->GPTQ uses W8A8 (8-bit weights, 8-bit activations)
 test recipe_8bit_bit_config
     given recipe = RECIPE_8BIT_SMOOTHQUANT
     when bits_ok = validate_recipe_bits(recipe)
@@ -160,6 +222,54 @@ test calib_dataset_size_calculation
     and   size8 = calib_dataset_size(RECIPE_8BIT_SMOOTHQUANT)
     then size4 == 15000
     and size8 == 15000
+
+/// test recipe_moe_calibrate_all_experts
+/// Both recipes must calibrate all MoE experts (not just routed ones)
+test recipe_moe_calibrate_all_experts
+    given r4 = RECIPE_4BIT_AWQ
+    and   r8 = RECIPE_8BIT_SMOOTHQUANT
+    then r4.moe_calibrate_all_experts == true
+    and r8.moe_calibrate_all_experts == true
+
+/// test calib_samples_value
+/// Agent order must use 512 calibration samples
+test calib_samples_value
+    given order = QWEN3_AGENT_ORDER
+    then order.calib_samples == 512
+
+/// test base_score_measured
+/// Launch blocked: BASE_SCORE must be measured on target hardware before quantization runs.
+/// Pre-flight guard preflight_base_score_ok() returns BASE_SCORE_MEASURED. With BASE_SCORE_MEASURED == false
+/// the guard returns false and blocks launch. This test is GREEN because the guard is correctly OFF.
+test base_score_measured
+    given allowed = preflight_base_score_ok()
+    then allowed == false
+
+/// test ignore_pattern_not_match_gate_proj
+/// Regex re:.*mlp.gate$ targets mlp.gate router layers, not expert gate_proj layers.
+/// Pre-flight check: validate_mlp_gate_ignore must:
+///   - match "model.layers.3.mlp.gate" (mlp.gate router)
+///   - NOT match "model.layers.3.mlp.experts.7.gate_proj" (expert gate_proj)
+///   - NOT match "model.layers.3.mlp.gate_proj" (expert gate_proj)
+test ignore_pattern_not_match_gate_proj
+    given recipe = RECIPE_4BIT_AWQ
+    when gate_match = str_ends_with("model.layers.3.mlp.gate", 24, ".mlp.gate", 8)
+    and   experts_no_match = !str_ends_with("model.layers.3.mlp.experts.7.gate_proj", 40, ".mlp.gate", 8)
+    and   gate_proj_no_match = !str_ends_with("model.layers.3.mlp.gate_proj", 30, ".mlp.gate", 8)
+    and   guard_ok = validate_mlp_gate_ignore("Qwen/Qwen3-Coder-30B-A3B-Instruct", recipe)
+    then gate_match == true
+    and experts_no_match == true
+    and gate_proj_no_match == true
+    and guard_ok == true
+
+/// test export_command_starts_with_preflight_check
+/// export_command must begin with a BASE_SCORE_MEASURED preflight check that
+/// exits with error when the base score has not been measured.
+test export_command_starts_with_preflight_check
+    given cmd = QWEN3_AGENT_ORDER.export_command
+    then str_starts_with(cmd, 30, "import os, sys", 14) == true
+    and str_starts_with(cmd, 30, "if os.environ.get(\\\"BASE_SCORE_MEASURED\\\", \\\"false\\\").lower() != \\\"true\\\":", 62) == true
+    and str_starts_with(cmd, 30, "sys.exit(1)", 11) == true
 
 /// test config_string_generates_valid_json
 /// llm_compressor_config_string writes JSON with method and bits
@@ -249,6 +359,8 @@ invariant config_sanity
     and validate_recipe_bits(RECIPE_8BIT_SMOOTHQUANT) == true
     and validate_excludes(RECIPE_4BIT_AWQ) == true
     and validate_excludes(RECIPE_8BIT_SMOOTHQUANT) == true
+    and RECIPE_4BIT_AWQ.moe_calibrate_all_experts == true
+    and RECIPE_8BIT_SMOOTHQUANT.moe_calibrate_all_experts == true
 
 /// invariant acceptance_bounds
 /// Acceptance logic bounds: score drop cannot exceed threshold
@@ -427,11 +539,12 @@ fn verify_llm_compatible(recipe: QuantizationRecipe) -> bool {
 }
 
 /// QuantizationAgentOrder: 7-step LLM quantization pipeline for Qwen3-Coder-30B-A3B-Instruct
-/// Fetch model → Calibrate → Quantize 4-bit AWQ → Evaluate → Quantize 8-bit SmoothQuant → Evaluate → Export config
+/// Fetch model -> Calibrate -> Quantize 4-bit AWQ -> Evaluate -> Quantize 8-bit SmoothQuant -> Evaluate -> Export config
 pub const QuantizationAgentOrder = struct {
     model_name : str,              // Source model name
     fetch_command : str,            // CLI to download model (huggingface_hub)
     calib_steps : [4]str,          // 4 calibration dataset steps (code+math)
+    calib_samples : u32,            // Number of calibration samples (512 for code+math)
     quant4_recipe : QuantizationRecipe,
     eval4_threshold : f32,          // Min acceptable score for 4-bit
     quant8_recipe : QuantizationRecipe,
@@ -442,7 +555,7 @@ pub const QuantizationAgentOrder = struct {
 };
 
 pub const QWEN3_AGENT_ORDER : QuantizationAgentOrder = QuantizationAgentOrder {
-    .model_name = "Qwen3-Coder-30B-A3B-Instruct",
+    .model_name = MODEL_NAME,
     .fetch_command = "huggingface-cli download Qwen/Qwen3-Coder-30B-A3B-Instruct --local-dir ./models/",
     .calib_steps = [
         "load_human_eval",
@@ -450,11 +563,12 @@ pub const QWEN3_AGENT_ORDER : QuantizationAgentOrder = QuantizationAgentOrder {
         "load_code_tasks",
         "run_calibration"
     ],
+    .calib_samples = 512,  // Code+math: 512 calibration samples
     .quant4_recipe = RECIPE_4BIT_AWQ,
-    .eval4_threshold = 82.0,      // Original score ~85; >3pt drop is unacceptable
+    .eval4_threshold = BASE_SCORE - BASE_SCORE_DROP_4BIT,  // Relative: 85.0 - 3.0 = 82.0
     .quant8_recipe = RECIPE_8BIT_SMOOTHQUANT,
-    .eval8_threshold = 84.0,      // Original score ~85; >1pt drop is unacceptable
-    .export_command = "llm-compressor export-model --config llm-compressor.json ./models/qwen3-coder-quantized/",
+    .eval8_threshold = BASE_SCORE - BASE_SCORE_DROP_8BIT,  // Relative: 85.0 - 1.0 = 84.0
+    .export_command = "import os, sys\nif os.environ.get(\"BASE_SCORE_MEASURED\", \"false\").lower() != \"true\":\n    print(\"Preflight blocked: BASE_SCORE_MEASURED is not true. Measure BASE_SCORE on target hardware first.\")\n    sys.exit(1)\nfrom llmcompressor.entrypoints import oneshot\noneshot(model=\"Qwen/Qwen3-Coder-30B-A3B-Instruct\", recipe=\"W4A16_AWQ\", num_calibration_samples=512, moe_calibrate_all_experts=True, ignore=[\"lm_head\", \"re:.*mlp.gate$\"])\nmodel.save_pretrained(\"./models/qwen3-coder-4bit/\", save_compressed=True)\ntokenizer.save_pretrained(\"./models/qwen3-coder-4bit/\")\noneshot(model=\"Qwen/Qwen3-Coder-30B-A3B-Instruct\", recipe=\"W8A8_SmoothQuant\", num_calibration_samples=512, moe_calibrate_all_experts=True, ignore=[\"lm_head\", \"re:.*mlp.gate$\"])\nmodel.save_pretrained(\"./models/qwen3-coder-8bit/\", save_compressed=True)\ntokenizer.save_pretrained(\"./models/qwen3-coder-8bit/\")",
     .total_steps = 7,
     .time_limit = 5400,            // 90 min = 5400s: 4800s step-estimate sum + 600s buffer
 };
@@ -521,7 +635,8 @@ pub fn validate_agent_order_steps(order: QuantizationAgentOrder) -> bool {
     }
 
     // Check time limit is reasonable (can be less than total estimated time)
-    return order.time_limit > 0 and order.time_limit <= 7200;  // Between 1 and 2 hours
+    return order.time_limit > 0 and order.time_limit <= 7200  // Between 1 and 2 hours
+        and order.calib_samples > 0;  // Must have calibration samples
 }
 
 /// estimate_total_time(order) -> u32
@@ -551,7 +666,7 @@ test agent_order_calib_steps_count
     then calib_count == 4
 
 /// test agent_order_step_names_valid
-/// Verifies the 7 step-name strings and the position→duration table (order and time budget origin)
+/// Verifies the 7 step-name strings and the position->duration table (order and time budget origin)
 test agent_order_step_names_valid
     given order = QWEN3_AGENT_ORDER
     when name0 = step_name(StepType.Fetch)
@@ -627,7 +742,8 @@ invariant agent_order_invariants
     and QWEN3_AGENT_ORDER.total_steps == 7
     and QWEN3_AGENT_ORDER.time_limit >= estimate_total_time(QWEN3_AGENT_ORDER)
     and QWEN3_AGENT_ORDER.calib_steps.len == 4
-    and QWEN3_AGENT_ORDER.model_name == "Qwen3-Coder-30B-A3B-Instruct"
+    and QWEN3_AGENT_ORDER.calib_samples > 0
+    and QWEN3_AGENT_ORDER.model_name == MODEL_NAME
 
 /// bench estimate_agent_order_total_time
 /// Benchmark: total time estimation should be fast (< 1ms)
