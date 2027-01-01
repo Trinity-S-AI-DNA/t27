@@ -1,11 +1,14 @@
 # Current Work — Trinity t27
 
-**Last updated:** 2026-05-23 (L-TRI-3 V2 integrated: prove.rs + Solana Anchor program)
+**Last updated:** 2027-01-01 (§6 Сохранение работы и §7 Приказ VPS добавлены в CLAUDE.md, ветка agent/20270101/t27-claude-md, PR не открыт до GO)
 **Note:** DARPA CLARA PA-25-07-02 submission package migrated to [ghashTag/trinity-clara](https://github.com/gHashTag/trinity-clara)
 
 ---
 
 ## Active Work
+
+**agent/20270101/t27-claude-md — CLAUDE.md §6 Save Work + §7 VPS Order** — committed locally, push pending, PR not opened until GO
+- 2027-01-01: Added §6 Save Work (untracked changes must be committed and pushed to the agent branch before any deletion; no direct push to main/master/other branches without GO) and §7 VPS Order (applies to all agents on Mac, all repos; write to /srv/work/<topic> allowed without GO by owner order; GO required for deploy, service restart, prune, /etc edits, anything t27ai-bot) to CLAUDE.md.
 
 **L-TRI-3 Week 2: V2 (SHA256) Integration** — complete
 - 2026-05-23: **prove.rs V2 path integrated** — `ProveRequest.version` field (default 0=V1),
