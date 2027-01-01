@@ -2751,6 +2751,9 @@ impl Parser {
 pub struct Codegen {
     output: String,
     indent: u32,
+    /// Parameter types of the function currently being generated, used to
+    /// resolve source types for ExprCast (Zig needs float-aware builtins).
+    current_fn_params: Option<Vec<(String, String)>>,
 }
 
 impl Codegen {
@@ -2758,6 +2761,7 @@ impl Codegen {
         Self {
             output: String::new(),
             indent: 0,
+            current_fn_params: None,
         }
     }
 
@@ -3015,6 +3019,10 @@ impl Codegen {
 
         self.indent();
 
+        // Track function params so ExprCast can resolve source types
+        let saved_params = self.current_fn_params.take();
+        self.current_fn_params = Some(node.params.clone());
+
         if node.children.is_empty() {
             self.write_indent();
             self.write_line("@compileError(\"not yet implemented\");");
@@ -3026,6 +3034,8 @@ impl Codegen {
 
         self.dedent();
         self.write_line("}");
+
+        self.current_fn_params = saved_params;
     }
 
     fn gen_test_block(&mut self, node: &Node) {
@@ -3499,12 +3509,95 @@ impl Codegen {
                         .unwrap_or("")
                         .trim()
                         .to_string();
-                    self.write(&format!("@as({}, @intCast(", target));
+
+                    // Resolve the source type for proper Zig cast builtin selection.
+                    // @intCast is int→int only; float casts need dedicated builtins.
+                    let source_type = Self::resolve_cast_source_type(
+                        &node.children[0],
+                        self.current_fn_params.as_ref(),
+                    );
+
+                    let builtin = if source_type.is_empty() {
+                        // No source type info available — conservative fallback.
+                        "@intCast"
+                    } else if Self::type_is_float(&source_type) && Self::type_is_float(&target) {
+                        "@floatCast"
+                    } else if Self::type_is_float(&source_type) && Self::type_is_int(&target) {
+                        "@intFromFloat"
+                    } else if Self::type_is_int(&source_type) && Self::type_is_float(&target) {
+                        "@floatFromInt"
+                    } else if Self::type_is_int(&source_type) && Self::type_is_int(&target) {
+                        // int→int: truncate on narrowing, intCast on widening/same width
+                        let src_w = Self::type_to_width(&source_type);
+                        let dst_w = Self::type_to_width(&target);
+                        if dst_w < src_w {
+                            "@truncate"
+                        } else {
+                            "@intCast"
+                        }
+                    } else {
+                        "@intCast"
+                    };
+
+                    self.write(&format!("@as({}, {}(", target, builtin));
                     self.gen_expr(&node.children[0]);
                     self.write("))");
                 }
             }
             _ => {}
+        }
+    }
+
+    /// True when `ty` is a floating-point type (f32, f64, ...)
+    fn type_is_float(ty: &str) -> bool {
+        ty.starts_with('f')
+    }
+
+    /// True when `ty` is an integer type (i8, i16, u8, u32, ...)
+    fn type_is_int(ty: &str) -> bool {
+        matches!(ty.as_bytes()[0], b'i' | b'u')
+    }
+
+    /// Bit width of a t27 primitive type
+    fn type_to_width(ty: &str) -> u32 {
+        match ty {
+            "bool" => 1,
+            "u8" | "i8" => 8,
+            "u16" | "i16" => 16,
+            "u32" | "i32" => 32,
+            "u64" | "i64" => 64,
+            "usize" => 32,
+            "f32" => 32,
+            "f64" => 64,
+            _ => 32, // default width
+        }
+    }
+
+    /// Resolve the source type of an ExprCast operand for Zig builtin selection.
+    /// Looks up ExprIdentifier names in the current function's parameters;
+    /// guesses ExprLiteral float vs int from the literal text.
+    fn resolve_cast_source_type(
+        node: &Node,
+        fn_params: Option<&Vec<(String, String)>>,
+    ) -> String {
+        match node.kind {
+            NodeKind::ExprIdentifier => {
+                fn_params.and_then(|params| {
+                    params
+                        .iter()
+                        .find(|(name, _)| name == &node.name)
+                        .map(|(_, ty)| ty.clone())
+                })
+                .unwrap_or_default()
+            }
+            NodeKind::ExprLiteral => {
+                if node.value.contains('.') {
+                    "f64".to_string()
+                } else {
+                    "i32".to_string()
+                }
+            }
+            _ => String::new(),
         }
     }
 }
