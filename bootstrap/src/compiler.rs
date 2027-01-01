@@ -3491,11 +3491,18 @@ impl Codegen {
                 self.write(" }");
             }
             NodeKind::ExprCast => {
-                // Type cast: (expr as Type)
                 if !node.children.is_empty() {
+                    let target = node
+                        .extra_type
+                        .split('[')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    self.write(&format!("@as({}, @intCast(", target));
                     self.gen_expr(&node.children[0]);
+                    self.write("))");
                 }
-                self.write(&format!(" as {}", node.extra_type));
             }
             _ => {}
         }
@@ -5512,6 +5519,19 @@ impl CCodegen {
                     self.gen_c_expr(&node.children[0]);
                 }
             }
+            NodeKind::ExprCast => {
+                if !node.children.is_empty() {
+                    let target = node
+                        .extra_type
+                        .split('[')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    self.write(&format!("(({})(", Self::type_to_c(target)));
+                    self.gen_c_expr(&node.children[0]);
+                    self.write("))");
+                }
+            }
             _ => {
                 self.write(&format!("/* unsupported: {:?} */", node.kind));
             }
@@ -7481,6 +7501,24 @@ impl RustCodegen {
                 }
                 s.push('}');
                 s
+            }
+            NodeKind::ExprCast => {
+                if node.children.is_empty() {
+                    "()".to_string()
+                } else {
+                    let operand = Self::expr_to_rust(&node.children[0]);
+                    let target = node
+                        .extra_type
+                        .split('[')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    if target.is_empty() {
+                        operand
+                    } else {
+                        format!("({} as {})", operand, target)
+                    }
+                }
             }
             _ => "()".to_string(),
         }
