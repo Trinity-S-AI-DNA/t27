@@ -148,6 +148,7 @@ pub enum TokenKind {
     KwAs,
     KwBreak,
     KwContinue,
+    KwGiven,
 
     // Literals
     Ident,
@@ -338,6 +339,7 @@ impl Lexer {
             "if" => TokenKind::KwIf,
             "else" => TokenKind::KwElse,
             "for" => TokenKind::KwFor,
+            "given" => TokenKind::KwGiven,
             "while" => TokenKind::KwWhile,
             "or" => TokenKind::KwOr,
             "and" => TokenKind::KwAnd,
@@ -1671,8 +1673,11 @@ impl Parser {
 
     /// Parse a single statement inside a function body
     fn parse_body_stmt(&mut self) -> Result<Node, String> {
-        // const / var declaration
-        if self.current.kind == TokenKind::KwConst || self.current.kind == TokenKind::KwVar {
+        // given / const / var declaration
+        if self.current.kind == TokenKind::KwGiven
+            || self.current.kind == TokenKind::KwConst
+            || self.current.kind == TokenKind::KwVar
+        {
             return self.parse_local_decl();
         }
 
@@ -1755,12 +1760,13 @@ impl Parser {
         Ok(stmt)
     }
 
-    /// Parse local const/var declaration
+    /// Parse local const/var/given declaration
     fn parse_local_decl(&mut self) -> Result<Node, String> {
         let mut decl = Node::new(NodeKind::StmtLocal);
         decl.line = self.current.line as u32;
+        // 'given' is always immutable (const); 'var' is mutable; 'const' is immutable
         decl.extra_mutable = self.current.kind == TokenKind::KwVar;
-        self.advance(); // consume const/var
+        self.advance(); // consume given/const/var
 
         // Name
         if self.current.kind == TokenKind::Ident {
@@ -3517,31 +3523,51 @@ impl Codegen {
                         self.current_fn_params.as_ref(),
                     );
 
-                    let builtin = if source_type.is_empty() {
-                        // No source type info available — conservative fallback.
-                        "@intCast"
+                    let builtin: String = if source_type.is_empty() {
+                        // No source type info available (local var, struct field,
+                        // call result). Emit a compile error rather than silently
+                        // generating wrong code — @intCast is wrong for float targets.
+                        self.write(&format!(
+                            "@compileError(\"ExprCast: unresolved source type for cast to {}\")",
+                            target
+                        ));
+                        self.gen_expr(&node.children[0]);
+                        self.write(")");
+                        String::new()
                     } else if Self::type_is_float(&source_type) && Self::type_is_float(&target) {
-                        "@floatCast"
+                        "@floatCast".to_string()
                     } else if Self::type_is_float(&source_type) && Self::type_is_int(&target) {
-                        "@intFromFloat"
+                        "@intFromFloat".to_string()
                     } else if Self::type_is_int(&source_type) && Self::type_is_float(&target) {
-                        "@floatFromInt"
+                        "@floatFromInt".to_string()
                     } else if Self::type_is_int(&source_type) && Self::type_is_int(&target) {
-                        // int→int: truncate on narrowing, intCast on widening/same width
+                        // int→int: wrap semantics for all casts (matches spec expectations:
+                        // u8(200)→i8 = -56, i8(-5)→u8 = 251, i32(300)→i8 = 44)
                         let src_w = Self::type_to_width(&source_type);
                         let dst_w = Self::type_to_width(&target);
                         if dst_w < src_w {
-                            "@truncate"
+                            "@truncate".to_string()       // narrowing: drop high bits, wraps
+                        } else if dst_w == src_w {
+                            "@bitCast".to_string()        // same width: reinterpret bits, wraps, no panic
                         } else {
-                            "@intCast"
+                            "@intCast".to_string()        // widening: value fits, no panic
                         }
                     } else {
-                        "@intCast"
+                        // Unknown type combination — fail explicitly.
+                        self.write(&format!(
+                            "@compileError(\"ExprCast: unsupported cast from '{}' to '{}'\")",
+                            source_type, target
+                        ));
+                        self.gen_expr(&node.children[0]);
+                        self.write(")");
+                        String::new()
                     };
 
-                    self.write(&format!("@as({}, {}(", target, builtin));
-                    self.gen_expr(&node.children[0]);
-                    self.write("))");
+                    if !builtin.is_empty() {
+                        self.write(&format!("@as({}, {}(", target, builtin));
+                        self.gen_expr(&node.children[0]);
+                        self.write("))");
+                    }
                 }
             }
             _ => {}
