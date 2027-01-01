@@ -2025,7 +2025,7 @@ fn run_compile(input_path: &str, backend: &str, output: Option<&str>) -> anyhow:
     let code = match backend {
         "verilog" => {
             let mut cg = compiler::VerilogCodegen::new();
-            cg.gen_verilog(&ast);
+            cg.gen_verilog(&ast).map_err(|e| anyhow::anyhow!("{}", e))?;
             cg.into_string()
         }
         "c" => {
