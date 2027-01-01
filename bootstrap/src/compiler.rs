@@ -64,6 +64,7 @@ pub struct Node {
     pub params: Vec<(String, String)>,
     pub line: u32,
     pub children: Vec<Node>,
+    pub software_only: bool,
 }
 
 impl Default for Node {
@@ -83,6 +84,7 @@ impl Default for Node {
             params: Vec::new(),
             line: 0,
             children: Vec::new(),
+            software_only: false,
         }
     }
 }
@@ -104,6 +106,7 @@ impl Node {
             params: Vec::new(),
             line: 0,
             children: Vec::new(),
+            software_only: false,
         }
     }
 
@@ -1096,6 +1099,14 @@ impl Parser {
     }
 
     fn parse_top_level_decl(&mut self) -> Result<Node, String> {
+        let mut software_only = false;
+
+        // `software_only pub fn ...` — `software_only` comes before `pub`
+        if self.current.kind == TokenKind::Ident && self.current.lexeme == "software_only" {
+            software_only = true;
+            self.advance(); // consume 'software_only'
+        }
+
         let is_pub = self.current.kind == TokenKind::KwPub;
 
         if is_pub {
@@ -1103,9 +1114,9 @@ impl Parser {
         }
 
         match self.current.kind {
+            TokenKind::KwFn => self.parse_fn_decl(is_pub, software_only),
             TokenKind::KwConst => self.parse_const_decl(is_pub),
             TokenKind::KwVar => self.parse_var_decl(is_pub),
-            TokenKind::KwFn => self.parse_fn_decl(is_pub),
             TokenKind::KwEnum => self.parse_enum_decl(is_pub),
             TokenKind::KwStruct => self.parse_struct_decl(is_pub),
             TokenKind::KwTest => self.parse_test_block(),
@@ -1479,9 +1490,10 @@ impl Parser {
         ty
     }
 
-    fn parse_fn_decl(&mut self, is_pub: bool) -> Result<Node, String> {
+    fn parse_fn_decl(&mut self, is_pub: bool, software_only: bool) -> Result<Node, String> {
         let mut decl = Node::new(NodeKind::FnDecl);
         decl.extra_pub = is_pub;
+        decl.software_only = software_only;
         decl.line = self.current.line as u32;
 
         self.advance(); // consume 'fn'
@@ -3652,9 +3664,10 @@ impl VerilogCodegen {
     /// Check that no ExprCast in the AST converts a float to an int.
     /// Verilog has no well-defined float-to-int conversion; silently emitting
     /// bit slicing (e.g. `value[7:0]`) produces incorrect hardware.
+    /// software_only functions are skipped — they are intended for C/Rust/Zig backends only.
     fn check_float_cast_errors(&self, ast: &Node) -> Result<(), String> {
         for decl in &ast.children {
-            if decl.kind == NodeKind::FnDecl {
+            if decl.kind == NodeKind::FnDecl && !decl.software_only {
                 self.check_fn_casts(decl)?;
             }
         }
@@ -3815,7 +3828,7 @@ impl VerilogCodegen {
         let mut consts: Vec<&Node> = Vec::new();
         let mut enums: Vec<&Node> = Vec::new();
         let mut structs: Vec<&Node> = Vec::new();
-        let mut functions: Vec<&Node> = Vec::new();
+        let mut hw_functions: Vec<&Node> = Vec::new();
         let mut tests: Vec<&Node> = Vec::new();
         let mut invariants: Vec<&Node> = Vec::new();
         let mut benches: Vec<&Node> = Vec::new();
@@ -3825,7 +3838,12 @@ impl VerilogCodegen {
                 NodeKind::ConstDecl => consts.push(decl),
                 NodeKind::EnumDecl => enums.push(decl),
                 NodeKind::StructDecl => structs.push(decl),
-                NodeKind::FnDecl => functions.push(decl),
+                NodeKind::FnDecl => {
+                    if decl.software_only {
+                        continue; // software-only: skipped in Verilog codegen
+                    }
+                    hw_functions.push(decl);
+                }
                 NodeKind::TestBlock => tests.push(decl),
                 NodeKind::InvariantBlock => invariants.push(decl),
                 NodeKind::BenchBlock => benches.push(decl),
@@ -3899,14 +3917,14 @@ impl VerilogCodegen {
         self.write_line("");
 
         // Section: Functions → always blocks or sub-modules
-        if !functions.is_empty() {
+        if !hw_functions.is_empty() {
             self.write_indent();
             self.write_line("// -------------------------------------------------------");
             self.write_indent();
             self.write_line("// Combinational logic (from function declarations)");
             self.write_indent();
             self.write_line("// -------------------------------------------------------");
-            for f in &functions {
+            for f in &hw_functions {
                 self.gen_verilog_fn(f);
             }
         }
