@@ -21238,3 +21238,84 @@ mod tests_phase40_coverage {
         assert!(cm.is_complete());
     }
 }
+
+#[cfg(test)]
+mod tests_verilog_float_cast {
+    use super::*;
+
+    #[test]
+    fn test_float_to_int_cast_rejected() {
+        let source = r#"
+module test;
+pub fn cast_f32_to_i8(value: f32) i8 {
+    return value as i8;
+}
+"#;
+        let ast = Compiler::parse_ast(source).expect("failed to parse source");
+        let mut codegen = VerilogCodegen::new();
+        let result = codegen.gen_verilog(&ast);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(err.contains("float cast not supported in Verilog"));
+        assert!(err.contains("cannot cast 'f32' to 'i8'"));
+    }
+
+    #[test]
+    fn test_f64_to_i64_cast_rejected() {
+        let source = r#"
+module test;
+pub fn cast_f64_to_i64(value: f64) i64 {
+    return value as i64;
+}
+"#;
+        let ast = Compiler::parse_ast(source).expect("failed to parse source");
+        let mut codegen = VerilogCodegen::new();
+        let result = codegen.gen_verilog(&ast);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(err.contains("float cast not supported in Verilog"));
+        assert!(err.contains("cannot cast 'f64' to 'i64'"));
+    }
+
+    #[test]
+    fn test_int_to_int_cast_allowed() {
+        let source = r#"
+module test;
+pub fn cast_i32_to_i8(value: i32) i8 {
+    return value as i8;
+}
+"#;
+        let ast = Compiler::parse_ast(source).expect("failed to parse source");
+        let mut codegen = VerilogCodegen::new();
+        let result = codegen.gen_verilog(&ast);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_int_to_float_cast_allowed() {
+        let source = r#"
+module test;
+pub fn cast_i8_to_f32(value: i8) f32 {
+    return value as f32;
+}
+"#;
+        let ast = Compiler::parse_ast(source).expect("failed to parse source");
+        let mut codegen = VerilogCodegen::new();
+        let result = codegen.gen_verilog(&ast);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_uint_to_int_cast_allowed() {
+        let source = r#"
+module test;
+pub fn cast_u8_to_i8(value: u8) i8 {
+    return value as i8;
+}
+"#;
+        let ast = Compiler::parse_ast(source).expect("failed to parse source");
+        let mut codegen = VerilogCodegen::new();
+        let result = codegen.gen_verilog(&ast);
+        assert!(result.is_ok());
+    }
+}
