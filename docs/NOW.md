@@ -1,6 +1,6 @@
 # Current Work — Trinity t27
 
-**Last updated:** 2027-01-01 (secrets cleanup: .gitignore narrowed, direct gitleaks pre-push hook added)
+**Last updated:** 2027-01-02 (secrets cleanup: .gitignore narrowed, direct gitleaks pre-push hook added)
 **Note:** DARPA CLARA PA-25-07-02 submission package migrated to [ghashTag/trinity-clara](https://github.com/gHashTag/trinity-clara)
 
 ---
