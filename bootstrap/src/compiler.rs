@@ -3581,7 +3581,7 @@ impl Codegen {
 
     /// True when `ty` is an integer type (i8, i16, u8, u32, ...)
     fn type_is_int(ty: &str) -> bool {
-        matches!(ty.as_bytes()[0], b'i' | b'u')
+        !ty.is_empty() && matches!(ty.as_bytes()[0], b'i' | b'u')
     }
 
     /// Bit width of a t27 primitive type
@@ -3676,8 +3676,8 @@ impl VerilogCodegen {
                 let source_type = self.resolve_cast_source_type_verilog(&node.children[0], fn_params);
                 let target_type = &node.extra_type;
                 if !source_type.is_empty()
-                    && self.type_is_float(&source_type)
-                    && self.type_is_int(target_type)
+                    && Self::type_is_float(&source_type)
+                    && Self::type_is_int(target_type)
                 {
                     return Err(format!(
                         "float cast not supported in Verilog: cannot cast '{}' to '{}'",
@@ -3713,6 +3713,16 @@ impl VerilogCodegen {
             }
             _ => String::new(),
         }
+    }
+
+    /// True when `ty` is a floating-point type (f32, f64, ...)
+    fn type_is_float(ty: &str) -> bool {
+        ty.starts_with('f')
+    }
+
+    /// True when `ty` is an integer type (i8, i16, u8, u32, ...)
+    fn type_is_int(ty: &str) -> bool {
+        !ty.is_empty() && matches!(ty.as_bytes()[0], b'i' | b'u')
     }
 
     fn sanitize_identifier(name: &str) -> String {
@@ -3975,6 +3985,7 @@ impl VerilogCodegen {
         self.write_line("endmodule");
         self.write_line("");
         self.write_line("`default_nettype wire");
+        Ok(())
     }
 
     fn gen_verilog_const(&mut self, node: &Node) {
