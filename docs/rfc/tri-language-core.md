@@ -240,6 +240,23 @@ spec module_name {
     // Functions section
     pub fn my_function(x: MyType) -> f64 { ... };
 }
+
+#### `software_only` modifier
+
+A function may be marked `software_only` by placing the `software_only` prefix **before** `pub`:
+
+```tri
+software_only pub fn my_function(x: f32) i8 {
+    return x as i8;
+}
+```
+
+- `software_only` functions are **skipped during Verilog codegen**. They are not emitted as Verilog functions/tasks and do not participate in hardware synthesis.
+- They remain available in the **C, Rust, and Zig backends**.
+- This is intended for operations that are not synthesizable in Verilog, such as `float → int` casts (`ExprCast`).
+- Order matters: the modifier must precede `pub` (`software_only pub fn ...`). Writing `pub software_only fn ...` does **not** activate the flag — `software_only` is only recognized as an identifier prefix before `pub`.
+- The generated `.v` file must not contain any `software_only` function body. If it does, the codegen is broken.
+
 ```
 
 ### 7. Test System

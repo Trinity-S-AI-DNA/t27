@@ -21341,4 +21341,71 @@ pub fn cast_u8_to_i8(value: u8) i8 {
         let result = codegen.gen_verilog(&ast);
         assert!(result.is_ok());
     }
+
+    #[test]
+    fn test_software_only_float_to_int_cast_skipped() {
+        // software_only functions are skipped in Verilog codegen: float->int cast is allowed.
+        let source = r#"
+module test;
+software_only pub fn cast_f32_to_i8(value: f32) i8 {
+    return value as i8;
+}
+"#;
+        let ast = Compiler::parse_ast(source).expect("failed to parse source");
+        let mut codegen = VerilogCodegen::new();
+        let result = codegen.gen_verilog(&ast);
+        assert!(result.is_ok(), "software_only float->int cast should be skipped, got: {:?}", result.err());
+    }
+
+    #[test]
+    fn test_float_to_int_cast_rejected_without_software_only() {
+        // Without the software_only marker, float->int cast must still be rejected.
+        let source = r#"
+module test;
+pub fn cast_f32_to_i8(value: f32) i8 {
+    return value as i8;
+}
+"#;
+        let ast = Compiler::parse_ast(source).expect("failed to parse source");
+        let mut codegen = VerilogCodegen::new();
+        let result = codegen.gen_verilog(&ast);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert!(err.contains("float cast not supported in Verilog"));
+    }
+
+    #[test]
+    fn test_software_only_parse_detected_before_pub() {
+        // `software_only pub fn` order: software_only must be detected and stored.
+        let source = r#"
+module test;
+software_only pub fn cast_f32_to_i8(value: f32) i8 {
+    return value as i8;
+}
+"#;
+        let ast = Compiler::parse_ast(source).expect("failed to parse source");
+        let fns: Vec<&Node> = ast.children.iter()
+            .filter(|c| c.kind == NodeKind::FnDecl)
+            .collect();
+        assert_eq!(fns.len(), 1);
+        assert!(fns[0].software_only, "software_only field should be true");
+    }
+
+    #[test]
+    fn test_software_only_parse_not_detected_after_pub() {
+        // `pub software_only fn` order: software_only is NOT a keyword after pub,
+        // so it is not consumed and the field stays false (parse may fail or field stays false).
+        let source = r#"
+module test;
+pub software_only fn cast_f32_to_i8(value: f32) i8 {
+    return value as i8;
+}
+"#;
+        let ast = Compiler::parse_ast(source).expect("failed to parse source");
+        let fns: Vec<&Node> = ast.children.iter()
+            .filter(|c| c.kind == NodeKind::FnDecl)
+            .collect();
+        assert_eq!(fns.len(), 1);
+        assert!(!fns[0].software_only, "software_only after pub should not be detected");
+    }
 }
