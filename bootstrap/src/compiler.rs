@@ -893,6 +893,11 @@ impl Parser {
     // a new top-level form, excluding const/var which can appear inside
     // keyword-style test/invariant/bench blocks.
     fn is_top_level_start(&self) -> bool {
+        // `software_only` is an identifier prefix, not a keyword — treat it as
+        // a top-level start so parse_top_level_decl can consume it before `pub`.
+        if matches!(self.current.kind, TokenKind::Ident) && self.current.lexeme == "software_only" {
+            return true;
+        }
         matches!(
             self.current.kind,
             TokenKind::KwPub
