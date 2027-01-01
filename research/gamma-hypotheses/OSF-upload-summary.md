@@ -6,8 +6,8 @@
 **Node URL:** https://osf.io/tza56
 
 ## OAuth2 Token
-Token: `4hZA5K0iVwvJ1hN9fYqaFVJG375xsG94UTfVAKhm7ziWPRbbKccRhM1xl8Xj9nh2iK4RJ3`
-Status: ✅ Valid (API accepts token)
+Token: `REDACTED` (burned — committed to git, rotated out)
+Status: ❌ Revoked (do not use)
 
 ## API Status
 - ✅ Node creation: `POST https://api.osf.io/v2/nodes/` — SUCCESS
