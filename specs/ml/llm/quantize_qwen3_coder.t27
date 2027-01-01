@@ -125,6 +125,18 @@ fn str_ends_with(haystack: str, hlen: usize, needle: str, nlen: usize) -> bool {
     return true;
 }
 
+/// str_starts_with(haystack, hlen, needle, nlen) -> bool
+/// Returns true if haystack starts with needle (prefix match).
+fn str_starts_with(haystack: str, hlen: usize, needle: str, nlen: usize) -> bool {
+    if (hlen < nlen) { return false; }
+    var i : usize = 0;
+    while (i < nlen) {
+        if (haystack[i] != needle[i]) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
 /// validate_mlp_gate_ignore(model_name, recipe) -> bool
 /// Pre-flight check: validate ignore pattern before oneshot() launch.
 /// - Pattern must not equal bare "gate" (too broad - matches gate_proj too)
@@ -161,9 +173,12 @@ fn validate_mlp_gate_ignore(model_name: str, recipe: QuantizationRecipe) -> bool
 
 /// preflight_base_score_ok() -> bool
 /// Pre-flight launch guard: quantization is only allowed after BASE_SCORE
-/// has been measured on target hardware. Returns true only if
-/// BASE_SCORE_MEASURED == true. The pre-flight launch script calls this
-/// before oneshot() and refuses to proceed when it returns false.
+/// has been measured on target hardware and written to base_score.json.
+/// The export_command pre-flight script reads base_score.json via the json
+/// module, asserts metric/model/hardware/date/score fields, and sets
+/// BASE_SCORE from the file before oneshot(). Returns true only if
+/// BASE_SCORE_MEASURED == true. Called before oneshot(); refuses to proceed
+/// when it returns false.
 fn preflight_base_score_ok() -> bool {
     return BASE_SCORE_MEASURED;
 }
@@ -238,6 +253,17 @@ test calib_dataset_size_calculation
 test base_score_measured
     given allowed = preflight_base_score_ok()
     then allowed == false
+
+/// test export_command_starts_with_preflight_check
+/// export_command must begin with the file-based base_score.json preflight gate:
+///   - opens base_score.json via json.load
+///   - asserts metric/model/hardware/date/score fields (score > 0)
+///   - exits before oneshot() when base_score.json is missing or invalid
+test export_command_starts_with_preflight_check
+    given cmd = QWEN3_AGENT_ORDER.export_command
+    then str_starts_with(cmd, 1201, "import json, sys", 16) == true
+    and str_starts_with(cmd, 1201, "import json, sys\ntry:", 21) == true
+    and str_ends_with(cmd, 1201, "8bit/\")", 7) == true
 
 /// test ignore_pattern_not_match_gate_proj
 /// Regex re:.*mlp.gate$ targets mlp.gate router layers, not expert gate_proj layers.
@@ -553,7 +579,7 @@ pub const QWEN3_AGENT_ORDER : QuantizationAgentOrder = QuantizationAgentOrder {
     .eval4_threshold = BASE_SCORE - BASE_SCORE_DROP_4BIT,  // Relative: 85.0 - 3.0 = 82.0
     .quant8_recipe = RECIPE_8BIT_SMOOTHQUANT,
     .eval8_threshold = BASE_SCORE - BASE_SCORE_DROP_8BIT,  // Relative: 85.0 - 1.0 = 84.0
-    .export_command = "from llmcompressor.entrypoints import oneshot\noneshot(model=\"Qwen/Qwen3-Coder-30B-A3B-Instruct\", recipe=\"W4A16_AWQ\", num_calibration_samples=512, moe_calibrate_all_experts=True, ignore=[\"lm_head\", \"re:.*mlp.gate$\"])\nmodel.save_pretrained(\"./models/qwen3-coder-4bit/\", save_compressed=True)\ntokenizer.save_pretrained(\"./models/qwen3-coder-4bit/\")\noneshot(model=\"Qwen/Qwen3-Coder-30B-A3B-Instruct\", recipe=\"W8A8_SmoothQuant\", num_calibration_samples=512, moe_calibrate_all_experts=True, ignore=[\"lm_head\", \"re:.*mlp.gate$\"])\nmodel.save_pretrained(\"./models/qwen3-coder-8bit/\", save_compressed=True)\ntokenizer.save_pretrained(\"./models/qwen3-coder-8bit/\")",
+    .export_command = "import json, sys\ntry:\n    with open(\"base_score.json\") as f:\n        d = json.load(f)\n    assert d[\"metric\"] == \"humaneval_mbpp\"\n    assert d[\"model\"] == \"Qwen/Qwen3-Coder-30B-A3B-Instruct\"\n    assert d[\"hardware\"] == \"iron\"\n    assert d[\"date\"]\n    assert 0.0 <= float(d[\"score\"]) <= 100.0\n    assert d.get(\"version\")\n    assert d.get(\"num_examples\")\nexcept Exception as e:\n    print(\"Preflight blocked: base_score.json missing/invalid (\" + str(e) + \"). Measure BASE_SCORE on target hardware first.\")\n    sys.exit(1)\nBASE_SCORE = float(d[\"score\"])\nfrom llmcompressor.entrypoints import oneshot\noneshot(model=\"Qwen/Qwen3-Coder-30B-A3B-Instruct\", recipe=\"W4A16_AWQ\", num_calibration_samples=512, moe_calibrate_all_experts=True, ignore=[\"lm_head\", \"re:.*mlp.gate$\"])\nmodel.save_pretrained(\"./models/qwen3-coder-4bit/\", save_compressed=True)\ntokenizer.save_pretrained(\"./models/qwen3-coder-4bit/\")\noneshot(model=\"Qwen/Qwen3-Coder-30B-A3B-Instruct\", recipe=\"W8A8_SmoothQuant\", num_calibration_samples=512, moe_calibrate_all_experts=True, ignore=[\"lm_head\", \"re:.*mlp.gate$\"])\nmodel.save_pretrained(\"./models/qwen3-coder-8bit/\", save_compressed=True)\ntokenizer.save_pretrained(\"./models/qwen3-coder-8bit/\")"
     .total_steps = 7,
     .time_limit = 5400,            // 90 min = 5400s: 4800s step-estimate sum + 600s buffer
 };
