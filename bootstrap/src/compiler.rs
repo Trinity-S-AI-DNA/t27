@@ -64,6 +64,7 @@ pub struct Node {
     pub params: Vec<(String, String)>,
     pub line: u32,
     pub children: Vec<Node>,
+    pub software_only: bool,
 }
 
 impl Default for Node {
