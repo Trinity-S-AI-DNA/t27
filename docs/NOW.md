@@ -11,7 +11,7 @@
 - 2027-01-01: `.gitignore` narrowed — removed overly broad `dsh-portable/config/*patch.yml`; kept `*.env` and `.credentials.yaml` ignored. Render key confirmed dead (401 on both `render-local.env` and `.credentials.yaml`, sha256 matches).
 - 2027-01-01: replaced lefthook `secret-gate` (reported "0 commits scanned" because `HEAD --not --remotes` is empty when branch already exists on remote) with direct `gitleaks` pre-push hook in `.githooks/pre-push` scanning `${remote_sha}..${local_sha}`.
 - dsh-portable patch files (`cordis.patch.yml`, `t27-godmode.patch.yml`) contain no embedded secrets — only `apiKeyEnv:` references to env var names.
-- `time_limit = 5400 с` in quantize spec untouched pending hardware selection for 30B model.
+- `time_limit = 5400 s` in quantize spec untouched pending hardware selection for 30B model.
 
 **L-TRI-3 Week 2: V2 (SHA256) Integration** — complete
 - 2026-05-23: **prove.rs V2 path integrated** — `ProveRequest.version` field (default 0=V1),
