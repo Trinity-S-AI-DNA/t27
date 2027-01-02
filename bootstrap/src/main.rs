@@ -1891,9 +1891,14 @@ fn compute_seal_hashes(input_path: &str) -> anyhow::Result<SealHashes> {
     })
 }
 
-/// Path to the seal JSON file for a given module
-fn seal_file_path(module: &str) -> std::path::PathBuf {
-    Path::new(".trinity").join("seals").join(format!("{}.json", module))
+/// Path to the seal JSON file for a given module/spec pair.
+/// Includes spec_path in the filename to avoid case-insensitive filesystem
+/// collisions on module names (e.g. String vs string map to the same file on macOS).
+fn seal_file_path(module: &str, spec_path: &str) -> std::path::PathBuf {
+    let safe_spec = spec_path.replace('/', "_").replace('\\', "_");
+    Path::new(".trinity")
+        .join("seals")
+        .join(format!("{}_{}.json", module, safe_spec))
 }
 
 fn run_seal(input_path: &str, save: bool, verify: bool) -> anyhow::Result<()> {
@@ -1901,7 +1906,7 @@ fn run_seal(input_path: &str, save: bool, verify: bool) -> anyhow::Result<()> {
 
     if verify {
         // --verify: load saved seal and compare
-        let seal_path = seal_file_path(&hashes.module);
+        let seal_path = seal_file_path(&hashes.module, &hashes.spec_path);
         if !seal_path.exists() {
             anyhow::bail!(
                 "No saved seal found at {}. Run with --save first.",
@@ -1960,7 +1965,7 @@ fn run_seal(input_path: &str, save: bool, verify: bool) -> anyhow::Result<()> {
             "ring": 12
         });
 
-        let seal_path = seal_file_path(&hashes.module);
+        let seal_path = seal_file_path(&hashes.module, &hashes.spec_path);
         let pretty = serde_json::to_string_pretty(&seal_obj)?;
         fs::write(&seal_path, &pretty)?;
 
