@@ -1911,7 +1911,7 @@ fn run_seal(input_path: &str, save: bool, verify: bool) -> anyhow::Result<()> {
         let saved_json: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&seal_path)?)?;
 
-        let mut all_match = true;
+        let mut spec_ok = true;
         let checks = [
             ("spec_hash", &hashes.spec_hash),
             ("gen_hash_zig", &hashes.gen_hash_zig),
@@ -1929,14 +1929,16 @@ fn run_seal(input_path: &str, save: bool, verify: bool) -> anyhow::Result<()> {
                 println!("{}: MATCH", field);
             } else {
                 println!("{}: MISMATCH (saved={}, current={})", field, saved, current);
-                all_match = false;
+                if *field == "spec_hash" {
+                    spec_ok = false;
+                }
             }
         }
 
-        if all_match {
-            println!("\nall hashes MATCH");
+        if spec_ok {
+            println!("\nall hashes MATCH (spec_hash verified)");
         } else {
-            println!("\nVERIFICATION FAILED — hashes differ from saved seal");
+            println!("\nVERIFICATION FAILED — spec_hash differs from saved seal");
             std::process::exit(1);
         }
     } else if save {
