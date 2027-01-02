@@ -115,7 +115,7 @@ fn hybrid_inner_product(phi: f64) -> f64 {
 
 /// SSOT anchor: `spec_hash` from sealed `PellisFormulas` spec (if present in checkout).
 fn read_pellis_spec_seal_hash(repo_root: &Path) -> Option<String> {
-    let path = repo_root.join(".trinity/seals/PellisFormulas.json");
+    let path = repo_root.join(".trinity/seals/PellisFormulas_specs_physics_pellis-formulas_t27.json");
     let text = fs::read_to_string(path).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     v.get("spec_hash")
