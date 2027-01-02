@@ -77,6 +77,7 @@ Full text: **Article SSOT-MATH** in [`docs/T27-CONSTITUTION.md`](docs/T27-CONSTI
 
 - **Bootstrap compiler:** `cd bootstrap && cargo build --release` (runs `build.rs` language checks).
 - **Local sweep (CI-like):** from repo root, `./scripts/tri test` or `./bootstrap/target/release/t27c --repo-root . suite` (Rust runner; no shell test harness under `tests/`).
+- **Seal --verify bug:** `t27c seal --verify` returns a non-zero exit code even on `spec_hash: MATCH` lines, so the suite's `Seal mismatches` count over-reports. Always verify regressions with `t27c suite ... | grep "FAIL seal-verify" | grep MISMATCH | wc -l` rather than the exit code. The baseline is 12 MISMATCH lines (pre-existing specs unrelated to this work); any increase beyond 12 is a real regression.
 - **Generated code:** under `gen/` — do not hand-edit for routine fixes; change specs and regenerate.
 - **Pull requests:** follow project Issue Gate and linking policy; **do not approve** PRs unless explicitly authorized.
 

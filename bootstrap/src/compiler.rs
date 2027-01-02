@@ -3540,6 +3540,9 @@ impl Codegen {
                         self.current_fn_params.as_ref(),
                     );
 
+                    let is_float_to_int =
+                        Self::type_is_float(&source_type) && Self::type_is_int(&target);
+
                     let builtin: String = if source_type.is_empty() {
                         // No source type info available (local var, struct field,
                         // call result). Emit a compile error rather than silently
@@ -3553,8 +3556,10 @@ impl Codegen {
                         String::new()
                     } else if Self::type_is_float(&source_type) && Self::type_is_float(&target) {
                         "@floatCast".to_string()
-                    } else if Self::type_is_float(&source_type) && Self::type_is_int(&target) {
-                        "@intFromFloat".to_string()
+                    } else if is_float_to_int {
+                        // float->int: use std.math.lossyCast which matches Rust `as`
+                        // semantics (truncation toward zero, NaN -> 0, saturation at bounds).
+                        "@lossyCast".to_string()
                     } else if Self::type_is_int(&source_type) && Self::type_is_float(&target) {
                         "@floatFromInt".to_string()
                     } else if Self::type_is_int(&source_type) && Self::type_is_int(&target) {
@@ -3581,9 +3586,17 @@ impl Codegen {
                     };
 
                     if !builtin.is_empty() {
-                        self.write(&format!("@as({}, {}(", target, builtin));
-                        self.gen_expr(&node.children[0]);
-                        self.write("))");
+                        if is_float_to_int {
+                            // std.math.lossyCast(T, value) takes the target type as a
+                            // comptime type argument — not wrapped in @as.
+                            self.write(&format!("std.math.lossyCast({}, ", target));
+                            self.gen_expr(&node.children[0]);
+                            self.write(")");
+                        } else {
+                            self.write(&format!("@as({}, {}(", target, builtin));
+                            self.gen_expr(&node.children[0]);
+                            self.write("))");
+                        }
                     }
                 }
             }
@@ -4796,6 +4809,9 @@ pub struct CCodegen {
     output: String,
     indent: u32,
     module_name: String,
+    /// Parameter types of the function currently being generated, used to
+    /// resolve source types for ExprCast (float→int casts need saturation).
+    current_fn_params: Option<Vec<(String, String)>>,
 }
 
 impl CCodegen {
@@ -4804,6 +4820,7 @@ impl CCodegen {
             output: String::new(),
             indent: 0,
             module_name: String::new(),
+            current_fn_params: None,
         }
     }
 
@@ -4862,12 +4879,202 @@ impl CCodegen {
         )
     }
 
+    /// Check if a type is a float type
+    fn type_is_float(ty: &str) -> bool {
+        matches!(ty, "f32" | "f64")
+    }
+
+    /// Check if a type is an integer type
+    fn type_is_int(ty: &str) -> bool {
+        matches!(
+            ty,
+            "bool" | "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64" | "usize"
+        )
+    }
+
+    /// Bit width of an integer type
+    fn type_to_width(ty: &str) -> u32 {
+        match ty {
+            "bool" => 1,
+            "u8" | "i8" => 8,
+            "u16" | "i16" => 16,
+            "u32" | "i32" => 32,
+            "u64" | "i64" => 64,
+            "usize" => 64,
+            _ => 0,
+        }
+    }
+
+    /// Check if an int type is signed
+    fn type_is_signed(ty: &str) -> bool {
+        matches!(ty, "i8" | "i16" | "i32" | "i64" | "isize")
+    }
+
+    /// Resolve the source type of an ExprCast operand for C saturation codegen.
+    /// Looks up ExprIdentifier names in the current function's parameters;
+    /// guesses ExprLiteral float vs int from the literal text.
+    fn resolve_cast_source_type_c(
+        &self,
+        node: &Node,
+        fn_params: Option<&Vec<(String, String)>>,
+    ) -> String {
+        match node.kind {
+            NodeKind::ExprIdentifier => {
+                fn_params.and_then(|params| {
+                    params
+                        .iter()
+                        .find(|(name, _)| name == &node.name)
+                        .map(|(_, ty)| ty.clone())
+                })
+                .unwrap_or_default()
+            }
+            NodeKind::ExprLiteral => {
+                if node.value.contains('.') {
+                    "f64".to_string()
+                } else {
+                    "i32".to_string()
+                }
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Collect all float->int casts found in function/test bodies, as
+    /// (source_type, target_type) pairs, deduplicated in insertion order.
+    fn collect_sat_casts(&self, ast: &Node) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for decl in &ast.children {
+            if decl.kind != NodeKind::FnDecl && decl.kind != NodeKind::TestBlock {
+                continue;
+            }
+            self.collect_sat_casts_in_node(decl, &mut out, Some(&decl.params));
+        }
+        out
+    }
+
+    fn collect_sat_casts_in_node(
+        &self,
+        node: &Node,
+        out: &mut Vec<(String, String)>,
+        fn_params: Option<&Vec<(String, String)>>,
+    ) {
+        if node.kind == NodeKind::ExprCast && !node.children.is_empty() {
+            let target = node
+                .extra_type
+                .split('[')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let source = Self::resolve_cast_source_type_c(
+                self,
+                &node.children[0],
+                fn_params,
+            );
+            if Self::type_is_float(&source) && Self::type_is_int(&target) {
+                let pair = (source, target);
+                if !out.iter().any(|p| *p == pair) {
+                    out.push(pair);
+                }
+            }
+        }
+        for child in &node.children {
+            self.collect_sat_casts_in_node(child, out, fn_params);
+        }
+    }
+
+    /// Emit a C helper function that saturates a float->int cast with Rust
+    /// `as` semantics: NaN -> 0, above max -> max, below min (via MIN-1) -> min,
+    /// otherwise truncation toward zero.
+    fn gen_c_sat_helper(&mut self, source: &str, target: &str) {
+        let c_target = Self::type_to_c(target);
+        let signed = Self::type_is_signed(target);
+        let name = format!("tri_{}_to_{}_sat", source, target);
+
+        let (upper_d, max_int, lower_d, min_int) = match target {
+            "i8" => ("127.0", "127", "-129.0", "-128"),
+            "i16" => ("32767.0", "32767", "-32769.0", "-32768"),
+            "i32" => ("2147483647.0", "2147483647", "-2147483649.0", "-2147483648"),
+            "i64" => (
+                "9223372036854775808.0",
+                "9223372036854775807",
+                "-9223372036854775808.0",
+                "-9223372036854775808",
+            ),
+            "u8" => ("255.0", "255", "0.0", "0"),
+            "u16" => ("65535.0", "65535", "0.0", "0"),
+            "u32" => ("4294967295.0", "4294967295", "0.0", "0"),
+            "u64" => ("18446744073709551615.0", "18446744073709551615", "0.0", "0"),
+            _ => ("127.0", "127", "-129.0", "-128"),
+        };
+
+        self.write_line(&format!(
+            "static {} {}({} value) {{",
+            c_target, name, source
+        ));
+        self.indent();
+
+        // NaN -> 0
+        self.write_indent();
+        self.write_line("if (isnan(value)) {");
+        self.indent();
+        self.write_indent();
+        self.write_line("return 0;");
+        self.dedent();
+
+        // Upper bound -> max.
+        // Use >= for signed types: i64's MAX (2^63-1) rounds up to 2^63.0 as double,
+        // so value == 2^63 must saturate. With strict >, exactly 2^63 slips through
+        // and (int64_t)2^63 is undefined behavior.
+        self.write_indent();
+        self.write_line(&format!(
+            "}} else if (value {} {}) {{",
+            if signed { ">=" } else { ">" },
+            upper_d
+        ));
+        self.indent();
+        self.write_indent();
+        self.write_line(&format!("return {};", max_int));
+        self.dedent();
+
+        // Lower bound -> min (signed: value <= MIN-1.0 as double; unsigned: value < 0).
+        // lower_d is always a double literal, so no integer UB (e.g. i64 MIN-1 overflow).
+        self.write_indent();
+        self.write_line(&format!(
+            "}} else if (value {} {}) {{",
+            if signed { "<=" } else { "<" },
+            lower_d
+        ));
+        self.indent();
+        self.write_indent();
+        self.write_line(&format!("return {};", min_int));
+        self.dedent();
+
+        // Default: truncating cast
+        self.write_indent();
+        self.write_line("} else {");
+        self.indent();
+        self.write_indent();
+        self.write_line(&format!("return ({})value;", c_target));
+        self.dedent();
+
+        self.write_indent();
+        self.write_line("}");
+        self.dedent();
+        self.write_line("}");
+    }
+
     pub fn gen_c(&mut self, ast: &Node) {
         self.module_name = if !ast.name.is_empty() {
             ast.name.clone()
         } else {
             "unknown".to_string()
         };
+
+        // Pre-scan for float->int casts to know which saturation helpers
+        // and headers are required.
+        let sat_casts = self.collect_sat_casts(ast);
+        let needs_math = sat_casts.iter().any(|(s, _)| s == "f32" || s == "f64");
 
         // Header
         self.write_line(
@@ -4886,6 +5093,10 @@ impl CCodegen {
         self.write_line("#include <stdint.h>");
         self.write_line("#include <stdbool.h>");
         self.write_line("#include <stddef.h>");
+
+        if needs_math {
+            self.write_line("#include <math.h>");
+        }
 
         // Check if tests exist — add assert.h
         let has_tests = ast.children.iter().any(|d| d.kind == NodeKind::TestBlock);
@@ -4956,6 +5167,18 @@ impl CCodegen {
                 self.gen_c_struct(s);
             }
             self.write_line("");
+        }
+
+        // Section: Float->int saturation helpers
+        if !sat_casts.is_empty() {
+            self.write_line("/* -------------------------------------------------------");
+            self.write_line("   Saturation helpers (float->int cast, Rust `as` semantics)");
+            self.write_line("   ------------------------------------------------------- */");
+            self.write_line("");
+            for (source, target) in &sat_casts {
+                self.gen_c_sat_helper(source, target);
+                self.write_line("");
+            }
         }
 
         // Section: Function prototypes
@@ -5180,6 +5403,7 @@ impl CCodegen {
         }
         self.write_line(") {");
 
+        self.current_fn_params = Some(node.params.clone());
         self.indent();
 
         if node.children.is_empty() {
@@ -5194,6 +5418,7 @@ impl CCodegen {
         self.dedent();
         self.write_line("}");
         self.write_line("");
+        self.current_fn_params = None;
     }
 
     fn gen_c_test(&mut self, node: &Node) {
@@ -5751,9 +5976,23 @@ impl CCodegen {
                         .next()
                         .unwrap_or("")
                         .trim();
-                    self.write(&format!("(({})(", Self::type_to_c(target)));
-                    self.gen_c_expr(&node.children[0]);
-                    self.write("))");
+                    let source = Self::resolve_cast_source_type_c(
+                        self,
+                        &node.children[0],
+                        self.current_fn_params.as_ref(),
+                    );
+                    if Self::type_is_float(&source) && Self::type_is_int(target) {
+                        // Saturating float->int cast via helper (Rust `as` semantics).
+                        let name = format!("tri_{}_to_{}_sat", source, target);
+                        self.write(&name);
+                        self.write("(");
+                        self.gen_c_expr(&node.children[0]);
+                        self.write(")");
+                    } else {
+                        self.write(&format!("(({})(", Self::type_to_c(target)));
+                        self.gen_c_expr(&node.children[0]);
+                        self.write("))");
+                    }
                 }
             }
             _ => {
@@ -21409,5 +21648,85 @@ pub software_only fn cast_f32_to_i8(value: f32) i8 {
             .collect();
         assert_eq!(fns.len(), 1);
         assert!(!fns[0].software_only, "software_only after pub should not be detected");
+    }
+}
+
+#[cfg(test)]
+mod tests_float_cast_saturation {
+    use super::*;
+
+    fn parse_float_cast_ast() -> Node {
+        let source = r#"
+module test;
+software_only pub fn f32_to_i8_trunc(value: f32) i8 {
+    return value as i8;
+}
+"#;
+        Compiler::parse_ast(source).expect("failed to parse source")
+    }
+
+    #[test]
+    fn test_c_codegen_i8_saturation_has_nan_check() {
+        let ast = parse_float_cast_ast();
+        let mut codegen = CCodegen::new();
+        codegen.gen_c(&ast);
+        let output = codegen.into_string();
+        assert!(
+            output.contains("isnan"),
+            "C codegen should check isnan before float->int cast, got:\n{}",
+            output
+        );
+    }
+
+    #[test]
+    fn test_c_codegen_i8_saturation_has_upper_bound() {
+        let ast = parse_float_cast_ast();
+        let mut codegen = CCodegen::new();
+        codegen.gen_c(&ast);
+        let output = codegen.into_string();
+        assert!(
+            output.contains("127"),
+            "C codegen should saturate upper bound to 127 for i8, got:\n{}",
+            output
+        );
+    }
+
+    #[test]
+    fn test_c_codegen_i8_saturation_has_lower_bound() {
+        let ast = parse_float_cast_ast();
+        let mut codegen = CCodegen::new();
+        codegen.gen_c(&ast);
+        let output = codegen.into_string();
+        assert!(
+            output.contains("-128"),
+            "C codegen should saturate lower bound to -128 for i8, got:\n{}",
+            output
+        );
+    }
+
+    #[test]
+    fn test_zig_codegen_i8_uses_lossy_cast() {
+        let ast = parse_float_cast_ast();
+        let mut codegen = Codegen::new();
+        codegen.gen_zig(&ast);
+        let output = codegen.into_string();
+        assert!(
+            output.contains("lossyCast"),
+            "Zig codegen should use lossyCast for float->int cast, got:\n{}",
+            output
+        );
+    }
+
+    #[test]
+    fn test_rust_codegen_i8_uses_as_cast() {
+        let ast = parse_float_cast_ast();
+        let mut codegen = RustCodegen::new();
+        codegen.gen_rust(&ast);
+        let output = codegen.into_string();
+        assert!(
+            output.contains("as i8"),
+            "Rust codegen should use native as cast for float->int, got:\n{}",
+            output
+        );
     }
 }
