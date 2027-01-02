@@ -3982,9 +3982,11 @@ impl VerilogCodegen {
                 ));
                 self.indent();
                 self.write_indent();
-                self.write_line(&format!("$display(\"[BENCH] {} : starting\");", b.name));
+                self.write_line("integer _bench_cycles;");
                 self.write_indent();
-                self.write_line("integer _bench_cycles = 0;");
+                self.write_line("_bench_cycles = 0;");
+                self.write_indent();
+                self.write_line(&format!("$display(\"[BENCH] {} : starting\");", b.name));
                 for child in &b.children {
                     self.gen_verilog_test_stmt(child, &b.name);
                     self.write_indent();
@@ -3992,7 +3994,7 @@ impl VerilogCodegen {
                 }
                 self.write_indent();
                 self.write_line(&format!(
-                    "$display(\"[BENCH] {} : %%0d cycles\", _bench_cycles);",
+                    "$display(\"[BENCH] {} : %0d cycles\", _bench_cycles);",
                     b.name
                 ));
                 self.write_indent();
