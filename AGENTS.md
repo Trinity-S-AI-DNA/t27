@@ -35,7 +35,8 @@ Use **domain directories**, not “one folder per agent.” Primary contact for 
 3. **English + ASCII** — first-party Markdown and source comments per **LANG-EN** and **ADR-004**; grandfathered paths only in [`docs/.legacy-non-english-docs`](docs/.legacy-non-english-docs).
 4. **No new Python on the verification critical path** — see **SSOT-MATH** and [`docs/nona-02-organism/TZ-T27-001-NO-PYTHON-CRITICAL-PATH.md`](docs/nona-02-organism/TZ-T27-001-NO-PYTHON-CRITICAL-PATH.md).
 5. **Issue gate** — PRs should link issues (`Closes #N`) where project policy requires it.
-6. **Ring / gold work** — follow [`docs/nona-01-foundation/GOLDEN-RINGS-CANON.md`](docs/nona-01-foundation/GOLDEN-RINGS-CANON.md) for parser/compiler/spec changes; compiler seal path: `bootstrap/stage0/FROZEN_HASH`.
+6. **Seal --verify bug** — `t27c seal --verify` returns non-zero exit code even on `spec_hash: MATCH` lines, so `Seal mismatches` over-reports. Always verify regressions with `t27c suite ... | grep "FAIL seal-verify" | grep MISMATCH | wc -l`. Baseline is 12 MISMATCH lines; any increase is a real regression.
+7. **Ring / gold work** — follow [`docs/nona-01-foundation/GOLDEN-RINGS-CANON.md`](docs/nona-01-foundation/GOLDEN-RINGS-CANON.md) for parser/compiler/spec changes; compiler seal path: `bootstrap/stage0/FROZEN_HASH`.
 
 ---
 
