@@ -7889,3 +7889,22 @@ fn accepts_w898_bench_module_615x2p6_aos_var_call_write() {
         );
     }
 }
+
+#[test]
+fn accepts_w899_bench_module_617x2p6_aos_var_call_write() {
+    if !scratch_witnesses_present("accepts_w899_bench_module_617x2p6_aos_var_call_write") {
+        return;
+    }
+    let dir = scratch_dir();
+    for name in &["w899_bench_module_617x2p6_aos_var_call_write.t27"] {
+        let p = dir.join(name);
+        assert!(p.exists(), "missing W899 witness {}", p.display());
+        let (lowerable, json) = run_icarus_lowerable(&p);
+        assert!(
+            lowerable,
+            "expected {} to be lowerable, got: {}",
+            p.display(),
+            json
+        );
+    }
+}
